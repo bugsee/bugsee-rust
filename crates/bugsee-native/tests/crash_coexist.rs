@@ -468,14 +468,20 @@ fn child() {
             let _h = bugsee_native::install(marker.clone()).unwrap();
             // Sets the page the host recovers; the null write is not it, so it aborts.
             guarded_page();
-            std::thread::spawn(|| {
+            // A small alternate stack of KNOWN size, like Rust's on a spawned thread
+            // but not CPU-dependent: room for the nested SIGABRT's kernel frame and
+            // an unoptimised handler, not for much more. (Rust's own 8 KiB cannot
+            // hold two kernel frames on an AVX-512 machine at all.)
+            let abort_here = || {
                 // SAFETY: deliberate null write; the host aborts on it.
                 unsafe {
                     std::ptr::write_volatile(std::hint::black_box(std::ptr::null_mut::<u8>()), 1)
                 };
-            })
-            .join()
-            .unwrap();
+            };
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            on_alt_stack_of(2, 12 * 1024, abort_here);
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            std::thread::spawn(abort_here).join().unwrap();
         }
         // A thread whose alternate stack is too small for the unwinder (what an
         // AVX-512 kernel frame leaves on Rust's 8 KiB one): a fault the host
@@ -841,13 +847,6 @@ fn a_first_in_flight_write_barrier_is_not_reported_as_the_crash() {
     assert!(marker.contains("frame=0x"), "{marker:?}");
 }
 
-// Optimised builds only: two nested handler frames plus two kernel signal frames
-// do not fit Rust's 8 KiB alternate stack unoptimised (about 4.5 KiB per handler),
-// on any CPU. CI runs this suite in release as well.
-#[cfg_attr(
-    debug_assertions,
-    ignore = "needs an optimised handler; run with --release"
-)]
 #[test]
 fn a_host_aborting_inside_its_handler_on_a_spawned_thread_keeps_the_report() {
     child();
