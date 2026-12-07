@@ -260,19 +260,71 @@ fn say(msg: &str) {
     println!("{msg}");
 }
 
-/// Run `f` on a spawned thread whose alternate signal stack is `extra` bytes more
-/// than `frames` kernel signal frames. The kernel's frame size is CPU-dependent
-/// (AVX-512 and SVE make it much bigger), so it is sized from `AT_MINSIGSTKSZ`
-/// rather than a constant: what the handler has left over is then about `extra`
-/// (plus one frame) on any machine, not a figure that only holds on one.
+/// How many bytes the kernel's signal frame takes on THIS machine, measured by
+/// delivering a signal on a known alternate stack and seeing how far down the
+/// handler's locals sit. `AT_MINSIGSTKSZ` is no use for this: it is an upper bound
+/// that includes state the thread may not be using (about 12 KiB with AMX on a
+/// machine whose real frame is under 4 KiB), so a stack sized from it leaves far
+/// more than intended.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn kernel_frame_bytes() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static AT: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn probe(_: libc::c_int) {
+        let here = 0u8;
+        AT.store(std::ptr::addr_of!(here) as usize, Ordering::SeqCst);
+    }
+    std::thread::spawn(|| {
+        // SAFETY: mmap/sigaltstack/sigaction with filled structs, on a thread of
+        // its own so the caller's alternate stack is untouched.
+        unsafe {
+            let size = 128 * 1024;
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(p, libc::MAP_FAILED);
+            let st = libc::stack_t {
+                ss_sp: p,
+                ss_flags: 0,
+                ss_size: size,
+            };
+            assert_eq!(libc::sigaltstack(&st, std::ptr::null_mut()), 0);
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = probe as *const () as usize;
+            sa.sa_flags = libc::SA_ONSTACK;
+            libc::sigemptyset(&mut sa.sa_mask);
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGUSR2, &sa, &mut old);
+            libc::raise(libc::SIGUSR2);
+            libc::sigaction(libc::SIGUSR2, &old, std::ptr::null_mut());
+            let top = p as usize + size;
+            AT.store(top - AT.load(Ordering::SeqCst), Ordering::SeqCst);
+            libc::munmap(p, size);
+        }
+    })
+    .join()
+    .unwrap();
+    AT.load(Ordering::SeqCst)
+}
+
+/// Run `f` on a spawned thread whose alternate signal stack holds `frames` kernel
+/// signal frames (as measured on this machine, see [`kernel_frame_bytes`]) and
+/// `extra` bytes more. What the handler has left after the FIRST frame is then
+/// `extra` (plus `frames - 1` frames) on any CPU, not a figure that only holds on
+/// one.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn on_alt_stack_of(frames: usize, extra: usize, f: impl FnOnce() + Send + 'static) {
+    let frame = kernel_frame_bytes();
     std::thread::spawn(move || {
-        // SAFETY: getauxval/mmap/sigaltstack with filled structs; the mapping
-        // lives for the rest of the (short-lived, child) process.
+        // SAFETY: mmap/sigaltstack with filled structs; the mapping lives for the
+        // rest of the (short-lived, child) process.
         unsafe {
-            let min = (libc::getauxval(libc::AT_MINSIGSTKSZ) as usize).max(libc::MINSIGSTKSZ);
-            let size = min * frames + extra;
+            let size = frame * frames + extra;
             let p = libc::mmap(
                 std::ptr::null_mut(),
                 size,
@@ -492,7 +544,7 @@ fn child() {
             install_host_with(recovering_host, 0);
             let _h = bugsee_native::install(marker.clone()).unwrap();
             let p = guarded_page() as usize;
-            on_alt_stack_of(1, 6 * 1024, move || {
+            on_alt_stack_of(1, 7 * 1024, move || {
                 // SAFETY: deliberate fault the host recovers from.
                 unsafe { std::ptr::write_volatile(p as *mut u8, 7) };
             });
@@ -506,13 +558,35 @@ fn child() {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         "tiny_altstack_fatal" => {
-            let _h = bugsee_native::install(marker.clone()).unwrap();
-            on_alt_stack_of(1, 6 * 1024, || {
+            #[inline(never)]
+            fn level_c() {
                 // SAFETY: deliberate null write nobody recovers.
                 unsafe {
                     std::ptr::write_volatile(std::hint::black_box(std::ptr::null_mut::<u8>()), 1)
                 };
-            });
+            }
+            // Each level is padded after its call, so the levels are far apart and a
+            // return address falls inside exactly one of them.
+            #[inline(never)]
+            fn level_b() {
+                level_c();
+                // SAFETY: only nops.
+                unsafe { core::arch::asm!(".rept 1024", "nop", ".endr") };
+            }
+            #[inline(never)]
+            fn level_a() {
+                level_b();
+                // SAFETY: only nops.
+                unsafe { core::arch::asm!(".rept 1024", "nop", ".endr") };
+            }
+            let _h = bugsee_native::install(marker.clone()).unwrap();
+            // Where each level lives, so the test can tell frames in the interrupted
+            // code's callers from frames that are the SDK's own.
+            say(&format!(
+                "ADDR b={:#x} a={:#x}",
+                level_b as *const () as usize, level_a as *const () as usize
+            ));
+            on_alt_stack_of(1, 7 * 1024, level_a);
         }
         // A SIGABRT with `si_code == SI_USER` (what `kill` delivers) reaching a thread
         // that is inside a host handler is a crash of its own, not that host's abort.
@@ -902,6 +976,11 @@ fn a_fault_the_host_recovers_survives_on_a_tiny_alternate_stack() {
 
 // ... and a fatal fault there still gets its frames, unwound on the SDK's own stack.
 // Only where the pivot exists; elsewhere a too-small stack keeps the PC alone.
+//
+// The frames must continue into the interrupted code's CALLERS: that is what
+// proves the switch's CFI hands the unwinder back to the original stack. A count
+// would not (the fallback for a walk that never reaches the interrupted PC
+// appends the unwinder's own frames and satisfies any count).
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -919,8 +998,33 @@ fn a_fatal_fault_on_a_tiny_alternate_stack_still_yields_frames() {
         out.status
     );
     assert!(marker.contains("address=0x0\n"), "{marker:?}");
-    let frames = marker.lines().filter(|l| l.starts_with("frame=0x")).count();
-    assert!(frames >= 2, "only the interrupted PC was kept: {marker:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let addr_of = |key: &str| -> usize {
+        let tail = stdout
+            .split(&format!("{key}=0x"))
+            .nth(1)
+            .unwrap_or_else(|| panic!("no {key} in {stdout}"));
+        let hex: String = tail.chars().take_while(char::is_ascii_hexdigit).collect();
+        usize::from_str_radix(&hex, 16).unwrap()
+    };
+    let (b, a) = (addr_of("b"), addr_of("a"));
+    let frames: Vec<usize> = marker
+        .lines()
+        .filter_map(|l| l.strip_prefix("frame=0x"))
+        .map(|h| usize::from_str_radix(h, 16).unwrap())
+        .collect();
+    // A return address into a level lies just after its start (the padding keeps
+    // the levels at least 1 KiB apart). The first frame is the interrupted PC (in `level_c`,
+    // which may sit right after the others), so only the frames after it count, and
+    // `level_b`'s return address must come before `level_a`'s.
+    let within = |f: usize, start: usize| f > start && f < start + 256;
+    let callers = &frames[1.min(frames.len())..];
+    let pos_b = callers.iter().position(|&f| within(f, b));
+    let pos_a = callers.iter().position(|&f| within(f, a));
+    assert!(
+        matches!((pos_b, pos_a), (Some(x), Some(y)) if x < y),
+        "frames did not reach the interrupted code's callers: {marker:?} {stdout}"
+    );
 }
 
 #[test]
