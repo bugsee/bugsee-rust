@@ -501,7 +501,10 @@ fn child() {
         // No host at all, on a stack too small to unwind on: the report must still
         // carry frames (the unwind runs on the SDK's own stack), and the process
         // dies of the fault's own signal.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         "tiny_altstack_fatal" => {
             let _h = bugsee_native::install(marker.clone()).unwrap();
             on_alt_stack_of(1, 6 * 1024, || {
@@ -898,7 +901,11 @@ fn a_fault_the_host_recovers_survives_on_a_tiny_alternate_stack() {
 }
 
 // ... and a fatal fault there still gets its frames, unwound on the SDK's own stack.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+// Only where the pivot exists; elsewhere a too-small stack keeps the PC alone.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn a_fatal_fault_on_a_tiny_alternate_stack_still_yields_frames() {
     child();

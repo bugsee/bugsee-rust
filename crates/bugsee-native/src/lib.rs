@@ -549,6 +549,7 @@ mod imp {
             ".text",
             ".p2align 4",
             ".globl bugsee_native_switch_stack",
+            ".hidden bugsee_native_switch_stack",
             ".type bugsee_native_switch_stack,@function",
             "bugsee_native_switch_stack:",
             ".cfi_startproc",
@@ -573,6 +574,7 @@ mod imp {
             ".text",
             ".p2align 2",
             ".globl bugsee_native_switch_stack",
+            ".hidden bugsee_native_switch_stack",
             ".type bugsee_native_switch_stack,%function",
             "bugsee_native_switch_stack:",
             ".cfi_startproc",
@@ -650,14 +652,39 @@ mod imp {
                 return;
             }
             let mut job = Job { path, regs };
-            // SAFETY: `top` is the 16-aligned top of a mapped, private stack that
-            // only this latch holder uses; `job` outlives the call.
+            // SAFETY: plain async-signal-safe libc calls on stack data; `top` is
+            // the 16-aligned top of a mapped, private stack that only this latch
+            // holder uses; `job` outlives the call.
             unsafe {
+                // While `sp` is on the SDK stack it is outside the thread's alternate
+                // stack, so the kernel would start a signal frame for any
+                // `SA_ONSTACK` signal at the TOP of that stack, over the live
+                // handler frames and the fault's own signal frame. Hold the
+                // asynchronous ones back until the unwind is over. Faults stay
+                // deliverable (the handler's own latch ends the process cleanly),
+                // as does SIGABRT; SIGALRM is the watchdog's, whose default action
+                // terminates without building a frame.
+                let mut block: libc::sigset_t = core::mem::zeroed();
+                libc::sigfillset(&mut block);
+                for sig in [
+                    libc::SIGSEGV,
+                    libc::SIGBUS,
+                    libc::SIGILL,
+                    libc::SIGFPE,
+                    libc::SIGTRAP,
+                    libc::SIGABRT,
+                    libc::SIGALRM,
+                ] {
+                    libc::sigdelset(&mut block, sig);
+                }
+                let mut old: libc::sigset_t = core::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut old);
                 bugsee_native_switch_stack(
                     top,
                     trampoline,
                     core::ptr::addr_of_mut!(job).cast::<core::ffi::c_void>(),
                 );
+                libc::pthread_sigmask(libc::SIG_SETMASK, &old, core::ptr::null_mut());
             }
         }
     }
