@@ -52,8 +52,25 @@ jobs:
       - name: Build
         run: cargo build --workspace --all-targets
 
+      # The kernel's signal frame, and so what a small alternate stack has left for
+      # the unwinder, depends on the CPU (AVX-512 makes it much larger). Record
+      # what this runner has so a red or green run can be read against it.
+      - name: CPU signal-frame features
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          grep -m1 'model name' /proc/cpuinfo || true
+          echo "avx512: $(grep -o -w 'avx512[a-z_0-9]*' /proc/cpuinfo | sort -u | tr '\n' ' ')"
+          LD_SHOW_AUXV=1 /bin/true | grep -i MINSIGSTKSZ || echo "AT_MINSIGSTKSZ not reported"
+
       - name: Test
         run: cargo test --workspace
+
+      # Shipped builds are optimised, and the handler's stack footprint is what
+      # decides whether a small alternate stack is enough; debug needs about twice
+      # as much. Run the signal-handler suite in release too.
+      - name: Test native handler (release)
+        if: matrix.os != 'windows-latest'
+        run: cargo test -p bugsee-native --release --test crash_coexist
 
       # Clippy DOES run everywhere, unlike fmt: lints only see the code the
       # active `cfg` selects, so a warning in the Apple or Windows branches is
