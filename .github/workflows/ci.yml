@@ -62,6 +62,13 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # Shipped builds are optimised, and the handler's stack footprint is what
+      # decides whether a small alternate stack is enough; debug needs about twice
+      # as much. Run the signal-handler suite in release too.
+      - name: Test native handler (release)
+        if: matrix.os != 'windows-latest'
+        run: cargo test -p bugsee-native --release --test crash_coexist
+
       # Clippy DOES run everywhere, unlike fmt: lints only see the code the
       # active `cfg` selects, so a warning in the Apple or Windows branches is
       # invisible from Linux.
