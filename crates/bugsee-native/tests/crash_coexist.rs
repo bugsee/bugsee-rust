@@ -498,6 +498,19 @@ fn child() {
             });
             say(&format!("SURVIVED marker_present={}", marker.exists()));
         }
+        // No host at all, on a stack too small to unwind on: the report must still
+        // carry frames (the unwind runs on the SDK's own stack), and the process
+        // dies of the fault's own signal.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "tiny_altstack_fatal" => {
+            let _h = bugsee_native::install(marker.clone()).unwrap();
+            on_alt_stack_of(1, 6 * 1024, || {
+                // SAFETY: deliberate null write nobody recovers.
+                unsafe {
+                    std::ptr::write_volatile(std::hint::black_box(std::ptr::null_mut::<u8>()), 1)
+                };
+            });
+        }
         // A SIGABRT with `si_code == SI_USER` (what `kill` delivers) reaching a thread
         // that is inside a host handler is a crash of its own, not that host's abort.
         // The host forges it at its own thread, so delivery is deterministic: no other
@@ -882,6 +895,25 @@ fn a_fault_the_host_recovers_survives_on_a_tiny_alternate_stack() {
         "{stdout} {:?}",
         out.status
     );
+}
+
+// ... and a fatal fault there still gets its frames, unwound on the SDK's own stack.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_fatal_fault_on_a_tiny_alternate_stack_still_yields_frames() {
+    child();
+    let (out, marker) = run(
+        "tiny_altstack_fatal",
+        "a_fatal_fault_on_a_tiny_alternate_stack_still_yields_frames",
+    );
+    assert!(
+        matches!(out.status.signal(), Some(libc::SIGSEGV | libc::SIGBUS)),
+        "{marker:?} {:?}",
+        out.status
+    );
+    assert!(marker.contains("address=0x0\n"), "{marker:?}");
+    let frames = marker.lines().filter(|l| l.starts_with("frame=0x")).count();
+    assert!(frames >= 2, "only the interrupted PC was kept: {marker:?}");
 }
 
 #[test]

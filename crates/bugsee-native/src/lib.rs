@@ -521,6 +521,159 @@ mod imp {
         unsafe { write_marker(path_cbytes, signo, code, addr, pc) }
     }
 
+    /// Run the unwind on a stack of the SDK's own when the signal stack is too
+    /// small for it (a spawned thread's 8 KiB, less a CPU-dependent kernel frame).
+    ///
+    /// One stack is enough: every caller holds the marker latch, so unwinds are
+    /// exclusive. It is mapped at install, never from the handler.
+    ///
+    /// The switch is a few instructions of assembly whose CFI keeps the unwind
+    /// going through it: the frame pointer is saved BEFORE `sp` moves and the CFA
+    /// is defined from it, so the unwinder reads the caller's frame off the original
+    /// stack and carries on into the interrupted code.
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    mod pivot {
+        use super::{capture_and_append, PathChar, Regs};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        const STACK_BYTES: usize = 128 * 1024;
+
+        /// Top of the SDK unwind stack (16-byte aligned); 0 until mapped.
+        static TOP: AtomicUsize = AtomicUsize::new(0);
+
+        #[cfg(target_arch = "x86_64")]
+        core::arch::global_asm!(
+            ".text",
+            ".p2align 4",
+            ".globl bugsee_native_switch_stack",
+            ".type bugsee_native_switch_stack,@function",
+            "bugsee_native_switch_stack:",
+            ".cfi_startproc",
+            "push rbp",
+            ".cfi_def_cfa_offset 16",
+            ".cfi_offset rbp, -16",
+            "mov rbp, rsp",
+            ".cfi_def_cfa_register rbp",
+            "mov rsp, rdi",
+            "mov rdi, rdx",
+            "call rsi",
+            "mov rsp, rbp",
+            "pop rbp",
+            ".cfi_def_cfa rsp, 8",
+            "ret",
+            ".cfi_endproc",
+            ".size bugsee_native_switch_stack, .-bugsee_native_switch_stack",
+        );
+
+        #[cfg(target_arch = "aarch64")]
+        core::arch::global_asm!(
+            ".text",
+            ".p2align 2",
+            ".globl bugsee_native_switch_stack",
+            ".type bugsee_native_switch_stack,%function",
+            "bugsee_native_switch_stack:",
+            ".cfi_startproc",
+            "stp x29, x30, [sp, #-16]!",
+            ".cfi_def_cfa_offset 16",
+            ".cfi_offset x29, -16",
+            ".cfi_offset x30, -8",
+            "mov x29, sp",
+            ".cfi_def_cfa_register x29",
+            "mov sp, x0",
+            "mov x0, x2",
+            "blr x1",
+            "mov sp, x29",
+            "ldp x29, x30, [sp], #16",
+            ".cfi_def_cfa sp, 0",
+            "ret",
+            ".cfi_endproc",
+            ".size bugsee_native_switch_stack, .-bugsee_native_switch_stack",
+        );
+
+        extern "C" {
+            /// Call `f(arg)` with `sp = new_sp`, then switch back.
+            fn bugsee_native_switch_stack(
+                new_sp: usize,
+                f: extern "C" fn(*mut core::ffi::c_void),
+                arg: *mut core::ffi::c_void,
+            );
+        }
+
+        struct Job<'a> {
+            path: &'a [PathChar],
+            regs: Regs,
+        }
+
+        extern "C" fn trampoline(arg: *mut core::ffi::c_void) {
+            // SAFETY: `arg` is the `Job` `run` keeps alive across the switch.
+            let job = unsafe { &*arg.cast::<Job<'_>>() };
+            capture_and_append(job.path, job.regs);
+        }
+
+        /// Map the stack (with a guard page below it). Idempotent; called at
+        /// install, outside any signal handler. A failure leaves `TOP` at 0 and
+        /// the unwind falls back to keeping the header alone.
+        pub(super) fn ensure() {
+            if TOP.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            // SAFETY: anonymous mapping; leaked on purpose, a handler may be
+            // running on it for as long as the process lives.
+            unsafe {
+                let page = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize;
+                let map = libc::mmap(
+                    core::ptr::null_mut(),
+                    page + STACK_BYTES,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                );
+                if map == libc::MAP_FAILED {
+                    return;
+                }
+                let base = (map as usize + page) as *mut libc::c_void;
+                if libc::mprotect(base, STACK_BYTES, libc::PROT_READ | libc::PROT_WRITE) != 0 {
+                    libc::munmap(map, page + STACK_BYTES);
+                    return;
+                }
+                TOP.store((base as usize + STACK_BYTES) & !15, Ordering::Release);
+            }
+        }
+
+        pub(super) fn run(path: &[PathChar], regs: Regs) {
+            let top = TOP.load(Ordering::Acquire);
+            if top == 0 {
+                return;
+            }
+            let mut job = Job { path, regs };
+            // SAFETY: `top` is the 16-aligned top of a mapped, private stack that
+            // only this latch holder uses; `job` outlives the call.
+            unsafe {
+                bugsee_native_switch_stack(
+                    top,
+                    trampoline,
+                    core::ptr::addr_of_mut!(job).cast::<core::ffi::c_void>(),
+                );
+            }
+        }
+    }
+
+    /// No pivot on this target: a signal stack too small to unwind keeps the
+    /// header's PC alone.
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    mod pivot {
+        use super::{PathChar, Regs};
+        pub(super) fn ensure() {}
+        pub(super) fn run(_: &[PathChar], _: Regs) {}
+    }
+
     /// Stack the frame unwinder needs to run safely: measured at ~5.4 KiB on
     /// aarch64 Linux (the larger of the two architectures checked), plus the
     /// marker-append path and margin.
@@ -558,12 +711,22 @@ mod imp {
         // The unwinder needs about 5.4 KiB on aarch64 Linux (3 KiB measured on
         // x86_64); on a signal stack with less than `MIN_UNWIND_HEADROOM` left it
         // would overflow and the process would die of SIGSEGV instead of the
-        // fault's own signal, with the report missing. The header already written
-        // carries the interrupted PC, so keep that rather than risk it.
+        // fault's own signal, with the report missing. Run it on the SDK's own
+        // stack instead; without one (an architecture the pivot does not cover, or
+        // an allocation that failed at install) keep the header's PC alone rather
+        // than risk the overflow.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if alt_stack_headroom().is_some_and(|left| left < MIN_UNWIND_HEADROOM) {
+            pivot::run(path_cbytes, regs);
             return;
         }
+        capture_and_append(path_cbytes, regs);
+    }
+
+    /// Unwind the crashing thread and append the frames to the marker. Runs on
+    /// whatever stack the caller is on; see [`on_crash_frames`].
+    #[cfg(unix)]
+    fn capture_and_append(path_cbytes: &[PathChar], regs: Regs) {
         // The buffers are statics, not locals: this runs on a signal stack that may
         // be only a few KiB (Rust gives each thread one sized for its own tiny
         // handler), and the unwinder needs most of it. The marker latch, held by
@@ -2181,6 +2344,8 @@ mod imp {
                 return Ok(());
             }
             ensure_alt_stack();
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            super::pivot::ensure();
             // SAFETY: sigaction with zeroed + filled structs. `ARMED` goes up first
             // so a signal arriving mid-install is handled; each handler is armed in
             // the same call that saves its `PREVIOUS` entry.
