@@ -260,6 +260,41 @@ fn say(msg: &str) {
     println!("{msg}");
 }
 
+/// Run `f` on a spawned thread whose alternate signal stack is `extra` bytes more
+/// than `frames` kernel signal frames. The kernel's frame size is CPU-dependent
+/// (AVX-512 and SVE make it much bigger), so it is sized from `AT_MINSIGSTKSZ`
+/// rather than a constant: what the handler has left over is then about `extra`
+/// (plus one frame) on any machine, not a figure that only holds on one.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn on_alt_stack_of(frames: usize, extra: usize, f: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        // SAFETY: getauxval/mmap/sigaltstack with filled structs; the mapping
+        // lives for the rest of the (short-lived, child) process.
+        unsafe {
+            let min = (libc::getauxval(libc::AT_MINSIGSTKSZ) as usize).max(libc::MINSIGSTKSZ);
+            let size = min * frames + extra;
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(p, libc::MAP_FAILED);
+            let st = libc::stack_t {
+                ss_sp: p,
+                ss_flags: 0,
+                ss_size: size,
+            };
+            assert_eq!(libc::sigaltstack(&st, std::ptr::null_mut()), 0);
+        }
+        f();
+    })
+    .join()
+    .unwrap();
+}
+
 fn child() {
     let Ok(kind) = std::env::var(KIND_ENV) else {
         return;
@@ -441,6 +476,36 @@ fn child() {
             })
             .join()
             .unwrap();
+        }
+        // A thread whose alternate stack is too small for the unwinder (what an
+        // AVX-512 kernel frame leaves on Rust's 8 KiB one): a fault the host
+        // RECOVERS from must still be recovered, not turned into a crash by an early
+        // unwind that overflows.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "tiny_altstack_recovered" => {
+            install_host_with(recovering_host, 0);
+            let _h = bugsee_native::install(marker.clone()).unwrap();
+            let p = guarded_page() as usize;
+            on_alt_stack_of(1, 3 * 1024, move || {
+                // SAFETY: deliberate fault the host recovers from.
+                unsafe { std::ptr::write_volatile(p as *mut u8, 7) };
+            });
+            say(&format!("SURVIVED marker_present={}", marker.exists()));
+        }
+        // The same stack, but the host aborts: the process must still end of SIGABRT
+        // (room for the nested signal frame, not for an unwind) and the marker must
+        // name the fault.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "tiny_altstack_abort" => {
+            install_host_with(aborting_host, 0);
+            let _h = bugsee_native::install(marker.clone()).unwrap();
+            guarded_page();
+            on_alt_stack_of(2, 3 * 1024, || {
+                // SAFETY: deliberate null write; the host aborts on it.
+                unsafe {
+                    std::ptr::write_volatile(std::hint::black_box(std::ptr::null_mut::<u8>()), 1)
+                };
+            });
         }
         // A SIGABRT with `si_code == SI_USER` (what `kill` delivers) reaching a thread
         // that is inside a host handler is a crash of its own, not that host's abort.
@@ -806,6 +871,43 @@ fn a_host_aborting_inside_its_handler_on_a_spawned_thread_keeps_the_report() {
         "{marker:?} {:?}",
         out.status
     );
+}
+
+// A handler that has too little alternate stack left to unwind must not try: a
+// recoverable fault is recovered and the process carries on.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_fault_the_host_recovers_survives_on_a_tiny_alternate_stack() {
+    child();
+    let (out, _marker) = run(
+        "tiny_altstack_recovered",
+        "a_fault_the_host_recovers_survives_on_a_tiny_alternate_stack",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("SURVIVED marker_present=false"),
+        "{stdout} {:?}",
+        out.status
+    );
+}
+
+// ... and a host that aborts there still ends the process of SIGABRT with the fault
+// named, only without frames when they would not fit.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_host_abort_on_a_tiny_alternate_stack_still_ends_of_sigabrt() {
+    child();
+    let (out, marker) = run(
+        "tiny_altstack_abort",
+        "a_host_abort_on_a_tiny_alternate_stack_still_ends_of_sigabrt",
+    );
+    assert_eq!(
+        out.status.signal(),
+        Some(libc::SIGABRT),
+        "{marker:?} {:?}",
+        out.status
+    );
+    assert!(marker.contains("address=0x0\n"), "{marker:?}");
 }
 
 #[test]

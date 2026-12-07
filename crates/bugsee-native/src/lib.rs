@@ -521,12 +521,49 @@ mod imp {
         unsafe { write_marker(path_cbytes, signo, code, addr, pc) }
     }
 
+    /// Stack the frame unwinder needs to run safely: measured at ~5.4 KiB on
+    /// aarch64 Linux (the larger of the two architectures checked), plus the
+    /// marker-append path and margin.
+    #[cfg(unix)]
+    const MIN_UNWIND_HEADROOM: usize = 8 * 1024;
+
+    /// Bytes left below the current stack pointer when running on the thread's
+    /// alternate signal stack; `None` when not on it (the thread's own stack has
+    /// room, and an overflow there is already running on the alternate stack).
+    #[cfg(unix)]
+    #[inline(never)]
+    fn alt_stack_headroom() -> Option<usize> {
+        let here = 0u8;
+        let sp = core::ptr::addr_of!(here) as usize;
+        // SAFETY: sigaltstack query into a zeroed struct.
+        unsafe {
+            let mut cur: libc::stack_t = core::mem::zeroed();
+            if libc::sigaltstack(core::ptr::null(), &mut cur) != 0 {
+                return None;
+            }
+            let base = cur.ss_sp as usize;
+            if cur.ss_flags & libc::SS_DISABLE != 0 || sp < base || sp >= base + cur.ss_size {
+                return None;
+            }
+            Some(sp - base)
+        }
+    }
+
     /// Unwind from the interrupted registers and append `frame=` lines to a marker
     /// whose header is already on disk (F29: a re-fault here loses only the frames).
     /// Linux frame capture runs `backtrace::trace_unsynchronized` on the crashing
     /// thread, which is NOT async-signal-safe (it may lock / re-fault).
     #[cfg(unix)]
     fn on_crash_frames(path_cbytes: &[PathChar], regs: Regs) {
+        // The unwinder needs about 5.4 KiB on aarch64 Linux (3 KiB measured on
+        // x86_64); on a signal stack with less than `MIN_UNWIND_HEADROOM` left it
+        // would overflow and the process would die of SIGSEGV instead of the
+        // fault's own signal, with the report missing. The header already written
+        // carries the interrupted PC, so keep that rather than risk it.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if alt_stack_headroom().is_some_and(|left| left < MIN_UNWIND_HEADROOM) {
+            return;
+        }
         // The buffers are statics, not locals: this runs on a signal stack that may
         // be only a few KiB (Rust gives each thread one sized for its own tiny
         // handler), and the unwinder needs most of it. The marker latch, held by
@@ -2809,9 +2846,10 @@ mod imp {
         /// marker append on such a thread (it is deleted again afterwards). On a big
         /// alternate stack, or the thread's own stack, it pays nothing extra.
         ///
-        /// Known limits: if the unwind itself does not fit a very small alternate
-        /// stack, a fault the host would have recovered ends the process (as a
-        /// stack overflow already could). And only the first fault in flight is
+        /// Known limits: when too little of the alternate stack is left to unwind
+        /// (see `MIN_UNWIND_HEADROOM`) nothing is completed early, and a host that
+        /// then aborts yields a report with the interrupted PC but no frames (the
+        /// process still dies of the right signal). And only the first fault in flight is
         /// completed early; a nested abort of a later one still unwinds inside the
         /// nested handler.
         #[inline(never)]
@@ -2820,7 +2858,12 @@ mod imp {
             if sig == libc::SIGTRAP || is_sent(unsafe { (*info).si_code }) {
                 return false;
             }
+            // Only when the unwind will fit: with less left it would overflow
+            // here, ahead of the host, and turn a fault the host recovers into a
+            // crash. Those faults keep the old behaviour (the report is completed
+            // afterwards, or header-only if even that does not fit).
             on_small_alt_stack()
+                && alt_stack_headroom().is_some_and(|left| left >= MIN_UNWIND_HEADROOM)
         }
 
         unsafe extern "C" fn handler(
