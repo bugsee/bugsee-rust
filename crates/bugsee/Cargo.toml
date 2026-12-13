@@ -14,7 +14,9 @@ bugsee-panic = { workspace = true, optional = true }
 bugsee-native = { workspace = true, optional = true }
 serde_json = { workspace = true }
 backtrace = "0.3"
-ureq = { version = "3", optional = true, features = ["json"] }
+# Capped below 3.6: it switched the default TLS provider to aws-lc-rs, which needs
+# cmake + a C toolchain (painful for the Android/iOS cross builds). 3.5 uses ring.
+ureq = { version = ">=3.5, <3.6", optional = true, features = ["json"] }
 sysinfo = { version = "0.33", optional = true, default-features = false, features = ["system", "disk"] }
 
 # Unconditional on unix: the data-directory ownership checks (`options.rs`) call
