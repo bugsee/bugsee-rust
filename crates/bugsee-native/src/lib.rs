@@ -259,6 +259,11 @@ mod imp {
         let _ = bugsee_core::crash_flush::flush_for_crash(std::time::Duration::from_millis(ms));
     }
 
+    /// `ITIMER_REAL` is 0 on every unix we target (the `libc` crate does not export
+    /// it for Android).
+    #[cfg(unix)]
+    const ITIMER_REAL: libc::c_int = 0;
+
     /// A `SIGALRM`-based deadline for the crash handler. Only async-signal-safe
     /// calls (`sigaction`, `pthread_sigmask`, `sigpending`, `sigwait`, `setitimer`) are
     /// used.
@@ -329,7 +334,7 @@ mod imp {
                     },
                 };
                 let mut timer: libc::itimerval = core::mem::zeroed();
-                libc::setitimer(libc::ITIMER_REAL, &budget, &mut timer);
+                libc::setitimer(ITIMER_REAL as _, &budget, &mut timer);
                 libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, core::ptr::null_mut());
                 Watchdog {
                     previous,
@@ -344,7 +349,7 @@ mod imp {
             // SAFETY: as in `arm`.
             unsafe {
                 // Put the host's timer back exactly (this also cancels ours).
-                libc::setitimer(libc::ITIMER_REAL, &self.timer, core::ptr::null_mut());
+                libc::setitimer(ITIMER_REAL as _, &self.timer, core::ptr::null_mut());
                 libc::sigaction(libc::SIGALRM, &self.previous, core::ptr::null_mut());
                 if self.consumed {
                     // SIGALRM is still blocked here, so this stays pending and is
