@@ -260,11 +260,11 @@ mod imp {
     }
 
     /// A `SIGALRM`-based deadline for the crash handler. Only async-signal-safe
-    /// calls (`sigaction`, `pthread_sigmask`, `sigpending`, `sigwait`, `alarm`) are
+    /// calls (`sigaction`, `pthread_sigmask`, `sigpending`, `sigwait`, `setitimer`) are
     /// used.
     ///
     /// The host's own `SIGALRM` disposition, thread signal mask and remaining
-    /// `alarm` time are saved and restored by [`Watchdog::disarm`], because the
+    /// `ITIMER_REAL` time are saved and restored by [`Watchdog::disarm`], because the
     /// handler can return and the process can go on living (a signal that was
     /// *sent* rather than faulted, swallowed by a previous handler) — the host's
     /// timers must survive that.
@@ -272,7 +272,10 @@ mod imp {
     struct Watchdog {
         previous: libc::sigaction,
         old_mask: libc::sigset_t,
-        leftover: libc::c_uint,
+        /// The host's `ITIMER_REAL` (remaining time AND interval) as it was.
+        timer: libc::itimerval,
+        /// A host `SIGALRM` that was already pending and had to be consumed.
+        consumed: bool,
     }
 
     #[cfg(unix)]
@@ -295,6 +298,7 @@ mod imp {
                 // A host SIGALRM that already expired is pending: consume it, or
                 // unblocking below would kill the process before the marker is
                 // written.
+                let mut consumed = false;
                 loop {
                     let mut pending: libc::sigset_t = core::mem::zeroed();
                     libc::sigemptyset(&mut pending);
@@ -307,15 +311,31 @@ mod imp {
                     if libc::sigwait(&set, &mut sig) != 0 {
                         break;
                     }
+                    consumed = true;
                 }
                 // Start the deadline, then let it be delivered (the default
                 // action only fires if some thread can take it).
-                let leftover = libc::alarm(HANDLER_BUDGET_SECS);
+                // `setitimer` hands back the host's previous timer whole (remaining
+                // time to the microsecond, and its repeat interval), which `alarm`
+                // cannot.
+                let budget = libc::itimerval {
+                    it_interval: libc::timeval {
+                        tv_sec: 0,
+                        tv_usec: 0,
+                    },
+                    it_value: libc::timeval {
+                        tv_sec: HANDLER_BUDGET_SECS as _,
+                        tv_usec: 0,
+                    },
+                };
+                let mut timer: libc::itimerval = core::mem::zeroed();
+                libc::setitimer(libc::ITIMER_REAL, &budget, &mut timer);
                 libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, core::ptr::null_mut());
                 Watchdog {
                     previous,
                     old_mask,
-                    leftover,
+                    timer,
+                    consumed,
                 }
             }
         }
@@ -323,10 +343,14 @@ mod imp {
         fn disarm(self) {
             // SAFETY: as in `arm`.
             unsafe {
-                libc::alarm(0);
+                // Put the host's timer back exactly (this also cancels ours).
+                libc::setitimer(libc::ITIMER_REAL, &self.timer, core::ptr::null_mut());
                 libc::sigaction(libc::SIGALRM, &self.previous, core::ptr::null_mut());
-                if self.leftover != 0 {
-                    libc::alarm(self.leftover);
+                if self.consumed {
+                    // SIGALRM is still blocked here, so this stays pending and is
+                    // delivered to the host's handler once the mask is restored:
+                    // the tick we swallowed is not lost.
+                    libc::raise(libc::SIGALRM);
                 }
                 libc::pthread_sigmask(libc::SIG_SETMASK, &self.old_mask, core::ptr::null_mut());
             }
