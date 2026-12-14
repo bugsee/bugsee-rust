@@ -14,9 +14,12 @@ bugsee-panic = { workspace = true, optional = true }
 bugsee-native = { workspace = true, optional = true }
 serde_json = { workspace = true }
 backtrace = "0.3"
-# Capped below 3.6: it switched the default TLS provider to aws-lc-rs, which needs
-# cmake + a C toolchain (painful for the Android/iOS cross builds). 3.5 uses ring.
-ureq = { version = ">=3.5, <3.6", optional = true, features = ["json"] }
+# ureq 3.6 made aws-lc-rs its default TLS provider (needs cmake + a C toolchain,
+# painful for the Android/iOS cross builds). So its default features are off and
+# the `ring` provider is chosen explicitly (`transport.rs`), which holds for any
+# ureq 3.x and leaves downstream version resolution free.
+ureq = { version = "3.5", optional = true, default-features = false, features = ["json", "gzip", "rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 sysinfo = { version = "0.33", optional = true, default-features = false, features = ["system", "disk"] }
 
 # Unconditional on unix: the data-directory ownership checks (`options.rs`) call
@@ -33,7 +36,7 @@ zip = { version = "9.8", default-features = false, features = ["zstd"] }
 [features]
 default = ["net", "panic", "native", "telemetry"]
 # The default synchronous HTTP transport (ureq). Disable to inject a custom one.
-net = ["dep:ureq"]
+net = ["dep:ureq", "dep:rustls"]
 # Global Rust panic observer + catch_unwind boundary guards.
 panic = ["dep:bugsee-panic"]
 # Native fatal-crash handler (POSIX signal / Windows SEH) + next-launch recovery.
