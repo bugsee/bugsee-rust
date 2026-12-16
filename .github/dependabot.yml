@@ -5,8 +5,16 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # Held at 0.33: 0.34+ no longer builds for iOS (libc::proc_pidinfo).
+      - dependency-name: "sysinfo"
+        versions: [">=0.34"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # The ref after @ is a Rust toolchain (stable / the MSRV), not an action
+      # version; bumping it to a "newer tag" would break the MSRV job.
+      - dependency-name: "dtolnay/rust-toolchain"

@@ -40,6 +40,9 @@ impl HttpTransport {
     /// sockets (and the pool's lock, if an upload was in flight) and interleave
     /// TLS records with its parent on one connection. Reports are rare, so the
     /// price of a new connection each time is far smaller than that hazard.
+    // `ring::default_provider` is deprecated in recent rustls only because it lacks
+    // post-quantum key exchange; ring is chosen here precisely to avoid aws-lc.
+    #[allow(deprecated)]
     fn agent(&self) -> ureq::Agent {
         ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(15)))
@@ -49,6 +52,16 @@ impl HttpTransport {
             .timeout_send_body(Some(Duration::from_secs(30)))
             // Status codes are mapped by `map_response`, not turned into errors.
             .http_status_as_error(false)
+            // `ring`, chosen here because ureq's own default is not stable across
+            // 3.x releases (3.6 switched to aws-lc-rs, which needs cmake and a C
+            // toolchain to cross-build for Android/iOS).
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .unversioned_rustls_crypto_provider(std::sync::Arc::new(
+                        rustls::crypto::ring::default_provider(),
+                    ))
+                    .build(),
+            )
             .build()
             .into()
     }
