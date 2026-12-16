@@ -353,11 +353,16 @@ unsafe extern "system" fn unhandled_filter(info: *const ExceptionPointers) -> i3
     // frame-based handlers may still handle.
     // SAFETY: plain Win32 call with no arguments.
     FATAL_EXC_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
-    match PREV_FILTER.load(Ordering::Acquire) {
+    let result = match PREV_FILTER.load(Ordering::Acquire) {
         0 => EXCEPTION_CONTINUE_SEARCH,
         // SAFETY: only ever stored from a filter the OS returned.
         prev => unsafe { core::mem::transmute::<usize, ExceptionFilter>(prev)(info) },
-    }
+    };
+    // The host filter returned, so nothing in it aborted: whatever follows is not
+    // this event's `abort()`, and a later unrelated one on this thread (the host
+    // may have recovered, `EXCEPTION_CONTINUE_EXECUTION`) must be reported.
+    FATAL_EXC_THREAD.store(0, Ordering::Release);
+    result
 }
 
 unsafe extern "system" fn vectored_filter(info: *const ExceptionPointers) -> i32 {
