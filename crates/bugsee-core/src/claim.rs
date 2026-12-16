@@ -199,7 +199,7 @@ pub(crate) enum Exclusion {
 /// host. Most of the mounts that fail to exclude *between* hosts or between a VM
 /// and its host (NFS `nolock`, Docker Desktop bind mounts, WSL2 drvfs/9p) take
 /// the lock locally in the kernel and so pass; [`network_filesystem`] covers them
-/// by name. It needs per-handle locks, so it runs on Linux, Android and Windows only.
+/// by name. It needs per-handle locks, so it runs on Linux and Windows only.
 pub(crate) fn probe_exclusion(dir: &Path) -> Exclusion {
     reap_stale_probes(dir);
     let path = dir.join(format!(".lockprobe-{}", crate::util::random_hex(8)));
@@ -570,13 +570,13 @@ mod os {
     /// *description*, so a second handle in the same process contends with it
     /// (Linux open-file-description locks). Only for the exclusion self-test: the
     /// claims themselves are process-scoped.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     pub fn try_lock_per_handle(file: &File) -> io::Result<Lock> {
         lock_with(file, libc::F_OFD_SETLK)
     }
 
     /// No per-handle locks here, so the self-test cannot run.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(target_os = "linux"))]
     pub fn try_lock_per_handle(_file: &File) -> io::Result<Lock> {
         Ok(Lock::Unsupported)
     }
@@ -839,7 +839,7 @@ mod tests {
     fn a_real_filesystem_is_never_reported_as_non_exclusive() {
         let dir = tmp();
         let found = probe_exclusion(&dir);
-        if cfg!(any(target_os = "linux", target_os = "android", windows)) {
+        if cfg!(any(target_os = "linux", windows)) {
             assert_eq!(found, Exclusion::Enforced);
         } else {
             assert_eq!(found, Exclusion::Unknown);

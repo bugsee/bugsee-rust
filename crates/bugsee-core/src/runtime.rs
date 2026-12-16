@@ -2080,7 +2080,7 @@ impl HeartbeatKeepalive {
                 let mut next = Instant::now() + HEARTBEAT_EVERY;
                 while !flag.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(50));
-                    if Instant::now() >= next {
+                    if !flag.load(Ordering::Relaxed) && Instant::now() >= next {
                         touch_heartbeat(&marker);
                         next = Instant::now() + HEARTBEAT_EVERY;
                     }
@@ -2780,6 +2780,7 @@ fn drop_reason_for(err: TransportError) -> DropReason {
 /// Tell the host a report was abandoned, if it asked to know.
 fn notify_dropped(shared: &Shared, reason: DropReason) {
     if let Some(hook) = &shared.on_report_dropped {
+        let _keepalive = HeartbeatKeepalive::start();
         hook(reason);
     }
 }
