@@ -619,7 +619,7 @@ pub const EXIT_ATTR_PREFIX: &str = "bugsee.exit.";
 /// signature stay the same for every such exit (they group together); what the
 /// dead session left on disk rides alongside, as report attributes (when it
 /// started, how long it ran, what its capture window held, its last handled
-/// errors) and as the application identity of the release that died.
+/// errors, each as a scalar) and as the application identity of the release that died.
 fn build_abnormal_exit(pending: &PendingSession, timestamp: i64) -> RecoveredReport {
     let signature = panic_signature(
         "AppExit",
@@ -648,49 +648,54 @@ fn build_abnormal_exit(pending: &PendingSession, timestamp: i64) -> RecoveredRep
         },
     };
     let context = crate::context::SessionContext::read(&pending.parts_dir);
+    let counts = crate::capture::export::channel_counts(&pending.parts_dir);
     let mut meta = crash_meta(vec![signature], TriggerType::Crash);
-    let mut put = |key: &str, value: serde_json::Value| {
+    // Scalars only: nothing nested, so no consumer has to guess at the shape.
+    let mut put = |key: String, value: serde_json::Value| {
         meta.attrs.insert(format!("{EXIT_ATTR_PREFIX}{key}"), value);
     };
-    // The newest thing the session captured is the last sign of life.
-    put("last_activity", serde_json::Value::from(timestamp));
+    // The newest thing the session captured is the last sign of life. Without a
+    // single record `timestamp` is just when recovery ran, so say nothing.
+    let captured = !counts.is_empty();
+    if captured {
+        put("last_activity".into(), serde_json::Value::from(timestamp));
+    }
     if let Some(ctx) = &context {
         if ctx.started_at > 0 {
-            put("session_started", serde_json::Value::from(ctx.started_at));
             put(
-                "session_duration_ms",
-                serde_json::Value::from(timestamp.saturating_sub(ctx.started_at).max(0)),
+                "session_started".into(),
+                serde_json::Value::from(ctx.started_at),
             );
+            if captured {
+                put(
+                    "session_duration_ms".into(),
+                    serde_json::Value::from(timestamp.saturating_sub(ctx.started_at).max(0)),
+                );
+            }
         }
-        if !ctx.errors.is_empty() {
+        for (i, e) in ctx.errors.iter().enumerate() {
+            let n = i + 1;
             put(
-                "last_errors",
-                serde_json::Value::Array(
-                    ctx.errors
-                        .iter()
-                        .map(|e| serde_json::json!({ "timestamp": e.ts, "summary": e.summary }))
-                        .collect(),
-                ),
+                format!("last_error.{n}"),
+                serde_json::Value::from(e.summary.clone()),
+            );
+            put(
+                format!("last_error.{n}.timestamp"),
+                serde_json::Value::from(e.ts),
             );
         }
     }
-    let counts = crate::capture::export::channel_counts(&pending.parts_dir);
-    if !counts.is_empty() {
-        put(
-            "capture_window",
-            serde_json::Value::Object(
-                counts
-                    .into_iter()
-                    .map(|(channel, n)| (channel, serde_json::Value::from(n)))
-                    .collect(),
-            ),
-        );
+    for (channel, n) in counts {
+        put(format!("capture.{channel}"), serde_json::Value::from(n));
     }
     RecoveredReport {
         meta,
         crash_json: crash.to_bytes().unwrap_or_default(),
         extra_files: Vec::new(),
-        session_app: context.map(|c| c.app),
+        // An identity with neither a version nor a build says nothing.
+        session_app: context
+            .map(|c| c.app)
+            .filter(|a| a.version.is_some() || a.build.is_some()),
     }
 }
 

@@ -15,11 +15,12 @@
 //! when it started, which application version and build it was, and the last
 //! handled errors it reported.
 //!
-//! One small JSON file, `parts/<gen>/context.json`, written by the session's
-//! capture worker only (so there is a single writer): once when the worker
-//! starts, then each time a handled error is reported. Never on the crash path.
-//! It is temp-file-and-rename, so a reader sees a whole file or the previous
-//! one. Best-effort: when it cannot be written the abnormal-exit report is just
+//! One small JSON file, `parts/<gen>/context.json`, with a single writer at a
+//! time: the thread that starts the session's pipeline writes it once, then the
+//! capture worker owns it and rewrites it each time a handled error is going
+//! out. Never on the crash path. It is temp-file-and-rename (not fsynced), so a
+//! reader sees a whole file or the previous one, and after power loss possibly
+//! an unreadable one, which counts as none. Best-effort: when it cannot be written the abnormal-exit report is just
 //! thinner. The part directory is discarded with the session, and so is this.
 
 use std::path::{Path, PathBuf};
@@ -58,9 +59,6 @@ pub struct SessionContext {
     /// The application identity of the session (not of whoever recovers it).
     #[serde(default)]
     pub app: App,
-    /// The SDK version of the session.
-    #[serde(default)]
-    pub sdk_version: String,
     /// The last handled errors, oldest first.
     #[serde(default)]
     pub errors: Vec<ErrorNote>,
@@ -73,12 +71,12 @@ impl SessionContext {
             v: 1,
             started_at,
             app: env.app.clone(),
-            sdk_version: env.sdk.version.clone(),
             errors: Vec::new(),
         }
     }
 
     /// Remember a handled error, dropping the oldest beyond [`MAX_ERRORS`].
+    /// `description` is cut to a fixed length: scrub it BEFORE, not after.
     pub fn note_error(&mut self, ts: i64, description: &str) {
         let summary: String = description.chars().take(MAX_SUMMARY_CHARS).collect();
         self.errors.push(ErrorNote { ts, summary });

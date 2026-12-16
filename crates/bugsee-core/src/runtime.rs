@@ -2243,7 +2243,7 @@ fn process_report(
     // case the session then dies without a trace. After the limiter, so a storm
     // costs no more file writes than it does reports.
     if let (Some(context), IssueType::Error) = (context, meta.issue_type) {
-        context.note_error(&meta, crash_json.as_deref());
+        context.note_error(&meta, crash_json.as_deref(), shared.scrubber.as_ref());
     }
 
     let window_start = window_end.saturating_sub(caps.max_window_ms);
@@ -2307,7 +2307,12 @@ impl SessionContextFile {
 
     /// Remember a handled error: its type and message from the report's crash
     /// document, else the report's own summary.
-    fn note_error(&mut self, meta: &ReportMeta, crash_json: Option<&[u8]>) {
+    fn note_error(
+        &mut self,
+        meta: &ReportMeta,
+        crash_json: Option<&[u8]>,
+        scrubber: Option<&crate::scrub::Scrubber>,
+    ) {
         let from_doc = crash_json
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
             .and_then(|v| {
@@ -2320,6 +2325,11 @@ impl SessionContextFile {
             });
         let Some(text) = from_doc.or_else(|| meta.summary.clone()) else {
             return;
+        };
+        // Scrubbed whole, then cut: a secret split by the cut would slip past.
+        let text = match scrubber {
+            Some(s) => s.scrub_str(&text).into_owned(),
+            None => text,
         };
         self.context.note_error(epoch_ms(), &text);
         self.write();
