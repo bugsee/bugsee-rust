@@ -51,6 +51,10 @@ pub struct RecoveredReport {
     pub crash_json: Vec<u8>,
     /// Native artifacts (e.g. minidump) to bundle alongside.
     pub extra_files: Vec<ExtraFile>,
+    /// The application identity of the session that died, when the report is an
+    /// abnormal exit and the session left one. The caller reports the release
+    /// that actually ended, not the one now running.
+    pub session_app: Option<crate::model::environment::App>,
 }
 
 /// Find prior generations (`< current_generation`) whose liveness marker
@@ -304,8 +308,7 @@ pub fn build_report(pending: &PendingSession, timestamp: i64) -> RecoveredReport
         (false, Some(info)) if panic_is_recent(pending, &info) => {
             build_fatal_panic(info, timestamp)
         }
-        (false, Some(_)) => build_abnormal_exit(timestamp),
-        (false, None) => build_abnormal_exit(timestamp),
+        (false, Some(_)) | (false, None) => build_abnormal_exit(pending, timestamp),
     }
 }
 
@@ -344,6 +347,7 @@ fn build_fatal_panic(info: PanicInfo, timestamp: i64) -> RecoveredReport {
         meta: crash_meta(vec![signature], TriggerType::Crash),
         crash_json: crash.to_bytes().unwrap_or_default(),
         extra_files: Vec::new(),
+        session_app: None,
     }
 }
 
@@ -390,6 +394,7 @@ fn build_correlated(pending: &PendingSession, info: PanicInfo, timestamp: i64) -
         meta: crash_meta(vec![signature], TriggerType::Crash),
         crash_json: crash.to_bytes().unwrap_or_default(),
         extra_files: read_minidump(pending),
+        session_app: None,
     }
 }
 
@@ -605,7 +610,17 @@ pub fn gc_orphans(data_dir: &Path, current_generation: u64) {
     }
 }
 
-fn build_abnormal_exit(timestamp: i64) -> RecoveredReport {
+/// Attribute keys of the last-known context on an abnormal-exit report. They
+/// live in the report's attributes (the crash document has no place for them),
+/// under a prefix a host's own attributes do not use.
+pub const EXIT_ATTR_PREFIX: &str = "bugsee.exit.";
+
+/// An abnormal termination: the process just stopped. The crash document and its
+/// signature stay the same for every such exit (they group together); what the
+/// dead session left on disk rides alongside, as report attributes (when it
+/// started, how long it ran, what its capture window held, its last handled
+/// errors, each as a scalar) and as the application identity of the release that died.
+fn build_abnormal_exit(pending: &PendingSession, timestamp: i64) -> RecoveredReport {
     let signature = panic_signature(
         "AppExit",
         "Application terminated abnormally",
@@ -632,10 +647,55 @@ fn build_abnormal_exit(timestamp: i64) -> RecoveredReport {
             cause: None,
         },
     };
+    let context = crate::context::SessionContext::read(&pending.parts_dir);
+    let counts = crate::capture::export::channel_counts(&pending.parts_dir);
+    let mut meta = crash_meta(vec![signature], TriggerType::Crash);
+    // Scalars only: nothing nested, so no consumer has to guess at the shape.
+    let mut put = |key: String, value: serde_json::Value| {
+        meta.attrs.insert(format!("{EXIT_ATTR_PREFIX}{key}"), value);
+    };
+    // The newest thing the session captured is the last sign of life. Without a
+    // single record `timestamp` is just when recovery ran, so say nothing.
+    let captured = !counts.is_empty();
+    if captured {
+        put("last_activity".into(), serde_json::Value::from(timestamp));
+    }
+    if let Some(ctx) = &context {
+        if ctx.started_at > 0 {
+            put(
+                "session_started".into(),
+                serde_json::Value::from(ctx.started_at),
+            );
+            if captured {
+                put(
+                    "session_duration_ms".into(),
+                    serde_json::Value::from(timestamp.saturating_sub(ctx.started_at).max(0)),
+                );
+            }
+        }
+        for (i, e) in ctx.errors.iter().enumerate() {
+            let n = i + 1;
+            put(
+                format!("last_error.{n}"),
+                serde_json::Value::from(e.summary.clone()),
+            );
+            put(
+                format!("last_error.{n}.timestamp"),
+                serde_json::Value::from(e.ts),
+            );
+        }
+    }
+    for (channel, n) in counts {
+        put(format!("capture.{channel}"), serde_json::Value::from(n));
+    }
     RecoveredReport {
-        meta: crash_meta(vec![signature], TriggerType::Crash),
+        meta,
         crash_json: crash.to_bytes().unwrap_or_default(),
         extra_files: Vec::new(),
+        // An identity with neither a version nor a build says nothing.
+        session_app: context
+            .map(|c| c.app)
+            .filter(|a| a.version.is_some() || a.build.is_some()),
     }
 }
 
@@ -731,6 +791,7 @@ fn build_native(pending: &PendingSession, timestamp: i64) -> RecoveredReport {
         meta: crash_meta(signature.into_iter().collect(), TriggerType::Crash),
         crash_json,
         extra_files: read_minidump(pending),
+        session_app: None,
     }
 }
 

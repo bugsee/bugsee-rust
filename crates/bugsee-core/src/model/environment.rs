@@ -66,7 +66,7 @@ pub struct Platform {
 /// sends and the only ones the backend stores. This crate previously reported
 /// `name` and `path` instead — neither exists in the shared schema, so both
 /// were silently discarded on ingest and an issue's app block arrived empty.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct App {
     /// Bundle/package identifier on the mobile SDKs. A Rust binary has no such
     /// concept, so it defaults to the executable's file name and can be

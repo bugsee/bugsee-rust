@@ -1448,6 +1448,17 @@ fn spawn_pipeline(
     let beat_marker = marker.clone();
     let worker_upload_tx = upload_tx.clone();
     let crash_flush = store.is_some().then(|| install_crash_flush(&tx)).flatten();
+    // What an abnormal-exit report of this session can say about it (see
+    // `context`). Written here, before the worker starts (which may spend a long
+    // time recovering earlier sessions first); the worker owns it from then on.
+    // Only a session with a capture window has anywhere to keep it.
+    let context = match (&store, data_dir) {
+        (Some(_), Some(dir)) => Some(SessionContextFile::start(
+            dir.join("parts").join(generation.to_string()),
+            &shared.env,
+        )),
+        _ => None,
+    };
 
     let worker = std::thread::Builder::new()
         .name("bugsee-capture".into())
@@ -1518,6 +1529,7 @@ fn spawn_pipeline(
                 worker_upload_tx,
                 generation,
                 worker_recover_dir,
+                context,
             );
         })?;
 
@@ -1745,13 +1757,20 @@ fn recover_one(
     }
 
     let window = TimeWindow { start, end };
+    // An abnormal exit reports the release that died, which after an update is
+    // not the one now running.
+    let session_env = built.session_app.take().map(|app| {
+        let mut env = shared.env.clone();
+        env.app = app;
+        env
+    });
     // Scrubbed here, once: the recovered crash's capture channels, crash.json and
     // metadata all pass through `assemble_docs`, whichever way it is delivered.
     let assembled = reporting::assemble_scrubbed(
         &pending.parts_dir,
         window,
         &built.meta,
-        &shared.env,
+        session_env.as_ref().unwrap_or(&shared.env),
         Some(built.crash_json),
         &built.extra_files,
         &shared.app_token,
@@ -1827,6 +1846,7 @@ fn worker_loop(
     upload_tx: Sender<UploadMsg>,
     generation: u64,
     recover_dir: Option<PathBuf>,
+    mut context: Option<SessionContextFile>,
 ) {
     // Rotation/eviction/telemetry must run on a wall-clock cadence, NOT only when
     // `recv_timeout` times out. Under sustained capture traffic every `recv`
@@ -1875,6 +1895,7 @@ fn worker_loop(
                         meta,
                         window_end,
                         crash_json,
+                        context.as_mut(),
                     )
                     .is_ok()
                 }))
@@ -2172,6 +2193,7 @@ fn admit(shared: &Shared, meta: &mut ReportMeta) -> Option<u64> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_report(
     store: Option<&mut PartStore>,
     shared: &Shared,
@@ -2180,6 +2202,7 @@ fn process_report(
     mut meta: ReportMeta,
     window_end: i64,
     crash_json: Option<Vec<u8>>,
+    context: Option<&mut SessionContextFile>,
 ) -> std::io::Result<()> {
     merge_scope(shared, &mut meta);
 
@@ -2214,6 +2237,13 @@ fn process_report(
         // Dropped after all: hand the suppressed-count summary back.
         shared.limiter.restore_suppressed(carried);
         return Ok(());
+    }
+
+    // A handled error that is going out is the session's last known trouble, in
+    // case the session then dies without a trace. After the limiter, so a storm
+    // costs no more file writes than it does reports.
+    if let (Some(context), IssueType::Error) = (context, meta.issue_type) {
+        context.note_error(&meta, crash_json.as_deref(), shared.scrubber.as_ref());
     }
 
     let window_start = window_end.saturating_sub(caps.max_window_ms);
@@ -2252,6 +2282,58 @@ fn process_report(
     // it in memory.
     persist_or_hold(shared, data_dir, assembled);
     Ok(())
+}
+
+/// The worker's handle on its session's [`crate::context::SessionContext`] file.
+struct SessionContextFile {
+    parts_dir: PathBuf,
+    context: crate::context::SessionContext,
+}
+
+impl SessionContextFile {
+    /// Record the session's identity now. Best-effort.
+    fn start(parts_dir: PathBuf, env: &Environment) -> Self {
+        let file = SessionContextFile {
+            parts_dir,
+            context: crate::context::SessionContext::new(env, epoch_ms()),
+        };
+        file.write();
+        file
+    }
+
+    fn write(&self) {
+        let _ = self.context.write(&self.parts_dir);
+    }
+
+    /// Remember a handled error: its type and message from the report's crash
+    /// document, else the report's own summary.
+    fn note_error(
+        &mut self,
+        meta: &ReportMeta,
+        crash_json: Option<&[u8]>,
+        scrubber: Option<&crate::scrub::Scrubber>,
+    ) {
+        let from_doc = crash_json
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+            .and_then(|v| {
+                let e = v.get("exception")?;
+                let name = e.get("name")?.as_str()?;
+                Some(match e.get("reason").and_then(|r| r.as_str()) {
+                    Some(reason) if !reason.is_empty() => format!("{name}: {reason}"),
+                    _ => name.to_string(),
+                })
+            });
+        let Some(text) = from_doc.or_else(|| meta.summary.clone()) else {
+            return;
+        };
+        // Scrubbed whole, then cut: a secret split by the cut would slip past.
+        let text = match scrubber {
+            Some(s) => s.scrub_str(&text).into_owned(),
+            None => text,
+        };
+        self.context.note_error(epoch_ms(), &text);
+        self.write();
+    }
 }
 
 /// Snapshot the window into a fresh report dir and assemble it, or `None` if the

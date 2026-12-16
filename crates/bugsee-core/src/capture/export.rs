@@ -85,6 +85,36 @@ pub fn export_report(
     Ok(docs)
 }
 
+/// How many records each channel holds across all parts under `report_dir`,
+/// ordered by channel name. A summary of a recovered session's capture window
+/// that does not copy any payload.
+pub fn channel_counts(report_dir: &Path) -> Vec<(String, u64)> {
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    for part in part_dirs_sorted(report_dir).unwrap_or_default() {
+        let Ok(entries) = std::fs::read_dir(&part) else {
+            continue;
+        };
+        for file in entries.flatten() {
+            let fname = file.file_name();
+            let Some(channel) = fname
+                .to_string_lossy()
+                .strip_suffix(".part")
+                .map(String::from)
+            else {
+                continue;
+            };
+            let Ok(data) = std::fs::read(file.path()) else {
+                continue;
+            };
+            let n = RecordIter::new(&data).count() as u64;
+            if n > 0 {
+                *counts.entry(channel).or_insert(0) += n;
+            }
+        }
+    }
+    counts.into_iter().collect()
+}
+
 /// The `(min, max)` entry timestamp span across all parts under `report_dir`,
 /// or `None` if there are no records. Used to set the manifest window for a
 /// recovered session where the live span is not known in memory.
