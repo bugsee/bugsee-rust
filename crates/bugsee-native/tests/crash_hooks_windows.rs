@@ -45,6 +45,11 @@ unsafe extern "C" {
     fn abort() -> !;
 }
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn RaiseException(code: u32, flags: u32, nargs: u32, args: *const usize);
+}
+
 static HOST_CALLS: AtomicU32 = AtomicU32::new(0);
 static MARKERS_SEEN: AtomicU32 = AtomicU32::new(0);
 
@@ -103,6 +108,18 @@ fn run_as_child_if_requested() {
                 );
             }
             std::process::exit(SURVIVED);
+        }
+        "heap_after_survive" => {
+            // SAFETY: registers a handler with the documented signature.
+            unsafe { _set_invalid_parameter_handler(Some(host_invalid_parameter)) };
+            let _handler = bugsee_native::install(marker).expect("install handler");
+            // An event the process survives, then heap corruption raised as an
+            // exception (the vectored handler's case) that nobody handles.
+            // SAFETY: deliberately invalid argument; the host handler swallows it.
+            unsafe { _close(-1) };
+            // SAFETY: raises an exception nobody handles.
+            unsafe { RaiseException(0xC000_0374, 0, 0, std::ptr::null()) };
+            std::process::exit(0);
         }
         "no_host_invalid_parameter" => {
             let _handler = bugsee_native::install(marker).expect("install handler");
@@ -258,6 +275,11 @@ fn windows_hooks() {
         marker.is_empty(),
         "a recovered event left a marker: {marker:?}"
     );
+
+    // Heap corruption after a survived event is still reported.
+    let (output, marker, _) = spawn_child("heap_after_survive");
+    assert_eq!(output.status.code().map(|c| c as u32), Some(0xC000_0374));
+    assert!(marker.contains("signal=6"), "not reported: {marker:?}");
 
     // With no host handler the CRT fails fast, and that IS a crash: reported.
     let (output, marker, _) = spawn_child("no_host_invalid_parameter");

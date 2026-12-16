@@ -280,7 +280,11 @@ unsafe extern "C-unwind" fn invalid_parameter(
     let seq = dispatch_synthetic(STATUS_INVALID_PARAMETER, host != 0);
     if host == 0 {
         // No host handler: the CRT default is to fail fast. We are the registered
-        // handler, so take that path ourselves.
+        // handler, so take that path ourselves - unless we were uninstalled and are
+        // only reachable because a host handler chained to us as its "previous".
+        if !ENABLED.load(Ordering::Acquire) {
+            return;
+        }
         // SAFETY: CRT entry point.
         unsafe { _invoke_watson(expression, function, file, line, reserved) }
     }
@@ -349,7 +353,7 @@ unsafe extern "C" fn abort_signal(sig: i32) {
     if host_fn {
         // SAFETY: a function pointer the CRT returned from `signal`.
         unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(i32)>(prev)(sig) };
-    } else if prev == SIG_DFL {
+    } else if prev == SIG_DFL && enabled {
         // The default action ends the process the way the CRT's `abort()` does
         // (fast-fail, so Windows Error Reporting still sees it) - but only if the
         // default is what is in force. Returning instead would let a bare

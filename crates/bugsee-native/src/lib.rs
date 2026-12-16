@@ -468,6 +468,13 @@ mod imp {
             use core::sync::atomic::Ordering::SeqCst;
             let arm = WD_ARM.load(SeqCst);
             if !arm.is_null() {
+                // A host that recovers events makes many arm/disarm pairs: drop a
+                // "done" left over from an earlier one, or it would satisfy this
+                // event's wait at once and leave the watchdog a step behind.
+                let done = WD_DONE.load(SeqCst);
+                if !done.is_null() {
+                    unsafe { win32::ResetEvent(done) };
+                }
                 unsafe { win32::SetEvent(arm) };
             }
             Watchdog
@@ -1762,6 +1769,7 @@ mod imp {
                 name: *const u16,
             ) -> *mut core::ffi::c_void;
             pub fn SetEvent(event: *mut core::ffi::c_void) -> i32;
+            pub fn ResetEvent(event: *mut core::ffi::c_void) -> i32;
             pub fn WaitForSingleObject(handle: *mut core::ffi::c_void, millis: u32) -> u32;
             pub fn CreateThread(
                 attrs: *mut core::ffi::c_void,
