@@ -70,7 +70,7 @@ A Cargo workspace. Integrations are **separate crates** re-exported by an umbrel
         ▼           ▼       ▼         ▼           ▼          ▼
  bugsee-panic  bugsee-  bugsee-  bugsee-     bugsee-     bugsee-ffi
  (observer +   tracing   log     reqwest     native      (C ABI)
-  catch_unwind)(Layer)  (adapter)(middleware)(crash-handler/
+  catch_unwind)(Layer)  (adapter)(middleware)(windows hooks/
         │           │       │         │       minidump)      │
         └───────────┴───────┴────┬────┴────────────┴─────────┘
                                  ▼

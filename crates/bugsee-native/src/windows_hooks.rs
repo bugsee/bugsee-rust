@@ -59,6 +59,11 @@ pub(crate) struct CrashContext {
     /// `ExceptionCode` is set.
     pub exception_pointers: *const ExceptionPointers,
     pub exception_code: i32,
+    /// The host may still handle this event and carry on (a host `SIGABRT`
+    /// function, a host invalid-parameter handler), so the callback must not do
+    /// what only a dying process may - the in-flight flush marks the runtime as
+    /// dying for good.
+    pub may_recover: bool,
 }
 
 /// Called for every event, on the faulting thread, one event at a time.
@@ -99,8 +104,15 @@ unsafe extern "C" {
         new: Option<InvalidParameterHandler>,
     ) -> Option<InvalidParameterHandler>;
     fn _set_purecall_handler(new: Option<PurecallHandler>) -> Option<PurecallHandler>;
-    fn _invoke_watson() -> !;
+    fn _invoke_watson(
+        expression: *const u16,
+        function: *const u16,
+        file: *const u16,
+        line: u32,
+        reserved: usize,
+    ) -> !;
     fn signal(sig: i32, handler: usize) -> usize;
+    fn raise(sig: i32) -> i32;
 }
 
 // ---------------------------------------------------------------------------
@@ -133,11 +145,43 @@ static OWNER: AtomicU32 = AtomicU32::new(0);
 /// Counts events; lets a recovered invalid-parameter event tell whether another
 /// event has been reported since, so it never discards someone else's report.
 static EVENT_SEQ: AtomicU32 = AtomicU32::new(0);
+/// The thread whose pure virtual call was just reported: the CRT calls `abort()`
+/// right after the purecall handler returns, and that `SIGABRT` is the same event.
+static ABORT_PENDING: AtomicU32 = AtomicU32::new(0);
+/// Set when [`uninstall`] left a host's handler on top of ours. That handler may
+/// still chain to ours, so a later [`install`] must keep the previous handlers it
+/// stored (taking the host's as "previous" would loop ours -> host -> ours).
+static LEFT_BEHIND: AtomicBool = AtomicBool::new(false);
 
+/// How long to wait for another thread's event to finish: a little over the
+/// handler budget (the watchdog ends the process at that point), so a dead owner
+/// cannot hold a later event, or shutdown, forever.
+const OWNER_WAIT_MS: u32 = 6_000;
+
+/// Take the one-event-at-a-time lock for this thread. `None`: this thread already
+/// holds it (a fault inside the callback) or the wait ran out.
+fn acquire_owner(me: u32) -> Option<()> {
+    if OWNER.load(Ordering::Acquire) == me {
+        return None;
+    }
+    let mut waited = 0;
+    while OWNER
+        .compare_exchange(0, me, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        if waited >= OWNER_WAIT_MS {
+            return None;
+        }
+        // SAFETY: plain Win32 call; yields so the owner can finish.
+        unsafe { Sleep(1) };
+        waited += 1;
+    }
+    Some(())
+}
 /// Run the callback for one event. Returns the event's sequence number, or `None`
 /// if it was not reported (hooks disabled, or this thread is already inside the
 /// callback).
-fn dispatch(ptrs: *const ExceptionPointers, code: i32) -> Option<u32> {
+fn dispatch(ptrs: *const ExceptionPointers, code: i32, may_recover: bool) -> Option<u32> {
     if !ENABLED.load(Ordering::Acquire) {
         return None;
     }
@@ -147,20 +191,12 @@ fn dispatch(ptrs: *const ExceptionPointers, code: i32) -> Option<u32> {
     }
     // SAFETY: plain Win32 call with no arguments.
     let me = unsafe { GetCurrentThreadId() };
-    if OWNER.load(Ordering::Acquire) == me {
-        return None;
-    }
-    while OWNER
-        .compare_exchange(0, me, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
-    {
-        // SAFETY: plain Win32 call; yields so the owner can finish.
-        unsafe { Sleep(1) };
-    }
+    acquire_owner(me)?;
     let seq = EVENT_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let cc = CrashContext {
         exception_pointers: ptrs,
         exception_code: code,
+        may_recover,
     };
     // SAFETY: only ever stored from an `OnEvent` in `install`.
     let cb: OnEvent = unsafe { core::mem::transmute::<usize, OnEvent>(cb) };
@@ -170,7 +206,7 @@ fn dispatch(ptrs: *const ExceptionPointers, code: i32) -> Option<u32> {
 }
 
 /// Report an event the CRT delivered without an exception record.
-fn dispatch_synthetic(code: i32) -> Option<u32> {
+fn dispatch_synthetic(code: i32, may_recover: bool) -> Option<u32> {
     // SAFETY: an all-zero record is valid (null pointers, zero counts).
     let mut record: ExceptionRecord = unsafe { core::mem::zeroed() };
     record.ExceptionCode = code;
@@ -178,7 +214,7 @@ fn dispatch_synthetic(code: i32) -> Option<u32> {
         ExceptionRecord: &mut record,
         ContextRecord: core::ptr::null_mut(),
     };
-    dispatch(&ptrs, code)
+    dispatch(&ptrs, code, may_recover)
 }
 
 fn code_of(info: *const ExceptionPointers) -> i32 {
@@ -207,7 +243,7 @@ unsafe extern "system" fn unhandled_filter(info: *const ExceptionPointers) -> i3
     let seen_by_veh =
         code_of(info) == STATUS_HEAP_CORRUPTION && VEH_HANDLE.load(Ordering::Acquire) != 0;
     if !seen_by_veh {
-        dispatch(info, code_of(info));
+        dispatch(info, code_of(info), false);
     }
     match PREV_FILTER.load(Ordering::Acquire) {
         0 => EXCEPTION_CONTINUE_SEARCH,
@@ -218,7 +254,7 @@ unsafe extern "system" fn unhandled_filter(info: *const ExceptionPointers) -> i3
 
 unsafe extern "system" fn vectored_filter(info: *const ExceptionPointers) -> i32 {
     if code_of(info) == STATUS_HEAP_CORRUPTION {
-        dispatch(info, STATUS_HEAP_CORRUPTION);
+        dispatch(info, STATUS_HEAP_CORRUPTION, false);
     }
     EXCEPTION_CONTINUE_SEARCH
 }
@@ -230,35 +266,49 @@ unsafe extern "C" fn invalid_parameter(
     line: u32,
     reserved: usize,
 ) {
-    let seq = dispatch_synthetic(STATUS_INVALID_PARAMETER);
-    match PREV_IPH.load(Ordering::Acquire) {
+    let host = PREV_IPH.load(Ordering::Acquire);
+    // With a host handler the event is the host's to settle: report it (the host
+    // may end the process from its handler) but do not claim the process is dying.
+    let seq = dispatch_synthetic(STATUS_INVALID_PARAMETER, host != 0);
+    if host == 0 {
         // No host handler: the CRT default is to fail fast. We are the registered
         // handler, so take that path ourselves.
-        // SAFETY: CRT entry point with no arguments.
-        0 => unsafe { _invoke_watson() },
-        prev => {
-            // The host chose a handler; what it does is final. A handler that
-            // returns means the process carries on (the CRT call fails with an
-            // error code), so the report we just wrote is moot - unless another
-            // event has been reported meanwhile, whose report is not ours to drop.
-            // SAFETY: only ever stored from a handler the CRT returned.
-            unsafe {
-                core::mem::transmute::<usize, InvalidParameterHandler>(prev)(
-                    expression, function, file, line, reserved,
-                );
-            }
-            let still_ours = seq.is_some_and(|s| EVENT_SEQ.load(Ordering::Acquire) == s);
-            let cb = ON_RECOVERED.load(Ordering::Acquire);
-            if still_ours && cb != 0 && ENABLED.load(Ordering::Acquire) {
-                // SAFETY: only ever stored from an `OnRecovered`.
-                unsafe { core::mem::transmute::<usize, OnRecovered>(cb)() };
-            }
+        // SAFETY: CRT entry point.
+        unsafe { _invoke_watson(expression, function, file, line, reserved) }
+    }
+    // The host chose a handler; what it does is final. A handler that returns means
+    // the process carries on (the CRT call fails with an error code), so the report
+    // we just wrote is moot - unless another event has been reported meanwhile,
+    // whose report is not ours to drop.
+    // SAFETY: only ever stored from a handler the CRT returned.
+    unsafe {
+        core::mem::transmute::<usize, InvalidParameterHandler>(host)(
+            expression, function, file, line, reserved,
+        );
+    }
+    let Some(seq) = seq else { return };
+    let cb = ON_RECOVERED.load(Ordering::Acquire);
+    if cb == 0 || !ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    // Hold the lock across the check and the removal, so no other event can start
+    // writing in between.
+    // SAFETY: plain Win32 call with no arguments.
+    let me = unsafe { GetCurrentThreadId() };
+    if acquire_owner(me).is_some() {
+        if EVENT_SEQ.load(Ordering::Acquire) == seq {
+            // SAFETY: only ever stored from an `OnRecovered`.
+            unsafe { core::mem::transmute::<usize, OnRecovered>(cb)() };
         }
+        OWNER.store(0, Ordering::Release);
     }
 }
 
 unsafe extern "C" fn pure_virtual_call() {
-    dispatch_synthetic(STATUS_PURECALL);
+    if dispatch_synthetic(STATUS_PURECALL, false).is_some() {
+        // SAFETY: plain Win32 call with no arguments.
+        ABORT_PENDING.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+    }
     let prev = PREV_PURECALL.load(Ordering::Acquire);
     if prev != 0 {
         // SAFETY: only ever stored from a handler the CRT returned. If it
@@ -268,22 +318,49 @@ unsafe extern "C" fn pure_virtual_call() {
 }
 
 unsafe extern "C" fn abort_signal(sig: i32) {
-    if ENABLED.load(Ordering::Acquire) {
-        // The CRT resets a `signal` disposition to `SIG_DFL` before delivering, so
-        // without this the hook would serve one event and then vanish: a host
-        // that handles `raise(SIGABRT)` and carries on would lose it.
-        // SAFETY: CRT call with a valid handler.
-        unsafe { signal(SIGABRT, abort_signal as *const () as usize) };
-        dispatch_synthetic(STATUS_FATAL_APP_EXIT);
-    }
+    let ours = abort_signal as *const () as usize;
+    let enabled = ENABLED.load(Ordering::Acquire);
     let prev = PREV_ABORT.load(Ordering::Acquire);
-    if prev != SIG_DFL
-        && prev != SIG_IGN
-        && prev != SIG_ERR
-        && prev != abort_signal as *const () as usize
-    {
+    let host_fn = prev != SIG_DFL && prev != SIG_IGN && prev != SIG_ERR && prev != ours;
+
+    // A pure virtual call was already reported; the `abort()` the CRT makes right
+    // after its handler returns is the same event.
+    // SAFETY: plain Win32 call with no arguments.
+    let me = unsafe { GetCurrentThreadId() };
+    let pending = ABORT_PENDING
+        .compare_exchange(me, 0, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok();
+    if enabled && !pending {
+        // A host function may return and let the process live (`raise` from the
+        // host's own code), so only a default disposition means "dying".
+        dispatch_synthetic(STATUS_FATAL_APP_EXIT, prev != SIG_DFL);
+    }
+
+    // The CRT has reset the disposition to the default for the duration of this
+    // call, and the host's function runs under that, exactly as without the SDK.
+    if host_fn {
         // SAFETY: a function pointer the CRT returned from `signal`.
         unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(i32)>(prev)(sig) };
+    } else if prev == SIG_DFL {
+        // The default action of `raise(SIGABRT)` is to end the process, which only
+        // happens if the default is what is in force when it is raised again.
+        // SAFETY: CRT calls.
+        unsafe {
+            signal(SIGABRT, SIG_DFL);
+            raise(SIGABRT);
+        }
+        return;
+    }
+
+    // The process lives on: the CRT reset our disposition before delivery, so put
+    // it back. A host function that re-installed itself (`signal(s, h)`) is the new
+    // thing to chain to; ours goes back on top of it.
+    if enabled && ENABLED.load(Ordering::Acquire) {
+        // SAFETY: CRT call with a valid handler.
+        let current = unsafe { signal(SIGABRT, ours) };
+        if current != SIG_DFL && current != SIG_ERR && current != ours {
+            PREV_ABORT.store(current, Ordering::Release);
+        }
     }
 }
 
@@ -308,7 +385,7 @@ where
 /// Remember `prev` as the thing to chain to, unless it is our own hook (a host
 /// that captured ours as its "previous" and handed it back after an uninstall).
 fn remember(slot: &AtomicUsize, prev: usize, ours: usize) {
-    if prev != ours {
+    if prev != ours && !LEFT_BEHIND.load(Ordering::Acquire) {
         slot.store(prev, Ordering::Release);
     }
 }
@@ -390,6 +467,7 @@ pub(crate) fn uninstall() {
             Some(core::mem::transmute::<usize, ExceptionFilter>(prev))
         }));
         if current != ours {
+            LEFT_BEHIND.store(true, Ordering::Release);
             SetUnhandledExceptionFilter(if current == 0 {
                 None
             } else {
@@ -405,6 +483,7 @@ pub(crate) fn uninstall() {
             Some(core::mem::transmute::<usize, InvalidParameterHandler>(prev))
         }));
         if current != ours {
+            LEFT_BEHIND.store(true, Ordering::Release);
             _set_invalid_parameter_handler(if current == 0 {
                 None
             } else {
@@ -422,6 +501,7 @@ pub(crate) fn uninstall() {
             Some(core::mem::transmute::<usize, PurecallHandler>(prev))
         }));
         if current != ours {
+            LEFT_BEHIND.store(true, Ordering::Release);
             _set_purecall_handler(if current == 0 {
                 None
             } else {
@@ -432,6 +512,7 @@ pub(crate) fn uninstall() {
         let ours = abort_signal as *const () as usize;
         let current = signal(SIGABRT, PREV_ABORT.load(Ordering::Acquire));
         if current != ours && current != SIG_ERR {
+            LEFT_BEHIND.store(true, Ordering::Release);
             signal(SIGABRT, current);
         }
     }

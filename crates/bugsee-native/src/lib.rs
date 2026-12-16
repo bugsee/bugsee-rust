@@ -1189,7 +1189,10 @@ mod imp {
         }
         // The marker is complete; now give the worker a moment to write out what
         // was still queued.
-        flush_inflight_events();
+        // Only a dying process may do this: it marks the runtime as dying for good.
+        if !cc.may_recover {
+            flush_inflight_events();
+        }
     }
 
     /// Open the marker for writing, creating/truncating it. Returns the raw handle

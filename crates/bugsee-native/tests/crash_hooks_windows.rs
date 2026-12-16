@@ -62,9 +62,13 @@ unsafe extern "C" fn host_invalid_parameter(
 }
 
 /// The host's `SIGABRT` function: notes whether the SDK had already written its
-/// marker, then removes it so the next round has to write a fresh one.
+/// marker, then removes it so the next round has to write a fresh one. It also
+/// re-installs itself, the classic `signal(s, h)` idiom: the hook must keep chaining
+/// to it and stay armed in front of it.
 extern "C" fn host_abort(_sig: i32) {
     HOST_CALLS.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: re-registers this very function.
+    unsafe { signal(SIGABRT, host_abort as *const () as usize) };
     let marker = marker_path();
     if marker.exists() {
         MARKERS_SEEN.fetch_add(1, Ordering::SeqCst);
@@ -86,9 +90,10 @@ fn run_as_child_if_requested() {
                 // SAFETY: deliberately invalid argument; the host handler swallows it.
                 let rc = unsafe { _close(-1) };
                 println!(
-                    "ROUND {round} rc={rc} host_calls={} marker_present={}",
+                    "ROUND {round} rc={rc} host_calls={} marker_present={} dying={}",
                     HOST_CALLS.load(Ordering::SeqCst),
-                    marker.exists()
+                    marker.exists(),
+                    bugsee_core::crash_flush::is_dying()
                 );
             }
             std::process::exit(SURVIVED);
@@ -100,6 +105,25 @@ fn run_as_child_if_requested() {
             unsafe { _close(-1) };
             std::process::exit(0);
         }
+        "raise_without_host" => {
+            let _handler = bugsee_native::install(marker).expect("install handler");
+            // SAFETY: nobody handles it; the default action ends the process.
+            unsafe { raise(SIGABRT) };
+            // Reaching here means the SDK swallowed a fatal signal.
+            println!("RETURNED");
+            std::process::exit(SURVIVED);
+        }
+        "reinstall" => {
+            // A guard dropped and a second install: the hooks must work again and
+            // must not chain into themselves.
+            drop(bugsee_native::install(marker.clone()).expect("first install"));
+            let _handler = bugsee_native::install(marker).expect("second install");
+            // SAFETY: deliberate null write.
+            unsafe {
+                std::ptr::write_volatile(std::hint::black_box(std::ptr::null_mut::<u8>()), 1)
+            };
+            std::process::exit(0);
+        }
         "survive_abort" => {
             // SAFETY: registers a handler with the documented signature.
             unsafe { signal(SIGABRT, host_abort as *const () as usize) };
@@ -108,9 +132,10 @@ fn run_as_child_if_requested() {
                 // SAFETY: the host handler returns, so `raise` returns.
                 unsafe { raise(SIGABRT) };
                 println!(
-                    "ROUND {round} host_calls={} markers_seen={}",
+                    "ROUND {round} host_calls={} markers_seen={} dying={}",
                     HOST_CALLS.load(Ordering::SeqCst),
-                    MARKERS_SEEN.load(Ordering::SeqCst)
+                    MARKERS_SEEN.load(Ordering::SeqCst),
+                    bugsee_core::crash_flush::is_dying()
                 );
             }
             // A real fault afterwards: the unhandled-exception filter is still ours.
@@ -194,7 +219,7 @@ fn windows_hooks() {
     for round in 1..=3 {
         assert!(
             stdout.contains(&format!(
-                "ROUND {round} rc=-1 host_calls={round} marker_present=false"
+                "ROUND {round} rc=-1 host_calls={round} marker_present=false dying=false"
             )),
             "round {round}: {stdout}"
         );
@@ -215,6 +240,24 @@ fn windows_hooks() {
         marker.contains("signal=6"),
         "an unhandled invalid parameter was not reported: {marker:?}"
     );
+
+    // A `raise(SIGABRT)` nobody handles still ends the process, as without the SDK.
+    let (output, marker, stdout) = spawn_child("raise_without_host");
+    assert!(
+        !output.status.success() && !stdout.contains("RETURNED"),
+        "an unhandled raise(SIGABRT) must end the process: {:?}\n{stdout}",
+        output.status
+    );
+    assert!(marker.contains("signal=6"), "not reported: {marker:?}");
+
+    // Uninstall then install again works and the hooks do not loop.
+    let (output, marker, _) = spawn_child("reinstall");
+    assert!(
+        !output.status.success(),
+        "child must die: {:?}",
+        output.status
+    );
+    assert!(marker.contains("signal=11"), "not reported: {marker:?}");
 
     // The hooks stay armed across events the process survives: every `raise` finds
     // a fresh marker (the host handler removes it each time), the host's own
