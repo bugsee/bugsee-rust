@@ -136,6 +136,8 @@ pub fn list_pending(data_dir: &Path) -> Vec<QueuedReport> {
 /// Most reports the launch-path recovery will leave queued before it stops adding
 /// recovered crashes (see [`admit_recovered`]).
 pub const MAX_QUEUED_REPORTS: usize = 64;
+/// Most queued entries [`admit_recovered`] reads while looking for a duplicate.
+const MAX_SCANNED_REPORTS: usize = 4 * MAX_QUEUED_REPORTS;
 /// Most queued bundle bytes before the same.
 pub const MAX_QUEUED_BYTES: u64 = 64 << 20;
 
@@ -155,23 +157,29 @@ pub enum Admission {
 /// A host in a crash loop re-reports the same crash on every start, and the loop
 /// is faster than the uploader, so neither the server's duplicate verdict nor the
 /// local blacklist is ever reached. Instead the first copy stays queued and
-/// later copies with the identical, non-empty signature set are dropped and counted
-/// against it ([`repeats`]); once it
-/// has been delivered a recurrence is queued again. The queue is also capped
-/// (entries and bytes): beyond it the caller keeps the crash's evidence for the
-/// background pass rather than queue more on the launch path. Reports without signatures are never
-/// treated as duplicates.
+/// later copies with the identical, non-empty signature set are dropped and
+/// counted against it ([`repeats`]); once it has been delivered a recurrence is
+/// queued again. A repeat is recognised even when the queue is full, so it is
+/// counted rather than deferred. The queue is also capped (entries and bytes):
+/// beyond it the caller keeps the crash's evidence for the background pass rather
+/// than queue more on the launch path. Reports without signatures are never
+/// treated as duplicates. At most [`MAX_SCANNED_REPORTS`] entries are read.
 pub fn admit_recovered(data_dir: &Path, signatures: &[String]) -> Admission {
     let wanted: BTreeSet<&String> = signatures.iter().collect();
     let mut count = 0usize;
     let mut bytes = 0u64;
+    let mut full = false;
     for report in list_pending(data_dir) {
         count += 1;
         bytes += std::fs::metadata(&report.bundle).map_or(0, |m| m.len());
-        if count >= MAX_QUEUED_REPORTS || bytes >= MAX_QUEUED_BYTES {
-            return Admission::Full;
+        full |= count >= MAX_QUEUED_REPORTS || bytes >= MAX_QUEUED_BYTES;
+        if count > MAX_SCANNED_REPORTS {
+            break;
         }
         if wanted.is_empty() {
+            if full {
+                break;
+            }
             continue;
         }
         let queued: BTreeSet<String> = std::fs::read(report.req_path())
@@ -190,7 +198,11 @@ pub fn admit_recovered(data_dir: &Path, signatures: &[String]) -> Admission {
             return Admission::Duplicate;
         }
     }
-    Admission::Admit
+    if full {
+        Admission::Full
+    } else {
+        Admission::Admit
+    }
 }
 
 /// Load a queued report's bundle bytes, request body, retry count, and the
@@ -359,7 +371,7 @@ pub fn gc_orphans(data_dir: &Path) {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        // Sidecar name is `<bundle>.req|.meta|.tmp`; stripping the suffix yields
+        // Sidecar name is `<bundle>.<req|meta|endpoint|lock|repeats|tmp>`; stripping the suffix yields
         // the bundle file name it belongs to.
         let bundle_name = name
             .strip_suffix(".req")
@@ -437,6 +449,13 @@ mod tests {
             queue_report(&data, &[&format!("s{i}")]);
         }
         assert_eq!(admit_recovered(&data, &sig("new")), Admission::Full);
+        // A repeat of a queued crash is still collapsed (and counted) when full.
+        let before = list_pending(&data).iter().map(repeats).sum::<u64>();
+        assert_eq!(admit_recovered(&data, &sig("s5")), Admission::Duplicate);
+        assert_eq!(
+            list_pending(&data).iter().map(repeats).sum::<u64>(),
+            before + 1
+        );
         let _ = std::fs::remove_dir_all(&data);
     }
 
