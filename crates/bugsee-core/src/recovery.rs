@@ -197,15 +197,16 @@ fn session_is_crashed(data_dir: &Path, generation: u64, marker: &Path, self_pid:
 /// older than it is.
 const HEARTBEAT_STALE: std::time::Duration = std::time::Duration::from_secs(180);
 
-/// The heartbeat file beside a marker. Only a session that could not take a lock
-/// (the filesystem rejects them) keeps one: it is touched every couple of seconds.
+/// The heartbeat file beside a marker. A session that could not take a lock (the
+/// filesystem rejects them) keeps one, as does any session whose data directory
+/// was wiped under it: it is touched every couple of seconds.
 pub(crate) fn heartbeat_path(marker: &Path) -> PathBuf {
     marker.with_extension("beat")
 }
 
 /// Whether a marker with no usable lock beside it (written by an older SDK build,
-/// or by a session on a filesystem without locks) is a crashed session rather
-/// than a live peer.
+/// or by a session on a filesystem without locks, or one whose data directory was
+/// wiped under it) is a crashed session rather than a live peer.
 ///
 /// A fresh heartbeat file means alive, whatever pid the marker names: that is the
 /// only signal that works across pid namespaces when there are no locks. Without
