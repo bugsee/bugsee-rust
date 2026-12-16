@@ -447,6 +447,15 @@ unsafe extern "C-unwind" fn abort_signal(sig: i32) {
         dispatch_synthetic(STATUS_FATAL_APP_EXIT, prev != SIG_DFL);
     }
 
+    // The process may live on (including when the host's function leaves by an
+    // exception): put the hook back when this call ends, however it ends.
+    let rearm = Rearm {
+        enabled,
+        host_fn,
+        prev,
+        ours,
+    };
+
     // The CRT has reset the disposition to the default for the duration of this
     // call, and the host's function runs under that, exactly as without the SDK.
     if host_fn {
@@ -464,21 +473,35 @@ unsafe extern "C-unwind" fn abort_signal(sig: i32) {
         }
     }
 
-    // The process lives on: the CRT reset our disposition before delivery, so put
-    // it back - unless the host's function installed something of its own, which is
-    // then the host's to keep (taking its place could make the two call each other).
-    if enabled && ENABLED.load(Ordering::Acquire) {
-        // SAFETY: CRT call with a valid handler.
-        let current = unsafe { signal(SIGABRT, ours) };
-        if current == SIG_DFL {
-            if host_fn {
-                // A host function that did not re-install itself was one-shot, as
-                // without the SDK.
-                PREV_ABORT.store(SIG_DFL, Ordering::Release);
+    drop(rearm);
+}
+
+/// Puts the `SIGABRT` hook back after an event the process lived through.
+struct Rearm {
+    enabled: bool,
+    host_fn: bool,
+    prev: usize,
+    ours: usize,
+}
+
+impl Drop for Rearm {
+    fn drop(&mut self) {
+        // The CRT reset our disposition before delivery, so put it back - unless the
+        // host's function installed something of its own, which is then the host's
+        // to keep (taking its place could make the two call each other).
+        if self.enabled && ENABLED.load(Ordering::Acquire) {
+            // SAFETY: CRT call with a valid handler.
+            let current = unsafe { signal(SIGABRT, self.ours) };
+            if current == SIG_DFL {
+                if self.host_fn {
+                    // A host function that did not re-install itself was one-shot,
+                    // as without the SDK.
+                    PREV_ABORT.store(SIG_DFL, Ordering::Release);
+                }
+            } else if current != self.ours && current != self.prev && current != SIG_ERR {
+                // SAFETY: CRT call restoring what the host put there.
+                unsafe { signal(SIGABRT, current) };
             }
-        } else if current != ours && current != prev && current != SIG_ERR {
-            // SAFETY: CRT call restoring what the host put there.
-            unsafe { signal(SIGABRT, current) };
         }
     }
 }
@@ -521,10 +544,7 @@ unsafe fn from_usize<T: Copy>(v: usize) -> Option<T> {
 /// to chain to (unless it is our own hook, handed back by a host that captured it).
 fn settle(slot: &AtomicUsize, left: &AtomicUsize, current: usize, ours: usize) -> bool {
     let l = left.load(Ordering::Acquire);
-    // Anything but ours on top while a host handler was left behind may chain back
-    // to us (the host stacked another wrapper on it): taking it as "previous" could
-    // loop ours -> host -> ours, so leave it on top and keep what was stored.
-    if l != 0 && current != 0 && current != ours {
+    if l != 0 && current == l {
         return true;
     }
     left.store(0, Ordering::Release);

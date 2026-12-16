@@ -268,6 +268,21 @@ fn run_as_child_if_requested() {
             };
             std::process::exit(0);
         }
+        "fatal_survives" => {
+            // SAFETY: registers handlers with the documented signatures.
+            unsafe {
+                signal(SIGABRT, host_abort_quiet as *const () as usize);
+                _set_invalid_parameter_handler(Some(host_invalid_parameter));
+            }
+            let _handler = bugsee_native::install(marker).expect("install handler");
+            // A survived `SIGABRT` leaves its report; a recovered invalid-parameter
+            // event afterwards must neither overwrite nor remove it.
+            // SAFETY: the host function returns, so `raise` returns.
+            unsafe { raise(SIGABRT) };
+            // SAFETY: deliberately invalid argument; the host handler swallows it.
+            unsafe { _close(-1) };
+            std::process::exit(SURVIVED);
+        }
         "survive_abort" => {
             // SAFETY: registers a handler with the documented signature.
             unsafe { signal(SIGABRT, host_abort as *const () as usize) };
@@ -384,6 +399,19 @@ fn windows_hooks() {
     assert!(
         marker.contains("signal=11"),
         "the fault's report was replaced: {marker:?}"
+    );
+
+    // Fatal evidence survives a recovered event that follows it.
+    let (output, marker, stdout) = spawn_child("fatal_survives");
+    assert_eq!(
+        output.status.code(),
+        Some(SURVIVED),
+        "{:?}\n{stdout}",
+        output.status
+    );
+    assert!(
+        marker.contains("signal=6"),
+        "the earlier report was lost: {marker:?}"
     );
 
     // A host handler that ends the process leaves the report.
