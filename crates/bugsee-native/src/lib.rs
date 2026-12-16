@@ -393,7 +393,7 @@ mod imp {
     /// with `TerminateProcess` — which, unlike anything the wedged thread could do,
     /// does not depend on the state the handler is stuck in.
     #[cfg(windows)]
-    struct Watchdog;
+    struct Watchdog(u32);
 
     #[cfg(windows)]
     static WD_ARM: core::sync::atomic::AtomicPtr<core::ffi::c_void> =
@@ -401,6 +401,15 @@ mod imp {
     #[cfg(windows)]
     static WD_DONE: core::sync::atomic::AtomicPtr<core::ffi::c_void> =
         core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+    /// Generation of the latest arm, and of the latest finished event. The events
+    /// only WAKE the watchdog thread; these say which handler run a wake-up is
+    /// about, so a signal left over from an earlier run (events coalesce, and a
+    /// host that recovers many of them makes many runs) is never paired with a
+    /// later one and cannot end a healthy process.
+    #[cfg(windows)]
+    static WD_ARMED_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    #[cfg(windows)]
+    static WD_DONE_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
     /// Exit status the watchdog ends a wedged process with ("BUGS").
     #[cfg(windows)]
@@ -425,13 +434,27 @@ mod imp {
     unsafe extern "system" fn watchdog_thread(_: *mut core::ffi::c_void) -> u32 {
         use core::sync::atomic::Ordering::SeqCst;
         const WAIT_TIMEOUT: u32 = 0x102;
+        let finished = |gen: u32| WD_DONE_GEN.load(SeqCst).wrapping_sub(gen) as i32 >= 0;
         loop {
             let arm = WD_ARM.load(SeqCst);
             let done = WD_DONE.load(SeqCst);
-            unsafe {
-                win32::WaitForSingleObject(arm, u32::MAX);
-                if win32::WaitForSingleObject(done, HANDLER_BUDGET_SECS * 1000) == WAIT_TIMEOUT {
-                    win32::TerminateProcess(win32::GetCurrentProcess(), WATCHDOG_EXIT_CODE);
+            unsafe { win32::WaitForSingleObject(arm, u32::MAX) };
+            // The run this wake-up is for: the latest one (an older one whose
+            // signal was coalesced is already finished).
+            let gen = WD_ARMED_GEN.load(SeqCst);
+            let started = std::time::Instant::now();
+            let budget = std::time::Duration::from_secs(HANDLER_BUDGET_SECS as u64);
+            while !finished(gen) {
+                let left = budget.saturating_sub(started.elapsed());
+                // A wake-up by a stale "done" just re-checks the generation.
+                let timed_out = left.is_zero()
+                    || unsafe { win32::WaitForSingleObject(done, left.as_millis() as u32) }
+                        == WAIT_TIMEOUT;
+                if timed_out && !finished(gen) {
+                    unsafe {
+                        win32::TerminateProcess(win32::GetCurrentProcess(), WATCHDOG_EXIT_CODE)
+                    };
+                    break;
                 }
             }
         }
@@ -466,22 +489,17 @@ mod imp {
 
         fn arm() -> Self {
             use core::sync::atomic::Ordering::SeqCst;
+            let gen = WD_ARMED_GEN.fetch_add(1, SeqCst).wrapping_add(1);
             let arm = WD_ARM.load(SeqCst);
             if !arm.is_null() {
-                // A host that recovers events makes many arm/disarm pairs: drop a
-                // "done" left over from an earlier one, or it would satisfy this
-                // event's wait at once and leave the watchdog a step behind.
-                let done = WD_DONE.load(SeqCst);
-                if !done.is_null() {
-                    unsafe { win32::ResetEvent(done) };
-                }
                 unsafe { win32::SetEvent(arm) };
             }
-            Watchdog
+            Watchdog(gen)
         }
 
         fn disarm(self) {
             use core::sync::atomic::Ordering::SeqCst;
+            WD_DONE_GEN.store(self.0, SeqCst);
             let done = WD_DONE.load(SeqCst);
             if !done.is_null() {
                 unsafe { win32::SetEvent(done) };
@@ -1769,7 +1787,6 @@ mod imp {
                 name: *const u16,
             ) -> *mut core::ffi::c_void;
             pub fn SetEvent(event: *mut core::ffi::c_void) -> i32;
-            pub fn ResetEvent(event: *mut core::ffi::c_void) -> i32;
             pub fn WaitForSingleObject(handle: *mut core::ffi::c_void, millis: u32) -> u32;
             pub fn CreateThread(
                 attrs: *mut core::ffi::c_void,

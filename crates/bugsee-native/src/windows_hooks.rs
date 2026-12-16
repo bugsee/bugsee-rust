@@ -334,15 +334,19 @@ unsafe extern "C-unwind" fn invalid_parameter(
 }
 
 unsafe extern "C-unwind" fn pure_virtual_call() {
-    if dispatch_synthetic(STATUS_PURECALL, false).is_some() {
-        // SAFETY: plain Win32 call with no arguments.
-        ABORT_PENDING.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
-    }
+    let reported = dispatch_synthetic(STATUS_PURECALL, false).is_some();
     let prev = PREV_PURECALL.load(Ordering::Acquire);
     if prev != 0 {
-        // SAFETY: only ever stored from a handler the CRT returned. If it
-        // returns, the CRT's own `_purecall` carries on to abort.
+        // SAFETY: only ever stored from a handler the CRT returned.
         unsafe { core::mem::transmute::<usize, PurecallHandler>(prev)() };
+    }
+    // The CRT calls `abort()` only after the handler returns, so the `SIGABRT` it
+    // raises is the same event. Marked only now: a host handler that leaves by an
+    // exception or `longjmp` means the process lives on, and a later, unrelated
+    // abort on this thread must still be reported.
+    if reported {
+        // SAFETY: plain Win32 call with no arguments.
+        ABORT_PENDING.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
     }
 }
 
