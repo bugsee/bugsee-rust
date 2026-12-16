@@ -218,13 +218,18 @@ mod imp {
     /// reporter also sees it).
     #[cfg(windows)]
     fn handle_event(cc: &CrashContext) {
-        let watchdog = Watchdog::arm();
+        // The watchdog ends the process when the handler overruns its budget, which
+        // is only right for an event the process is not expected to survive. For one
+        // the host may recover, a slow marker write must not kill a healthy process.
+        let watchdog = (!cc.may_recover).then(Watchdog::arm);
         let path = MARKER_PATH.load(std::sync::atomic::Ordering::Acquire);
         if !path.is_null() {
             // SAFETY: only ever a leaked `Box<Vec<_>>`, never freed.
             on_crash(unsafe { &*path }, cc);
         }
-        watchdog.disarm();
+        if let Some(watchdog) = watchdog {
+            watchdog.disarm();
+        }
     }
 
     /// The host's own invalid-parameter handler returned, so the process goes on

@@ -110,6 +110,9 @@ unsafe extern "C-unwind" fn host_invalid_parameter_throws(
     _: usize,
 ) {
     HOST_CALLS.fetch_add(1, Ordering::SeqCst);
+    if marker_path().exists() {
+        REPORTED_BEFORE_HOST.fetch_or(1, Ordering::SeqCst);
+    }
     panic!("host handler leaves by unwinding");
 }
 
@@ -189,8 +192,9 @@ fn run_as_child_if_requested() {
                 unsafe { _close(-1) }
             });
             println!(
-                "UNWOUND caught={} marker_present={}",
+                "UNWOUND caught={} reported={} marker_present={}",
                 caught.is_err(),
+                REPORTED_BEFORE_HOST.load(Ordering::SeqCst),
                 marker.exists()
             );
             std::process::exit(SURVIVED);
@@ -375,11 +379,8 @@ fn windows_hooks() {
 
     // A host filter that aborts after the fault must not replace its report.
     let (output, marker, _) = spawn_child("filter_aborts");
-    assert!(
-        !output.status.success(),
-        "child must die: {:?}",
-        output.status
-    );
+    // The host filter really ran and aborted (fast-fail), after the SDK's report.
+    assert_eq!(output.status.code().map(|c| c as u32), Some(0xC000_0409));
     assert!(
         marker.contains("signal=11"),
         "the fault's report was replaced: {marker:?}"
@@ -404,7 +405,7 @@ fn windows_hooks() {
         output.status
     );
     assert!(
-        stdout.contains("UNWOUND caught=true marker_present=false"),
+        stdout.contains("UNWOUND caught=true reported=1 marker_present=false"),
         "{stdout}"
     );
     assert!(

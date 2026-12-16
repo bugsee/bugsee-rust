@@ -192,11 +192,16 @@ fn wait_installed() {
 
 /// Runs when a host invalid-parameter handler is done, by returning or by leaving
 /// through an exception: the event is then the host's to have settled.
-struct RecoveredIph;
+struct RecoveredIph {
+    /// The event was admitted by `dispatch`; only those count against the limit.
+    admitted: bool,
+}
 
 impl Drop for RecoveredIph {
     fn drop(&mut self) {
-        RECOVERED_IPH.fetch_add(1, Ordering::Relaxed);
+        if self.admitted {
+            RECOVERED_IPH.fetch_add(1, Ordering::Relaxed);
+        }
         if IPH_PENDING.fetch_sub(1, Ordering::AcqRel) != 1 {
             // Another host handler is still running; its event may yet be fatal.
             return;
@@ -285,9 +290,6 @@ fn dispatch(ptrs: *const ExceptionPointers, code: i32, may_recover: bool) -> Opt
     if !may_recover || code == STATUS_FATAL_APP_EXIT {
         FATAL_REPORTED.store(true, Ordering::Release);
     }
-    if !may_recover && code != STATUS_FATAL_APP_EXIT && code != STATUS_PURECALL {
-        FATAL_EXC_THREAD.store(me, Ordering::Release);
-    }
     OWNER.store(0, Ordering::Release);
     Some(seq)
 }
@@ -333,6 +335,12 @@ unsafe extern "system" fn unhandled_filter(info: *const ExceptionPointers) -> i3
     if !seen_by_veh {
         dispatch(info, code_of(info), false);
     }
+    // Reaching this filter means nobody handled the exception: whatever ends the
+    // process from here on (a host filter further down that aborts) is the same
+    // event. Not recorded by the vectored handler, which sees exceptions that
+    // frame-based handlers may still handle.
+    // SAFETY: plain Win32 call with no arguments.
+    FATAL_EXC_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
     match PREV_FILTER.load(Ordering::Acquire) {
         0 => EXCEPTION_CONTINUE_SEARCH,
         // SAFETY: only ever stored from a filter the OS returned.
@@ -362,14 +370,17 @@ unsafe extern "C-unwind" fn invalid_parameter(
     // errors, and each report costs a file create, write and delete plus a stack
     // walk, serialised process-wide. After a few, stop reporting and just chain.
     let report = host == 0 || RECOVERED_IPH.load(Ordering::Relaxed) < RECOVERED_IPH_REPORT_LIMIT;
-    let guard = if report && host != 0 {
+    let mut guard = if report && host != 0 {
         IPH_PENDING.fetch_add(1, Ordering::AcqRel);
-        Some(RecoveredIph)
+        Some(RecoveredIph { admitted: false })
     } else {
         None
     };
     if report {
         if let Some(seq) = dispatch_synthetic(STATUS_INVALID_PARAMETER, host != 0) {
+            if let Some(g) = guard.as_mut() {
+                g.admitted = true;
+            }
             // Not ordered with other threads' stores, so keep the newest.
             IPH_LAST_SEQ.fetch_max(seq, Ordering::AcqRel);
         }
