@@ -39,14 +39,22 @@ impl std::fmt::Display for Boom {
 impl std::error::Error for Boom {}
 
 fn launch(dir: &str, health: bool) -> bugsee::LaunchGuard {
-    Bugsee::launch_with(
+    launch_with(dir, health, |o| o)
+}
+
+fn launch_with(
+    dir: &str,
+    health: bool,
+    tweak: impl FnOnce(LaunchOptions) -> LaunchOptions,
+) -> bugsee::LaunchGuard {
+    Bugsee::launch_with(tweak(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(dir)
             .app_version("4.5.6")
             .app_build("789")
             .release_health(health)
             .with_transport(Arc::new(MockTransport::default())),
-    )
+    ))
     .expect("launch")
 }
 
@@ -61,7 +69,24 @@ fn fault_null() {
 }
 
 fn run_child(kind: &str, dir: &str) -> ! {
-    let guard = launch(dir, kind != "health_off");
+    // A parent that ignores SIGTERM (nohup, a supervisor) would be inherited
+    // and make the hook stand down: start from the default action.
+    #[cfg(unix)]
+    if kind.starts_with("sigterm") {
+        // SAFETY: restoring the default disposition before any thread exists.
+        unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) };
+    }
+    let guard = launch_with(dir, kind != "health_off", |o| {
+        #[cfg(unix)]
+        if kind == "exit_with_flush" {
+            return o.flush_at_exit(Duration::from_secs(2));
+        }
+        o
+    });
+    #[cfg(unix)]
+    if kind == "sigterm_with_flush" {
+        Bugsee::install_termination_flush(Duration::from_secs(2)).expect("install");
+    }
     std::thread::sleep(Duration::from_millis(300));
     match kind {
         "clean" | "health_off" => {}
@@ -109,6 +134,24 @@ fn run_child(kind: &str, dir: &str) -> ! {
             panic!("health-e2e-slow-panic");
         }
         "exit_without_shutdown" => std::process::exit(3),
+        // A deliberate exit that runs the SDK's exit hook ends the session
+        // cleanly (DESIGN section 10, release health limits).
+        #[cfg(unix)]
+        "exit_with_flush" => {
+            let _keep = &guard;
+            std::process::exit(0);
+        }
+        // SIGTERM with and without the opt-in termination hook: the hook
+        // finishes the session as a clean stop, then the signal still ends the
+        // process; without it the session reads abnormal.
+        #[cfg(unix)]
+        "sigterm_with_flush" | "sigterm_unhooked" => {
+            let _keep = &guard;
+            // SAFETY: signalling ourselves.
+            unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+            std::thread::sleep(Duration::from_secs(30));
+            std::process::exit(9); // the signal should have ended us
+        }
         other => panic!("unknown kind {other}"),
     }
     drop(guard);
@@ -177,6 +220,27 @@ fn cases() -> Vec<Case> {
             status: SessionStatus::Abnormal,
             min_errors: 0,
         },
+        #[cfg(unix)]
+        Case {
+            kind: "exit_with_flush",
+            dies: false,
+            status: SessionStatus::Ok,
+            min_errors: 0,
+        },
+        #[cfg(unix)]
+        Case {
+            kind: "sigterm_with_flush",
+            dies: true,
+            status: SessionStatus::Ok,
+            min_errors: 0,
+        },
+        #[cfg(unix)]
+        Case {
+            kind: "sigterm_unhooked",
+            dies: true,
+            status: SessionStatus::Abnormal,
+            min_errors: 0,
+        },
     ]
 }
 
@@ -215,6 +279,14 @@ fn run_case(case: &Case) -> Result<(), String> {
                 case.dies,
                 String::from_utf8_lossy(&out.stderr)
             ));
+        }
+        // The signal, not the fallback exit, must be what ended the child.
+        #[cfg(unix)]
+        if case.kind.starts_with("sigterm") {
+            use std::os::unix::process::ExitStatusExt;
+            if out.status.signal() != Some(libc::SIGTERM) {
+                return Err(format!("child not ended by SIGTERM: {:?}", out.status));
+            }
         }
         // Whatever happened, the child was generation 1.
         let first = relaunch(&dir);
