@@ -43,6 +43,7 @@ unsafe extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
     fn raise(sig: i32) -> i32;
     fn abort() -> !;
+    fn _purecall() -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -57,6 +58,10 @@ fn marker_path() -> PathBuf {
     PathBuf::from(std::env::var(PATH_ENV).expect("marker path"))
 }
 
+/// Bit n set: the SDK had already written its marker when the host handler ran for
+/// the n-th time (0-based), i.e. that event was reported.
+static REPORTED_BEFORE_HOST: AtomicU32 = AtomicU32::new(0);
+
 unsafe extern "C" fn host_invalid_parameter(
     _: *const u16,
     _: *const u16,
@@ -64,7 +69,10 @@ unsafe extern "C" fn host_invalid_parameter(
     _: u32,
     _: usize,
 ) {
-    HOST_CALLS.fetch_add(1, Ordering::SeqCst);
+    let n = HOST_CALLS.fetch_add(1, Ordering::SeqCst);
+    if marker_path().exists() {
+        REPORTED_BEFORE_HOST.fetch_or(1 << n, Ordering::SeqCst);
+    }
 }
 
 /// The host's `SIGABRT` function: notes whether the SDK had already written its
@@ -101,8 +109,9 @@ fn run_as_child_if_requested() {
                 // SAFETY: deliberately invalid argument; the host handler swallows it.
                 let rc = unsafe { _close(-1) };
                 println!(
-                    "ROUND {round} rc={rc} host_calls={} marker_present={} dying={}",
+                    "ROUND {round} rc={rc} host_calls={} reported={} marker_present={} dying={}",
                     HOST_CALLS.load(Ordering::SeqCst),
+                    REPORTED_BEFORE_HOST.load(Ordering::SeqCst),
                     marker.exists(),
                     bugsee_core::crash_flush::is_dying()
                 );
@@ -119,6 +128,13 @@ fn run_as_child_if_requested() {
             unsafe { _close(-1) };
             // SAFETY: raises an exception nobody handles.
             unsafe { RaiseException(0xC000_0374, 0, 0, std::ptr::null()) };
+            std::process::exit(0);
+        }
+        "purecall" => {
+            let _handler = bugsee_native::install(marker).expect("install handler");
+            // SAFETY: a pure virtual call; the CRT handler returns and the CRT then
+            // aborts.
+            unsafe { _purecall() };
             std::process::exit(0);
         }
         "no_host_invalid_parameter" => {
@@ -264,10 +280,13 @@ fn windows_hooks() {
         output.status
     );
     // More rounds than the SDK reports: the host's handler must run every time.
-    for round in 1..=6 {
+    // The first four events are reported (the marker existed when the host handler
+    // ran); after that the SDK only chains.
+    for round in 1..=6u32 {
+        let reported = (1u32 << round.min(4)) - 1;
         assert!(
             stdout.contains(&format!(
-                "ROUND {round} rc=-1 host_calls={round} marker_present=false dying=false"
+                "ROUND {round} rc=-1 host_calls={round} reported={reported} marker_present=false dying=false"
             )),
             "round {round}: {stdout}"
         );
@@ -281,6 +300,17 @@ fn windows_hooks() {
     let (output, marker, _) = spawn_child("heap_after_survive");
     assert_eq!(output.status.code().map(|c| c as u32), Some(0xC000_0374));
     assert!(marker.contains("signal=6"), "not reported: {marker:?}");
+
+    // A pure virtual call is reported, and the `abort()` the CRT makes after the
+    // handler returns still ends the process the CRT's way.
+    let (output, marker, _) = spawn_child("purecall");
+    assert!(
+        !output.status.success(),
+        "child must die: {:?}",
+        output.status
+    );
+    assert!(marker.contains("signal=6"), "not reported: {marker:?}");
+    assert_eq!(output.status.code().map(|c| c as u32), Some(0xC000_0409));
 
     // With no host handler the CRT fails fast, and that IS a crash: reported.
     let (output, marker, _) = spawn_child("no_host_invalid_parameter");
