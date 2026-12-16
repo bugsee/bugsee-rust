@@ -291,9 +291,9 @@ pub(crate) fn warn_if_locks_do_not_exclude(dir: &Path) {
             ),
         );
     }
-    // Elsewhere the probe could only create and delete a scratch file to learn
-    // `Unknown`, and that file would show up in a directory the host may be
-    // removing at that moment.
+    // Elsewhere there are no per-handle locks (see `os::try_lock_per_handle`), so
+    // the probe could only answer `Unknown`. Skip it: it would still create and
+    // delete a scratch file, in a directory the host may be removing right now.
     if cfg!(any(target_os = "linux", windows)) && probe_exclusion(dir) == Exclusion::NotEnforced {
         static ANNOUNCED: AtomicBool = AtomicBool::new(false);
         crate::util::warn_once(

@@ -65,10 +65,20 @@ fn wipe(path: &Path) {
     std::fs::remove_dir_all(&gone).unwrap();
 }
 
-/// Windows deletes open files with POSIX semantics and directory renames fail
-/// while handles are open inside, so remove in place there.
+/// Directory renames fail on Windows while handles are open inside, so remove in
+/// place there and retry: a writer that creates an entry mid-walk is exactly what
+/// a vanishing volume looks like to a process, and the next pass clears it.
 #[cfg(not(unix))]
 fn wipe(path: &Path) {
+    for _ in 0..20 {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => panic!("wipe failed: {e}"),
+        }
+    }
     std::fs::remove_dir_all(path).unwrap();
 }
 
