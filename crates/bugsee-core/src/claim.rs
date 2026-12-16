@@ -199,7 +199,7 @@ pub(crate) enum Exclusion {
 /// host. Most of the mounts that fail to exclude *between* hosts or between a VM
 /// and its host (NFS `nolock`, Docker Desktop bind mounts, WSL2 drvfs/9p) take
 /// the lock locally in the kernel and so pass; [`network_filesystem`] covers them
-/// by name. It needs per-handle locks, so it runs on Linux and Windows only.
+/// by name. It needs per-handle locks, so it runs on Linux, Android and Windows only.
 pub(crate) fn probe_exclusion(dir: &Path) -> Exclusion {
     reap_stale_probes(dir);
     let path = dir.join(format!(".lockprobe-{}", crate::util::random_hex(8)));
@@ -249,9 +249,10 @@ fn reap_stale_probes(dir: &Path) {
 
 /// The name of the network or virtualised filesystem `dir` is on, for the kinds
 /// whose locks may be taken locally without excluding other hosts or a VM's host.
-/// Linux only (`statfs`); `None` elsewhere or when it cannot tell.
+/// Linux only (`statfs`; not Android, whose shared storage is FUSE and would only
+/// add noise); `None` elsewhere or when it cannot tell.
 pub(crate) fn network_filesystem(dir: &Path) -> Option<&'static str> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     {
         use std::os::unix::ffi::OsStrExt;
         let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
@@ -269,7 +270,7 @@ pub(crate) fn network_filesystem(dir: &Path) -> Option<&'static str> {
             _ => None,
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = dir;
         None
@@ -859,6 +860,11 @@ mod tests {
         let _ = probe_exclusion(&dir);
         assert!(!old.exists());
         assert!(fresh.exists());
+    }
+
+    #[test]
+    fn network_filesystem_is_none_for_a_missing_directory() {
+        assert_eq!(network_filesystem(&tmp().join("missing")), None);
     }
 
     #[test]
