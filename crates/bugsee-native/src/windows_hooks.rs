@@ -426,7 +426,7 @@ unsafe extern "C-unwind" fn pure_virtual_call() {
     }
 }
 
-unsafe extern "C" fn abort_signal(sig: i32) {
+unsafe extern "C-unwind" fn abort_signal(sig: i32) {
     wait_installed();
     let ours = abort_signal as *const () as usize;
     let enabled = ENABLED.load(Ordering::Acquire);
@@ -451,7 +451,7 @@ unsafe extern "C" fn abort_signal(sig: i32) {
     // call, and the host's function runs under that, exactly as without the SDK.
     if host_fn {
         // SAFETY: a function pointer the CRT returned from `signal`.
-        unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(i32)>(prev)(sig) };
+        unsafe { core::mem::transmute::<usize, unsafe extern "C-unwind" fn(i32)>(prev)(sig) };
     } else if prev == SIG_DFL && enabled {
         // The default action ends the process the way the CRT's `abort()` does
         // (fast-fail, so Windows Error Reporting still sees it) - but only if the
@@ -521,7 +521,10 @@ unsafe fn from_usize<T: Copy>(v: usize) -> Option<T> {
 /// to chain to (unless it is our own hook, handed back by a host that captured it).
 fn settle(slot: &AtomicUsize, left: &AtomicUsize, current: usize, ours: usize) -> bool {
     let l = left.load(Ordering::Acquire);
-    if l != 0 && current == l {
+    // Anything but ours on top while a host handler was left behind may chain back
+    // to us (the host stacked another wrapper on it): taking it as "previous" could
+    // loop ours -> host -> ours, so leave it on top and keep what was stored.
+    if l != 0 && current != 0 && current != ours {
         return true;
     }
     left.store(0, Ordering::Release);
