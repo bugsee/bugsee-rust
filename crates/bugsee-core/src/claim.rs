@@ -201,6 +201,7 @@ pub(crate) enum Exclusion {
 /// the lock locally in the kernel and so pass; [`network_filesystem`] covers them
 /// by name. It needs per-handle locks, so it runs on Linux and Windows only.
 pub(crate) fn probe_exclusion(dir: &Path) -> Exclusion {
+    reap_stale_probes(dir);
     let path = dir.join(format!(".lockprobe-{}", crate::util::random_hex(8)));
     let open = || {
         OpenOptions::new()
@@ -225,6 +226,27 @@ pub(crate) fn probe_exclusion(dir: &Path) -> Exclusion {
     result
 }
 
+/// Remove scratch files a process killed mid-probe left behind (older than a
+/// minute, so a concurrent peer's probe is never touched).
+fn reap_stale_probes(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".lockprobe-")
+            && entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() >= 60));
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// The name of the network or virtualised filesystem `dir` is on, for the kinds
 /// whose locks may be taken locally without excluding other hosts or a VM's host.
 /// Linux only (`statfs`); `None` elsewhere or when it cannot tell.
@@ -242,8 +264,7 @@ pub(crate) fn network_filesystem(dir: &Path) -> Option<&'static str> {
         match (st.f_type as i64) & 0xFFFF_FFFF {
             0x6969 => Some("NFS"),
             0x0102_1997 => Some("9p"),
-            0x6573_5546 => Some("FUSE"),
-            0x6a65_6a63 => Some("virtiofs"),
+            0x6573_5546 => Some("FUSE/virtiofs"),
             0x517B | 0xFF53_4D42 | 0xFE53_4D42 => Some("SMB/CIFS"),
             _ => None,
         }
@@ -263,9 +284,9 @@ pub(crate) fn warn_if_locks_do_not_exclude(dir: &Path) {
         crate::util::warn_once(
             &HINTED,
             &format!(
-                "the data directory is on a {kind} filesystem, where file locks may not \
-                 exclude other hosts or VMs; share it between processes on one host only \
-                 (one SDK host per data directory)"
+                "the data directory is on a {kind} filesystem. If it is shared with processes \
+                 on other hosts or VMs, file locks may not exclude them and a report can be \
+                 delivered twice; use one SDK host per data directory"
             ),
         );
     }
@@ -823,6 +844,21 @@ mod tests {
             assert_eq!(found, Exclusion::Unknown);
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_probe_file_left_by_a_killed_process_is_reaped_but_a_fresh_one_is_not() {
+        let dir = tmp();
+        let old = dir.join(".lockprobe-old");
+        let fresh = dir.join(".lockprobe-fresh");
+        std::fs::File::create(&fresh).unwrap();
+        let f = std::fs::File::create(&old).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(600))
+            .unwrap();
+        drop(f);
+        let _ = probe_exclusion(&dir);
+        assert!(!old.exists());
+        assert!(fresh.exists());
     }
 
     #[test]
