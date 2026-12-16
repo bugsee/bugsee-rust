@@ -499,6 +499,7 @@ fn windows_hooks() {
         "an unhandled raise(SIGABRT) must end the process: {:?}\n{stdout}",
         output.status
     );
+    assert_eq!(output.status.code().map(|c| c as u32), Some(0xC000_0409));
     assert!(marker.contains("signal=6"), "not reported: {marker:?}");
 
     // A host handler installed after the SDK survives a shutdown and a new install.
