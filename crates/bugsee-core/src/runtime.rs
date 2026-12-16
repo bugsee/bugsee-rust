@@ -1465,6 +1465,10 @@ fn spawn_pipeline(
         .spawn(move || {
             // A crash on this thread cannot wait for itself to flush.
             let _pipeline = crate::crash_flush::register_pipeline_thread();
+            let _beat = bind_heartbeat(beat_marker.clone());
+            if let (true, Some(dir)) = (fresh_launch, &worker_data_dir) {
+                crate::claim::warn_if_locks_do_not_exclude(dir);
+            }
             // Queue any crashed prior session before capturing this one.
             // Contained: a panic here (e.g. a host before_send on a recovered
             // crash) must not abort the thread before worker_loop starts.
@@ -1679,6 +1683,7 @@ fn wait_for_launch_pass(shared: &Shared) {
 /// Records the generations it claimed in `launch_attempted`, for the worker's pass
 /// to skip.
 fn run_launch_recovery(shared: &Shared, plan: &LaunchPlan) {
+    let _beat = bind_heartbeat(plan.heartbeat_of.clone());
     let started = Instant::now();
     let mut claimed = 0;
     for pending in recovery::find_pending_bounded(&plan.dir, plan.generation, plan.max_sessions) {
@@ -1706,6 +1711,8 @@ fn recover_one(
     pending: &recovery::PendingSession,
     launch_pass: bool,
 ) {
+    // Assembling a large crash can outlast the heartbeat window on its own.
+    let _keepalive = HeartbeatKeepalive::start();
     let span = export::report_span(&pending.parts_dir).ok().flatten();
     let now = epoch_ms();
     let (start, end) = span.unwrap_or((now, now));
@@ -1719,11 +1726,7 @@ fn recover_one(
     }
 
     // Apply before_send to recovered crashes too (host redaction/drop).
-    let keep = match &shared.before_send {
-        Some(hook) => hook(&mut built.meta),
-        None => true,
-    };
-    if !keep
+    if !call_before_send(shared, &mut built.meta)
         || mem_blacklisted(shared, &built.meta.signatures)
         || queue::any_blacklisted(data_dir, &built.meta.signatures)
     {
@@ -1990,6 +1993,11 @@ fn touch_heartbeat(marker: &Path) {
 /// the marker), the next launch would not see this session as live, and its
 /// crash would be dropped as an orphan. Rewrite it and mark the recorder
 /// degraded: the capture window it had is gone with the removed files.
+///
+/// The heartbeat file is recreated with it, for every session: the wipe took the
+/// `<gen>.lock` file too (the lock now guards an unlinked inode, invisible to
+/// peers), so the heartbeat is the only signal a peer in another pid namespace
+/// can see.
 fn ensure_marker(shared: &Shared, marker: &Path) {
     if marker.exists() {
         return;
@@ -1998,7 +2006,101 @@ fn ensure_marker(shared: &Shared, marker: &Path) {
     if let Some(parent) = marker.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let _ = std::fs::write(recovery::heartbeat_path(marker), b"");
     let _ = std::fs::write(marker, std::process::id().to_string());
+}
+
+thread_local! {
+    /// The marker whose heartbeat the current thread is responsible for, set on
+    /// the threads that run host callbacks and long recovery steps.
+    static HEARTBEAT_OF: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    /// Whether a [`HeartbeatKeepalive`] is live on this thread.
+    static BEATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Clears this thread's heartbeat marker when dropped.
+struct HeartbeatBinding;
+
+impl Drop for HeartbeatBinding {
+    fn drop(&mut self) {
+        HEARTBEAT_OF.with(|h| *h.borrow_mut() = None);
+    }
+}
+
+/// Make `marker` the heartbeat the current thread keeps alive across long steps
+/// (see [`HeartbeatKeepalive`]).
+fn bind_heartbeat(marker: Option<PathBuf>) -> HeartbeatBinding {
+    HEARTBEAT_OF.with(|h| *h.borrow_mut() = marker);
+    HeartbeatBinding
+}
+
+/// Keeps this session's heartbeat fresh while the thread is stuck in one long
+/// step (a host `before_send`, assembling a huge crash): the worker loop and
+/// recovery pass only beat between steps, and a step longer than the staleness
+/// window would let a peer recover this live session as a crash. A helper thread
+/// beats until the guard drops. It starts only for a session whose heartbeat
+/// file exists, never nests, and polls (never parks) so it is safe across `fork`.
+struct HeartbeatKeepalive {
+    stop: Option<Arc<AtomicBool>>,
+}
+
+impl HeartbeatKeepalive {
+    fn start() -> Self {
+        let Some(marker) = HEARTBEAT_OF.with(|h| h.borrow().clone()) else {
+            return Self { stop: None };
+        };
+        if !recovery::heartbeat_path(&marker).exists() {
+            return Self { stop: None };
+        }
+        // Nested: the outer guard already beats.
+        if BEATING.with(|b| b.replace(true)) {
+            return Self { stop: None };
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let spawned = std::thread::Builder::new()
+            .name("bugsee-heartbeat".into())
+            .spawn(move || {
+                let mut next = Instant::now() + HEARTBEAT_EVERY;
+                while !flag.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if Instant::now() >= next {
+                        touch_heartbeat(&marker);
+                        next = Instant::now() + HEARTBEAT_EVERY;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            BEATING.with(|b| b.set(false));
+            return Self { stop: None };
+        }
+        Self { stop: Some(stop) }
+    }
+}
+
+impl Drop for HeartbeatKeepalive {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.stop {
+            stop.store(true, Ordering::Relaxed);
+            BEATING.with(|b| b.set(false));
+        }
+    }
+}
+
+/// Run the host's `before_send` (if any) with the heartbeat kept alive: the
+/// callback is host code of unbounded duration. `true` keeps the report.
+fn call_before_send(shared: &Shared, meta: &mut ReportMeta) -> bool {
+    match &shared.before_send {
+        Some(hook) => {
+            let _keepalive = HeartbeatKeepalive::start();
+            hook(meta)
+        }
+        None => true,
+    }
 }
 
 /// One rotation tick: sample telemetry (unless paused) then roll + evict the
@@ -2067,10 +2169,8 @@ fn deliver_snapshot(
     mut meta: ReportMeta,
 ) -> bool {
     merge_scope(shared, &mut meta);
-    if let Some(hook) = &shared.before_send {
-        if !hook(&mut meta) {
-            return false; // handle's Drop reclaims the snapshot dir
-        }
+    if !call_before_send(shared, &mut meta) {
+        return false; // handle's Drop reclaims the snapshot dir
     }
     let Some(carried) = admit(shared, &mut meta) else {
         return false;
@@ -2207,10 +2307,8 @@ fn process_report(
     merge_scope(shared, &mut meta);
 
     // before_send: let the host mutate or drop the report before any disk work.
-    if let Some(hook) = &shared.before_send {
-        if !hook(&mut meta) {
-            return Ok(());
-        }
+    if !call_before_send(shared, &mut meta) {
+        return Ok(());
     }
 
     // Sampling: drop a fraction of non-fatal reports (never crashes).
@@ -2929,6 +3027,46 @@ mod tests {
         // No hook configured: the breadcrumb passes through unchanged.
         assert!(recorder.before_breadcrumb(crumb("x")).is_some());
         drop(recorder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_step_keeps_the_heartbeat_fresh_and_a_beatless_session_spawns_nothing() {
+        let dir = tmp_dir();
+        let marker = dir.join("1.alive");
+        let beat = recovery::heartbeat_path(&marker);
+        let age = || {
+            std::fs::metadata(&beat)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .elapsed()
+                .unwrap_or_default()
+        };
+
+        // No heartbeat file (a session with a kernel lock): nothing to keep.
+        let _bound = bind_heartbeat(Some(marker.clone()));
+        assert!(HeartbeatKeepalive::start().stop.is_none());
+        assert!(!beat.exists(), "the keepalive never creates the file");
+
+        let old = std::time::SystemTime::now() - Duration::from_secs(600);
+        let f = std::fs::File::create(&beat).unwrap();
+        f.set_modified(old).unwrap();
+        {
+            let _keepalive = HeartbeatKeepalive::start();
+            // A nested guard does not start a second thread.
+            assert!(HeartbeatKeepalive::start().stop.is_none());
+            std::thread::sleep(HEARTBEAT_EVERY + Duration::from_millis(700));
+            assert!(
+                age() < Duration::from_secs(5),
+                "beat refreshed during the step"
+            );
+        }
+        // Dropped: beating stops, and a new guard can start.
+        f.set_modified(old).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(age() > Duration::from_secs(60), "no beat after the guard");
+        assert!(HeartbeatKeepalive::start().stop.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

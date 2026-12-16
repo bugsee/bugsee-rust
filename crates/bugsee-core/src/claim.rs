@@ -44,9 +44,11 @@
 //! [`Probe::Unknown`] so the caller falls back to its pid check.
 //!
 //! **Locks that succeed but do not exclude** (Docker Desktop bind mounts, WSL2
-//! drvfs/9p, NFS mounted `nolock`) cannot be detected. Processes sharing a
-//! directory over such a mount can deliver a report twice; run one SDK host per
-//! directory there.
+//! drvfs/9p, NFS mounted `nolock`). [`probe_exclusion`] catches the ones that
+//! grant overlapping locks to two handles of one process (Linux, Windows) and
+//! the SDK warns once at launch; a mount that excludes locally but not across
+//! hosts cannot be detected from one host. Processes sharing a directory over
+//! such a mount can deliver a report twice; run one SDK host per directory there.
 //!
 //! The SDK relies on no file timestamps for claims; the only ones it reads are
 //! the grace windows for half-written files in `recovery` and `queue`, which
@@ -174,6 +176,66 @@ pub(crate) fn remove_if_free(path: &Path) {
     }
 }
 
+/// What [`probe_exclusion`] found out about the locks on a data directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Exclusion {
+    /// A lock held through one handle kept another handle out: the filesystem
+    /// enforces locks, at least within this host.
+    Enforced,
+    /// A lock was granted although another handle already held it: locks
+    /// succeed here but exclude nothing.
+    NotEnforced,
+    /// The test could not run (no per-handle locks on this platform, the
+    /// directory is not writable, or the filesystem rejects locks, which `acquire`
+    /// reports on its own).
+    Unknown,
+}
+
+/// Check, with a scratch file in `dir`, that a held lock really keeps a second
+/// handle out. Some mounts (FUSE/9p without lock support, a desktop VM's bind
+/// mounts) answer every lock request with success.
+///
+/// This only catches filesystems that grant overlapping locks *within* this host;
+/// one that excludes locally but not across hosts (NFS mounted `nolock`) passes.
+/// It needs per-handle locks, so it runs on Linux and Windows only.
+pub(crate) fn probe_exclusion(dir: &Path) -> Exclusion {
+    let path = dir.join(format!(".lockprobe-{}", crate::util::random_hex(8)));
+    let open = || {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+    };
+    let result = match (open(), open()) {
+        (Ok(first), Ok(second)) => match test_try_lock_per_handle(&first) {
+            Ok(Lock::Got) => match test_try_lock_per_handle(&second) {
+                Ok(Lock::Contended) => Exclusion::Enforced,
+                Ok(Lock::Got) => Exclusion::NotEnforced,
+                _ => Exclusion::Unknown,
+            },
+            _ => Exclusion::Unknown,
+        },
+        _ => Exclusion::Unknown,
+    };
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+/// Warn once per process if the locks under `dir` do not exclude.
+pub(crate) fn warn_if_locks_do_not_exclude(dir: &Path) {
+    if probe_exclusion(dir) == Exclusion::NotEnforced {
+        static ANNOUNCED: AtomicBool = AtomicBool::new(false);
+        crate::util::warn_once(
+            &ANNOUNCED,
+            "file locks in the data directory do not exclude (the filesystem grants \
+             overlapping locks); processes sharing it may deliver the same report \
+             twice. Run one SDK host per data directory on this filesystem",
+        );
+    }
+}
+
 /// Forget every registry entry. Called in a `fork` child before it claims
 /// anything: the child inherits the parent's registry (entries it does not own,
 /// possibly mid-update under the parent's spin lock) and none of its locks.
@@ -277,6 +339,13 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Test hook: make this thread's per-handle lock calls always succeed, as on
+    /// a filesystem that grants every lock.
+    pub(crate) static FORCE_NONEXCLUSIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
 type Hook = Box<dyn Fn()>;
 
 #[cfg(test)]
@@ -293,6 +362,14 @@ fn test_try_lock(file: &File) -> std::io::Result<Lock> {
         return Ok(Lock::Unsupported);
     }
     os::try_lock(file)
+}
+
+fn test_try_lock_per_handle(file: &File) -> std::io::Result<Lock> {
+    #[cfg(test)]
+    if FORCE_NONEXCLUSIVE.with(|f| f.get()) {
+        return Ok(Lock::Got);
+    }
+    os::try_lock_per_handle(file)
 }
 
 fn test_is_locked(file: &File) -> std::io::Result<Peek> {
@@ -420,10 +497,29 @@ mod os {
 
     /// Take a non-blocking exclusive lock on byte 0.
     pub fn try_lock(file: &File) -> io::Result<Lock> {
+        lock_with(file, libc::F_SETLK)
+    }
+
+    /// Take a non-blocking exclusive lock on byte 0 that belongs to this open file
+    /// *description*, so a second handle in the same process contends with it
+    /// (Linux open-file-description locks). Only for the exclusion self-test: the
+    /// claims themselves are process-scoped.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn try_lock_per_handle(file: &File) -> io::Result<Lock> {
+        lock_with(file, libc::F_OFD_SETLK)
+    }
+
+    /// No per-handle locks here, so the self-test cannot run.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub fn try_lock_per_handle(_file: &File) -> io::Result<Lock> {
+        Ok(Lock::Unsupported)
+    }
+
+    fn lock_with(file: &File, cmd: libc::c_int) -> io::Result<Lock> {
         let fl = whole();
         loop {
             // SAFETY: `fd` is a valid open descriptor and `fl` a valid `flock`.
-            let ret = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &fl) };
+            let ret = unsafe { libc::fcntl(file.as_raw_fd(), cmd, &fl) };
             if ret == 0 {
                 return Ok(Lock::Got);
             }
@@ -532,6 +628,11 @@ mod os {
         }
     }
 
+    /// `LockFileEx` locks belong to the handle, so a second handle contends.
+    pub fn try_lock_per_handle(file: &File) -> io::Result<Lock> {
+        try_lock(file)
+    }
+
     /// Windows has no query-only call, so this takes the lock; the caller closes
     /// the handle straight after, which releases it.
     pub fn is_locked(file: &File) -> io::Result<Peek> {
@@ -552,6 +653,9 @@ mod os {
     }
     pub fn is_locked(_file: &std::fs::File) -> std::io::Result<Peek> {
         Ok(Peek::Unsupported)
+    }
+    pub fn try_lock_per_handle(_file: &std::fs::File) -> std::io::Result<Lock> {
+        Ok(Lock::Unsupported)
     }
 }
 
@@ -654,6 +758,33 @@ mod tests {
             assert_eq!(holders, 1, "exactly one claimer may win");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn a_lock_that_grants_overlapping_requests_is_reported_and_leaves_no_probe_file() {
+        let dir = tmp();
+        FORCE_NONEXCLUSIVE.with(|f| f.set(true));
+        assert_eq!(probe_exclusion(&dir), Exclusion::NotEnforced);
+        FORCE_NONEXCLUSIVE.with(|f| f.set(false));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_real_filesystem_is_never_reported_as_non_exclusive() {
+        let dir = tmp();
+        let found = probe_exclusion(&dir);
+        if cfg!(any(target_os = "linux", windows)) {
+            assert_eq!(found, Exclusion::Enforced);
+        } else {
+            assert_eq!(found, Exclusion::Unknown);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_unwritable_directory_is_unknown_not_an_error() {
+        let dir = tmp().join("missing");
+        assert_eq!(probe_exclusion(&dir), Exclusion::Unknown);
     }
 
     #[test]

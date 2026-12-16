@@ -655,6 +655,15 @@ fn a_directory_wiped_and_recreated_mid_run_gets_its_liveness_marker_back() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(alive(), "a crash after the wipe must still be recoverable");
+    // The lock file went with the tree, so peers (maybe in another pid namespace)
+    // can only tell this session is live by its heartbeat.
+    assert!(
+        std::fs::read_dir(data.join("sessions"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".beat")),
+        "the heartbeat file must come back with the marker"
+    );
     assert!(recorder.is_degraded(), "the lost window is a degradation");
 }
 
