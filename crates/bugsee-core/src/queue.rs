@@ -57,18 +57,31 @@ pub fn repeats(report: &QueuedReport) -> u64 {
 /// Record one more collapsed repeat against a queued report. One byte is appended
 /// per repeat (`O_APPEND`), so concurrent processes sharing the data directory
 /// cannot lose each other's increments the way a read-modify-write would.
-fn note_repeat(report: &QueuedReport) {
+///
+/// Returns whether the report is still queued. The count is approximate: a
+/// session recovered again after a crash between the append and the discard of
+/// its evidence is counted twice (bounded by the recovery attempt cap).
+fn note_repeat(report: &QueuedReport) -> bool {
     use std::io::Write;
     let path = report.repeats_path();
     if std::fs::metadata(&path).is_ok_and(|m| m.len() >= MAX_REPEATS) {
-        return;
+        return report.bundle.exists();
     }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
-        .open(path)
+        .open(&path)
     {
         let _ = f.write_all(b".");
+    }
+    // The report can have been delivered or retired since it was listed; then the
+    // append has recreated a sidecar for nothing, and it is no copy to collapse
+    // into. Say so, so the caller keeps its own evidence.
+    if report.bundle.exists() {
+        true
+    } else {
+        let _ = std::fs::remove_file(&path);
+        false
     }
 }
 
@@ -196,8 +209,11 @@ pub fn admit_recovered(data_dir: &Path, signatures: &[String]) -> Admission {
             })
             .unwrap_or_default();
         if queued.len() == wanted.len() && wanted.iter().all(|s| queued.contains(*s)) {
-            note_repeat(&report);
-            return Admission::Duplicate;
+            if note_repeat(&report) {
+                return Admission::Duplicate;
+            }
+            // Gone since it was listed: not a copy to collapse into.
+            continue;
         }
     }
     if full {
@@ -478,6 +494,19 @@ mod tests {
         let sidecar = kept.repeats_path();
         remove(&kept);
         assert!(!sidecar.exists());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_repeat_against_a_vanished_report_leaves_no_sidecar_and_is_not_collapsed() {
+        let data =
+            std::env::temp_dir().join(format!("bugsee-qgone-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(queue_dir(&data)).unwrap();
+        let gone = QueuedReport {
+            bundle: queue_dir(&data).join("x.bundle.zip"),
+        };
+        assert!(!note_repeat(&gone));
+        assert!(!gone.repeats_path().exists());
         let _ = std::fs::remove_dir_all(&data);
     }
 
