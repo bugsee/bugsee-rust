@@ -163,6 +163,54 @@ static LEFT_ABORT: AtomicUsize = AtomicUsize::new(0);
 /// are reported before the rest are only chained.
 static RECOVERED_IPH: AtomicU32 = AtomicU32::new(0);
 const RECOVERED_IPH_REPORT_LIMIT: u32 = 4;
+/// Invalid-parameter events reported whose host handler has not yet returned or
+/// unwound, and the newest sequence number among them. The marker is shared, so
+/// it may only be removed once the last of them has recovered and no other kind
+/// of event has been reported since.
+static IPH_PENDING: AtomicU32 = AtomicU32::new(0);
+static IPH_LAST_SEQ: AtomicU32 = AtomicU32::new(0);
+/// Set while [`install`] is registering hooks: a hook that fires in that window
+/// has not yet been told what to chain to, so it waits (bounded) for it.
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+fn wait_installed() {
+    let mut waited = 0;
+    while INSTALLING.load(Ordering::Acquire) && waited < 1_000 {
+        // SAFETY: plain Win32 call.
+        unsafe { Sleep(1) };
+        waited += 1;
+    }
+}
+
+/// Runs when a host invalid-parameter handler is done, by returning or by leaving
+/// through an exception: the event is then the host's to have settled.
+struct RecoveredIph;
+
+impl Drop for RecoveredIph {
+    fn drop(&mut self) {
+        RECOVERED_IPH.fetch_add(1, Ordering::Relaxed);
+        if IPH_PENDING.fetch_sub(1, Ordering::AcqRel) != 1 {
+            // Another host handler is still running; its event may yet be fatal.
+            return;
+        }
+        let cb = ON_RECOVERED.load(Ordering::Acquire);
+        if cb == 0 || !ENABLED.load(Ordering::Acquire) {
+            return;
+        }
+        // Hold the lock across the check and the removal, so no other event can
+        // start writing in between.
+        // SAFETY: plain Win32 call with no arguments.
+        let me = unsafe { GetCurrentThreadId() };
+        if acquire_owner(me).is_some() {
+            // Only if nothing but invalid-parameter events was reported since.
+            if EVENT_SEQ.load(Ordering::Acquire) == IPH_LAST_SEQ.load(Ordering::Acquire) {
+                // SAFETY: only ever stored from an `OnRecovered`.
+                unsafe { core::mem::transmute::<usize, OnRecovered>(cb)() };
+            }
+            OWNER.store(0, Ordering::Release);
+        }
+    }
+}
 
 /// How long to wait for another thread's event to finish: a little over the
 /// handler budget (the watchdog ends the process at that point), so an owner that
@@ -250,6 +298,7 @@ fn code_of(info: *const ExceptionPointers) -> i32 {
 // ---------------------------------------------------------------------------
 
 unsafe extern "system" fn unhandled_filter(info: *const ExceptionPointers) -> i32 {
+    wait_installed();
     // Heap corruption is reported by the vectored handler, which runs first for
     // every exception; reporting it again here would repeat the flush wait. Only
     // when that handler could not be installed does the filter report it.
@@ -279,6 +328,7 @@ unsafe extern "C-unwind" fn invalid_parameter(
     line: u32,
     reserved: usize,
 ) {
+    wait_installed();
     let host = PREV_IPH.load(Ordering::Acquire);
     // With a host handler the event is the host's to settle: report it (the host
     // may end the process from its handler) but do not claim the process is dying.
@@ -286,11 +336,17 @@ unsafe extern "C-unwind" fn invalid_parameter(
     // errors, and each report costs a file create, write and delete plus a stack
     // walk, serialised process-wide. After a few, stop reporting and just chain.
     let report = host == 0 || RECOVERED_IPH.load(Ordering::Relaxed) < RECOVERED_IPH_REPORT_LIMIT;
-    let seq = if report {
-        dispatch_synthetic(STATUS_INVALID_PARAMETER, host != 0)
+    let guard = if report && host != 0 {
+        IPH_PENDING.fetch_add(1, Ordering::AcqRel);
+        Some(RecoveredIph)
     } else {
         None
     };
+    if report {
+        if let Some(seq) = dispatch_synthetic(STATUS_INVALID_PARAMETER, host != 0) {
+            IPH_LAST_SEQ.store(seq, Ordering::Release);
+        }
+    }
     if host == 0 {
         // No host handler: the CRT default is to fail fast. We are the registered
         // handler, so take that path ourselves - unless we were uninstalled and are
@@ -301,39 +357,21 @@ unsafe extern "C-unwind" fn invalid_parameter(
         // SAFETY: CRT entry point.
         unsafe { _invoke_watson(expression, function, file, line, reserved) }
     }
-    // The host chose a handler; what it does is final. A handler that returns means
-    // the process carries on (the CRT call fails with an error code), so the report
-    // we just wrote is moot - unless another event has been reported meanwhile,
-    // whose report is not ours to drop.
+    // The host chose a handler; what it does is final. A handler that returns (or
+    // leaves by an exception) means the process carries on, so the report we just
+    // wrote is moot - once no other host handler is still pending and no other
+    // event has been reported meanwhile; `RecoveredIph` settles that.
     // SAFETY: only ever stored from a handler the CRT returned.
     unsafe {
         core::mem::transmute::<usize, InvalidParameterHandler>(host)(
             expression, function, file, line, reserved,
         );
     }
-    if !report {
-        return;
-    }
-    RECOVERED_IPH.fetch_add(1, Ordering::Relaxed);
-    let Some(seq) = seq else { return };
-    let cb = ON_RECOVERED.load(Ordering::Acquire);
-    if cb == 0 || !ENABLED.load(Ordering::Acquire) {
-        return;
-    }
-    // Hold the lock across the check and the removal, so no other event can start
-    // writing in between.
-    // SAFETY: plain Win32 call with no arguments.
-    let me = unsafe { GetCurrentThreadId() };
-    if acquire_owner(me).is_some() {
-        if EVENT_SEQ.load(Ordering::Acquire) == seq {
-            // SAFETY: only ever stored from an `OnRecovered`.
-            unsafe { core::mem::transmute::<usize, OnRecovered>(cb)() };
-        }
-        OWNER.store(0, Ordering::Release);
-    }
+    drop(guard);
 }
 
 unsafe extern "C-unwind" fn pure_virtual_call() {
+    wait_installed();
     let reported = dispatch_synthetic(STATUS_PURECALL, false).is_some();
     let prev = PREV_PURECALL.load(Ordering::Acquire);
     if prev != 0 {
@@ -351,6 +389,7 @@ unsafe extern "C-unwind" fn pure_virtual_call() {
 }
 
 unsafe extern "C" fn abort_signal(sig: i32) {
+    wait_installed();
     let ours = abort_signal as *const () as usize;
     let enabled = ENABLED.load(Ordering::Acquire);
     let prev = PREV_ABORT.load(Ordering::Acquire);
@@ -464,6 +503,7 @@ pub(crate) fn install(on_event: OnEvent, on_recovered: OnRecovered) -> std::io::
             "native crash hooks are already installed",
         ));
     }
+    INSTALLING.store(true, Ordering::Release);
     ON_EVENT.store(on_event as usize, Ordering::Release);
     ON_RECOVERED.store(on_recovered as usize, Ordering::Release);
     ENABLED.store(true, Ordering::Release);
@@ -497,6 +537,7 @@ pub(crate) fn install(on_event: OnEvent, on_recovered: OnRecovered) -> std::io::
             Ordering::Release,
         );
     }
+    INSTALLING.store(false, Ordering::Release);
     Ok(())
 }
 

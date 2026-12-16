@@ -75,6 +75,26 @@ unsafe extern "C" fn host_invalid_parameter(
     }
 }
 
+/// A host invalid-parameter handler that leaves by unwinding (the Rust analogue of
+/// a C++ exception thrown from the handler).
+unsafe extern "C-unwind" fn host_invalid_parameter_throws(
+    _: *const u16,
+    _: *const u16,
+    _: *const u16,
+    _: u32,
+    _: usize,
+) {
+    HOST_CALLS.fetch_add(1, Ordering::SeqCst);
+    panic!("host handler leaves by unwinding");
+}
+
+/// `_close`, declared as allowed to unwind so the host handler's panic can pass.
+mod unwinding {
+    unsafe extern "C-unwind" {
+        pub fn _close(fd: i32) -> i32;
+    }
+}
+
 /// The host's `SIGABRT` function: notes whether the SDK had already written its
 /// marker, then removes it so the next round has to write a fresh one. It also
 /// re-installs itself, the classic `signal(s, h)` idiom: the hook must keep chaining
@@ -116,6 +136,29 @@ fn run_as_child_if_requested() {
                     bugsee_core::crash_flush::is_dying()
                 );
             }
+            std::process::exit(SURVIVED);
+        }
+        "host_invalid_parameter_unwinds" => {
+            // SAFETY: registers a handler with the documented signature.
+            unsafe {
+                _set_invalid_parameter_handler(Some(std::mem::transmute::<
+                    unsafe extern "C-unwind" fn(*const u16, *const u16, *const u16, u32, usize),
+                    InvalidParameterHandler,
+                >(
+                    host_invalid_parameter_throws
+                )))
+            };
+            std::panic::set_hook(Box::new(|_| {}));
+            let _handler = bugsee_native::install(marker.clone()).expect("install handler");
+            let caught = std::panic::catch_unwind(|| {
+                // SAFETY: deliberately invalid argument; the host handler unwinds.
+                unsafe { unwinding::_close(-1) }
+            });
+            println!(
+                "UNWOUND caught={} marker_present={}",
+                caught.is_err(),
+                marker.exists()
+            );
             std::process::exit(SURVIVED);
         }
         "heap_after_survive" => {
@@ -294,6 +337,23 @@ fn windows_hooks() {
     assert!(
         marker.is_empty(),
         "a recovered event left a marker: {marker:?}"
+    );
+
+    // A host handler that leaves by unwinding is a survived event too: no marker.
+    let (output, marker, stdout) = spawn_child("host_invalid_parameter_unwinds");
+    assert_eq!(
+        output.status.code(),
+        Some(SURVIVED),
+        "{:?}\n{stdout}",
+        output.status
+    );
+    assert!(
+        stdout.contains("UNWOUND caught=true marker_present=false"),
+        "{stdout}"
+    );
+    assert!(
+        marker.is_empty(),
+        "an unwound event left a marker: {marker:?}"
     );
 
     // Heap corruption after a survived event is still reported.
