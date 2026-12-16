@@ -97,7 +97,7 @@ fn run_as_child_if_requested() {
             // SAFETY: registers a handler with the documented signature.
             unsafe { _set_invalid_parameter_handler(Some(host_invalid_parameter)) };
             let _handler = bugsee_native::install(marker.clone()).expect("install handler");
-            for round in 1..=3u32 {
+            for round in 1..=6u32 {
                 // SAFETY: deliberately invalid argument; the host handler swallows it.
                 let rc = unsafe { _close(-1) };
                 println!(
@@ -263,7 +263,8 @@ fn windows_hooks() {
         "a host invalid-parameter handler must not end the process: {:?}\n{stdout}",
         output.status
     );
-    for round in 1..=3 {
+    // More rounds than the SDK reports: the host's handler must run every time.
+    for round in 1..=6 {
         assert!(
             stdout.contains(&format!(
                 "ROUND {round} rc=-1 host_calls={round} marker_present=false dying=false"

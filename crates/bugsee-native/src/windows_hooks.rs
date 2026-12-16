@@ -159,6 +159,11 @@ static LEFT_IPH: AtomicUsize = AtomicUsize::new(0);
 static LEFT_PURECALL: AtomicUsize = AtomicUsize::new(0);
 static LEFT_ABORT: AtomicUsize = AtomicUsize::new(0);
 
+/// Invalid-parameter events a host handler has returned from, and how many of them
+/// are reported before the rest are only chained.
+static RECOVERED_IPH: AtomicU32 = AtomicU32::new(0);
+const RECOVERED_IPH_REPORT_LIMIT: u32 = 4;
+
 /// How long to wait for another thread's event to finish: a little over the
 /// handler budget (the watchdog ends the process at that point), so an owner that
 /// died inside the callback cannot hold a later event forever.
@@ -277,7 +282,15 @@ unsafe extern "C-unwind" fn invalid_parameter(
     let host = PREV_IPH.load(Ordering::Acquire);
     // With a host handler the event is the host's to settle: report it (the host
     // may end the process from its handler) but do not claim the process is dying.
-    let seq = dispatch_synthetic(STATUS_INVALID_PARAMETER, host != 0);
+    // A host that keeps surviving these events evidently treats them as ordinary
+    // errors, and each report costs a file create, write and delete plus a stack
+    // walk, serialised process-wide. After a few, stop reporting and just chain.
+    let report = host == 0 || RECOVERED_IPH.load(Ordering::Relaxed) < RECOVERED_IPH_REPORT_LIMIT;
+    let seq = if report {
+        dispatch_synthetic(STATUS_INVALID_PARAMETER, host != 0)
+    } else {
+        None
+    };
     if host == 0 {
         // No host handler: the CRT default is to fail fast. We are the registered
         // handler, so take that path ourselves - unless we were uninstalled and are
@@ -298,6 +311,10 @@ unsafe extern "C-unwind" fn invalid_parameter(
             expression, function, file, line, reserved,
         );
     }
+    if !report {
+        return;
+    }
+    RECOVERED_IPH.fetch_add(1, Ordering::Relaxed);
     let Some(seq) = seq else { return };
     let cb = ON_RECOVERED.load(Ordering::Acquire);
     if cb == 0 || !ENABLED.load(Ordering::Acquire) {
