@@ -263,7 +263,8 @@ fn dispatch(ptrs: *const ExceptionPointers, code: i32, may_recover: bool) -> Opt
     // SAFETY: plain Win32 call with no arguments.
     let me = unsafe { GetCurrentThreadId() };
     acquire_owner(me)?;
-    if may_recover && FATAL_REPORTED.load(Ordering::Acquire) {
+    // A `SIGABRT` is itself fatal-looking and may replace an earlier one.
+    if may_recover && code != STATUS_FATAL_APP_EXIT && FATAL_REPORTED.load(Ordering::Acquire) {
         // The marker already belongs to a fatal-looking event; keep it.
         OWNER.store(0, Ordering::Release);
         return None;
