@@ -1974,8 +1974,8 @@ fn worker_loop(
     }
 }
 
-/// How often the worker checks the liveness marker and, for a session that could
-/// not take a file lock, touches its heartbeat file.
+/// How often the worker checks the liveness marker and touches the heartbeat
+/// file of a session that keeps one (no usable file lock, or a wiped tree).
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(2);
 
 /// Touch this session's heartbeat file, if it keeps one (see
@@ -2000,6 +2000,14 @@ fn touch_heartbeat(marker: &Path) {
 /// can see.
 fn ensure_marker(shared: &Shared, marker: &Path) {
     if marker.exists() {
+        // A peer's orphan sweep can delete the heartbeat between the two writes
+        // below. With no lock file visible either, the heartbeat is the only
+        // liveness signal: put it back.
+        let lock = marker.with_extension("lock");
+        let beat = recovery::heartbeat_path(marker);
+        if !lock.exists() && !beat.exists() {
+            let _ = std::fs::write(beat, b"");
+        }
         return;
     }
     shared.degraded.store(true, Ordering::Relaxed);
@@ -2042,8 +2050,11 @@ fn bind_heartbeat(marker: Option<PathBuf>) -> HeartbeatBinding {
 /// step (a host `before_send`, assembling a huge crash): the worker loop and
 /// recovery pass only beat between steps, and a step longer than the staleness
 /// window would let a peer recover this live session as a crash. A helper thread
-/// beats until the guard drops. It starts only for a session whose heartbeat
-/// file exists, never nests, and polls (never parks) so it is safe across `fork`.
+/// beats until the guard drops (the guard never joins it). It starts only for a
+/// session whose heartbeat file exists and never nests. The helper only sleeps
+/// and touches a file, so nothing of it is inherited usefully or harmfully by a
+/// `fork` child. Used around host callbacks that are rare enough (a report, a
+/// recovered crash) for a thread each; not around the per-tick telemetry sampler.
 struct HeartbeatKeepalive {
     stop: Option<Arc<AtomicBool>>,
 }
@@ -2116,8 +2127,6 @@ fn rotate_tick(
         // the window keeps sliding.
         if !shared.paused.load(Ordering::Relaxed) {
             if let Some(sampler) = sampler.as_mut() {
-                // Host code of unbounded duration, on the worker.
-                let _keepalive = HeartbeatKeepalive::start();
                 let ts = epoch_ms();
                 for (name, value) in sampler.sample() {
                     let entry = TraceEntry {

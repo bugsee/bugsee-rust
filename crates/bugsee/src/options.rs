@@ -208,7 +208,11 @@ impl LaunchOptions {
     ///
     /// The directory holds the capture window, the liveness marker and the retry
     /// queue, and crash recovery works only if it OUTLIVES the process: on a
-    /// container, point it at a volume. See [`DataDirSource`] for the full
+    /// container, point it at a volume. Several processes on one host may share
+    /// it (each report is then delivered by exactly one of them), but not over a
+    /// network share or a desktop-VM bind mount (Docker Desktop, WSL2), where file
+    /// locks may not exclude across hosts: use one SDK host per directory there.
+    /// See [`DataDirSource`] for the full
     /// resolution order and what happens when it is not writable.
     pub fn data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.data_dir = Some(dir.into());

@@ -205,7 +205,8 @@ pub(crate) fn heartbeat_path(marker: &Path) -> PathBuf {
 }
 
 /// Whether a marker with no usable lock beside it (written by an older SDK build,
-/// or by a session on a filesystem without locks) is a crashed session rather
+/// or by a session on a filesystem without locks, or one whose data directory was
+/// wiped under it) is a crashed session rather
 /// than a live peer.
 ///
 /// A fresh heartbeat file means alive, whatever pid the marker names: that is the
