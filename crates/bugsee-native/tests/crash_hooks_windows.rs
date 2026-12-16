@@ -1,0 +1,239 @@
+//
+//  crash_hooks_windows.rs
+//  bugsee-native
+//
+//  Copyright © 2026 Bugsee. All rights reserved.
+//
+//! Windows hooks that must survive an event the process lives through, and a
+//! host's CRT invalid-parameter handler.
+//!
+//! * A host that installed its own invalid-parameter handler (a no-op, so CRT
+//!   calls just fail with an error code) must keep running, and the report the
+//!   SDK wrote for the event must not outlive it. The `crash-handler` crate this
+//!   crate used to build on ended the process with status 0 here.
+//! * After an event the process survives (a host that handles `raise(SIGABRT)`),
+//!   the hooks must still be armed: the CRT resets a `signal` disposition to the
+//!   default before every delivery, and `crash-handler` never put its hook back.
+//!   Every round must write a fresh marker, and a real fault afterwards must still
+//!   be reported.
+//!
+//! Each case runs in a child process that re-enters the same test function.
+
+#![cfg(windows)]
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const KIND_ENV: &str = "BUGSEE_HOOKS_KIND";
+const PATH_ENV: &str = "BUGSEE_HOOKS_MARKER";
+/// Exit status a child that lived through every event ends with: distinct from the
+/// 0 a silent `exit(0)` would give and from any crash status.
+const SURVIVED: i32 = 7;
+const SIGABRT: i32 = 22;
+
+type InvalidParameterHandler = unsafe extern "C" fn(*const u16, *const u16, *const u16, u32, usize);
+
+unsafe extern "C" {
+    fn _set_invalid_parameter_handler(
+        new: Option<InvalidParameterHandler>,
+    ) -> Option<InvalidParameterHandler>;
+    /// Fails (returns -1) through the invalid-parameter handler: no such descriptor.
+    fn _close(fd: i32) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
+    fn raise(sig: i32) -> i32;
+}
+
+static HOST_CALLS: AtomicU32 = AtomicU32::new(0);
+static MARKERS_SEEN: AtomicU32 = AtomicU32::new(0);
+
+fn marker_path() -> PathBuf {
+    PathBuf::from(std::env::var(PATH_ENV).expect("marker path"))
+}
+
+unsafe extern "C" fn host_invalid_parameter(
+    _: *const u16,
+    _: *const u16,
+    _: *const u16,
+    _: u32,
+    _: usize,
+) {
+    HOST_CALLS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The host's `SIGABRT` function: notes whether the SDK had already written its
+/// marker, then removes it so the next round has to write a fresh one.
+extern "C" fn host_abort(_sig: i32) {
+    HOST_CALLS.fetch_add(1, Ordering::SeqCst);
+    let marker = marker_path();
+    if marker.exists() {
+        MARKERS_SEEN.fetch_add(1, Ordering::SeqCst);
+        let _ = std::fs::remove_file(&marker);
+    }
+}
+
+fn run_as_child_if_requested() {
+    let Ok(kind) = std::env::var(KIND_ENV) else {
+        return;
+    };
+    let marker = marker_path();
+    match kind.as_str() {
+        "host_invalid_parameter" => {
+            // SAFETY: registers a handler with the documented signature.
+            unsafe { _set_invalid_parameter_handler(Some(host_invalid_parameter)) };
+            let _handler = bugsee_native::install(marker.clone()).expect("install handler");
+            for round in 1..=3u32 {
+                // SAFETY: deliberately invalid argument; the host handler swallows it.
+                let rc = unsafe { _close(-1) };
+                println!(
+                    "ROUND {round} rc={rc} host_calls={} marker_present={}",
+                    HOST_CALLS.load(Ordering::SeqCst),
+                    marker.exists()
+                );
+            }
+            std::process::exit(SURVIVED);
+        }
+        "no_host_invalid_parameter" => {
+            let _handler = bugsee_native::install(marker).expect("install handler");
+            // SAFETY: deliberately invalid argument; nobody handles it, so the CRT
+            // fails fast.
+            unsafe { _close(-1) };
+            std::process::exit(0);
+        }
+        "survive_abort" => {
+            // SAFETY: registers a handler with the documented signature.
+            unsafe { signal(SIGABRT, host_abort as *const () as usize) };
+            let _handler = bugsee_native::install(marker.clone()).expect("install handler");
+            for round in 1..=3u32 {
+                // SAFETY: the host handler returns, so `raise` returns.
+                unsafe { raise(SIGABRT) };
+                println!(
+                    "ROUND {round} host_calls={} markers_seen={}",
+                    HOST_CALLS.load(Ordering::SeqCst),
+                    MARKERS_SEEN.load(Ordering::SeqCst)
+                );
+            }
+            // A real fault afterwards: the unhandled-exception filter is still ours.
+            // SAFETY: deliberate null write.
+            unsafe {
+                std::ptr::write_volatile(std::hint::black_box(std::ptr::null_mut::<u8>()), 1)
+            };
+            std::process::exit(0);
+        }
+        other => panic!("unknown kind {other}"),
+    }
+}
+
+/// Run `cmd` to completion, killing it if it outlives `limit`.
+fn output_with_timeout(mut cmd: Command, limit: std::time::Duration) -> std::process::Output {
+    use std::io::Read;
+    use std::process::Stdio;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn child");
+    let mut out = child.stdout.take().unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let t_out = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = out.read_to_end(&mut v);
+        v
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = err.read_to_end(&mut v);
+        v
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("try_wait") {
+            break s;
+        }
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child did not exit within {limit:?}; killed");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    std::process::Output {
+        status,
+        stdout: t_out.join().unwrap_or_default(),
+        stderr: t_err.join().unwrap_or_default(),
+    }
+}
+
+fn spawn_child(kind: &str) -> (std::process::Output, String, String) {
+    let dir = std::env::temp_dir().join(format!("bugsee-hooks-{}-{kind}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("crash.info");
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["windows_hooks", "--exact", "--nocapture"])
+        .env(KIND_ENV, kind)
+        .env(PATH_ENV, &marker);
+    let output = output_with_timeout(cmd, std::time::Duration::from_secs(60));
+    let written = std::fs::read_to_string(&marker).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    (output, written, stdout)
+}
+
+#[test]
+fn windows_hooks() {
+    run_as_child_if_requested();
+
+    // A host invalid-parameter handler is final: the process lives on (with its own
+    // exit status, not a silent 0), the host handler ran every time, the CRT call
+    // failed, and no report is left behind.
+    let (output, marker, stdout) = spawn_child("host_invalid_parameter");
+    assert_eq!(
+        output.status.code(),
+        Some(SURVIVED),
+        "a host invalid-parameter handler must not end the process: {:?}\n{stdout}",
+        output.status
+    );
+    for round in 1..=3 {
+        assert!(
+            stdout.contains(&format!(
+                "ROUND {round} rc=-1 host_calls={round} marker_present=false"
+            )),
+            "round {round}: {stdout}"
+        );
+    }
+    assert!(
+        marker.is_empty(),
+        "a recovered event left a marker: {marker:?}"
+    );
+
+    // With no host handler the CRT fails fast, and that IS a crash: reported.
+    let (output, marker, _) = spawn_child("no_host_invalid_parameter");
+    assert!(
+        !output.status.success(),
+        "child must die: {:?}",
+        output.status
+    );
+    assert!(
+        marker.contains("signal=6"),
+        "an unhandled invalid parameter was not reported: {marker:?}"
+    );
+
+    // The hooks stay armed across events the process survives: every `raise` finds
+    // a fresh marker (the host handler removes it each time), the host's own
+    // function is still chained to, and a real fault afterwards is still reported.
+    let (output, marker, stdout) = spawn_child("survive_abort");
+    assert!(
+        !output.status.success(),
+        "the final fault must kill the child"
+    );
+    for round in 1..=3 {
+        assert!(
+            stdout.contains(&format!(
+                "ROUND {round} host_calls={round} markers_seen={round}"
+            )),
+            "round {round}: {stdout}"
+        );
+    }
+    assert!(
+        marker.contains("signal=11"),
+        "the fault after surviving events was not reported: {marker:?}"
+    );
+}

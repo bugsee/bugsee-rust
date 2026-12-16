@@ -41,13 +41,13 @@
 //!   one by resetting the default action leaves a marker too (same cleanup).
 //! * **Windows** — reporting happens in the unhandled-exception filter, which
 //!   runs only after every structured handler declined, so a fault a host
-//!   recovers from there never reaches it. Known limit of `crash-handler` 0.8:
-//!   after the first event it handles, it removes its vectored handler and
-//!   `SIGABRT` hook for good (heap corruption and CRT abort are then no longer
-//!   seen), and a host's invalid-parameter handler is followed by
-//!   `exit(0)`. The CRT
+//!   recovers from there never reaches it. The hooks (written here, not taken
+//!   from a crate) stay armed after an event the process survives, so later heap
+//!   corruption and CRT aborts are still seen. The CRT
 //!   `abort()`, invalid-parameter, purecall and heap-corruption paths are hooked
-//!   too. Rust's own `abort()` (and so an aborting panic) and any other
+//!   too, and each chains to what the host had installed: a host's
+//!   invalid-parameter handler that returns lets the process go on (the marker
+//!   written for the event is removed), and a host `SIGABRT` function is called. Rust's own `abort()` (and so an aborting panic) and any other
 //!   fast-fail (`int 0x29`) end the process without reaching any in-process
 //!   handler: those are reported from the panic snapshot when one exists, and as
 //!   an abnormal exit otherwise. The full table is in DESIGN.md section 12.
@@ -55,11 +55,14 @@
 //! # Supported platforms
 //!
 //! Linux, Android, macOS and Windows. Unix targets use the SDK's own signal
-//! handler; only Windows is built on the `crash-handler` crate. Neither has an
+//! handler; the Windows hooks are the SDK's own too. Neither has an
 //! iOS (or tvOS/watchOS) backend, so on every other target this crate compiles to a stub whose [`install`] returns
 //! an `Unsupported` error — the facade treats that as "no native capture"
 //! rather than failing the build, which is what lets the iOS C ABI link at all.
 //! Native crash capture for iOS needs its own backend; it is not provided here.
+
+#[cfg(windows)]
+mod windows_hooks;
 
 #[cfg(any(
     target_os = "linux",
@@ -71,7 +74,7 @@ mod imp {
     use std::path::PathBuf;
 
     #[cfg(windows)]
-    use crash_handler::{CrashContext, CrashEventResult, CrashHandler};
+    use crate::windows_hooks::{self, CrashContext};
 
     /// Max crashing-thread frames captured for the dedup signature.
     // Gated to the platforms whose handler actually captures frames. Widening
@@ -89,10 +92,18 @@ mod imp {
     /// MUST match `bugsee_core::recovery::MODULES_NAME`.
     const MODULES_NAME: &str = "crash.modules";
 
-    /// Keeps the in-process crash handler installed for its lifetime.
+    /// Keeps the in-process crash handler installed for its lifetime (dropping it
+    /// puts the previously installed handlers back).
     #[cfg(windows)]
     pub(crate) struct InProcessGuard {
-        _handler: CrashHandler,
+        _private: (),
+    }
+
+    #[cfg(windows)]
+    impl Drop for InProcessGuard {
+        fn drop(&mut self) {
+            windows_hooks::uninstall();
+        }
     }
 
     /// Keeps the in-process crash handler installed for its lifetime (dropping it
@@ -112,7 +123,7 @@ mod imp {
     impl bugsee_native_api::BackendGuard for InProcessGuard {}
 
     /// The in-process backend: a signal / Mach-exception / SEH handler written in
-    /// Rust (on top of the `crash-handler` crate on Windows) that writes an
+    /// Rust (the unhandled-exception filter and CRT hooks on Windows) that writes an
     /// async-signal-safe marker for next-launch recovery. Needs no helper process
     /// and no third-party native code, which is why it is the default wherever
     /// nothing better exists.
@@ -191,33 +202,43 @@ mod imp {
         }
         #[cfg(windows)]
         {
-            let handler = CrashHandler::attach(unsafe {
-                crash_handler::make_crash_event(move |cc: &CrashContext| {
-                    #[cfg(any(unix, windows))]
-                    let watchdog = Watchdog::arm();
-                    let path = MARKER_PATH.load(std::sync::atomic::Ordering::Acquire);
-                    if !path.is_null() {
-                        // Only ever a leaked `Box<Vec<_>>`, never freed (this closure is
-                        // already inside the `unsafe` block that builds the handler).
-                        on_crash(&*path, cc);
-                    }
-                    #[cfg(any(unix, windows))]
-                    watchdog.disarm();
-                    // Continue to the previous/default handler so the process terminates
-                    // with the original signal (and any host reporter also sees it).
-                    CrashEventResult::Handled(false)
-                })
-            })
-            .map_err(|e| std::io::Error::other(format!("crash handler attach failed: {e}")))?;
+            windows_hooks::install(handle_event, discard_marker).map_err(|e| {
+                std::io::Error::new(e.kind(), format!("crash handler attach failed: {e}"))
+            })?;
+            Ok(InProcessGuard { _private: () })
+        }
+    }
 
-            Ok(InProcessGuard { _handler: handler })
+    /// The Windows hooks' callback: runs once per event, on the faulting thread.
+    /// Never claims the event - every hook continues to the previous handler, or
+    /// the default action, so the process terminates as it would have (and a host
+    /// reporter also sees it).
+    #[cfg(windows)]
+    fn handle_event(cc: &CrashContext) {
+        let watchdog = Watchdog::arm();
+        let path = MARKER_PATH.load(std::sync::atomic::Ordering::Acquire);
+        if !path.is_null() {
+            // SAFETY: only ever a leaked `Box<Vec<_>>`, never freed.
+            on_crash(unsafe { &*path }, cc);
+        }
+        watchdog.disarm();
+    }
+
+    /// The host's own invalid-parameter handler returned, so the process goes on
+    /// and the marker written for the event is not a crash: remove it.
+    #[cfg(windows)]
+    fn discard_marker() {
+        let path = MARKER_PATH.load(std::sync::atomic::Ordering::Acquire);
+        if !path.is_null() {
+            // SAFETY: a leaked, NUL-terminated UTF-16 path, never freed.
+            unsafe { win32::DeleteFileW((*path).as_ptr()) };
         }
     }
 
     /// How long the crash handler may run before the process is killed outright.
     ///
     /// The handler must never be able to turn a crash into a HANG: it takes locks
-    /// (`crash-handler`'s own, the allocator inside the unwinder), writes to the
+    /// (the allocator inside the unwinder), writes to the
     /// filesystem (which can block forever on a dead network mount), and can itself
     /// fault with a *different* signal than the one it is handling. A crashed
     /// process that never exits holds its resources, blocks a supervisor's restart
@@ -1704,9 +1725,8 @@ mod imp {
 
     /// Minimal Win32 bindings.
     ///
-    /// Declared here rather than pulling a binding crate, mirroring what
-    /// `crash-handler` itself does (it dropped `winapi` for embedded bindings). The
-    /// surface is four stable, decades-old entry points; a whole crate to reach
+    /// Declared here rather than pulling a binding crate. The
+    /// surface is a handful of stable, decades-old entry points; a whole crate to reach
     /// them would be a poor trade for a library that keeps its dependency list
     /// deliberately short. All four live in `kernel32`, which Rust links by default
     /// on Windows targets — the `K32`-prefixed forms exist precisely so `psapi` is
@@ -1762,6 +1782,7 @@ mod imp {
                 overlapped: *mut core::ffi::c_void,
             ) -> i32;
             pub fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+            pub fn DeleteFileW(name: *const u16) -> i32;
             pub fn GetSystemTimeAsFileTime(ft: *mut FileTime);
             pub fn RtlCaptureStackBackTrace(
                 skip: u32,
@@ -2007,7 +2028,7 @@ mod imp {
     /// current stack captures the fault (handles x86_64 and aarch64).
     ///
     /// That unwind starts INSIDE the handler, so its first frames are our own
-    /// (`capture_frames`, `on_crash`, `crash-handler`, the signal trampoline) and
+    /// (`capture_frames`, `on_crash`, the signal trampoline) and
     /// only then the interrupted code. Those frames are noise at best and, on a
     /// stack overflow, they spend the frame budget before the interesting part. The
     /// interrupted PC is known exactly from the signal's `ucontext`, so the walk is
