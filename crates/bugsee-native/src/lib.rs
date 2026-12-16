@@ -47,7 +47,10 @@
 //!   `abort()`, invalid-parameter, purecall and heap-corruption paths are hooked
 //!   too, and each chains to what the host had installed: a host's
 //!   invalid-parameter handler that returns lets the process go on (the marker
-//!   written for the event is removed), and a host `SIGABRT` function is called. Rust's own `abort()` (and so an aborting panic) and any other
+//!   written for the event is removed), and a host `SIGABRT` function is called. A `SIGABRT` is always
+//!   treated as fatal (its marker stays, and it is discarded if the session ends
+//!   cleanly), and an event a host may recover does not flush in-flight entries.
+//!   Rust's own `abort()` (and so an aborting panic) and any other
 //!   fast-fail (`int 0x29`) end the process without reaching any in-process
 //!   handler: those are reported from the panic snapshot when one exists, and as
 //!   an abnormal exit otherwise. The full table is in DESIGN.md section 12.

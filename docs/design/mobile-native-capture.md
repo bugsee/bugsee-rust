@@ -39,7 +39,7 @@
 - **Frames.** Linux/Android: `backtrace::trace_unsynchronized` on the crashing thread, cut to start at the interrupted PC. This is not async-signal-safe; the header is written first so a re-fault loses only the frames. Apple: PC plus a frame-pointer chain read with `mach_vm_read_overwrite`, PAC-stripped. Both capture **the crashing thread only**, with no registers beyond PC/FP/SP and no other threads.
 - **Module map.** Written once at `install()` to `crash.modules` as `base, size, code_id, name`, using `dl_iterate_phdr` (GNU build-id from `PT_NOTE`) or `_dyld_image_*` (`LC_UUID`). Recovery joins crash-time PCs against it to emit `reladdr`. A PC outside every snapshotted module is skipped rather than misattributed **[V]** (DESIGN.md, "Native frame capture (as built)").
 - **Report shape.** Recovery emits the "thin native variant": `source_*`, `signal`, `modules[]` (`base_addr`, `end_addr`, `code_id`, `filename`), `frames[]` (`addr`, `module`, `reladdr`), a client signature, and a minidump attached as an extra file if one exists **[V]** (`recovery.rs::build_native`; the minidump's presence is also what selects this variant, see 2.3 item 8). No threads array, no registers, no Java frames.
-- **Windows** uses `crash-handler` in the unhandled-exception filter; not relevant here.
+- **Windows** uses the SDK's own unhandled-exception filter and CRT hooks; not relevant here.
 - **iOS, tvOS, watchOS, visionOS** get `mod unsupported`: `install()` returns `ErrorKind::Unsupported`, which the facade ignores (`bugsee/src/api.rs`). On these targets the SDK still captures panics and handled errors; it has no fatal-signal capture.
 
 ### 2.3 Android-specific observations from reading the handler (not from running it)

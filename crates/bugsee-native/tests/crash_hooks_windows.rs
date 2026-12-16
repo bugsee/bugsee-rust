@@ -42,6 +42,7 @@ unsafe extern "C" {
     fn _close(fd: i32) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
     fn raise(sig: i32) -> i32;
+    fn abort() -> !;
 }
 
 static HOST_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -74,6 +75,11 @@ extern "C" fn host_abort(_sig: i32) {
         MARKERS_SEEN.fetch_add(1, Ordering::SeqCst);
         let _ = std::fs::remove_file(&marker);
     }
+}
+
+/// A host `SIGABRT` function that only returns.
+extern "C" fn host_abort_quiet(_sig: i32) {
+    HOST_CALLS.fetch_add(1, Ordering::SeqCst);
 }
 
 fn run_as_child_if_requested() {
@@ -112,6 +118,14 @@ fn run_as_child_if_requested() {
             // Reaching here means the SDK swallowed a fatal signal.
             println!("RETURNED");
             std::process::exit(SURVIVED);
+        }
+        "abort_with_host" => {
+            // SAFETY: registers a handler with the documented signature.
+            unsafe { signal(SIGABRT, host_abort_quiet as *const () as usize) };
+            let _handler = bugsee_native::install(marker).expect("install handler");
+            // SAFETY: deliberately aborting; the host function returns and the CRT
+            // then ends the process.
+            unsafe { abort() }
         }
         "reinstall" => {
             // A guard dropped and a second install: the hooks must work again and
@@ -240,6 +254,16 @@ fn windows_hooks() {
         marker.contains("signal=6"),
         "an unhandled invalid parameter was not reported: {marker:?}"
     );
+
+    // `abort()` with a host `SIGABRT` function: the host runs, the process still
+    // dies, and the report is there.
+    let (output, marker, _) = spawn_child("abort_with_host");
+    assert!(
+        !output.status.success(),
+        "child must die: {:?}",
+        output.status
+    );
+    assert!(marker.contains("signal=6"), "not reported: {marker:?}");
 
     // A `raise(SIGABRT)` nobody handles still ends the process, as without the SDK.
     let (output, marker, stdout) = spawn_child("raise_without_host");
