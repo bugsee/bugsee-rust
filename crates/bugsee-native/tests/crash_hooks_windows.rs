@@ -53,6 +53,9 @@ unsafe extern "C-unwind" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn RaiseException(code: u32, flags: u32, nargs: u32, args: *const usize);
+    fn SetUnhandledExceptionFilter(
+        filter: Option<unsafe extern "system" fn(*const std::ffi::c_void) -> i32>,
+    ) -> usize;
 }
 
 static HOST_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -77,6 +80,13 @@ unsafe extern "C" fn host_invalid_parameter(
     if marker_path().exists() {
         REPORTED_BEFORE_HOST.fetch_or(1 << n, Ordering::SeqCst);
     }
+}
+
+/// A host unhandled-exception filter, installed before the SDK, that ends in
+/// `abort()` like a crash reporter that writes its dump and then gives up.
+unsafe extern "system" fn host_filter_aborts(_: *const std::ffi::c_void) -> i32 {
+    // SAFETY: CRT call.
+    unsafe { abort() }
 }
 
 /// A host invalid-parameter handler that ends the process.
@@ -145,6 +155,14 @@ fn run_as_child_if_requested() {
                 );
             }
             std::process::exit(SURVIVED);
+        }
+        "filter_aborts" => {
+            // SAFETY: registers a filter with the documented signature.
+            unsafe { SetUnhandledExceptionFilter(Some(host_filter_aborts)) };
+            let _handler = bugsee_native::install(marker).expect("install handler");
+            // SAFETY: raises an access violation that reaches the unhandled filters.
+            unsafe { RaiseException(0xC000_0005, 0, 0, std::ptr::null()) };
+            std::process::exit(0);
         }
         "host_invalid_parameter_exits" => {
             // SAFETY: registers a handler with the documented signature.
@@ -355,6 +373,18 @@ fn windows_hooks() {
         "a recovered event left a marker: {marker:?}"
     );
 
+    // A host filter that aborts after the fault must not replace its report.
+    let (output, marker, _) = spawn_child("filter_aborts");
+    assert!(
+        !output.status.success(),
+        "child must die: {:?}",
+        output.status
+    );
+    assert!(
+        marker.contains("signal=11"),
+        "the fault's report was replaced: {marker:?}"
+    );
+
     // A host handler that ends the process leaves the report.
     let (output, marker, stdout) = spawn_child("host_invalid_parameter_exits");
     assert_eq!(
@@ -463,7 +493,7 @@ fn windows_hooks() {
     for round in 1..=3 {
         assert!(
             stdout.contains(&format!(
-                "ROUND {round} host_calls={round} markers_seen={round}"
+                "ROUND {round} host_calls={round} markers_seen={round} dying=false"
             )),
             "round {round}: {stdout}"
         );

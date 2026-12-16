@@ -169,12 +169,16 @@ const RECOVERED_IPH_REPORT_LIMIT: u32 = 4;
 /// of event has been reported since.
 static IPH_PENDING: AtomicU32 = AtomicU32::new(0);
 static IPH_LAST_SEQ: AtomicU32 = AtomicU32::new(0);
-/// Set while [`install`] is registering hooks: a hook that fires in that window
-/// has not yet been told what to chain to, so it waits (bounded) for it.
 /// A fatal-looking event (anything the process is not expected to survive, or a
 /// `SIGABRT`) has been reported: its marker is evidence a later recovered event
 /// must neither overwrite nor remove. Cleared by [`install`].
 static FATAL_REPORTED: AtomicBool = AtomicBool::new(false);
+/// The thread that reported an exception the process is not expected to survive.
+/// A host filter further down the chain may end in `abort()`; that `SIGABRT` is the
+/// same event, and must not replace the exception's report.
+static FATAL_EXC_THREAD: AtomicU32 = AtomicU32::new(0);
+/// Set while [`install`] is registering hooks: a hook that fires in that window
+/// has not yet been told what to chain to, so it waits (bounded) for it.
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
 fn wait_installed() {
@@ -280,6 +284,9 @@ fn dispatch(ptrs: *const ExceptionPointers, code: i32, may_recover: bool) -> Opt
     cb(&cc);
     if !may_recover || code == STATUS_FATAL_APP_EXIT {
         FATAL_REPORTED.store(true, Ordering::Release);
+    }
+    if !may_recover && code != STATUS_FATAL_APP_EXIT && code != STATUS_PURECALL {
+        FATAL_EXC_THREAD.store(me, Ordering::Release);
     }
     OWNER.store(0, Ordering::Release);
     Some(seq)
@@ -422,7 +429,8 @@ unsafe extern "C" fn abort_signal(sig: i32) {
     let pending = ABORT_PENDING
         .compare_exchange(me, 0, Ordering::AcqRel, Ordering::Relaxed)
         .is_ok();
-    if enabled && !pending {
+    let after_fatal = FATAL_EXC_THREAD.load(Ordering::Acquire) == me;
+    if enabled && !pending && !after_fatal {
         // A host function may return and let the process live (`raise` from the
         // host's own code), so only a default disposition means "dying".
         dispatch_synthetic(STATUS_FATAL_APP_EXIT, prev != SIG_DFL);
@@ -525,6 +533,7 @@ pub(crate) fn install(on_event: OnEvent, on_recovered: OnRecovered) -> std::io::
     }
     INSTALLING.store(true, Ordering::Release);
     FATAL_REPORTED.store(false, Ordering::Release);
+    FATAL_EXC_THREAD.store(0, Ordering::Release);
     ON_EVENT.store(on_event as usize, Ordering::Release);
     ON_RECOVERED.store(on_recovered as usize, Ordering::Release);
     ENABLED.store(true, Ordering::Release);
