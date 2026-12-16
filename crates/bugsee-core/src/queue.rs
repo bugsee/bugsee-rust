@@ -38,6 +38,37 @@ impl QueuedReport {
     fn lock_path(&self) -> PathBuf {
         sibling(&self.bundle, "lock")
     }
+    fn repeats_path(&self) -> PathBuf {
+        sibling(&self.bundle, "repeats")
+    }
+}
+
+/// Most repeats a queued report counts; beyond it the count saturates.
+const MAX_REPEATS: u64 = 65_535;
+
+/// How many identical recovered crashes were collapsed into this queued report
+/// (0 if none). The total occurrences are `1 + repeats`. Kept in a local sidecar
+/// only; it is not part of the uploaded request.
+pub fn repeats(report: &QueuedReport) -> u64 {
+    std::fs::metadata(report.repeats_path()).map_or(0, |m| m.len().min(MAX_REPEATS))
+}
+
+/// Record one more collapsed repeat against a queued report. One byte is appended
+/// per repeat (`O_APPEND`), so concurrent processes sharing the data directory
+/// cannot lose each other's increments the way a read-modify-write would.
+fn note_repeat(report: &QueuedReport) {
+    use std::io::Write;
+    let path = report.repeats_path();
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() >= MAX_REPEATS) {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+    {
+        let _ = f.write_all(b".");
+    }
 }
 
 /// Claim a queued report for delivery, so that of several processes draining one
@@ -112,7 +143,8 @@ pub const MAX_QUEUED_BYTES: u64 = 64 << 20;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Admission {
     Admit,
-    /// A queued report already carries exactly this signature set.
+    /// A queued report already carries exactly this signature set. The repeat has
+    /// been counted against it (see [`repeats`]); the caller drops its own copy.
     Duplicate,
     /// The queue is at its entry or byte cap.
     Full,
@@ -123,7 +155,8 @@ pub enum Admission {
 /// A host in a crash loop re-reports the same crash on every start, and the loop
 /// is faster than the uploader, so neither the server's duplicate verdict nor the
 /// local blacklist is ever reached. Instead the first copy stays queued and
-/// later copies with the identical, non-empty signature set are dropped; once it
+/// later copies with the identical, non-empty signature set are dropped and counted
+/// against it ([`repeats`]); once it
 /// has been delivered a recurrence is queued again. The queue is also capped
 /// (entries and bytes): beyond it the caller keeps the crash's evidence for the
 /// background pass rather than queue more on the launch path. Reports without signatures are never
@@ -153,6 +186,7 @@ pub fn admit_recovered(data_dir: &Path, signatures: &[String]) -> Admission {
             })
             .unwrap_or_default();
         if queued.len() == wanted.len() && wanted.iter().all(|s| queued.contains(*s)) {
+            note_repeat(&report);
             return Admission::Duplicate;
         }
     }
@@ -214,6 +248,7 @@ pub fn remove(report: &QueuedReport) {
     let _ = std::fs::remove_file(report.req_path());
     let _ = std::fs::remove_file(report.meta_path());
     let _ = std::fs::remove_file(report.endpoint_path());
+    let _ = std::fs::remove_file(report.repeats_path());
     // The delivering claimant's own lock file (removing a held lock file is fine:
     // the item is gone, so no one will look for it).
     let _ = std::fs::remove_file(report.lock_path());
@@ -302,7 +337,7 @@ pub fn blacklist_add(data_dir: &Path, sigs: &[String]) {
     }
 }
 
-/// Reap orphaned queue sidecars: a `.req`/`.meta`/`.tmp` file with no matching
+/// Reap orphaned queue sidecars: a `.req`/`.meta`/`.repeats`/`.tmp` file with no matching
 /// `.bundle.zip`, left by a process killed mid-`enqueue`/`remove` (neither is
 /// crash-atomic across its multiple files). Without this they accumulate
 /// unbounded. Call once at startup on the worker thread, before any enqueue, so
@@ -330,6 +365,7 @@ pub fn gc_orphans(data_dir: &Path) {
             .strip_suffix(".req")
             .or_else(|| name.strip_suffix(".meta"))
             .or_else(|| name.strip_suffix(".endpoint"))
+            .or_else(|| name.strip_suffix(".repeats"))
             .or_else(|| name.strip_suffix(".lock"))
             // Leftovers of an earlier claim scheme.
             .or_else(|| name.strip_suffix(".claim"))
@@ -401,6 +437,26 @@ mod tests {
             queue_report(&data, &[&format!("s{i}")]);
         }
         assert_eq!(admit_recovered(&data, &sig("new")), Admission::Full);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn collapsed_repeats_are_counted_on_the_kept_report_and_cleaned_with_it() {
+        let data = std::env::temp_dir().join(format!("bugsee-qrep-{}", crate::util::random_hex(8)));
+        let sig = vec!["a".to_string()];
+        queue_report(&data, &["a"]);
+        let kept = list_pending(&data).pop().unwrap();
+        assert_eq!(repeats(&kept), 0);
+        for _ in 0..3 {
+            assert_eq!(admit_recovered(&data, &sig), Admission::Duplicate);
+        }
+        assert_eq!(repeats(&kept), 3);
+        // A different crash is not counted against it.
+        assert_eq!(admit_recovered(&data, &["b".to_string()]), Admission::Admit);
+        assert_eq!(repeats(&kept), 3);
+        let sidecar = kept.repeats_path();
+        remove(&kept);
+        assert!(!sidecar.exists());
         let _ = std::fs::remove_dir_all(&data);
     }
 

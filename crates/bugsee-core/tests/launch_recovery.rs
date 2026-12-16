@@ -225,6 +225,57 @@ fn a_full_queue_defers_a_unique_crash_to_the_worker_instead_of_discarding_it() {
     drop(rec);
 }
 
+/// The three hazards together: a full queue, a hook slower than the budget, and a
+/// session whose parts directory is unusable (a file where the directory should
+/// be). The launch path must return near the budget, and the unique crash must
+/// not be destroyed: the worker queues it once the hook lets go.
+#[test]
+fn a_full_queue_a_slow_hook_and_an_unusable_session_do_not_stall_or_lose_the_crash() {
+    let tmp = TempDir::new();
+    let dir = tmp.0.join("data");
+    seed_crashed(&dir, 1..=2);
+    // Generation 2 is the newest, so the pass meets the unusable one first.
+    let parts2 = dir.join("parts").join("2");
+    std::fs::remove_dir_all(&parts2).unwrap();
+    std::fs::write(&parts2, "not a directory").unwrap();
+    for i in 0..queue::MAX_QUEUED_REPORTS {
+        queue::enqueue(
+            &dir,
+            &bugsee_core::AssembledReport {
+                bundle_name: format!("{}.bundle.zip", bugsee_core::util::random_hex(10)),
+                zip: b"z".to_vec(),
+                request_json: format!("{{\"signatures\":[\"other-{i}\"]}}").into_bytes(),
+            },
+        )
+        .unwrap();
+    }
+
+    let threads: Arc<Mutex<Vec<String>>> = Arc::default();
+    let mut config = config(&dir, Duration::from_millis(50));
+    config.before_send = Some(recording_hook(&threads, Duration::from_millis(300)));
+    let started = Instant::now();
+    let rec = Recorder::launch(config, Arc::new(Offline)).unwrap();
+    rec.recover_on_launch_path();
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "the launch path stalled: {:?}",
+        started.elapsed()
+    );
+
+    // Nothing is lost: both sessions end up queued (the queue's cap binds only
+    // the launch path).
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while queue::list_pending(&dir).len() < queue::MAX_QUEUED_REPORTS + 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the crash was lost: {} queued",
+            queue::list_pending(&dir).len()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(rec);
+}
+
 /// A hook that never returns must not hold `launch` past the budget.
 #[test]
 fn a_blocked_before_send_cannot_stall_the_launch_path() {
@@ -317,6 +368,10 @@ fn a_crash_loop_queues_the_first_crash_before_each_relaunch_and_collapses_repeat
         Recorder::launch(config(&dir, Duration::from_millis(500)), Arc::new(Offline)).unwrap();
     rec.recover_on_launch_path();
     assert_eq!(queue::list_pending(&dir).len(), 1);
+    // The dropped repeats are counted on the kept report: children 2..CRASHES and
+    // this launch each found another copy of the crash already queued.
+    let kept = queue::list_pending(&dir).pop().unwrap();
+    assert_eq!(queue::repeats(&kept), (CRASHES - 1) as u64);
     drop(rec);
 
     // A healthy run delivers the queued crash, once.
