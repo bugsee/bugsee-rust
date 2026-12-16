@@ -1979,8 +1979,8 @@ fn worker_loop(
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(2);
 
 /// Touch this session's heartbeat file, if it keeps one (see
-/// `recovery::heartbeat_path`). Never creates it: a session with a kernel lock has
-/// none, and one that has ended must not leave one behind.
+/// `recovery::heartbeat_path`). Never creates it: a session with a kernel lock
+/// normally has none, and one that has ended must not leave one behind.
 fn touch_heartbeat(marker: &Path) {
     let beat = recovery::heartbeat_path(marker);
     if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&beat) {
@@ -2116,6 +2116,8 @@ fn rotate_tick(
         // the window keeps sliding.
         if !shared.paused.load(Ordering::Relaxed) {
             if let Some(sampler) = sampler.as_mut() {
+                // Host code of unbounded duration, on the worker.
+                let _keepalive = HeartbeatKeepalive::start();
                 let ts = epoch_ms();
                 for (name, value) in sampler.sample() {
                     let entry = TraceEntry {
@@ -3067,6 +3069,73 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert!(age() > Duration::from_secs(60), "no beat after the guard");
         assert!(HeartbeatKeepalive::start().stop.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_before_send_longer_than_the_beat_interval_keeps_the_heartbeat_fresh() {
+        let dir = tmp_dir();
+        let sessions = dir.join("sessions");
+        let list_beats = |sessions: &Path| -> Vec<PathBuf> {
+            std::fs::read_dir(sessions)
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().is_some_and(|x| x == "beat"))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let result = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let seen = Arc::clone(&result);
+        let hook_sessions = sessions.clone();
+        let mut config = RecorderConfig::new(&dir, "T");
+        config.before_send = Some(Box::new(move |_meta| {
+            let old = std::time::SystemTime::now() - Duration::from_secs(600);
+            let files: Vec<_> = std::fs::read_dir(&hook_sessions)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "beat"))
+                .collect();
+            for f in &files {
+                std::fs::File::options()
+                    .write(true)
+                    .open(f)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            }
+            std::thread::sleep(HEARTBEAT_EVERY + Duration::from_millis(900));
+            let fresh = !files.is_empty()
+                && files.iter().all(|f| {
+                    std::fs::metadata(f)
+                        .and_then(|m| m.modified())
+                        .map(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(60))
+                        .unwrap_or(false)
+                });
+            seen.store(if fresh { 1 } else { 2 }, Ordering::SeqCst);
+            false
+        }));
+        // A session that could not take a kernel lock keeps a heartbeat file.
+        crate::claim::FORCE_UNSUPPORTED.with(|f| f.set(true));
+        let recorder = Recorder::launch(config, Arc::new(MockTransport::default())).unwrap();
+        crate::claim::FORCE_UNSUPPORTED.with(|f| f.set(false));
+        assert!(
+            !list_beats(&sessions).is_empty(),
+            "a lock-less session keeps a heartbeat"
+        );
+        recorder.report(crate::reporting::manual_upload_meta(), None);
+        let start = Instant::now();
+        while result.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            result.load(Ordering::SeqCst),
+            1,
+            "beat refreshed inside the hook"
+        );
+        drop(recorder);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

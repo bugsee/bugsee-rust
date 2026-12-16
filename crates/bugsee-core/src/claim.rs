@@ -192,12 +192,14 @@ pub(crate) enum Exclusion {
 }
 
 /// Check, with a scratch file in `dir`, that a held lock really keeps a second
-/// handle out. Some mounts (FUSE/9p without lock support, a desktop VM's bind
-/// mounts) answer every lock request with success.
+/// handle out: a filesystem (a FUSE daemon, say) can answer every lock request
+/// with success.
 ///
-/// This only catches filesystems that grant overlapping locks *within* this host;
-/// one that excludes locally but not across hosts (NFS mounted `nolock`) passes.
-/// It needs per-handle locks, so it runs on Linux and Windows only.
+/// This only catches a filesystem that grants overlapping locks *within* this
+/// host. Most of the mounts that fail to exclude *between* hosts or between a VM
+/// and its host (NFS `nolock`, Docker Desktop bind mounts, WSL2 drvfs/9p) take
+/// the lock locally in the kernel and so pass; [`network_filesystem`] covers them
+/// by name. It needs per-handle locks, so it runs on Linux and Windows only.
 pub(crate) fn probe_exclusion(dir: &Path) -> Exclusion {
     let path = dir.join(format!(".lockprobe-{}", crate::util::random_hex(8)));
     let open = || {
@@ -223,8 +225,49 @@ pub(crate) fn probe_exclusion(dir: &Path) -> Exclusion {
     result
 }
 
-/// Warn once per process if the locks under `dir` do not exclude.
+/// The name of the network or virtualised filesystem `dir` is on, for the kinds
+/// whose locks may be taken locally without excluding other hosts or a VM's host.
+/// Linux only (`statfs`); `None` elsewhere or when it cannot tell.
+pub(crate) fn network_filesystem(dir: &Path) -> Option<&'static str> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        // SAFETY: an all-zero `statfs` is valid plain data; `c` is NUL-terminated.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        match (st.f_type as i64) & 0xFFFF_FFFF {
+            0x6969 => Some("NFS"),
+            0x0102_1997 => Some("9p"),
+            0x6573_5546 => Some("FUSE"),
+            0x517B | 0xFF53_4D42 | 0xFE53_4D42 => Some("SMB/CIFS"),
+            _ => None,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Warn once per process if the locks under `dir` do not exclude, or if `dir`
+/// is on a filesystem where they may not exclude other hosts.
 pub(crate) fn warn_if_locks_do_not_exclude(dir: &Path) {
+    if let Some(kind) = network_filesystem(dir) {
+        static HINTED: AtomicBool = AtomicBool::new(false);
+        crate::util::warn_once(
+            &HINTED,
+            &format!(
+                "the data directory is on a {kind} filesystem, where file locks may not \
+                 exclude other hosts or VMs; share it between processes on one host only \
+                 (one SDK host per data directory)"
+            ),
+        );
+    }
     if probe_exclusion(dir) == Exclusion::NotEnforced {
         static ANNOUNCED: AtomicBool = AtomicBool::new(false);
         crate::util::warn_once(
@@ -773,7 +816,7 @@ mod tests {
     fn a_real_filesystem_is_never_reported_as_non_exclusive() {
         let dir = tmp();
         let found = probe_exclusion(&dir);
-        if cfg!(any(target_os = "linux", windows)) {
+        if cfg!(any(target_os = "linux", target_os = "android", windows)) {
             assert_eq!(found, Exclusion::Enforced);
         } else {
             assert_eq!(found, Exclusion::Unknown);
@@ -782,7 +825,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unwritable_directory_is_unknown_not_an_error() {
+    fn a_missing_directory_is_unknown_not_an_error() {
         let dir = tmp().join("missing");
         assert_eq!(probe_exclusion(&dir), Exclusion::Unknown);
     }
