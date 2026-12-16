@@ -200,8 +200,10 @@ fn directory_replaced_by_a_file_mid_run_falls_back_to_memory_delivery() {
     let dir = TempDir::new();
     let data_dir = dir.path.join("data");
     let transport = Arc::new(MockTransport::default());
-    let recorder =
-        Recorder::launch(RecorderConfig::new(&data_dir, "T"), transport.clone()).expect("launch");
+    // No rotation tick between the wipe and the file: it would recreate the dir.
+    let mut config = RecorderConfig::new(&data_dir, "T");
+    config.rotate_interval = Duration::from_secs(3600);
+    let recorder = Recorder::launch(config, transport.clone()).expect("launch");
 
     // Nothing under the data dir can be created any more: every disk write site
     // (parts, report snapshot, queue) fails.
