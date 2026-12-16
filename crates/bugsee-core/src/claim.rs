@@ -243,6 +243,7 @@ pub(crate) fn network_filesystem(dir: &Path) -> Option<&'static str> {
             0x6969 => Some("NFS"),
             0x0102_1997 => Some("9p"),
             0x6573_5546 => Some("FUSE"),
+            0x6a65_6a63 => Some("virtiofs"),
             0x517B | 0xFF53_4D42 | 0xFE53_4D42 => Some("SMB/CIFS"),
             _ => None,
         }

@@ -2054,7 +2054,7 @@ fn bind_heartbeat(marker: Option<PathBuf>) -> HeartbeatBinding {
 /// session whose heartbeat file exists and never nests. The helper only sleeps
 /// and touches a file, so nothing of it is inherited usefully or harmfully by a
 /// `fork` child. Used around host callbacks that are rare enough (a report, a
-/// recovered crash) for a thread each; not around the per-tick telemetry sampler.
+/// recovered crash) for a thread each (also after a wiped tree, which gives every session a heartbeat file); not around the per-tick telemetry sampler.
 struct HeartbeatKeepalive {
     stop: Option<Arc<AtomicBool>>,
 }
