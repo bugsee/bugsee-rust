@@ -7,9 +7,10 @@
 
 //! The durable outbound queue. Assembled report bundles are persisted here so
 //! delivery survives network failures and process restarts: each entry is the
-//! bundle ZIP plus a `.req` sidecar (the `request.json` body) and a `.meta`
-//! sidecar (the retry counter). The uploader drains this directory with retry
-//! caps; a fresh launch resumes it (DESIGN.md §10).
+//! bundle ZIP plus a `.req` sidecar (the `request.json` body), a `.meta`
+//! sidecar (the retry counter) and, once identical recovered crashes have been
+//! collapsed into it, a `.repeats` sidecar (one byte per collapsed copy). The uploader drains this directory
+//! with retry caps; a fresh launch resumes it (DESIGN.md §10).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,50 @@ impl QueuedReport {
     }
     fn lock_path(&self) -> PathBuf {
         sibling(&self.bundle, "lock")
+    }
+    fn repeats_path(&self) -> PathBuf {
+        sibling(&self.bundle, "repeats")
+    }
+}
+
+/// Most repeats a queued report counts; beyond it the count saturates.
+const MAX_REPEATS: u64 = 65_535;
+
+/// How many identical recovered crashes were collapsed into this queued report
+/// (0 if none). The total occurrences are `1 + repeats`. Kept in a local sidecar
+/// only; it is not part of the uploaded request.
+pub fn repeats(report: &QueuedReport) -> u64 {
+    std::fs::metadata(report.repeats_path()).map_or(0, |m| m.len().min(MAX_REPEATS))
+}
+
+/// Record one more collapsed repeat against a queued report. One byte is appended
+/// per repeat (`O_APPEND`), so concurrent processes sharing the data directory
+/// cannot lose each other's increments the way a read-modify-write would.
+///
+/// Returns whether the report is still queued. The count is approximate: a
+/// session recovered again after a crash between the append and the discard of
+/// its evidence is counted twice (bounded by the recovery attempt cap).
+fn note_repeat(report: &QueuedReport) -> bool {
+    use std::io::Write;
+    let path = report.repeats_path();
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() >= MAX_REPEATS) {
+        return report.bundle.exists();
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&path)
+    {
+        let _ = f.write_all(b".");
+    }
+    // The report can have been delivered or retired since it was listed; then the
+    // append has recreated a sidecar for nothing, and it is no copy to collapse
+    // into. Say so, so the caller keeps its own evidence.
+    if report.bundle.exists() {
+        true
+    } else {
+        let _ = std::fs::remove_file(&path);
+        false
     }
 }
 
@@ -105,6 +150,8 @@ pub fn list_pending(data_dir: &Path) -> Vec<QueuedReport> {
 /// Most reports the launch-path recovery will leave queued before it stops adding
 /// recovered crashes (see [`admit_recovered`]).
 pub const MAX_QUEUED_REPORTS: usize = 64;
+/// Most queued entries [`admit_recovered`] reads while looking for a duplicate.
+const MAX_SCANNED_REPORTS: usize = 4 * MAX_QUEUED_REPORTS;
 /// Most queued bundle bytes before the same.
 pub const MAX_QUEUED_BYTES: u64 = 64 << 20;
 
@@ -112,7 +159,8 @@ pub const MAX_QUEUED_BYTES: u64 = 64 << 20;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Admission {
     Admit,
-    /// A queued report already carries exactly this signature set.
+    /// A queued report already carries exactly this signature set. The repeat has
+    /// been counted against it, if its sidecar is writable (see [`repeats`]); the caller drops its own copy.
     Duplicate,
     /// The queue is at its entry or byte cap.
     Full,
@@ -123,22 +171,30 @@ pub enum Admission {
 /// A host in a crash loop re-reports the same crash on every start, and the loop
 /// is faster than the uploader, so neither the server's duplicate verdict nor the
 /// local blacklist is ever reached. Instead the first copy stays queued and
-/// later copies with the identical, non-empty signature set are dropped; once it
-/// has been delivered a recurrence is queued again. The queue is also capped
-/// (entries and bytes): beyond it the caller keeps the crash's evidence for the
-/// background pass rather than queue more on the launch path. Reports without signatures are never
-/// treated as duplicates.
+/// later copies with the identical, non-empty signature set are dropped and
+/// counted against it ([`repeats`]); once it has been delivered a recurrence is
+/// queued again. A repeat is recognised even when the queue is full, so it is
+/// counted rather than deferred. The queue is also capped (entries and bytes):
+/// beyond it the caller keeps the crash's evidence for the background pass rather
+/// than queue more on the launch path. Reports without signatures are never
+/// treated as duplicates. At most 256 queued entries are read while looking for a duplicate (a repeat
+/// of a report beyond that is queued by the background pass, uncounted).
 pub fn admit_recovered(data_dir: &Path, signatures: &[String]) -> Admission {
     let wanted: BTreeSet<&String> = signatures.iter().collect();
     let mut count = 0usize;
     let mut bytes = 0u64;
+    let mut full = false;
     for report in list_pending(data_dir) {
         count += 1;
         bytes += std::fs::metadata(&report.bundle).map_or(0, |m| m.len());
-        if count >= MAX_QUEUED_REPORTS || bytes >= MAX_QUEUED_BYTES {
-            return Admission::Full;
+        full |= count >= MAX_QUEUED_REPORTS || bytes >= MAX_QUEUED_BYTES;
+        if count > MAX_SCANNED_REPORTS {
+            break;
         }
         if wanted.is_empty() {
+            if full {
+                break;
+            }
             continue;
         }
         let queued: BTreeSet<String> = std::fs::read(report.req_path())
@@ -153,10 +209,18 @@ pub fn admit_recovered(data_dir: &Path, signatures: &[String]) -> Admission {
             })
             .unwrap_or_default();
         if queued.len() == wanted.len() && wanted.iter().all(|s| queued.contains(*s)) {
-            return Admission::Duplicate;
+            if note_repeat(&report) {
+                return Admission::Duplicate;
+            }
+            // Gone since it was listed: not a copy to collapse into.
+            continue;
         }
     }
-    Admission::Admit
+    if full {
+        Admission::Full
+    } else {
+        Admission::Admit
+    }
 }
 
 /// Load a queued report's bundle bytes, request body, retry count, and the
@@ -214,6 +278,7 @@ pub fn remove(report: &QueuedReport) {
     let _ = std::fs::remove_file(report.req_path());
     let _ = std::fs::remove_file(report.meta_path());
     let _ = std::fs::remove_file(report.endpoint_path());
+    let _ = std::fs::remove_file(report.repeats_path());
     // The delivering claimant's own lock file (removing a held lock file is fine:
     // the item is gone, so no one will look for it).
     let _ = std::fs::remove_file(report.lock_path());
@@ -302,7 +367,7 @@ pub fn blacklist_add(data_dir: &Path, sigs: &[String]) {
     }
 }
 
-/// Reap orphaned queue sidecars: a `.req`/`.meta`/`.tmp` file with no matching
+/// Reap orphaned queue sidecars: a `.req`/`.meta`/`.repeats`/`.tmp` file with no matching
 /// `.bundle.zip`, left by a process killed mid-`enqueue`/`remove` (neither is
 /// crash-atomic across its multiple files). Without this they accumulate
 /// unbounded. Call once at startup on the worker thread, before any enqueue, so
@@ -324,12 +389,13 @@ pub fn gc_orphans(data_dir: &Path) {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        // Sidecar name is `<bundle>.req|.meta|.tmp`; stripping the suffix yields
+        // Sidecar name is `<bundle>.<req|meta|endpoint|lock|repeats|tmp>`; stripping the suffix yields
         // the bundle file name it belongs to.
         let bundle_name = name
             .strip_suffix(".req")
             .or_else(|| name.strip_suffix(".meta"))
             .or_else(|| name.strip_suffix(".endpoint"))
+            .or_else(|| name.strip_suffix(".repeats"))
             .or_else(|| name.strip_suffix(".lock"))
             // Leftovers of an earlier claim scheme.
             .or_else(|| name.strip_suffix(".claim"))
@@ -401,6 +467,46 @@ mod tests {
             queue_report(&data, &[&format!("s{i}")]);
         }
         assert_eq!(admit_recovered(&data, &sig("new")), Admission::Full);
+        // A repeat of a queued crash is still collapsed (and counted) when full.
+        let before = list_pending(&data).iter().map(repeats).sum::<u64>();
+        assert_eq!(admit_recovered(&data, &sig("s5")), Admission::Duplicate);
+        assert_eq!(
+            list_pending(&data).iter().map(repeats).sum::<u64>(),
+            before + 1
+        );
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn collapsed_repeats_are_counted_on_the_kept_report_and_cleaned_with_it() {
+        let data = std::env::temp_dir().join(format!("bugsee-qrep-{}", crate::util::random_hex(8)));
+        let sig = vec!["a".to_string()];
+        queue_report(&data, &["a"]);
+        let kept = list_pending(&data).pop().unwrap();
+        assert_eq!(repeats(&kept), 0);
+        for _ in 0..3 {
+            assert_eq!(admit_recovered(&data, &sig), Admission::Duplicate);
+        }
+        assert_eq!(repeats(&kept), 3);
+        // A different crash is not counted against it.
+        assert_eq!(admit_recovered(&data, &["b".to_string()]), Admission::Admit);
+        assert_eq!(repeats(&kept), 3);
+        let sidecar = kept.repeats_path();
+        remove(&kept);
+        assert!(!sidecar.exists());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_repeat_against_a_vanished_report_leaves_no_sidecar_and_is_not_collapsed() {
+        let data =
+            std::env::temp_dir().join(format!("bugsee-qgone-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(queue_dir(&data)).unwrap();
+        let gone = QueuedReport {
+            bundle: queue_dir(&data).join("x.bundle.zip"),
+        };
+        assert!(!note_repeat(&gone));
+        assert!(!gone.repeats_path().exists());
         let _ = std::fs::remove_dir_all(&data);
     }
 
