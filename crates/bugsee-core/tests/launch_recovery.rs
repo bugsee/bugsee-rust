@@ -265,7 +265,9 @@ fn a_full_queue_a_slow_hook_and_an_unusable_session_do_not_stall_or_lose_the_cra
     // The crash is not lost: the worker's pass (which the queue cap does not
     // bind) queues it. The unusable session's own fate is not asserted here.
     let deadline = Instant::now() + Duration::from_secs(60);
-    while queue::list_pending(&dir).len() < queue::MAX_QUEUED_REPORTS + 1 {
+    while queue::list_pending(&dir).len() < queue::MAX_QUEUED_REPORTS + 1
+        || dir.join("parts").join("1").exists()
+    {
         assert!(
             Instant::now() < deadline,
             "the crash was lost: {} queued",

@@ -7,9 +7,10 @@
 
 //! The durable outbound queue. Assembled report bundles are persisted here so
 //! delivery survives network failures and process restarts: each entry is the
-//! bundle ZIP plus a `.req` sidecar (the `request.json` body) and a `.meta`
-//! sidecar (the retry counter). The uploader drains this directory with retry
-//! caps; a fresh launch resumes it (DESIGN.md §10).
+//! bundle ZIP plus a `.req` sidecar (the `request.json` body), a `.meta`
+//! sidecar (the retry counter) and, once identical recovered crashes have been
+//! collapsed into it, a `.repeats` sidecar (one byte per collapsed copy). The uploader drains this directory
+//! with retry caps; a fresh launch resumes it (DESIGN.md §10).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -163,7 +164,8 @@ pub enum Admission {
 /// counted rather than deferred. The queue is also capped (entries and bytes):
 /// beyond it the caller keeps the crash's evidence for the background pass rather
 /// than queue more on the launch path. Reports without signatures are never
-/// treated as duplicates. At most [`MAX_SCANNED_REPORTS`] entries are read.
+/// treated as duplicates. At most 256 queued entries are read while looking for a duplicate (a repeat
+/// of a report beyond that is queued by the background pass, uncounted).
 pub fn admit_recovered(data_dir: &Path, signatures: &[String]) -> Admission {
     let wanted: BTreeSet<&String> = signatures.iter().collect();
     let mut count = 0usize;
