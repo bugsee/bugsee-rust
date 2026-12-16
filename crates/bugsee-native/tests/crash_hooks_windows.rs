@@ -127,6 +127,22 @@ fn run_as_child_if_requested() {
             // then ends the process.
             unsafe { abort() }
         }
+        "reinstall_with_host" => {
+            // The host installs its handler AFTER the SDK; the SDK is shut down and
+            // started again. The host's handler must still be the one that runs.
+            let first = bugsee_native::install(marker.clone()).expect("first install");
+            // SAFETY: registers a handler with the documented signature.
+            unsafe { _set_invalid_parameter_handler(Some(host_invalid_parameter)) };
+            drop(first);
+            let _second = bugsee_native::install(marker).expect("second install");
+            // SAFETY: deliberately invalid argument; the host handler swallows it.
+            let rc = unsafe { _close(-1) };
+            println!(
+                "AFTER rc={rc} host_calls={}",
+                HOST_CALLS.load(Ordering::SeqCst)
+            );
+            std::process::exit(SURVIVED);
+        }
         "reinstall" => {
             // A guard dropped and a second install: the hooks must work again and
             // must not chain into themselves.
@@ -254,6 +270,8 @@ fn windows_hooks() {
         marker.contains("signal=6"),
         "an unhandled invalid parameter was not reported: {marker:?}"
     );
+    // Still the CRT's fail-fast, not an exit from the hook.
+    assert_eq!(output.status.code().map(|c| c as u32), Some(0xC000_0409));
 
     // `abort()` with a host `SIGABRT` function: the host runs, the process still
     // dies, and the report is there.
@@ -274,6 +292,16 @@ fn windows_hooks() {
     );
     assert!(marker.contains("signal=6"), "not reported: {marker:?}");
 
+    // A host handler installed after the SDK survives a shutdown and a new install.
+    let (output, _, stdout) = spawn_child("reinstall_with_host");
+    assert_eq!(
+        output.status.code(),
+        Some(SURVIVED),
+        "the host's handler was dropped on re-install: {:?}\n{stdout}",
+        output.status
+    );
+    assert!(stdout.contains("AFTER rc=-1 host_calls=1"), "{stdout}");
+
     // Uninstall then install again works and the hooks do not loop.
     let (output, marker, _) = spawn_child("reinstall");
     assert!(
@@ -282,6 +310,8 @@ fn windows_hooks() {
         output.status
     );
     assert!(marker.contains("signal=11"), "not reported: {marker:?}");
+    // A filter that chained into itself would overflow the stack instead.
+    assert_eq!(output.status.code().map(|c| c as u32), Some(0xC000_0005));
 
     // The hooks stay armed across events the process survives: every `raise` finds
     // a fresh marker (the host handler removes it each time), the host's own

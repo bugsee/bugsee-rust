@@ -1734,7 +1734,7 @@ mod imp {
     /// Declared here rather than pulling a binding crate. The
     /// surface is a handful of stable, decades-old entry points; a whole crate to reach
     /// them would be a poor trade for a library that keeps its dependency list
-    /// deliberately short. All four live in `kernel32`, which Rust links by default
+    /// deliberately short. They live in `kernel32`, which Rust links by default
     /// on Windows targets — the `K32`-prefixed forms exist precisely so `psapi` is
     /// not needed.
     #[cfg(windows)]

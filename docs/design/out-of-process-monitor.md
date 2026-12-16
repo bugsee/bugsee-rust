@@ -65,7 +65,7 @@ Evaluated against: reliability gain, Rust ecosystem fit, licence, build cost, pa
 
 ### A. Own helper using `minidumper` + `crash-handler` (recommended for v1)
 Crates from EmbarkStudios (`crash-handler` **[V]** MIT OR Apache-2.0, `crash-context` **[V]** and `minidump-writer` **[V]** MIT; `minidumper` and `minidumper-child` **[U]** same org, same licence family). Pattern **[U]**: a client in the host registers a crash event handler that sends the `CrashContext` to a server process over a local IPC channel; the server writes the minidump of the (blocked, still-alive) client using `minidump-writer`; `minidumper-child` provides a helper that re-launches the current executable as the server.
-- Pros: pure Rust, we already depend on `crash-handler` (Windows path today), permissive licences, no C++ toolchain, MSRV-compatible check needed, same ecosystem as the symbolicating minidump tooling.
+- Pros: pure Rust, we depended on `crash-handler` for the Windows path until the SDK's own hooks replaced it, permissive licences, no C++ toolchain, MSRV-compatible check needed, same ecosystem as the symbolicating minidump tooling.
 - Cons: smaller user base than Crashpad **[U]**; Windows dump writing may rely on `MiniDumpWriteDump`/dbghelp **[U]**; macOS and sandbox behaviour needs a spike (task-port transfer **[U]**); `minidumper` API stability must be checked (0.x).
 - Mitigation: wrap behind our own `OopEngine` trait inside `bugsee-monitor`; do not expose its types publicly.
 

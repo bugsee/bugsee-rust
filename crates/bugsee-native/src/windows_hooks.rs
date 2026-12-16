@@ -150,13 +150,14 @@ static EVENT_SEQ: AtomicU32 = AtomicU32::new(0);
 /// The thread whose pure virtual call was just reported: the CRT calls `abort()`
 /// right after the purecall handler returns, and that `SIGABRT` is the same event.
 static ABORT_PENDING: AtomicU32 = AtomicU32::new(0);
-/// Per hook: set when [`uninstall`] left a host's handler on top of ours. That
-/// handler may still chain to ours, so a later [`install`] must keep the previous
-/// handler it stored for that hook (taking the host's as "previous" would loop ours -> host -> ours).
-static LEFT_FILTER: AtomicBool = AtomicBool::new(false);
-static LEFT_IPH: AtomicBool = AtomicBool::new(false);
-static LEFT_PURECALL: AtomicBool = AtomicBool::new(false);
-static LEFT_ABORT: AtomicBool = AtomicBool::new(false);
+/// Per hook: the host's handler [`uninstall`] left on top of ours (0 = none). It
+/// may still chain to ours, so while it is still on top at the next [`install`]
+/// the slot is left alone (taking it would drop the host's handler, or loop ours
+/// -> host -> ours) and the previous handler stored for that hook is kept (taking the host's as "previous" would loop ours -> host -> ours).
+static LEFT_FILTER: AtomicUsize = AtomicUsize::new(0);
+static LEFT_IPH: AtomicUsize = AtomicUsize::new(0);
+static LEFT_PURECALL: AtomicUsize = AtomicUsize::new(0);
+static LEFT_ABORT: AtomicUsize = AtomicUsize::new(0);
 
 /// How long to wait for another thread's event to finish: a little over the
 /// handler budget (the watchdog ends the process at that point), so an owner that
@@ -397,12 +398,34 @@ where
     }
 }
 
-/// Remember `prev` as the thing to chain to, unless it is our own hook (a host
-/// that captured ours as its "previous" and handed it back after an uninstall).
-fn remember(slot: &AtomicUsize, left: &AtomicBool, prev: usize, ours: usize) {
-    if prev != ours && !left.load(Ordering::Acquire) {
-        slot.store(prev, Ordering::Release);
+/// The inverse of [`as_usize`]: 0 is `None`.
+///
+/// # Safety
+/// `v` must be 0 or a function pointer of type `T`.
+unsafe fn from_usize<T: Copy>(v: usize) -> Option<T> {
+    debug_assert_eq!(core::mem::size_of::<T>(), core::mem::size_of::<usize>());
+    if v == 0 {
+        None
+    } else {
+        // SAFETY: per the contract; `T` is a function pointer, the size of `usize`.
+        Some(unsafe { core::mem::transmute_copy::<usize, T>(&v) })
     }
+}
+
+/// Decide what [`install`] does with a slot whose registration just returned
+/// `current`. `true`: a host handler left behind by [`uninstall`] is still on top,
+/// so put it back and keep what was stored. Otherwise note `current` as the thing
+/// to chain to (unless it is our own hook, handed back by a host that captured it).
+fn settle(slot: &AtomicUsize, left: &AtomicUsize, current: usize, ours: usize) -> bool {
+    let l = left.load(Ordering::Acquire);
+    if l != 0 && current == l {
+        return true;
+    }
+    left.store(0, Ordering::Release);
+    if current != ours {
+        slot.store(current, Ordering::Release);
+    }
+    false
 }
 
 /// Install every hook. Fails if hooks are already installed (one set per process).
@@ -423,30 +446,24 @@ pub(crate) fn install(on_event: OnEvent, on_recovered: OnRecovered) -> std::io::
     // SAFETY: documented Win32/CRT registration calls with valid handlers.
     unsafe {
         let ours = unhandled_filter as ExceptionFilter as usize;
-        remember(
-            &PREV_FILTER,
-            &LEFT_FILTER,
-            as_usize(SetUnhandledExceptionFilter(Some(unhandled_filter))),
-            ours,
-        );
+        let current = as_usize(SetUnhandledExceptionFilter(Some(unhandled_filter)));
+        if settle(&PREV_FILTER, &LEFT_FILTER, current, ours) {
+            SetUnhandledExceptionFilter(from_usize::<ExceptionFilter>(current));
+        }
         let ours = invalid_parameter as InvalidParameterHandler as usize;
-        remember(
-            &PREV_IPH,
-            &LEFT_IPH,
-            as_usize(_set_invalid_parameter_handler(Some(invalid_parameter))),
-            ours,
-        );
+        let current = as_usize(_set_invalid_parameter_handler(Some(invalid_parameter)));
+        if settle(&PREV_IPH, &LEFT_IPH, current, ours) {
+            _set_invalid_parameter_handler(from_usize::<InvalidParameterHandler>(current));
+        }
         let ours = pure_virtual_call as PurecallHandler as usize;
-        remember(
-            &PREV_PURECALL,
-            &LEFT_PURECALL,
-            as_usize(_set_purecall_handler(Some(pure_virtual_call))),
-            ours,
-        );
+        let current = as_usize(_set_purecall_handler(Some(pure_virtual_call)));
+        if settle(&PREV_PURECALL, &LEFT_PURECALL, current, ours) {
+            _set_purecall_handler(from_usize::<PurecallHandler>(current));
+        }
         let ours = abort_signal as *const () as usize;
-        let prev = signal(SIGABRT, ours);
-        if prev != SIG_ERR {
-            remember(&PREV_ABORT, &LEFT_ABORT, prev, ours);
+        let current = signal(SIGABRT, ours);
+        if current != SIG_ERR && settle(&PREV_ABORT, &LEFT_ABORT, current, ours) {
+            signal(SIGABRT, current);
         }
         // Position 1: ahead of every handler that was already there, so heap
         // corruption is seen before a host handler can swallow it.
@@ -485,7 +502,7 @@ pub(crate) fn uninstall() {
             Some(core::mem::transmute::<usize, ExceptionFilter>(prev))
         }));
         if current != ours {
-            LEFT_FILTER.store(true, Ordering::Release);
+            LEFT_FILTER.store(current, Ordering::Release);
             SetUnhandledExceptionFilter(if current == 0 {
                 None
             } else {
@@ -501,7 +518,7 @@ pub(crate) fn uninstall() {
             Some(core::mem::transmute::<usize, InvalidParameterHandler>(prev))
         }));
         if current != ours {
-            LEFT_IPH.store(true, Ordering::Release);
+            LEFT_IPH.store(current, Ordering::Release);
             _set_invalid_parameter_handler(if current == 0 {
                 None
             } else {
@@ -519,7 +536,7 @@ pub(crate) fn uninstall() {
             Some(core::mem::transmute::<usize, PurecallHandler>(prev))
         }));
         if current != ours {
-            LEFT_PURECALL.store(true, Ordering::Release);
+            LEFT_PURECALL.store(current, Ordering::Release);
             _set_purecall_handler(if current == 0 {
                 None
             } else {
@@ -530,7 +547,7 @@ pub(crate) fn uninstall() {
         let ours = abort_signal as *const () as usize;
         let current = signal(SIGABRT, PREV_ABORT.load(Ordering::Acquire));
         if current != ours && current != SIG_ERR {
-            LEFT_ABORT.store(true, Ordering::Release);
+            LEFT_ABORT.store(current, Ordering::Release);
             signal(SIGABRT, current);
         }
     }
