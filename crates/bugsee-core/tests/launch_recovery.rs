@@ -252,7 +252,7 @@ fn a_full_queue_a_slow_hook_and_an_unusable_session_do_not_stall_or_lose_the_cra
 
     let threads: Arc<Mutex<Vec<String>>> = Arc::default();
     let mut config = config(&dir, Duration::from_millis(50));
-    config.before_send = Some(recording_hook(&threads, Duration::from_millis(300)));
+    config.before_send = Some(recording_hook(&threads, Duration::from_secs(2)));
     let started = Instant::now();
     let rec = Recorder::launch(config, Arc::new(Offline)).unwrap();
     rec.recover_on_launch_path();

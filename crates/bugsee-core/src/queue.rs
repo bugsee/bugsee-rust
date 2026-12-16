@@ -147,7 +147,7 @@ pub const MAX_QUEUED_BYTES: u64 = 64 << 20;
 pub enum Admission {
     Admit,
     /// A queued report already carries exactly this signature set. The repeat has
-    /// been counted against it (see [`repeats`]); the caller drops its own copy.
+    /// been counted against it, if its sidecar is writable (see [`repeats`]); the caller drops its own copy.
     Duplicate,
     /// The queue is at its entry or byte cap.
     Full,
