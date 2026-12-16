@@ -1033,13 +1033,30 @@ fn an_error_in_the_context_file_is_scrubbed_whole_before_it_is_cut() {
         Arc::new(MockTransport::default()),
     )
     .unwrap();
-    // A card number straddling the 200-character cut.
-    let text = format!("{} 4111111111111111 tail", "x".repeat(190));
+    // A card number straddling the 200-character cut (the recorded text is
+    // "Message: <text>", so the card starts at character 190).
+    let text = format!("{} 4111111111111111 tail", "x".repeat(180));
     let built = bugsee_core::errors::build_message(&text, Vec::new(), 1);
     first.report(built.meta, Some(built.crash_json));
     assert!(first.flush(Duration::from_secs(5)));
     let file = first.crash_info_path().with_file_name("context.json");
     let saved = std::fs::read_to_string(file).unwrap();
     assert!(!saved.contains("41111111"), "{saved}");
+    // A positive check too: an error was recorded, and the card was replaced
+    // whole rather than dropped or cut in half.
+    let doc: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    let errors = doc["errors"].as_array().expect("errors array");
+    assert!(!errors.is_empty(), "no error was recorded: {saved}");
+    let summary = errors[0]["summary"].as_str().expect("summary text");
+    assert!(
+        summary.starts_with(&format!("Message: {}", "x".repeat(150))),
+        "{summary}"
+    );
+    assert!(summary.contains("[card]"), "{summary}");
+    let mut run = 0;
+    for c in summary.chars() {
+        run = if c == '4' || c == '1' { run + 1 } else { 0 };
+        assert!(run < 9, "a card fragment survived the cut: {summary}");
+    }
     drop(first);
 }
