@@ -38,12 +38,16 @@ unsafe extern "C" {
     fn _set_invalid_parameter_handler(
         new: Option<InvalidParameterHandler>,
     ) -> Option<InvalidParameterHandler>;
-    /// Fails (returns -1) through the invalid-parameter handler: no such descriptor.
-    fn _close(fd: i32) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
     fn raise(sig: i32) -> i32;
     fn abort() -> !;
     fn _purecall() -> i32;
+}
+
+unsafe extern "C-unwind" {
+    /// Fails (returns -1) through the invalid-parameter handler: no such descriptor.
+    /// Declared as allowed to unwind so a host handler may leave by unwinding.
+    fn _close(fd: i32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -86,13 +90,6 @@ unsafe extern "C-unwind" fn host_invalid_parameter_throws(
 ) {
     HOST_CALLS.fetch_add(1, Ordering::SeqCst);
     panic!("host handler leaves by unwinding");
-}
-
-/// `_close`, declared as allowed to unwind so the host handler's panic can pass.
-mod unwinding {
-    unsafe extern "C-unwind" {
-        pub fn _close(fd: i32) -> i32;
-    }
 }
 
 /// The host's `SIGABRT` function: notes whether the SDK had already written its
@@ -152,7 +149,7 @@ fn run_as_child_if_requested() {
             let _handler = bugsee_native::install(marker.clone()).expect("install handler");
             let caught = std::panic::catch_unwind(|| {
                 // SAFETY: deliberately invalid argument; the host handler unwinds.
-                unsafe { unwinding::_close(-1) }
+                unsafe { _close(-1) }
             });
             println!(
                 "UNWOUND caught={} marker_present={}",
