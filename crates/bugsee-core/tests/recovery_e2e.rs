@@ -883,3 +883,117 @@ fn a_corrupt_persisted_scope_does_not_stop_recovery() {
     drop(bundles);
     drop(recorder);
 }
+
+fn app_config(dir: &Path, version: &str, build: &str) -> RecorderConfig {
+    let mut config = RecorderConfig::new(dir, "TOKEN");
+    config.app_identity.version = Some(version.into());
+    config.app_identity.build = Some(build.into());
+    config
+}
+
+/// Launch over `dir`, recover, and return the one delivered report's
+/// `(request.json, manifest.json)`.
+fn recover_dir(dir: &Path, config: RecorderConfig) -> (Value, Value) {
+    let transport = Arc::new(MockTransport::default());
+    let recorder = Recorder::launch(config, transport.clone()).unwrap();
+    assert!(recorder.flush(Duration::from_secs(5)));
+    let bundles = transport.uploaded_bundles.lock().unwrap();
+    assert_eq!(bundles.len(), 1);
+    let out = request_and_manifest(&bundles[0]);
+    drop(bundles);
+    drop(recorder);
+    let _ = dir;
+    out
+}
+
+#[test]
+fn a_session_writes_its_context_and_an_abnormal_exit_recovers_it() {
+    // Run 1: the file appears at start and follows the handled errors.
+    let dir = TempDir::new();
+    let first = Recorder::launch(
+        app_config(&dir.path, "0.9.0", "7"),
+        Arc::new(MockTransport::default()),
+    )
+    .unwrap();
+    let context_file = first.crash_info_path().with_file_name("context.json");
+    // The worker writes it before it takes its first message.
+    assert!(first.flush(Duration::from_secs(5)));
+    assert!(context_file.exists(), "written when the session starts");
+    let built = bugsee_core::errors::build_message("disk almost full", Vec::new(), 1);
+    first.report(built.meta, Some(built.crash_json));
+    assert!(first.flush(Duration::from_secs(5)));
+    let saved = std::fs::read(&context_file).unwrap();
+    let saved: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(saved["app"]["version"], "0.9.0");
+    assert_eq!(saved["errors"][0]["summary"], "Message: disk almost full");
+    drop(first);
+
+    // The same session, as a later launch (an updated build) finds it.
+    let dir2 = TempDir::new();
+    seed_crashed_session(&dir2.path, 1);
+    std::fs::write(
+        dir2.path.join("parts/1/context.json"),
+        serde_json::to_vec(&saved).unwrap(),
+    )
+    .unwrap();
+    let (req, manifest) = recover_dir(&dir2.path, app_config(&dir2.path, "2.0.0", "99"));
+
+    assert_eq!(
+        req["environment"]["app"]["version"], "0.9.0",
+        "the release that died"
+    );
+    assert_eq!(req["environment"]["app"]["build"], "7");
+    let attrs = &manifest["attrs"];
+    assert_eq!(attrs["bugsee.exit.last_activity"], 200);
+    assert_eq!(attrs["bugsee.exit.capture_window"]["log"], 2);
+    assert_eq!(
+        attrs["bugsee.exit.last_errors"][0]["summary"],
+        "Message: disk almost full"
+    );
+    assert!(attrs["bugsee.exit.session_started"].as_i64().unwrap() > 0);
+    assert!(attrs["bugsee.exit.session_duration_ms"].is_i64());
+}
+
+#[test]
+fn an_abnormal_exit_without_a_context_file_still_reports_the_window() {
+    let dir = TempDir::new();
+    seed_crashed_session(&dir.path, 1);
+    let (req, manifest) = recover_dir(&dir.path, app_config(&dir.path, "2.0.0", "99"));
+    assert_eq!(
+        req["environment"]["app"]["version"], "2.0.0",
+        "nothing recorded: the current release"
+    );
+    let attrs = &manifest["attrs"];
+    assert_eq!(attrs["bugsee.exit.last_activity"], 200);
+    assert_eq!(attrs["bugsee.exit.capture_window"]["log"], 2);
+    assert!(attrs.get("bugsee.exit.last_errors").is_none());
+    assert!(attrs.get("bugsee.exit.session_started").is_none());
+}
+
+#[test]
+fn a_corrupt_context_file_does_not_stop_recovery() {
+    let dir = TempDir::new();
+    seed_crashed_session(&dir.path, 1);
+    std::fs::write(dir.path.join("parts/1/context.json"), b"{torn").unwrap();
+    let (req, manifest) = recover_dir(&dir.path, app_config(&dir.path, "2.0.0", "99"));
+    assert_eq!(req["environment"]["app"]["version"], "2.0.0");
+    assert_eq!(manifest["attrs"]["bugsee.exit.capture_window"]["log"], 2);
+}
+
+#[test]
+fn a_native_crash_carries_no_abnormal_exit_context() {
+    let dir = TempDir::new();
+    seed_native_crash(&dir.path, 1);
+    std::fs::write(
+        dir.path.join("parts/1/context.json"),
+        br#"{"v":1,"started_at":5,"app":{"version":"0.9.0"}}"#,
+    )
+    .unwrap();
+    let (req, manifest) = recover_dir(&dir.path, app_config(&dir.path, "2.0.0", "99"));
+    assert_eq!(req["environment"]["app"]["version"], "2.0.0");
+    assert!(!manifest["attrs"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("bugsee.exit.")));
+}
