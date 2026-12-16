@@ -171,6 +171,10 @@ static IPH_PENDING: AtomicU32 = AtomicU32::new(0);
 static IPH_LAST_SEQ: AtomicU32 = AtomicU32::new(0);
 /// Set while [`install`] is registering hooks: a hook that fires in that window
 /// has not yet been told what to chain to, so it waits (bounded) for it.
+/// A fatal-looking event (anything the process is not expected to survive, or a
+/// `SIGABRT`) has been reported: its marker is evidence a later recovered event
+/// must neither overwrite nor remove. Cleared by [`install`].
+static FATAL_REPORTED: AtomicBool = AtomicBool::new(false);
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
 fn wait_installed() {
@@ -202,8 +206,13 @@ impl Drop for RecoveredIph {
         // SAFETY: plain Win32 call with no arguments.
         let me = unsafe { GetCurrentThreadId() };
         if acquire_owner(me).is_some() {
-            // Only if nothing but invalid-parameter events was reported since.
-            if EVENT_SEQ.load(Ordering::Acquire) == IPH_LAST_SEQ.load(Ordering::Acquire) {
+            // Only if nothing but invalid-parameter events was reported since, no
+            // other host handler has started meanwhile (it raises the count before
+            // it writes), and no fatal-looking event owns the marker.
+            if IPH_PENDING.load(Ordering::Acquire) == 0
+                && !FATAL_REPORTED.load(Ordering::Acquire)
+                && EVENT_SEQ.load(Ordering::Acquire) == IPH_LAST_SEQ.load(Ordering::Acquire)
+            {
                 // SAFETY: only ever stored from an `OnRecovered`.
                 unsafe { core::mem::transmute::<usize, OnRecovered>(cb)() };
             }
@@ -254,6 +263,11 @@ fn dispatch(ptrs: *const ExceptionPointers, code: i32, may_recover: bool) -> Opt
     // SAFETY: plain Win32 call with no arguments.
     let me = unsafe { GetCurrentThreadId() };
     acquire_owner(me)?;
+    if may_recover && FATAL_REPORTED.load(Ordering::Acquire) {
+        // The marker already belongs to a fatal-looking event; keep it.
+        OWNER.store(0, Ordering::Release);
+        return None;
+    }
     let seq = EVENT_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let cc = CrashContext {
         exception_pointers: ptrs,
@@ -263,6 +277,9 @@ fn dispatch(ptrs: *const ExceptionPointers, code: i32, may_recover: bool) -> Opt
     // SAFETY: only ever stored from an `OnEvent` in `install`.
     let cb: OnEvent = unsafe { core::mem::transmute::<usize, OnEvent>(cb) };
     cb(&cc);
+    if !may_recover || code == STATUS_FATAL_APP_EXIT {
+        FATAL_REPORTED.store(true, Ordering::Release);
+    }
     OWNER.store(0, Ordering::Release);
     Some(seq)
 }
@@ -506,6 +523,7 @@ pub(crate) fn install(on_event: OnEvent, on_recovered: OnRecovered) -> std::io::
         ));
     }
     INSTALLING.store(true, Ordering::Release);
+    FATAL_REPORTED.store(false, Ordering::Release);
     ON_EVENT.store(on_event as usize, Ordering::Release);
     ON_RECOVERED.store(on_recovered as usize, Ordering::Release);
     ENABLED.store(true, Ordering::Release);

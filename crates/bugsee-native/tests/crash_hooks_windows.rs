@@ -79,6 +79,17 @@ unsafe extern "C" fn host_invalid_parameter(
     }
 }
 
+/// A host invalid-parameter handler that ends the process.
+unsafe extern "C" fn host_invalid_parameter_exits(
+    _: *const u16,
+    _: *const u16,
+    _: *const u16,
+    _: u32,
+    _: usize,
+) {
+    std::process::exit(9);
+}
+
 /// A host invalid-parameter handler that leaves by unwinding (the Rust analogue of
 /// a C++ exception thrown from the handler).
 unsafe extern "C-unwind" fn host_invalid_parameter_throws(
@@ -133,6 +144,14 @@ fn run_as_child_if_requested() {
                     bugsee_core::crash_flush::is_dying()
                 );
             }
+            std::process::exit(SURVIVED);
+        }
+        "host_invalid_parameter_exits" => {
+            // SAFETY: registers a handler with the documented signature.
+            unsafe { _set_invalid_parameter_handler(Some(host_invalid_parameter_exits)) };
+            let _handler = bugsee_native::install(marker).expect("install handler");
+            // SAFETY: deliberately invalid argument; the host handler ends the process.
+            unsafe { _close(-1) };
             std::process::exit(SURVIVED);
         }
         "host_invalid_parameter_unwinds" => {
@@ -335,6 +354,16 @@ fn windows_hooks() {
         marker.is_empty(),
         "a recovered event left a marker: {marker:?}"
     );
+
+    // A host handler that ends the process leaves the report.
+    let (output, marker, stdout) = spawn_child("host_invalid_parameter_exits");
+    assert_eq!(
+        output.status.code(),
+        Some(9),
+        "{:?}\n{stdout}",
+        output.status
+    );
+    assert!(marker.contains("signal=6"), "not reported: {marker:?}");
 
     // A host handler that leaves by unwinding is a survived event too: no marker.
     let (output, marker, stdout) = spawn_child("host_invalid_parameter_unwinds");
