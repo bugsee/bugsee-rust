@@ -239,6 +239,7 @@ fn acquire_owner(me: u32) -> Option<()> {
     }
     Some(())
 }
+
 /// Run the callback for one event. Returns the event's sequence number, or `None`
 /// if it was not reported (hooks disabled, or this thread is already inside the
 /// callback).
@@ -344,7 +345,8 @@ unsafe extern "C-unwind" fn invalid_parameter(
     };
     if report {
         if let Some(seq) = dispatch_synthetic(STATUS_INVALID_PARAMETER, host != 0) {
-            IPH_LAST_SEQ.store(seq, Ordering::Release);
+            // Not ordered with other threads' stores, so keep the newest.
+            IPH_LAST_SEQ.fetch_max(seq, Ordering::AcqRel);
         }
     }
     if host == 0 {
