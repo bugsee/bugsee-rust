@@ -152,8 +152,9 @@ static EVENT_SEQ: AtomicU32 = AtomicU32::new(0);
 static ABORT_PENDING: AtomicU32 = AtomicU32::new(0);
 /// Per hook: the host's handler [`uninstall`] left on top of ours (0 = none). It
 /// may still chain to ours, so while it is still on top at the next [`install`]
-/// the slot is left alone (taking it would drop the host's handler, or loop ours
-/// -> host -> ours) and the previous handler stored for that hook is kept (taking the host's as "previous" would loop ours -> host -> ours).
+/// the slot is left alone (taking it would drop the host's handler) and the
+/// previous handler stored for that hook is kept (taking the host's as "previous"
+/// would loop ours -> host -> ours).
 static LEFT_FILTER: AtomicUsize = AtomicUsize::new(0);
 static LEFT_IPH: AtomicUsize = AtomicUsize::new(0);
 static LEFT_PURECALL: AtomicUsize = AtomicUsize::new(0);
@@ -231,8 +232,10 @@ impl Drop for RecoveredIph {
 }
 
 /// How long to wait for another thread's event to finish: a little over the
-/// handler budget (the watchdog ends the process at that point), so an owner that
-/// died inside the callback cannot hold a later event forever.
+/// handler budget (the watchdog ends a fatal event's handler at that point), so an
+/// owner that died inside the callback cannot hold a later event forever. A
+/// recoverable event arms no watchdog: one that wedges holds the lock, and later
+/// events on other threads wait this long and then go unreported.
 const OWNER_WAIT_MS: u64 = 6_000;
 
 /// Take the one-event-at-a-time lock for this thread. `None`: this thread already
@@ -256,6 +259,14 @@ fn acquire_owner(me: u32) -> Option<()> {
         }
     }
     Some(())
+}
+
+struct OwnerRelease;
+
+impl Drop for OwnerRelease {
+    fn drop(&mut self) {
+        OWNER.store(0, Ordering::Release);
+    }
 }
 
 /// Run the callback for one event. Returns the event's sequence number, or `None`
@@ -286,11 +297,12 @@ fn dispatch(ptrs: *const ExceptionPointers, code: i32, may_recover: bool) -> Opt
     };
     // SAFETY: only ever stored from an `OnEvent` in `install`.
     let cb: OnEvent = unsafe { core::mem::transmute::<usize, OnEvent>(cb) };
+    // Released however the callback ends (it may unwind through a `C-unwind` hook).
+    let _release = OwnerRelease;
     cb(&cc);
     if !may_recover || code == STATUS_FATAL_APP_EXIT {
         FATAL_REPORTED.store(true, Ordering::Release);
     }
-    OWNER.store(0, Ordering::Release);
     Some(seq)
 }
 

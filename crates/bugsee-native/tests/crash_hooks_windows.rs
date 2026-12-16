@@ -274,13 +274,20 @@ fn run_as_child_if_requested() {
                 signal(SIGABRT, host_abort_quiet as *const () as usize);
                 _set_invalid_parameter_handler(Some(host_invalid_parameter));
             }
-            let _handler = bugsee_native::install(marker).expect("install handler");
+            let _handler = bugsee_native::install(marker.clone()).expect("install handler");
             // A survived `SIGABRT` leaves its report; a recovered invalid-parameter
             // event afterwards must neither overwrite nor remove it.
             // SAFETY: the host function returns, so `raise` returns.
             unsafe { raise(SIGABRT) };
+            let before = std::fs::read(&marker).unwrap_or_default();
             // SAFETY: deliberately invalid argument; the host handler swallows it.
             unsafe { _close(-1) };
+            let after = std::fs::read(&marker).unwrap_or_default();
+            println!(
+                "MARKER present={} same={}",
+                !before.is_empty(),
+                before == after
+            );
             std::process::exit(SURVIVED);
         }
         "survive_abort" => {
@@ -412,6 +419,10 @@ fn windows_hooks() {
     assert!(
         marker.contains("signal=6"),
         "the earlier report was lost: {marker:?}"
+    );
+    assert!(
+        stdout.contains("MARKER present=true same=true"),
+        "the earlier report was changed: {stdout}"
     );
 
     // A host handler that ends the process leaves the report.
