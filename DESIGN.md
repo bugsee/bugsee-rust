@@ -176,7 +176,7 @@ Global base scope behind `RwLock`; `with_scope` pushes a thread-local overlay. *
 <data>/queue/                                finished *.bundle.zip awaiting upload
 ```
 
-*Target layout (#118, not yet implemented):* `capture/generations/<id>/{scope.json, context.json, parts/, crash/}` replaces `gen`, `parts/<gen>/` and `sessions/`; see `docs/design/crash-pipeline.md` section 3.4.
+*Target layout (#118, not yet implemented):* `capture/generations/<id>/{scope.json, context.json, parts/, crash/}` replaces `gen`, `parts/<gen>/` and `sessions/`; see `docs/design/crash-pipeline.md` section 3.4. The layout move (no migration) also ends the crash-evidence part of the release note below for sessions an earlier build left in the old default location; the queue is still delivered (decision 6 there).
 
 **Record format** (ours — JSON wire lets us skip msgpack): `[u64 LE timestamp][u32 LE len][entry-as-JSON-bytes]`. Payoffs: timestamp-filter without parsing; parse-free export (concat payloads into the envelope). A per-stream **codec flag** (mirrors mobile's descriptor bit) allows swapping in a compact codec later; **JSON is the default**. Parts stay uncompressed on disk (bounded by eviction); compression happens once in the bundle ZIP.
 
