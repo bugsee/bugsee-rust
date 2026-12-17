@@ -413,7 +413,11 @@ unsafe extern "C-unwind" fn invalid_parameter(
     // A host that keeps surviving these events evidently treats them as ordinary
     // errors, and each report costs a file create, write and delete plus a stack
     // walk, serialised process-wide. After a few, stop reporting and just chain.
-    let report = host == 0 || RECOVERED_IPH.load(Ordering::Relaxed) < RECOVERED_IPH_REPORT_LIMIT;
+    // Nothing is reported (and no recovery guard made, which would delete a marker
+    // this event never wrote) by a hook left over from an install whose CRT hooks
+    // are not the current ones (`ABRT` clear).
+    let report = CRT_INSTALLED.load(Ordering::Acquire)
+        && (host == 0 || RECOVERED_IPH.load(Ordering::Relaxed) < RECOVERED_IPH_REPORT_LIMIT);
     let mut guard = if report && host != 0 {
         IPH_PENDING.fetch_add(1, Ordering::AcqRel);
         Some(RecoveredIph { admitted: false })

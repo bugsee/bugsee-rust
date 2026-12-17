@@ -162,8 +162,10 @@ impl LaunchOptions {
     /// read-only memory) arrive as `SIGBUS`: select `SEGV | BUS` together there.
     ///
     /// Leaving out `ABRT` also means the `abort()` that ends a stack overflow
-    /// handled by Rust's own handler is not seen, so an overflow report then has
-    /// no frames.
+    /// handled by Rust's own handler is not seen. On Unix that overflow report can
+    /// then lack frames: it keeps them only when the SDK completes it before
+    /// chaining to that handler, which it does when the alternate stack has at
+    /// least 8 KiB left.
     pub fn crash_signals(mut self, signals: CrashSignals) -> Self {
         self.crash_signals = signals;
         self

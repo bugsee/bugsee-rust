@@ -58,12 +58,16 @@ fn fault(kind: &str) {
                 std::arch::asm!("ud2");
                 #[cfg(target_arch = "aarch64")]
                 std::arch::asm!("udf #0");
+                #[cfg(all(unix, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+                libc::raise(libc::SIGILL);
             }
             "trap" => {
                 #[cfg(target_arch = "x86_64")]
                 std::arch::asm!("int3");
                 #[cfg(target_arch = "aarch64")]
                 std::arch::asm!("brk #0");
+                #[cfg(all(unix, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+                libc::raise(libc::SIGTRAP);
             }
             "abrt" => crt_abort(),
             "fpe" => fault_fpe(),

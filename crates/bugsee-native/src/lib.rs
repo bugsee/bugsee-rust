@@ -2292,6 +2292,10 @@ mod imp {
         /// ours cannot be handed back; it stays armed (reachable through the host's
         /// chain) but unselected, and the handler only passes it on.
         static SELECTED_MASK: AtomicU16 = AtomicU16::new(0);
+        /// Which `PREVIOUS` entries have been filled at least once. Written under
+        /// `STATE`. A filled entry may still be read by a handler running on another
+        /// thread, so it is only rewritten when the saved disposition really changed.
+        static FILLED_MASK: AtomicU16 = AtomicU16::new(0);
 
         /// Whether the SDK's handler is installed for `sig`.
         fn owns(sig: libc::c_int) -> bool {
@@ -2600,7 +2604,24 @@ mod imp {
                     // signal until the call below installs it, and from then on a
                     // fault must be recorded, not passed on. (Rolled back on failure.)
                     SELECTED_MASK.fetch_or(bit, Ordering::AcqRel);
-                    if libc::sigaction(*sig, &sa, prev.add(i)) != 0 {
+                    // A slot filled before may be in use by a handler still running
+                    // from an earlier selection: take the old disposition into a
+                    // scratch and write the slot only if it differs. A slot never
+                    // filled is written by the call itself, so the handler never
+                    // sees it unset.
+                    let refill = FILLED_MASK.load(Ordering::Acquire) & bit != 0;
+                    let mut scratch: libc::sigaction = core::mem::zeroed();
+                    let out = if refill {
+                        &mut scratch as *mut _
+                    } else {
+                        prev.add(i)
+                    };
+                    if libc::sigaction(*sig, &sa, out) == 0 {
+                        if refill && !same_disposition(&scratch, &*prev.add(i)) {
+                            *prev.add(i) = scratch;
+                        }
+                        FILLED_MASK.fetch_or(bit, Ordering::AcqRel);
+                    } else {
                         let err = std::io::Error::last_os_error();
                         // Roll back what this call took over.
                         for (j, done) in SIGNALS.iter().enumerate().take(i) {
@@ -2624,6 +2645,19 @@ mod imp {
                 }
             }
             Ok(())
+        }
+
+        /// Whether two saved dispositions describe the same handler, flags and mask.
+        fn same_disposition(a: &libc::sigaction, b: &libc::sigaction) -> bool {
+            // SAFETY: `sigset_t` is plain data; compared as bytes.
+            let mask_eq = unsafe {
+                libc::memcmp(
+                    (&a.sa_mask as *const libc::sigset_t).cast(),
+                    (&b.sa_mask as *const libc::sigset_t).cast(),
+                    core::mem::size_of::<libc::sigset_t>(),
+                ) == 0
+            };
+            a.sa_sigaction == b.sa_sigaction && a.sa_flags == b.sa_flags && mask_eq
         }
 
         /// Put back signal `i`'s saved disposition, but only if it is still ours: a
