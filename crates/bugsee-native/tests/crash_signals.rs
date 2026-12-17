@@ -253,6 +253,8 @@ fn run_as_child_if_requested() {
         #[cfg(unix)]
         "relaunch" => check_relaunch(&marker),
         #[cfg(unix)]
+        "refill" => refill(&marker),
+        #[cfg(unix)]
         "left_behind" => left_behind(&std::env::var(KIND_ENV).expect("stage"), &marker),
         #[cfg(windows)]
         "crt_hooks" => check_crt_hooks(set, &marker),
@@ -331,6 +333,23 @@ extern "C" fn chaining_host(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *m
             std::mem::transmute(prev);
         f(sig, info, uc);
     }
+}
+
+/// A signal taken, given back and taken again re-saves whatever owns it by then:
+/// the SDK must chain to the NEW owner, not the one it saw the first time.
+#[cfg(unix)]
+fn refill(marker: &str) {
+    drop(install(CrashSignals::SEGV.bits(), marker));
+    // SAFETY: plain sigaction with a handler that only `_exit`s.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = sentinel as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGSEGV, &sa, std::ptr::null_mut());
+    }
+    let _again = install(CrashSignals::SEGV.bits(), marker);
+    fault("segv");
+    std::process::exit(0);
 }
 
 /// A relaunch deselects `SEGV` while a host's handler sits on top of the SDK's, so
@@ -599,6 +618,20 @@ fn unselected_kind_goes_to_the_previous_owner() {
             o.output
         );
     }
+}
+
+/// See `refill`.
+#[cfg(unix)]
+#[test]
+fn a_retaken_signal_chains_to_its_new_owner() {
+    let o = run_child("refill", "", 0, false);
+    assert_eq!(
+        o.status.code(),
+        Some(HOST_EXIT),
+        "{:?}; {}",
+        o.status,
+        o.output
+    );
 }
 
 /// See `left_behind`.

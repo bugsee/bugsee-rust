@@ -2604,34 +2604,42 @@ mod imp {
                     // signal until the call below installs it, and from then on a
                     // fault must be recorded, not passed on. (Rolled back on failure.)
                     SELECTED_MASK.fetch_or(bit, Ordering::AcqRel);
-                    // A slot filled before may be in use by a handler still running
-                    // from an earlier selection: take the old disposition into a
-                    // scratch and write the slot only if it differs. A slot never
-                    // filled is written by the call itself, so the handler never
-                    // sees it unset.
-                    let refill = FILLED_MASK.load(Ordering::Acquire) & bit != 0;
-                    let mut scratch: libc::sigaction = core::mem::zeroed();
-                    let out = if refill {
-                        &mut scratch as *mut _
+                    // Save the disposition to chain to BEFORE installing ours: the
+                    // kernel installs the new handler before it copies the old one
+                    // out, so letting `sigaction` fill the slot leaves a window in
+                    // which a fault on another thread reads it unset. The slot is
+                    // rewritten only if it differs (a handler still running from an
+                    // earlier selection may be reading it), and it is read again
+                    // after the call in case the disposition changed in between.
+                    let mut cur: libc::sigaction = core::mem::zeroed();
+                    libc::sigaction(*sig, core::ptr::null(), &mut cur);
+                    let filled = FILLED_MASK.load(Ordering::Acquire) & bit != 0;
+                    if cur.sa_sigaction == handler as *const () as usize && filled {
+                        // Already ours (a host that sat on top put it back): keep
+                        // the saved disposition, or the handler would chain to
+                        // itself.
                     } else {
-                        prev.add(i)
-                    };
-                    if libc::sigaction(*sig, &sa, out) == 0 {
-                        if refill && !same_disposition(&scratch, &*prev.add(i)) {
-                            *prev.add(i) = scratch;
+                        if !filled || !same_disposition(&cur, &*prev.add(i)) {
+                            *prev.add(i) = cur;
+                            FILLED_MASK.fetch_or(bit, Ordering::AcqRel);
                         }
-                        FILLED_MASK.fetch_or(bit, Ordering::AcqRel);
-                    } else {
-                        let err = std::io::Error::last_os_error();
-                        // Roll back what this call took over.
-                        for (j, done) in SIGNALS.iter().enumerate().take(i) {
-                            if now & SIGNAL_BITS[j] != 0 && before & SIGNAL_BITS[j] == 0 {
-                                libc::sigaction(*done, prev.add(j), core::ptr::null_mut());
+                        let mut old: libc::sigaction = core::mem::zeroed();
+                        if libc::sigaction(*sig, &sa, &mut old) == 0 {
+                            if !same_disposition(&old, &*prev.add(i)) {
+                                *prev.add(i) = old;
                             }
+                        } else {
+                            let err = std::io::Error::last_os_error();
+                            // Roll back what this call took over.
+                            for (j, done) in SIGNALS.iter().enumerate().take(i) {
+                                if now & SIGNAL_BITS[j] != 0 && before & SIGNAL_BITS[j] == 0 {
+                                    libc::sigaction(*done, prev.add(j), core::ptr::null_mut());
+                                }
+                            }
+                            ARMED_MASK.store(before, Ordering::Release);
+                            SELECTED_MASK.store(selected_before, Ordering::Release);
+                            return Err(err);
                         }
-                        ARMED_MASK.store(before, Ordering::Release);
-                        SELECTED_MASK.store(selected_before, Ordering::Release);
-                        return Err(err);
                     }
                     now |= bit;
                     ARMED_MASK.store(now, Ordering::Release);
