@@ -255,7 +255,7 @@ mod imp {
     fn accepts_code(code: i32) -> bool {
         let selected = SELECTED.load(std::sync::atomic::Ordering::Acquire);
         match signal_kind(exception_to_signal(code)) {
-            0 => selected == CrashSignals::ALL.bits(),
+            0 => selected != 0,
             bit => selected & bit != 0,
         }
     }
@@ -2291,9 +2291,14 @@ mod imp {
             CrashSignals::SEGV.bits(),
             CrashSignals::TRAP.bits(),
         ];
-        /// Which entries of [`SIGNALS`] the SDK currently owns (a `CrashSignals`
-        /// resolved mask). Written under `STATE`; read by the crash path.
+        /// Which entries of [`SIGNALS`] the SDK has taken over and not handed back:
+        /// `PREVIOUS` is valid for these. Written under `STATE`; read by the crash path.
         static ARMED_MASK: AtomicU16 = AtomicU16::new(0);
+        /// Which entries are currently SELECTED (a subset of `ARMED_MASK`). A signal
+        /// that was deselected by a relaunch while a host's handler sat on top of
+        /// ours cannot be handed back; it stays armed (reachable through the host's
+        /// chain) but unselected, and the handler only passes it on.
+        static SELECTED_MASK: AtomicU16 = AtomicU16::new(0);
 
         /// Whether the SDK's handler is installed for `sig`.
         fn owns(sig: libc::c_int) -> bool {
@@ -2565,9 +2570,10 @@ mod imp {
             Ok(())
         }
 
-        /// Make `mask` the set of signals the handler owns, saving each newly
-        /// armed signal's previous disposition in the same call that arms it. On
-        /// failure what this call changed is put back.
+        /// Make `mask` the selected set, saving each newly armed signal's previous
+        /// disposition in the same call that arms it. Arming comes first and is
+        /// all-or-nothing (a failure puts back what this call armed and changes
+        /// nothing else); only then are deselected signals given back.
         ///
         /// # Safety
         /// `STATE` must be held.
@@ -2591,24 +2597,28 @@ mod imp {
                 let mut now = before;
                 for (i, sig) in SIGNALS.iter().enumerate() {
                     let bit = SIGNAL_BITS[i];
-                    let want = mask & bit != 0;
-                    let have = before & bit != 0;
-                    if want && !have {
-                        if libc::sigaction(*sig, &sa, prev.add(i)) != 0 {
-                            let err = std::io::Error::last_os_error();
-                            // Roll back what this call took over.
-                            for (j, done) in SIGNALS.iter().enumerate().take(i) {
-                                if now & SIGNAL_BITS[j] != 0 && before & SIGNAL_BITS[j] == 0 {
-                                    libc::sigaction(*done, prev.add(j), core::ptr::null_mut());
-                                }
+                    // Still armed (selected before, or left behind under a host's
+                    // handler): nothing to take over, its `PREVIOUS` stays valid.
+                    if mask & bit == 0 || before & bit != 0 {
+                        continue;
+                    }
+                    if libc::sigaction(*sig, &sa, prev.add(i)) != 0 {
+                        let err = std::io::Error::last_os_error();
+                        // Roll back what this call took over.
+                        for (j, done) in SIGNALS.iter().enumerate().take(i) {
+                            if now & SIGNAL_BITS[j] != 0 && before & SIGNAL_BITS[j] == 0 {
+                                libc::sigaction(*done, prev.add(j), core::ptr::null_mut());
                             }
-                            ARMED_MASK.store(before, Ordering::Release);
-                            return Err(err);
                         }
-                        now |= bit;
-                        ARMED_MASK.store(now, Ordering::Release);
-                    } else if have && !want {
-                        give_back(i, prev);
+                        ARMED_MASK.store(before, Ordering::Release);
+                        return Err(err);
+                    }
+                    now |= bit;
+                    ARMED_MASK.store(now, Ordering::Release);
+                }
+                SELECTED_MASK.store(mask & now, Ordering::Release);
+                for (i, bit) in SIGNAL_BITS.iter().enumerate() {
+                    if mask & bit == 0 && now & bit != 0 && give_back(i, prev) {
                         now &= !bit;
                         ARMED_MASK.store(now, Ordering::Release);
                     }
@@ -2619,10 +2629,11 @@ mod imp {
 
         /// Put back signal `i`'s saved disposition, but only if it is still ours: a
         /// host that installed its own handler on top since must not be clobbered.
+        /// Reports whether it was handed back.
         ///
         /// # Safety
         /// `prev` is the `PREVIOUS` array, and signal `i` was armed.
-        unsafe fn give_back(i: usize, prev: *const libc::sigaction) {
+        unsafe fn give_back(i: usize, prev: *const libc::sigaction) -> bool {
             // SAFETY: per the contract.
             unsafe {
                 let mut cur: libc::sigaction = core::mem::zeroed();
@@ -2630,7 +2641,9 @@ mod imp {
                     && cur.sa_sigaction == handler as *const () as usize
                 {
                     libc::sigaction(SIGNALS[i], prev.add(i), core::ptr::null_mut());
+                    return true;
                 }
+                false
             }
         }
 
@@ -2647,10 +2660,11 @@ mod imp {
                 let armed = ARMED_MASK.load(Ordering::Acquire);
                 for (i, bit) in SIGNAL_BITS.iter().enumerate() {
                     if armed & bit != 0 {
-                        give_back(i, prev);
+                        let _ = give_back(i, prev);
                     }
                 }
                 ARMED_MASK.store(0, Ordering::Release);
+                SELECTED_MASK.store(0, Ordering::Release);
             }
             restore_alt_stack();
         }
@@ -3002,6 +3016,41 @@ mod imp {
             Unknown,
         }
 
+        /// Hand a signal this SDK no longer wants to the handler it replaced: the
+        /// default action ends the process, an ignored signal is dropped.
+        #[inline(never)]
+        unsafe fn pass_through(
+            idx: usize,
+            sig: libc::c_int,
+            info: *mut libc::siginfo_t,
+            uc: *mut libc::c_void,
+        ) {
+            // SAFETY: `PREVIOUS[idx]` is initialised while the signal is armed; the
+            // handler is of the recorded kind.
+            unsafe {
+                let prev = &*(*PREVIOUS.0.get())
+                    .as_ptr()
+                    .cast::<libc::sigaction>()
+                    .add(idx);
+                match prev.sa_sigaction {
+                    libc::SIG_IGN => {}
+                    libc::SIG_DFL => die_of(sig, info),
+                    h if prev.sa_flags & libc::SA_SIGINFO != 0 => {
+                        let f: unsafe extern "C" fn(
+                            libc::c_int,
+                            *mut libc::siginfo_t,
+                            *mut libc::c_void,
+                        ) = core::mem::transmute(h);
+                        f(sig, info, uc);
+                    }
+                    h => {
+                        let f: unsafe extern "C" fn(libc::c_int) = core::mem::transmute(h);
+                        f(sig);
+                    }
+                }
+            }
+        }
+
         /// Call the previous handler the way the kernel would have. Reports whether
         /// it demonstrably did NOTHING about the fault — the saved registers
         /// are unchanged and the faulting address is still unreadable — so the
@@ -3301,6 +3350,13 @@ mod imp {
                 unsafe { die_of(sig, info) };
                 return;
             }
+            if SELECTED_MASK.load(Ordering::Acquire) & SIGNAL_BITS[idx] == 0 {
+                // Reached through a host's handler after a relaunch deselected it
+                // (we could not hand it back from under that host): not ours to
+                // record, so give it to whoever owned it before us.
+                unsafe { pass_through(idx, sig, info, uc) };
+                return;
+            }
             // A fault while WE are writing the marker: nothing more can be done.
             if WRITING.load(Ordering::Acquire) == tid {
                 unsafe { die_of(sig, info) };
@@ -3533,10 +3589,11 @@ mod imp {
                 for code in [AV, STACK, BOUNDS, MISALIGN, ILLEGAL, DIV0, BREAK, HEAP] {
                     assert_eq!(probe(set, code), yes.contains(&code), "{set:?} {code:#x}");
                 }
-                // A code with no kind is dropped unless every kind is selected.
-                assert!(!probe(set, CPP));
+                // A code with no kind is not a kind a host can deselect.
+                assert!(probe(set, CPP));
             }
             assert!(probe(C::ALL, CPP));
+            assert!(!probe(C::NONE, CPP));
             assert!(probe(C::ALL, AV));
             SELECTED.store(was, SeqCst);
         }

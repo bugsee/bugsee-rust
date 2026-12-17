@@ -17,7 +17,7 @@
 //! depend on the contract rather than on the SDK or on each other.
 
 use std::io;
-use std::ops::{BitOr, BitOrAssign};
+use std::ops::{BitAnd, BitOr, BitOrAssign, Sub};
 use std::path::{Path, PathBuf};
 
 /// Which native crash kinds the SDK intercepts: a 16-bit flag set.
@@ -29,6 +29,9 @@ use std::path::{Path, PathBuf};
 /// use bugsee_native_api::CrashSignals;
 /// let set = CrashSignals::ABRT | CrashSignals::ILL | CrashSignals::TRAP;
 /// assert_eq!(set.bits(), 0b101001);
+/// // Everything except what a managed runtime uses itself:
+/// let set = CrashSignals::ALL - CrashSignals::SEGV - CrashSignals::BUS;
+/// assert!(!set.contains(CrashSignals::SEGV));
 /// ```
 ///
 /// On Unix each kind is a signal the SDK does or does not install a handler for.
@@ -113,6 +116,22 @@ impl BitOr for CrashSignals {
     type Output = Self;
     fn bitor(self, rhs: Self) -> Self {
         Self(self.0 | rhs.0)
+    }
+}
+
+impl BitAnd for CrashSignals {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+/// The kinds in `self` that are not in `rhs`: `CrashSignals::ALL - CrashSignals::SEGV
+/// - CrashSignals::BUS` is every kind but the two a managed runtime uses itself.
+impl Sub for CrashSignals {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        Self(self.0 & !rhs.0)
     }
 }
 
@@ -201,6 +220,11 @@ mod tests {
             | CrashSignals::FPE
             | CrashSignals::TRAP;
         assert_eq!(all, CrashSignals::ALL);
+        assert_eq!(
+            (CrashSignals::ALL - CrashSignals::SEGV - CrashSignals::BUS).bits(),
+            0x39
+        );
+        assert_eq!(CrashSignals::ALL & CrashSignals::TRAP, CrashSignals::TRAP);
         assert_eq!(CrashSignals::default(), CrashSignals::DEFAULT);
     }
 

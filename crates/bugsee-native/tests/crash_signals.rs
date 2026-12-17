@@ -248,6 +248,8 @@ fn run_as_child_if_requested() {
         "dispositions" => check_dispositions(set, &marker),
         #[cfg(unix)]
         "relaunch" => check_relaunch(&marker),
+        #[cfg(unix)]
+        "left_behind" => left_behind(&std::env::var(KIND_ENV).expect("stage"), &marker),
         #[cfg(windows)]
         "crt_hooks" => check_crt_hooks(set, &marker),
         other => panic!("unknown mode {other}"),
@@ -292,6 +294,44 @@ fn check_relaunch(marker: &str) {
     assert_ne!(now[idx("abrt")], before[idx("abrt")], "still armed");
     drop(second);
     assert_eq!(all_dispositions(), before);
+}
+
+#[cfg(unix)]
+static HOST_PREVIOUS: std::sync::Mutex<Option<libc::sigaction>> = std::sync::Mutex::new(None);
+
+/// A host that installed its handler on top of the SDK's and chains to it.
+#[cfg(unix)]
+extern "C" fn chaining_host(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
+    // SAFETY: calls the handler the SDK left behind with the arguments it was given.
+    unsafe {
+        let prev = HOST_PREVIOUS.lock().unwrap().unwrap();
+        let f: unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+            std::mem::transmute(prev.sa_sigaction);
+        f(sig, info, uc);
+    }
+}
+
+/// A relaunch deselects `SEGV` while a host's handler sits on top of the SDK's, so
+/// it cannot be handed back. `deselected`: a fault reaching the SDK through the
+/// host is passed on and not recorded (here: the default action). `reselected`: a
+/// later relaunch selects it again, and the fault is recorded once, not looped.
+#[cfg(unix)]
+fn left_behind(stage: &str, marker: &str) {
+    let _first = install(CrashSignals::SEGV.bits(), marker);
+    // SAFETY: plain sigaction.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = chaining_host as *const () as usize;
+        sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        libc::sigemptyset(&mut sa.sa_mask);
+        let mut prev: libc::sigaction = std::mem::zeroed();
+        assert_eq!(libc::sigaction(libc::SIGSEGV, &sa, &mut prev), 0);
+        *HOST_PREVIOUS.lock().unwrap() = Some(prev);
+    }
+    let _second = install(CrashSignals::ABRT.bits(), marker);
+    let _third = (stage == "reselected").then(|| install(CrashSignals::SEGV.bits(), marker));
+    fault("segv");
+    std::process::exit(0);
 }
 
 /// Windows: with `ABRT` clear the CRT's abort signal, invalid-parameter and
@@ -537,6 +577,17 @@ fn unselected_kind_goes_to_the_previous_owner() {
             o.output
         );
     }
+}
+
+/// See `left_behind`.
+#[cfg(unix)]
+#[test]
+fn a_signal_left_under_a_host_is_passed_on_then_recorded_again() {
+    let o = run_child("left_behind", "deselected", 0, false);
+    assert_not_recorded(&o, "segv", "deselected under a host");
+    assert!(died_of_kind(&o, "segv"), "{:?}; {}", o.status, o.output);
+    let o = run_child("left_behind", "reselected", 0, false);
+    assert_recorded(&o, "segv", "reselected");
 }
 
 /// No `sigaction` for a clear bit (dispositions unchanged), restored on drop.

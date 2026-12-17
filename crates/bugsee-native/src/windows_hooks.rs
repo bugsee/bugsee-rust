@@ -465,7 +465,9 @@ unsafe extern "C-unwind" fn pure_virtual_call() {
 unsafe extern "C-unwind" fn abort_signal(sig: i32) {
     wait_installed();
     let ours = abort_signal as *const () as usize;
-    let enabled = ENABLED.load(Ordering::Acquire);
+    // Hooked only when the CRT hooks were installed (`ABRT` selected): a hook left
+    // reachable through a host's chain by an earlier install must stay inert.
+    let enabled = ENABLED.load(Ordering::Acquire) && CRT_INSTALLED.load(Ordering::Acquire);
     let prev = PREV_ABORT.load(Ordering::Acquire);
     let host_fn = prev != SIG_DFL && prev != SIG_IGN && prev != SIG_ERR && prev != ours;
 
