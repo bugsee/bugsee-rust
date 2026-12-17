@@ -154,7 +154,7 @@ impl LaunchOptions {
     /// `DEFAULT` counts only when it is the sole bit set, unknown bits are
     /// dropped, and a non-zero value with no valid bit means `ALL`. See
     /// [`CrashSignals::resolve`]. The set is fixed once the handler is installed
-    /// and a later `launch` may replace it (on Windows the first set stays).
+    /// and it cannot be changed while the SDK is running; a new set takes effect only on a launch after the SDK was stopped.
     ///
     /// On Apple platforms memory-protection faults (a stack overflow, a write to
     /// read-only memory) arrive as `SIGBUS`: select `SEGV | BUS` together there.
