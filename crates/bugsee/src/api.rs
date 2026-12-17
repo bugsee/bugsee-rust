@@ -52,8 +52,24 @@ static NATIVE: ForkMutex<Option<bugsee_native::NativeHandler>> = ForkMutex::new(
 struct ReviveInfo {
     /// Whether to restart the telemetry sampler (it dies with the worker thread).
     system_telemetry: bool,
+    /// The crash kinds this launch asked the native handler to intercept. The
+    /// set is fixed while the SDK runs, so a fork child arms exactly this one.
+    #[cfg(feature = "native")]
+    crash_signals: crate::CrashSignals,
 }
 static REVIVE_INFO: ForkMutex<Option<ReviveInfo>> = ForkMutex::new(|| None);
+
+/// Install the native crash handler for a session, intercepting `crash_signals`.
+/// Shared by launch and the fork-child revive so both arm the same set.
+#[cfg(feature = "native")]
+fn install_native(
+    crash_info_path: std::path::PathBuf,
+    crash_signals: crate::CrashSignals,
+) -> std::io::Result<bugsee_native::NativeHandler> {
+    let config =
+        bugsee_native::BackendConfig::new(crash_info_path).with_crash_signals(crash_signals);
+    bugsee_native::install_with(&*bugsee_native::default_backend(), config)
+}
 
 /// How the current launch resolved its data directory, for `storage_status`.
 struct Resolved {
@@ -95,6 +111,8 @@ impl Bugsee {
         // waits for the very lock we would be holding.
         RECORDER.ensure_registered();
         RESOLUTION.ensure_registered();
+        // Locked under RECORDER at publication and under REVIVING at revival.
+        REVIVE_INFO.ensure_registered();
         // `revive_after_fork` locks NATIVE under REVIVING; register it here so
         // that lock is never first-registered while another is held.
         #[cfg(feature = "native")]
@@ -216,10 +234,8 @@ impl Bugsee {
                 );
             }
             if !none && persistent {
-                let config = bugsee_native::BackendConfig::new(recorder.crash_info_path())
-                    .with_crash_signals(options.crash_signals);
                 if let Ok(handler) =
-                    bugsee_native::install_with(&*bugsee_native::default_backend(), config)
+                    install_native(recorder.crash_info_path(), options.crash_signals)
                 {
                     let old = NATIVE.lock().replace(handler);
                     drop(old);
@@ -240,18 +256,24 @@ impl Bugsee {
         // `Recorder::drop` joins the worker/uploader threads (blocking up to a few
         // seconds), and doing that under the global lock would stall every
         // concurrent capture call — the same hazard `stop()` guards against.
-        // The resolution is published under the same lock as the recorder, so
-        // `storage_status` never pairs one launch's recorder with another's.
+        // The resolution and revive info are published under the same lock as the
+        // recorder, so `storage_status` and a fork child never pair one launch's
+        // recorder with another's.
         let old = {
             let mut slot = RECORDER.lock();
             *RESOLUTION.lock() = Some(resolved);
+            // The revive info goes in under the same lock too, so a fork never
+            // pairs this recorder with an earlier launch's info (a stale crash
+            // signal set would arm the wrong kinds in the child).
+            *REVIVE_INFO.lock() = Some(ReviveInfo {
+                system_telemetry: options.system_telemetry,
+                #[cfg(feature = "native")]
+                crash_signals: options.crash_signals,
+            });
             slot.replace(recorder)
         };
         drop(old);
         PAUSED.store(false, Ordering::SeqCst);
-        *REVIVE_INFO.lock() = Some(ReviveInfo {
-            system_telemetry: options.system_telemetry,
-        });
 
         #[cfg(feature = "panic")]
         {
@@ -831,8 +853,10 @@ fn revive_after_fork(epoch: u64) {
     if old_native.is_some() {
         drop(old_native);
         // A child that fell back to memory has nowhere to keep a crash marker.
+        // (A launch whose set resolved to NONE never installed a handler, so
+        // `old_native` is `None` and nothing is installed here either.)
         if recorder.storage_mode() == StorageMode::Disk {
-            if let Ok(handler) = bugsee_native::install(recorder.crash_info_path()) {
+            if let Ok(handler) = install_native(recorder.crash_info_path(), info.crash_signals) {
                 *NATIVE.lock() = Some(handler);
             }
         }

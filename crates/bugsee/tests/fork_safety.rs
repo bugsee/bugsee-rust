@@ -689,3 +689,101 @@ fn a_child_in_memory_mode_does_not_resend_the_parents_unsent_reports() {
     drop(guard);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The signal each crash kind is delivered as, in a fixed order.
+#[cfg(feature = "native")]
+const KIND_SIGNALS: [(bugsee::CrashSignals, libc::c_int); 6] = [
+    (bugsee::CrashSignals::ABRT, libc::SIGABRT),
+    (bugsee::CrashSignals::SEGV, libc::SIGSEGV),
+    (bugsee::CrashSignals::BUS, libc::SIGBUS),
+    (bugsee::CrashSignals::ILL, libc::SIGILL),
+    (bugsee::CrashSignals::FPE, libc::SIGFPE),
+    (bugsee::CrashSignals::TRAP, libc::SIGTRAP),
+];
+
+/// The current `sigaction` of every kind's signal: handler address and whether
+/// it is a three-argument handler.
+#[cfg(feature = "native")]
+fn dispositions() -> Vec<(usize, libc::c_int)> {
+    KIND_SIGNALS
+        .iter()
+        .map(|&(_, sig)| {
+            // SAFETY: only reads the current disposition.
+            unsafe {
+                let mut cur: libc::sigaction = std::mem::zeroed();
+                assert_eq!(libc::sigaction(sig, std::ptr::null(), &mut cur), 0);
+                (cur.sa_sigaction, cur.sa_flags & libc::SA_SIGINFO)
+            }
+        })
+        .collect()
+}
+
+/// Launch with `set`, fork, and check from inside the child (after it revived)
+/// that exactly the resolved kinds are armed and every other signal still has the
+/// disposition it had before the SDK launched.
+#[cfg(feature = "native")]
+fn check_child_arms_only(set: bugsee::CrashSignals) {
+    let _serial = serial();
+    let data = scratch("data");
+    let out = scratch("out");
+    let before = dispositions();
+    let resolved = set.resolve();
+    let guard = Bugsee::launch_with(
+        LaunchOptions::new("APP_TOKEN")
+            .data_dir(&data)
+            .crash_signals(set)
+            .with_transport(FileTransport::new(&out)),
+    )
+    .expect("launch");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let armed = |now: &[(usize, libc::c_int)]| -> Vec<bool> {
+        (0..KIND_SIGNALS.len())
+            .map(|i| now[i] != before[i])
+            .collect()
+    };
+    let expected: Vec<bool> = KIND_SIGNALS
+        .iter()
+        .map(|&(bit, _)| resolved.contains(bit))
+        .collect();
+    assert_eq!(armed(&dispositions()), expected, "the parent arms the set");
+
+    let child = fork_child(|| {
+        Bugsee::capture_message(LogLevel::Warning, "child-starting"); // revives
+        if Bugsee::storage_status().is_none() {
+            return 2;
+        }
+        if armed(&dispositions()) == expected {
+            0
+        } else {
+            1
+        }
+    });
+    assert!(
+        exited_with(wait_with_deadline(child, Duration::from_secs(30)), 0),
+        "the child did not arm exactly the parent's crash signals"
+    );
+    // The child's revival changed nothing for the parent.
+    assert_eq!(armed(&dispositions()), expected);
+
+    drop(guard);
+    assert_eq!(
+        dispositions(),
+        before,
+        "stopping restores every disposition"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+#[cfg(feature = "native")]
+fn a_forked_child_arms_only_the_crash_signals_the_host_selected() {
+    check_child_arms_only(bugsee::CrashSignals::SEGV | bugsee::CrashSignals::ILL);
+}
+
+#[test]
+#[cfg(feature = "native")]
+fn a_forked_child_installs_no_native_handler_when_no_crash_signals_are_selected() {
+    check_child_arms_only(bugsee::CrashSignals::NONE);
+}
