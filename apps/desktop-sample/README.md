@@ -2,8 +2,7 @@
 
 An interactive desktop app for trying the Bugsee Rust SDK by hand: launch it with
 different options, trigger reports, errors, panics and native crashes, and watch what
-the SDK reports back. It plays the role the sample apps play for the Bugsee mobile
-SDKs.
+the SDK reports back.
 
 **It is not part of the SDK.** It lives outside the Cargo workspace (this crate has its
 own empty `[workspace]` table and its own `Cargo.lock`), so `cargo build --workspace`,
@@ -41,7 +40,8 @@ display, and drag anywhere afterwards.
   - *Network*: a `reqwest` request through the Bugsee middleware, captured into the
     next report.
   - *Performance*: a transaction with two spans.
-  - *Crashes*: panics (on a worker thread, caught by `catch_unwind`, on the UI thread)
+  - *Crashes*: panics (on a worker thread, inside `bugsee::guard`, swallowed by plain `catch_unwind`,
+    on the UI thread)
     and native crashes, one button per kind (below).
 - **UI playground.** Tabs of controls with no SDK involvement: buttons, checkboxes, a
   switch, single-choice chips, colour swatches, an animated progress bar, single- and
@@ -56,12 +56,13 @@ display, and drag anywhere afterwards.
 
 | Platform | Kinds |
 |---|---|
-| macOS, Linux | `SIGSEGV` (null write), `SIGBUS` (mapped-file overrun), `SIGILL`, `SIGFPE` (x86 only), `SIGTRAP`, `SIGABRT` (C `abort` and Rust `process::abort`), stack overflow |
-| Windows | access violation, illegal instruction, integer divide by zero (x86 only), CRT `abort()`, Rust `process::abort` (a fast-fail that no in-process handler sees), stack overflow, CRT invalid parameter, pure virtual call |
+| macOS, Linux | `SIGSEGV` (null write), `SIGBUS` (mapped-file overrun), `SIGILL`, `SIGFPE` (x86-64 only), `SIGTRAP`, `SIGABRT` (C `abort` and Rust `process::abort`), stack overflow |
+| Windows | access violation, illegal instruction, integer divide by zero (x86-64 only), CRT `abort()`, Rust `process::abort` (a fast-fail that no in-process handler sees), stack overflow, CRT invalid parameter, pure virtual call |
 
 These are real faults, not `raise(sig)`. Each can run on the UI thread or on a worker
 thread. To see a crash reported, relaunch with the same data directory and wait for the
-SDK to deliver it; the console shows `report queued` when the recovered crash goes out.
+SDK to deliver it; the console shows `report queued` when the recovered crash is handed to the SDK's
+upload queue (`before_send`), and `report dropped` if the server turns it away.
 
 ## Configuration
 
@@ -80,10 +81,11 @@ BUGSEE_APP_TOKEN=<token> BUGSEE_DATA_DIR=$HOME/.bugsee-sample cargo run
 
 ## Building and running
 
-The sample needs Rust **1.97.1** (`rust-toolchain.toml` pins it, so rustup installs it
-on first use). That is far above the SDK's own 1.89 MSRV, which the sample does not
-affect: the gpui-ce release it uses needs 1.96 or newer. Run everything from this
-directory.
+The sample needs Rust 1.96 or newer (a transitive dependency of gpui-ce raises its own
+1.95 floor). `rust-toolchain.toml` pins **1.97.1**, the version CI and the author use, so
+rustup installs it on first use; keep it and `.github/workflows/desktop-sample.yml` in
+step. This is far above the SDK's own 1.89 MSRV, which the sample does not affect. Run
+everything from this directory.
 
 ```sh
 cd apps/desktop-sample
@@ -142,8 +144,8 @@ apps/desktop-sample/
 
 - **License:** Apache-2.0, compatible with this repository's MIT license for a sample
   that is built from source and not redistributed. The dependency graph is otherwise
-  permissive (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, with two MPL-2.0 crates); check
-  it again before you distribute a binary.
+  permissive (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0, CDLA-Permissive-2.0, with
+  two MPL-2.0 crates); check it again before you distribute a binary.
 - **Version:** `gpui-ce`, `gpui_ce_platform` and `gpui_ce_elements` are pinned to exactly
   `0.3.0` from crates.io, with the committed `Cargo.lock`.
 - **Platforms:** macOS, Windows, Linux (Wayland and X11), plus iOS, Android and the web,
@@ -153,4 +155,13 @@ apps/desktop-sample/
   the first window from a spawned task instead. Revisit when upgrading.
 - **Multiple windows and displays:** `App::displays()` lists the displays,
   `WindowOptions::display_id` and `window_bounds` place a window on one, and
-  `Window::display` and `Window::bounds` report where a window is now.
+  `Window::display` and `Window::bounds` report where a window is now. On Linux under
+  X11, gpui-ce enumerates X screens rather than individual monitors, so a typical
+  multi-monitor desktop may list a single display there; Wayland lists each output.
+
+## Keeping the lockfile current
+
+The sample's `Cargo.lock` is separate from the SDK's, and CI builds it with `--locked`.
+When a change to `crates/` adds or bumps a dependency, run `cargo update -w` in this
+directory and commit the lockfile, or the sample workflow will fail. That workflow is
+optional (do not make it a required check: it only runs when these paths change).

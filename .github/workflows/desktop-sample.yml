@@ -49,9 +49,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The exact version in apps/desktop-sample/rust-toolchain.toml. Installing it
-      # here (rather than relying on rustup's on-demand install) keeps the download
-      # visible and cacheable.
+      # Must match apps/desktop-sample/rust-toolchain.toml (if they differ, rustup
+      # installs the file's version on top). Installing it here, rather than relying
+      # on rustup's on-demand install, keeps the download visible and cacheable.
       - name: Install toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -69,6 +69,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop-sample
+          # Three large gpui target dirs would crowd the SDK jobs out of the shared
+          # cache quota; only the default branch writes them.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format check
         if: matrix.os == 'ubuntu-latest'

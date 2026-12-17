@@ -12,6 +12,12 @@
 //! `raise(sig)`: a signal the process sends itself is not what a genuine fault
 //! looks like to the SDK's handler, notably on Apple platforms.
 
+/// The inline-assembly faults (illegal instruction, breakpoint) are written for these
+/// two architectures only.
+const HAS_ASM_FAULTS: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+/// Only x86 raises a trap on integer division by zero (arm returns 0).
+const HAS_DIVIDE_TRAP: bool = cfg!(target_arch = "x86_64");
+
 /// One way to take the process down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrashKind {
@@ -119,8 +125,11 @@ impl CrashKind {
     /// CPUs or is not a fault any in-process handler can see.
     pub fn note(self) -> Option<&'static str> {
         match self {
-            CrashKind::DivideByZero if !cfg!(target_arch = "x86_64") => {
+            CrashKind::DivideByZero if !HAS_DIVIDE_TRAP => {
                 Some("Only x86 traps on integer division by zero; here it does nothing.")
+            }
+            CrashKind::IllegalInstruction if !HAS_ASM_FAULTS => {
+                Some("Not implemented for this CPU architecture.")
             }
             #[cfg(windows)]
             CrashKind::RustAbort => {
@@ -133,7 +142,13 @@ impl CrashKind {
     /// Whether the fault really happens on this CPU. `false` kinds are still
     /// listed, but their button is disabled.
     pub fn is_effective(self) -> bool {
-        !matches!(self, CrashKind::DivideByZero) || cfg!(target_arch = "x86_64")
+        match self {
+            CrashKind::DivideByZero => HAS_DIVIDE_TRAP,
+            CrashKind::IllegalInstruction => HAS_ASM_FAULTS,
+            #[cfg(unix)]
+            CrashKind::Breakpoint => HAS_ASM_FAULTS,
+            _ => true,
+        }
     }
 
     /// Cause the crash. Returns only if the process survived it (a host handler
@@ -172,15 +187,18 @@ impl CrashKind {
 pub enum PanicKind {
     /// Unwinds on the calling thread (the UI thread when clicked).
     CallingThread,
-    /// Unwinds on a spawned worker; `join` reports it, the app lives on.
+    /// Unwinds on a spawned worker thread; the app lives on.
     WorkerThread,
-    /// Unwinds into a `catch_unwind` that swallows it, so the app lives on.
+    /// Unwinds into a `bugsee::guard` boundary, which reports it as handled.
+    Guarded,
+    /// Unwinds into a plain `catch_unwind` that swallows it.
     Caught,
 }
 
 impl PanicKind {
     pub const ALL: &'static [PanicKind] = &[
         PanicKind::WorkerThread,
+        PanicKind::Guarded,
         PanicKind::Caught,
         PanicKind::CallingThread,
     ];
@@ -189,6 +207,7 @@ impl PanicKind {
         match self {
             PanicKind::CallingThread => "panic_calling",
             PanicKind::WorkerThread => "panic_worker",
+            PanicKind::Guarded => "panic_guarded",
             PanicKind::Caught => "panic_caught",
         }
     }
@@ -197,6 +216,7 @@ impl PanicKind {
         match self {
             PanicKind::CallingThread => "Panic on the UI thread",
             PanicKind::WorkerThread => "Panic on a worker thread",
+            PanicKind::Guarded => "Panic inside bugsee::guard",
             PanicKind::Caught => "Panic caught by catch_unwind",
         }
     }
@@ -207,7 +227,10 @@ impl PanicKind {
                 "Unwinds through the UI toolkit's callbacks, which end the process."
             }
             PanicKind::WorkerThread => "Reported, then the thread dies; the app keeps running.",
-            PanicKind::Caught => "Reported by the panic observer even though it is handled.",
+            PanicKind::Guarded => "Contained by the SDK's boundary guard and reported as handled.",
+            PanicKind::Caught => {
+                "Swallowed by plain catch_unwind: reported only with \"report panics from hook\"."
+            }
         }
     }
 
@@ -224,6 +247,9 @@ impl PanicKind {
                 let _ = std::thread::Builder::new()
                     .name("sample-panic-worker".into())
                     .spawn(|| panic!("{MESSAGE} (worker thread)"));
+            }
+            PanicKind::Guarded => {
+                let _ = bugsee::guard(|| panic!("{MESSAGE} (guarded)"));
             }
             PanicKind::Caught => {
                 let _ = std::panic::catch_unwind(|| panic!("{MESSAGE} (caught)"));
@@ -287,7 +313,11 @@ fn fault_bus() {
     };
     // SAFETY: plain libc calls; the final write is the deliberate fault.
     unsafe {
-        let fd = libc::open(path_c.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600);
+        let fd = libc::open(
+            path_c.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
+            0o600,
+        );
         if fd < 0 {
             return;
         }
@@ -372,6 +402,12 @@ mod tests {
         ] {
             assert!(CrashKind::ALL.contains(&kind));
         }
+    }
+
+    #[test]
+    fn asm_faults_are_only_offered_where_they_are_implemented() {
+        let supported = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+        assert_eq!(CrashKind::IllegalInstruction.is_effective(), supported);
     }
 
     #[test]
@@ -463,11 +499,13 @@ mod tests {
     }
 
     #[test]
-    fn caught_and_worker_panics_do_not_end_the_test_process() {
-        // Silence the default hook's stderr noise for the deliberate panics.
+    fn contained_panics_do_not_end_the_test_process() {
+        // Silence the default hook's stderr noise for the deliberate panics. The
+        // SDK is not launched here, so the guard just contains the panic.
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
         PanicKind::Caught.trigger();
+        PanicKind::Guarded.trigger();
         std::panic::set_hook(previous);
     }
 }

@@ -17,8 +17,20 @@ use bugsee::LaunchGuard;
 use crate::config::LaunchConfig;
 use crate::console;
 
-/// How long `flush` and `shutdown` wait.
+/// How long `flush` and the Shutdown button wait.
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Serialises launch, stop and shutdown. Each can take seconds (a flush, the SDK's
+/// own stop bounds), and the SDK is a process-wide singleton: without this a
+/// relaunch clicked while a shutdown is still running would be torn down by it.
+static LIFECYCLE: Mutex<()> = Mutex::new(());
+
+fn lifecycle() -> std::sync::MutexGuard<'static, ()> {
+    LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How long quitting waits for the final flush.
+pub const QUIT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Holds the guard while the SDK is running. Dropping it stops the SDK.
 static GUARD: Mutex<Option<LaunchGuard>> = Mutex::new(None);
@@ -30,19 +42,20 @@ fn guard() -> std::sync::MutexGuard<'static, Option<LaunchGuard>> {
 /// Install the `log` and `tracing` adapters once, at startup. They forward to the
 /// SDK only while it is launched, so they are safe to install first.
 pub fn install_logging() {
-    if let Err(e) = bugsee_log::init_with_level(log::Level::Debug) {
+    if let Err(e) = bugsee_log::init_with_level(log::Level::Info) {
         console::warn(format!("could not install the log adapter: {e}"));
     }
     use tracing_subscriber::prelude::*;
     let layer = bugsee_tracing::BugseeLayer::new()
-        .with_min_level(tracing::Level::DEBUG)
+        .with_min_level(tracing::Level::INFO)
         .capture_errors(true);
     if let Err(e) = tracing_subscriber::registry().with(layer).try_init() {
         console::warn(format!("could not install the tracing layer: {e}"));
     }
 }
 
-/// Launch (or relaunch) the SDK with `config`.
+/// Launch (or relaunch) the SDK with `config`. Blocks while an old instance stops,
+/// so call it off the UI thread.
 pub fn launch(config: &LaunchConfig) -> Result<(), String> {
     if !config.is_launchable() {
         return Err(format!(
@@ -50,8 +63,9 @@ pub fn launch(config: &LaunchConfig) -> Result<(), String> {
             crate::config::TOKEN_ENV
         ));
     }
+    let _lifecycle = lifecycle();
     // Stop a running instance first: only one SDK can be launched per process.
-    stop();
+    drop(guard().take());
     let options = config
         .to_options()
         .before_send(|meta| {
@@ -74,17 +88,12 @@ pub fn launch(config: &LaunchConfig) -> Result<(), String> {
     }
 }
 
-/// Stop the SDK without flushing (drops the launch guard).
-pub fn stop() {
-    let handle = guard().take();
-    drop(handle);
-}
-
-/// Flush, then stop: what a host calls before a deliberate exit.
-pub fn shutdown() {
-    let flushed = bugsee::Bugsee::shutdown(FLUSH_TIMEOUT);
+/// Flush for up to `timeout`, then stop: what a host calls before a deliberate exit.
+pub fn shutdown(timeout: Duration) {
+    let _lifecycle = lifecycle();
+    let flushed = bugsee::Bugsee::shutdown(timeout);
     // The guard is now redundant; dropping it is idempotent.
-    stop();
+    drop(guard().take());
     console::sdk(format!(
         "shutdown complete (queue drained: {flushed}); relaunch to continue"
     ));

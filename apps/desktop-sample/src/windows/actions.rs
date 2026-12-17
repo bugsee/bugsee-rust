@@ -5,9 +5,8 @@
 //  Copyright © 2026 Bugsee. All rights reserved.
 //
 
-//! The SDK actions window: one tab per area of the SDK's API, modelled on the
-//! sections of the Bugsee mobile sample apps. Every button writes what it did to
-//! the console, and the SDK's own callbacks show up there too.
+//! The SDK actions window: one tab per area of the SDK's API. Every button writes
+//! what it did to the console, and the SDK's own callbacks show up there too.
 
 use std::time::Duration;
 
@@ -261,9 +260,17 @@ impl Actions {
     }
 
     /// Through the `log` and `tracing` adapters rather than the SDK directly.
+    ///
+    /// The adapters are installed at `info` (see `sdk::install_logging`): below that
+    /// they would also forward every debug line of the UI toolkit and the HTTP stack
+    /// into the SDK. So `debug` and `verbose` are sent here as `info`.
     fn log_via_adapters(&mut self, cx: &mut Context<Self>) {
         let text = self.text(&self.log_text, cx);
-        match LOG_LEVELS[self.log_level].1 {
+        let level = match LOG_LEVELS[self.log_level].1 {
+            LogLevel::Debug | LogLevel::Verbose => LogLevel::Info,
+            other => other,
+        };
+        match level {
             LogLevel::Error => {
                 log::error!("{text}");
                 tracing::error!("{text}");
@@ -272,17 +279,9 @@ impl Actions {
                 log::warn!("{text}");
                 tracing::warn!("{text}");
             }
-            LogLevel::Info => {
+            _ => {
                 log::info!("{text}");
                 tracing::info!("{text}");
-            }
-            LogLevel::Debug => {
-                log::debug!("{text}");
-                tracing::debug!("{text}");
-            }
-            _ => {
-                log::trace!("{text}");
-                tracing::trace!("{text}");
             }
         }
         console::action("emitted the line through log:: and tracing::");

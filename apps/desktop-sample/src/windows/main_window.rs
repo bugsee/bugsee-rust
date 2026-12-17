@@ -47,17 +47,31 @@ impl Main {
         }
     }
 
+    /// Launch on a background thread: stopping the previous instance can take
+    /// seconds, and the UI must stay responsive meanwhile.
     fn launch(&mut self, cx: &mut Context<Self>) {
         self.config.token = ui::value(&self.token, cx);
         self.config.endpoint = ui::value(&self.endpoint, cx);
         self.config.data_dir = ui::value(&self.data_dir, cx);
-        self.outcome = Some(match sdk::launch(&self.config) {
-            Ok(()) => (true, "launched".to_string()),
-            Err(e) => {
-                console::error(e.clone());
-                (false, e)
-            }
-        });
+        self.outcome = Some((true, "launching...".to_string()));
+        let config = self.config.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { sdk::launch(&config) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.outcome = Some(match result {
+                    Ok(()) => (true, "launched".to_string()),
+                    Err(e) => {
+                        console::error(e.clone());
+                        (false, e)
+                    }
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn toggle(
@@ -235,7 +249,7 @@ impl Render for Main {
                     }))
                     .child(if launched {
                         ui::button(&colors, "shutdown", "Shutdown").on_click(|_, _, _| {
-                            let _ = std::thread::spawn(sdk::shutdown);
+                            let _ = std::thread::spawn(|| sdk::shutdown(sdk::FLUSH_TIMEOUT));
                         })
                     } else {
                         ui::disabled_button(&colors, "shutdown", "Shutdown")
@@ -291,7 +305,15 @@ impl Render for Main {
 
         // Open windows.
         let this_window = window.window_handle();
-        let titles = cx.default_global::<Registry>().windows.clone();
+        let open: Vec<u64> = cx
+            .windows()
+            .iter()
+            .map(|h| h.window_id().as_u64())
+            .collect();
+        let registry = cx.default_global::<Registry>();
+        // Forget windows that have been closed.
+        registry.windows.retain(|(id, _)| open.contains(id));
+        let titles = registry.windows.clone();
         let rows = cx.windows().into_iter().map(|handle| {
             let id = handle.window_id().as_u64();
             let title = titles

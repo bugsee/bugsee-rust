@@ -79,8 +79,7 @@ impl LaunchConfig {
         !self.token.trim().is_empty()
     }
 
-    /// Build the SDK options. `configure` adds the hooks that need the caller's
-    /// context (the console callbacks).
+    /// Build the SDK options (without the hooks, which need the console).
     pub fn to_options(&self) -> LaunchOptions {
         let mut options = LaunchOptions::new(self.token.trim())
             .app_version(bugsee::app_version!())
