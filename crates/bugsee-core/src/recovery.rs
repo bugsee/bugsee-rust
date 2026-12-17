@@ -959,7 +959,7 @@ fn is_fresh(signal: &SignalInfo, info: &PanicInfo) -> bool {
 /// is named only for completeness. `0` (no marker) and anything else is
 /// `UNKNOWN`.
 fn signal_name(number: i32) -> &'static str {
-    // Numbering family by the platform's own `SIGBUS` (10 on Apple/BSD/illumos,
+    // Numbering family by the platform's own `SIGBUS` (10 on Apple/BSD/illumos and Linux on mips/sparc,
     // 7 on Linux); Windows uses the Linux numbers the native crate translates to.
     #[cfg(unix)]
     let bsd = libc::SIGBUS == 10;
