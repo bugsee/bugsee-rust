@@ -3040,14 +3040,10 @@ mod imp {
                     die_of(sig, info);
                     return;
                 }
-                // As the kernel would have: one-shot handlers reset first, and the
-                // handler's own mask blocked while it runs.
-                if prev.sa_flags & libc::SA_RESETHAND != 0 {
-                    let mut dfl: libc::sigaction = core::mem::zeroed();
-                    dfl.sa_sigaction = libc::SIG_DFL;
-                    libc::sigemptyset(&mut dfl.sa_mask);
-                    libc::sigaction(sig, &dfl, core::ptr::null_mut());
-                }
+                // The handler's own mask is blocked while it runs, as the kernel
+                // would have. Its `SA_RESETHAND` is deliberately not emulated: the
+                // live disposition here is the host's (it sits on top of ours), and
+                // resetting it would take the host's handler away.
                 let mut saved: libc::sigset_t = core::mem::zeroed();
                 libc::pthread_sigmask(libc::SIG_BLOCK, &prev.sa_mask, &mut saved);
                 if prev.sa_flags & libc::SA_SIGINFO != 0 {
