@@ -48,6 +48,40 @@ impl Drop for TempDir {
     }
 }
 
+/// Make `path` vanish the way a volume does: all at once. The SDK's worker may be
+/// writing under it at any moment (rotation ticks, the launch-time lock probe);
+/// `remove_dir_all` walks the tree entry by entry, so a file created after it
+/// listed a directory leaves that directory non-empty (`ENOTEMPTY` on macOS).
+/// One `rename` takes the whole tree out from under every path-based writer at
+/// once, and the leftovers are deleted from the new, unreachable location.
+#[cfg(unix)]
+fn wipe(path: &Path) {
+    let gone = path.with_file_name(format!(
+        "{}.gone-{}",
+        path.file_name().unwrap().to_string_lossy(),
+        bugsee_core::util::random_hex(4)
+    ));
+    std::fs::rename(path, &gone).unwrap();
+    std::fs::remove_dir_all(&gone).unwrap();
+}
+
+/// Directory renames fail on Windows while handles are open inside, so remove in
+/// place there and retry: a writer that creates an entry mid-walk is exactly what
+/// a vanishing volume looks like to a process, and the next pass clears it.
+#[cfg(not(unix))]
+fn wipe(path: &Path) {
+    for _ in 0..20 {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => panic!("wipe failed: {e}"),
+        }
+    }
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[cfg(unix)]
 fn restore_permissions(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -153,7 +187,7 @@ fn directory_removed_mid_run_still_reports() {
     assert!(recorder.flush(Duration::from_secs(10)));
 
     // The volume vanishes under a running process.
-    std::fs::remove_dir_all(&data_dir).unwrap();
+    wipe(&data_dir);
 
     assert_eq!(report_and_flush(&recorder, &transport), 1);
     // Capture and shutdown after the loss must not panic either.
@@ -166,12 +200,14 @@ fn directory_replaced_by_a_file_mid_run_falls_back_to_memory_delivery() {
     let dir = TempDir::new();
     let data_dir = dir.path.join("data");
     let transport = Arc::new(MockTransport::default());
-    let recorder =
-        Recorder::launch(RecorderConfig::new(&data_dir, "T"), transport.clone()).expect("launch");
+    // No rotation tick between the wipe and the file: it would recreate the dir.
+    let mut config = RecorderConfig::new(&data_dir, "T");
+    config.rotate_interval = Duration::from_secs(3600);
+    let recorder = Recorder::launch(config, transport.clone()).expect("launch");
 
     // Nothing under the data dir can be created any more: every disk write site
     // (parts, report snapshot, queue) fails.
-    std::fs::remove_dir_all(&data_dir).unwrap();
+    wipe(&data_dir);
     std::fs::write(&data_dir, b"a file now").unwrap();
 
     assert!(!recorder.is_degraded());
@@ -639,7 +675,7 @@ fn a_directory_wiped_and_recreated_mid_run_gets_its_liveness_marker_back() {
     config.rotate_interval = Duration::from_millis(50);
     let recorder = Recorder::launch(config, transport).expect("launch");
 
-    std::fs::remove_dir_all(&data).unwrap();
+    wipe(&data);
     // The rotation tick recreates the tree (`create_dir_all`) but the marker
     // only comes back if the SDK rewrites it.
     let start = std::time::Instant::now();
