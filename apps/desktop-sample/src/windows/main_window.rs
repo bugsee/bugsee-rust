@@ -26,6 +26,9 @@ pub struct Main {
     data_dir: ui::Input,
     /// The outcome of the last launch attempt: `(ok, message)`.
     outcome: Option<(bool, String)>,
+    /// A launch is running; further clicks are ignored so the SDK always ends up
+    /// with the configuration of the click that started it.
+    launching: bool,
 }
 
 impl Main {
@@ -50,6 +53,11 @@ impl Main {
     /// Launch on a background thread: stopping the previous instance can take
     /// seconds, and the UI must stay responsive meanwhile.
     fn launch(&mut self, cx: &mut Context<Self>) {
+        if self.launching {
+            console::warn("a launch is already in progress");
+            return;
+        }
+        self.launching = true;
         self.config.token = ui::value(&self.token, cx);
         self.config.endpoint = ui::value(&self.endpoint, cx);
         self.config.data_dir = ui::value(&self.data_dir, cx);
@@ -60,6 +68,7 @@ impl Main {
                 .background_spawn(async move { sdk::launch(&config) })
                 .await;
             this.update(cx, |this, cx| {
+                this.launching = false;
                 this.outcome = Some(match result {
                     Ok(()) => (true, "launched".to_string()),
                     Err(e) => {
