@@ -52,8 +52,24 @@ static NATIVE: ForkMutex<Option<bugsee_native::NativeHandler>> = ForkMutex::new(
 struct ReviveInfo {
     /// Whether to restart the telemetry sampler (it dies with the worker thread).
     system_telemetry: bool,
+    /// The crash kinds this launch asked the native handler to intercept. The
+    /// set is fixed while the SDK runs, so a fork child arms exactly this one.
+    #[cfg(feature = "native")]
+    crash_signals: crate::CrashSignals,
 }
 static REVIVE_INFO: ForkMutex<Option<ReviveInfo>> = ForkMutex::new(|| None);
+
+/// Install the native crash handler for a session, intercepting `crash_signals`.
+/// Shared by launch and the fork-child revive so both arm the same set.
+#[cfg(feature = "native")]
+fn install_native(
+    crash_info_path: std::path::PathBuf,
+    crash_signals: crate::CrashSignals,
+) -> std::io::Result<bugsee_native::NativeHandler> {
+    let config =
+        bugsee_native::BackendConfig::new(crash_info_path).with_crash_signals(crash_signals);
+    bugsee_native::install_with(&*bugsee_native::default_backend(), config)
+}
 
 /// How the current launch resolved its data directory, for `storage_status`.
 struct Resolved {
@@ -216,10 +232,8 @@ impl Bugsee {
                 );
             }
             if !none && persistent {
-                let config = bugsee_native::BackendConfig::new(recorder.crash_info_path())
-                    .with_crash_signals(options.crash_signals);
                 if let Ok(handler) =
-                    bugsee_native::install_with(&*bugsee_native::default_backend(), config)
+                    install_native(recorder.crash_info_path(), options.crash_signals)
                 {
                     let old = NATIVE.lock().replace(handler);
                     drop(old);
@@ -251,6 +265,8 @@ impl Bugsee {
         PAUSED.store(false, Ordering::SeqCst);
         *REVIVE_INFO.lock() = Some(ReviveInfo {
             system_telemetry: options.system_telemetry,
+            #[cfg(feature = "native")]
+            crash_signals: options.crash_signals,
         });
 
         #[cfg(feature = "panic")]
@@ -831,8 +847,10 @@ fn revive_after_fork(epoch: u64) {
     if old_native.is_some() {
         drop(old_native);
         // A child that fell back to memory has nowhere to keep a crash marker.
+        // (A launch whose set resolved to NONE never installed a handler, so
+        // `old_native` is `None` and nothing is installed here either.)
         if recorder.storage_mode() == StorageMode::Disk {
-            if let Ok(handler) = bugsee_native::install(recorder.crash_info_path()) {
+            if let Ok(handler) = install_native(recorder.crash_info_path(), info.crash_signals) {
                 *NATIVE.lock() = Some(handler);
             }
         }
