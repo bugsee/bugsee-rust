@@ -2596,6 +2596,10 @@ mod imp {
                     if mask & bit == 0 || before & bit != 0 {
                         continue;
                     }
+                    // Selected before it is armed: the handler cannot run for this
+                    // signal until the call below installs it, and from then on a
+                    // fault must be recorded, not passed on. (Rolled back on failure.)
+                    SELECTED_MASK.fetch_or(bit, Ordering::AcqRel);
                     if libc::sigaction(*sig, &sa, prev.add(i)) != 0 {
                         let err = std::io::Error::last_os_error();
                         // Roll back what this call took over.
@@ -2610,9 +2614,6 @@ mod imp {
                     }
                     now |= bit;
                     ARMED_MASK.store(now, Ordering::Release);
-                    // Selected from the moment it is armed: a fault arriving now is
-                    // recorded, not passed on.
-                    SELECTED_MASK.fetch_or(bit, Ordering::AcqRel);
                 }
                 SELECTED_MASK.store(mask & now, Ordering::Release);
                 for (i, bit) in SIGNAL_BITS.iter().enumerate() {

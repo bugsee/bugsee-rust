@@ -5,7 +5,7 @@
 //  Copyright © 2026 Bugsee. All rights reserved.
 //
 //! `LaunchOptions::crash_signals` reaches the native backend: the handler takes
-//! over exactly the selected signals, a relaunch replaces the set, and `NONE`
+//! over exactly the selected signals, an internal re-install swaps the set, and `NONE`
 //! (also a relaunch to `NONE`) leaves every signal as the host had it.
 //!
 //! One test in its own binary: it changes process-wide signal dispositions.
