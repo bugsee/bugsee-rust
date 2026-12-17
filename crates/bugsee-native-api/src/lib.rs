@@ -22,8 +22,9 @@ use std::path::{Path, PathBuf};
 
 /// Which native crash kinds the SDK intercepts: a 16-bit flag set.
 ///
-/// The low byte uses the same bit values as the Bugsee mobile SDKs, so one number
-/// means the same thing on every SDK. Combine kinds with `|`:
+/// The signal bits (`ABRT` to `TRAP`, bits 0-5) match the Bugsee mobile SDKs;
+/// `DEFAULT` and `ALL` are defined differently here (see below). Combine kinds
+/// with `|`:
 ///
 /// ```
 /// use bugsee_native_api::CrashSignals;
@@ -45,8 +46,11 @@ use std::path::{Path, PathBuf};
 /// overflow, a write to read-only memory) as `SIGBUS`, so select `SEGV | BUS`
 /// together there to cover null dereferences and those alike.
 ///
-/// Bit 6 and bits 8-15 are reserved for future kinds. The set is fixed once a
-/// backend is installed.
+/// Bits 6-14 are reserved for future kinds, and those kinds are part of
+/// [`ALL`](Self::ALL) by definition: `ALL` is every bit except `DEFAULT`
+/// (`0x7FFF`), so it covers new kinds as the SDK learns them, while only the
+/// kinds the SDK supports today take effect. The set is fixed once a backend is
+/// installed.
 ///
 /// Raw values are interpreted by [`resolve`](Self::resolve); a backend and the
 /// facade both call it, so a raw `u16` that came from a host is always safe to
@@ -69,10 +73,15 @@ impl CrashSignals {
     pub const FPE: Self = Self(1 << 4);
     /// `SIGTRAP`.
     pub const TRAP: Self = Self(1 << 5);
-    /// Every kind the SDK can intercept today.
-    pub const ALL: Self = Self(0x3F);
-    /// "The SDK chooses". Counts only when it is the sole bit set; resolves to [`ALL`](Self::ALL).
-    pub const DEFAULT: Self = Self(1 << 7);
+    /// Every kind: all bits except [`DEFAULT`](Self::DEFAULT), including the bits
+    /// reserved for kinds added later. [`resolve`](Self::resolve) narrows it to the
+    /// kinds supported today.
+    pub const ALL: Self = Self(0x7FFF);
+    /// "The SDK chooses". Counts only when it is the sole bit set; resolves to every
+    /// kind the SDK supports today.
+    pub const DEFAULT: Self = Self(1 << 15);
+    /// The kinds the SDK can intercept today (internal, not part of the public set).
+    const SUPPORTED: Self = Self(0x3F);
 
     /// The set with exactly these raw bits, whatever they are (unknown bits are
     /// kept here and dropped by [`resolve`](Self::resolve)).
@@ -90,20 +99,21 @@ impl CrashSignals {
         self.0 & other.0 == other.0
     }
 
-    /// The set the SDK acts on, containing only kinds from [`ALL`](Self::ALL) or [`NONE`](Self::NONE):
+    /// The set the SDK acts on: only kinds supported today, or [`NONE`](Self::NONE).
     ///
     /// * an explicit `0` is `NONE`;
-    /// * `DEFAULT` alone is `ALL`;
-    /// * otherwise `DEFAULT` and unknown bits are dropped and the rest applies;
-    /// * a non-zero value left with no valid bit is `ALL`, so a typo cannot
-    ///   silently turn crash reporting off.
+    /// * `DEFAULT` alone is every supported kind;
+    /// * otherwise `DEFAULT` and the bits not supported yet are dropped and the rest
+    ///   applies, so `ALL` is every supported kind (and more as they are added);
+    /// * a non-zero value left with no supported bit is every supported kind, so a
+    ///   typo cannot silently turn crash reporting off.
     pub const fn resolve(self) -> Self {
         if self.0 == 0 {
             return Self::NONE;
         }
-        let valid = self.0 & Self::ALL.0;
+        let valid = self.0 & Self::SUPPORTED.0;
         if valid == 0 {
-            Self::ALL
+            Self::SUPPORTED
         } else {
             Self(valid)
         }
@@ -207,7 +217,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bit_values_match_the_mobile_sdks() {
+    fn bit_values() {
         assert_eq!(CrashSignals::NONE.bits(), 0);
         assert_eq!(CrashSignals::ABRT.bits(), 1);
         assert_eq!(CrashSignals::SEGV.bits(), 2);
@@ -215,17 +225,25 @@ mod tests {
         assert_eq!(CrashSignals::ILL.bits(), 8);
         assert_eq!(CrashSignals::FPE.bits(), 16);
         assert_eq!(CrashSignals::TRAP.bits(), 32);
-        assert_eq!(CrashSignals::ALL.bits(), 0x3F);
-        assert_eq!(CrashSignals::DEFAULT.bits(), 0x80);
-        let all = CrashSignals::ABRT
+        assert_eq!(CrashSignals::ALL.bits(), 0x7FFF);
+        assert_eq!(CrashSignals::DEFAULT.bits(), 0x8000);
+        // ALL is everything but DEFAULT.
+        assert_eq!(
+            CrashSignals::ALL.bits() | CrashSignals::DEFAULT.bits(),
+            0xFFFF
+        );
+        assert_eq!(CrashSignals::ALL.bits() & CrashSignals::DEFAULT.bits(), 0);
+        let six = CrashSignals::ABRT
             | CrashSignals::SEGV
             | CrashSignals::BUS
             | CrashSignals::ILL
             | CrashSignals::FPE
             | CrashSignals::TRAP;
-        assert_eq!(all, CrashSignals::ALL);
+        assert_eq!(six.bits(), 0x3F);
         assert_eq!(
-            (CrashSignals::ALL - CrashSignals::SEGV - CrashSignals::BUS).bits(),
+            (CrashSignals::ALL - CrashSignals::SEGV - CrashSignals::BUS)
+                .resolve()
+                .bits(),
             0x39
         );
         assert_eq!(CrashSignals::ALL & CrashSignals::TRAP, CrashSignals::TRAP);
@@ -235,27 +253,34 @@ mod tests {
     #[test]
     fn resolution_rules() {
         let r = |b: u16| CrashSignals::from_bits(b).resolve();
-        // DEFAULT alone is ALL; an explicit 0 is NONE.
-        assert_eq!(r(0x80), CrashSignals::ALL);
+        let supported = CrashSignals::from_bits(0x3F);
+        // An explicit 0 is NONE.
         assert_eq!(r(0), CrashSignals::NONE);
+        // DEFAULT alone, and ALL, are every supported kind.
+        assert_eq!(r(0x8000), supported);
+        assert_eq!(r(CrashSignals::DEFAULT.bits()), supported);
+        assert_eq!(r(CrashSignals::ALL.bits()), supported);
+        // The mobile SDKs' numeric default (128) is a bit this SDK does not know:
+        // a non-zero value with no supported bit, so it is the default set too.
+        assert_eq!(r(128), supported);
         // DEFAULT beside other bits is ignored.
-        assert_eq!(r(0x80 | 0x02), CrashSignals::SEGV);
-        assert_eq!(r(0x80 | 0x3F), CrashSignals::ALL);
-        // Unknown bits are dropped.
-        assert_eq!(r(0x0100 | 0x01), CrashSignals::ABRT);
+        assert_eq!(r(0x8000 | 0x02), CrashSignals::SEGV);
+        assert_eq!(r(0x8000 | 0x3F), supported);
         assert_eq!(r(0x8000 | 0x40 | 0x10), CrashSignals::FPE);
-        // Non-zero with no valid bit is ALL, never NONE.
-        assert_eq!(r(0x40), CrashSignals::ALL);
-        assert_eq!(r(0x0100), CrashSignals::ALL);
-        assert_eq!(r(0xFFC0), CrashSignals::ALL);
-        assert_eq!(r(0x80 | 0x40), CrashSignals::ALL);
-        assert_eq!(r(0xFFFF), CrashSignals::ALL);
+        // Bits not supported yet are dropped.
+        assert_eq!(r(0x0100 | 0x01), CrashSignals::ABRT);
+        assert_eq!(r(0x4000 | 0x40 | 0x10), CrashSignals::FPE);
+        // Non-zero with no supported bit is every supported kind, never NONE.
+        for b in [0x40u16, 0x80, 0x0100, 0x4000, 0xFFC0, 0x8000 | 0x40] {
+            assert_eq!(r(b), supported, "{b:#x}");
+        }
+        assert_eq!(r(0xFFFF), supported);
         // A valid set resolves to itself.
         for b in 1..=0x3F {
             assert_eq!(r(b).bits(), b);
         }
         // Idempotent.
-        for b in [0u16, 1, 0x40, 0x80, 0x81, 0xFFFF] {
+        for b in [0u16, 1, 0x40, 0x80, 0x81, 0x7FFF, 0x8000, 0xFFFF] {
             assert_eq!(r(b).resolve(), r(b));
         }
     }

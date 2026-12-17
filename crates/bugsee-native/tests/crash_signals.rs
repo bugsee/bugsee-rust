@@ -540,7 +540,7 @@ fn none_records_nothing() {
 }
 
 /// The resolution rules, end to end: `DEFAULT` beside other bits is ignored,
-/// unknown bits are dropped, and a non-zero value with no valid bit means `ALL`.
+/// unknown bits are dropped, and a non-zero value with no supported bit means every supported kind.
 #[test]
 fn resolution_applies_at_install() {
     // DEFAULT | FPE is FPE only: a segv is not recorded, an fpe is.
@@ -567,8 +567,8 @@ fn resolution_applies_at_install() {
         "abrt",
         "SEGV|unknown",
     );
-    // A typo is ALL, never NONE.
-    for typo in [0x40u16, 0x0100, 0xFFC0] {
+    // A typo is every supported kind, never NONE (128 is the mobile SDKs' numeric default).
+    for typo in [0x40u16, 128, 0x0100, 0xFFC0] {
         assert_recorded(
             &run_child("crash", "segv", typo, false),
             "segv",
@@ -667,5 +667,6 @@ fn kind_table_matches_the_type() {
         assert_eq!(kind_bit(k), bit);
         all |= bit;
     }
-    assert_eq!(all, CrashSignals::ALL);
+    assert_eq!(all.bits(), 0x3F, "the six kinds supported today");
+    assert_eq!(all, CrashSignals::ALL.resolve());
 }

@@ -151,9 +151,10 @@ impl LaunchOptions {
     /// those exceptions on unrecorded (Windows). [`CrashSignals::NONE`] turns
     /// native crash capture off, for a host that owns it; the SDK logs a warning.
     ///
-    /// `DEFAULT` counts only when it is the sole bit set, unknown bits are
-    /// dropped, and a non-zero value with no valid bit means `ALL`. See
-    /// [`CrashSignals::resolve`]. The set is fixed once the handler is installed
+    /// `DEFAULT` counts only when it is the sole bit set, bits for kinds the SDK
+    /// does not support yet are dropped (so `ALL` means every kind supported today,
+    /// and more as they are added), and a non-zero value with no supported bit
+    /// means every supported kind. See [`CrashSignals::resolve`]. The set is fixed once the handler is installed
     /// and it cannot be changed while the SDK is running; a new set takes effect
     /// only on a launch after the SDK was stopped.
     ///

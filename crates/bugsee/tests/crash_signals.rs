@@ -85,8 +85,9 @@ fn the_option_selects_what_the_handler_takes_over() {
     drop((guard, guard2, guard3));
     assert!(taken(&before).is_empty(), "shutdown restores everything");
 
-    // A non-zero value with no valid bit is ALL, never NONE.
-    let guard4 = launch(&dir, CrashSignals::from_bits(0x40));
+    // A non-zero value with no supported bit (here 128, the mobile SDKs' numeric
+    // default) is every supported kind, never NONE.
+    let guard4 = launch(&dir, CrashSignals::from_bits(128));
     assert_eq!(taken(&before).len(), 6);
     drop(guard4);
     assert!(taken(&before).is_empty(), "shutdown restores everything");
