@@ -41,7 +41,7 @@ defaults:
 
 jobs:
   sample:
-    name: build · test · lint (${{ matrix.os }})
+    name: desktop sample · build · test · lint (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
