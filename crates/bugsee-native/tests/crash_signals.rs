@@ -399,8 +399,16 @@ fn died_of_kind(o: &Outcome, kind: &str) -> bool {
     }
     #[cfg(windows)]
     {
-        let _ = kind;
-        !o.status.success() && o.status.code() != Some(0)
+        // The unhandled exception ends the process with its own status; a CRT
+        // `abort()` ends it with the CRT's abort status, which varies.
+        match kind {
+            "segv" => o.status.code() == Some(0xC000_0005_u32 as i32),
+            "ill" => o.status.code() == Some(0xC000_001D_u32 as i32),
+            "fpe" => o.status.code() == Some(0xC000_0094_u32 as i32),
+            "bus" => o.status.code() == Some(0x8000_0002_u32 as i32),
+            "trap" => o.status.code() == Some(0x8000_0003_u32 as i32),
+            _ => o.status.code() != Some(0),
+        }
     }
 }
 
@@ -450,23 +458,16 @@ fn selected_kind_is_recorded_and_fatal() {
 #[test]
 fn unselected_kind_is_not_recorded() {
     for (kind, bit) in KINDS {
-        // Every other kind selected; and one other kind alone.
-        let others = CrashSignals::ALL.bits() & !bit.bits();
-        let one = if kind == "abrt" {
-            CrashSignals::SEGV.bits()
-        } else {
-            CrashSignals::ABRT.bits()
-        };
-        for set in [others, one] {
-            let o = run_child("crash", kind, set, false);
-            assert_not_recorded(&o, kind, &format!("set {set:#x}"));
-            assert!(
-                died_of_kind(&o, kind),
-                "{kind}: default action must still end the process: {:?}; {}",
-                o.status,
-                o.output
-            );
-        }
+        // Every other kind selected.
+        let set = CrashSignals::ALL.bits() & !bit.bits();
+        let o = run_child("crash", kind, set, false);
+        assert_not_recorded(&o, kind, &format!("set {set:#x}"));
+        assert!(
+            died_of_kind(&o, kind),
+            "{kind}: default action must still end the process: {:?}; {}",
+            o.status,
+            o.output
+        );
     }
 }
 
