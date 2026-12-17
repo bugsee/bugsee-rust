@@ -294,6 +294,24 @@ fn check_relaunch(marker: &str) {
     assert_ne!(now[idx("abrt")], before[idx("abrt")], "still armed");
     drop(second);
     assert_eq!(all_dispositions(), before);
+
+    // Taken, given back, taken again (a fresh snapshot each time), and the newer
+    // guard dropped first: what the newest set selected stays until the last drop.
+    let a = install(CrashSignals::ALL.bits(), marker);
+    let b = install(CrashSignals::SEGV.bits(), marker);
+    let c = install(CrashSignals::ALL.bits(), marker);
+    assert_eq!(
+        all_dispositions()
+            .iter()
+            .zip(&before)
+            .filter(|(n, b)| n != b)
+            .count(),
+        6
+    );
+    drop(c);
+    drop(b);
+    drop(a);
+    assert_eq!(all_dispositions(), before);
 }
 
 #[cfg(unix)]

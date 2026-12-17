@@ -156,6 +156,9 @@ impl LaunchOptions {
     /// [`CrashSignals::resolve`]. The set is fixed once the handler is installed
     /// and a later `launch` may replace it (on Windows the first set stays).
     ///
+    /// On Apple platforms memory-protection faults (a stack overflow, a write to
+    /// read-only memory) arrive as `SIGBUS`: select `SEGV | BUS` together there.
+    ///
     /// Leaving out `ABRT` also means the `abort()` that ends a stack overflow
     /// handled by Rust's own handler is not seen, so an overflow report then has
     /// no frames.

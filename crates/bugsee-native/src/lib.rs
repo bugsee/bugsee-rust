@@ -3030,24 +3030,38 @@ mod imp {
                     .as_ptr()
                     .cast::<libc::sigaction>()
                     .add(idx);
-                match prev.sa_sigaction {
+                let h = prev.sa_sigaction;
+                if h == libc::SIG_IGN && is_sent((*info).si_code) {
                     // An ignored signal that was only sent is dropped; a real fault
                     // cannot be ignored (the retry would fault forever).
-                    libc::SIG_IGN if is_sent((*info).si_code) => {}
-                    libc::SIG_IGN | libc::SIG_DFL => die_of(sig, info),
-                    h if prev.sa_flags & libc::SA_SIGINFO != 0 => {
-                        let f: unsafe extern "C" fn(
-                            libc::c_int,
-                            *mut libc::siginfo_t,
-                            *mut libc::c_void,
-                        ) = core::mem::transmute(h);
-                        f(sig, info, uc);
-                    }
-                    h => {
-                        let f: unsafe extern "C" fn(libc::c_int) = core::mem::transmute(h);
-                        f(sig);
-                    }
+                    return;
                 }
+                if h == libc::SIG_IGN || h == libc::SIG_DFL {
+                    die_of(sig, info);
+                    return;
+                }
+                // As the kernel would have: one-shot handlers reset first, and the
+                // handler's own mask blocked while it runs.
+                if prev.sa_flags & libc::SA_RESETHAND != 0 {
+                    let mut dfl: libc::sigaction = core::mem::zeroed();
+                    dfl.sa_sigaction = libc::SIG_DFL;
+                    libc::sigemptyset(&mut dfl.sa_mask);
+                    libc::sigaction(sig, &dfl, core::ptr::null_mut());
+                }
+                let mut saved: libc::sigset_t = core::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, &prev.sa_mask, &mut saved);
+                if prev.sa_flags & libc::SA_SIGINFO != 0 {
+                    let f: unsafe extern "C" fn(
+                        libc::c_int,
+                        *mut libc::siginfo_t,
+                        *mut libc::c_void,
+                    ) = core::mem::transmute(h);
+                    f(sig, info, uc);
+                } else {
+                    let f: unsafe extern "C" fn(libc::c_int) = core::mem::transmute(h);
+                    f(sig);
+                }
+                libc::pthread_sigmask(libc::SIG_SETMASK, &saved, core::ptr::null_mut());
             }
         }
 

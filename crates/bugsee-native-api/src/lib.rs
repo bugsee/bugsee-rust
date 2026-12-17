@@ -41,6 +41,10 @@ use std::path::{Path, PathBuf};
 /// arithmetic faults; `TRAP` breakpoint; `ABRT` CRT `abort()`, invalid parameter,
 /// purecall and heap corruption (and the other fail-fast codes).
 ///
+/// On Apple platforms the kernel reports memory-protection faults (a stack
+/// overflow, a write to read-only memory) as `SIGBUS`, so select `SEGV | BUS`
+/// together there to cover null dereferences and those alike.
+///
 /// Bit 6 and bits 8-15 are reserved for future kinds. The set is fixed once a
 /// backend is installed.
 ///
