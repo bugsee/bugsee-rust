@@ -81,13 +81,13 @@ fn the_option_selects_what_the_handler_takes_over() {
     let guard3 = launch(&dir, CrashSignals::NONE);
     assert!(taken(&before).is_empty());
 
+    // The older guards go first (any guard's drop shuts the SDK down).
+    drop((guard, guard2, guard3));
+    assert!(taken(&before).is_empty(), "shutdown restores everything");
+
     // A non-zero value with no valid bit is ALL, never NONE.
     let guard4 = launch(&dir, CrashSignals::from_bits(0x40));
     assert_eq!(taken(&before).len(), 6);
-
-    // Dropping the newest guard shuts the SDK down and restores everything.
-    // (A dropped older guard would shut the newer launch down too.)
-    drop((guard, guard2, guard3));
     drop(guard4);
     assert!(taken(&before).is_empty(), "shutdown restores everything");
     let _ = std::fs::remove_dir_all(&dir);

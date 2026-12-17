@@ -32,7 +32,7 @@
 #![allow(non_snake_case, non_camel_case_types)]
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
 /// `EXCEPTION_RECORD`. The layout is identical on every Windows architecture.
 #[repr(C)]
@@ -73,7 +73,9 @@ pub(crate) struct Selection {
     pub crt_hooks: bool,
     /// Is an event with this exception code of a selected kind? An event that is
     /// not passes on (`EXCEPTION_CONTINUE_SEARCH`) with nothing recorded.
-    pub accepts: fn(i32) -> bool,
+    pub accepts: fn(i32, u16) -> bool,
+    /// The resolved `CrashSignals` bits, handed back to `accepts`.
+    pub bits: u16,
 }
 
 /// Called for every event, on the faulting thread, one event at a time.
@@ -140,6 +142,8 @@ static ON_EVENT: AtomicUsize = AtomicUsize::new(0);
 static ON_RECOVERED: AtomicUsize = AtomicUsize::new(0);
 /// The installed `Selection::accepts` (0 = none installed: accept nothing).
 static ACCEPTS: AtomicUsize = AtomicUsize::new(0);
+/// The installed `Selection::bits`.
+static SELECTED_BITS: AtomicU16 = AtomicU16::new(0);
 /// Whether the CRT hooks and the heap-corruption handler were installed.
 static CRT_INSTALLED: AtomicBool = AtomicBool::new(false);
 
@@ -295,8 +299,12 @@ fn dispatch(ptrs: *const ExceptionPointers, code: i32, may_recover: bool) -> Opt
         return None;
     }
     let accepts = ACCEPTS.load(Ordering::Acquire);
-    // SAFETY: only ever stored from a `fn(i32) -> bool` in `install`.
-    if accepts == 0 || !unsafe { core::mem::transmute::<usize, fn(i32) -> bool>(accepts) }(code) {
+    if accepts == 0 {
+        return None;
+    }
+    // SAFETY: only ever stored from a `fn(i32, u16) -> bool` in `install`.
+    let accepts = unsafe { core::mem::transmute::<usize, fn(i32, u16) -> bool>(accepts) };
+    if !accepts(code, SELECTED_BITS.load(Ordering::Acquire)) {
         return None;
     }
     // SAFETY: plain Win32 call with no arguments.
@@ -612,6 +620,7 @@ pub(crate) fn install(
     FATAL_EXC_THREAD.store(0, Ordering::Release);
     ON_EVENT.store(on_event as usize, Ordering::Release);
     ON_RECOVERED.store(on_recovered as usize, Ordering::Release);
+    SELECTED_BITS.store(selection.bits, Ordering::Release);
     ACCEPTS.store(selection.accepts as usize, Ordering::Release);
     CRT_INSTALLED.store(selection.crt_hooks, Ordering::Release);
     ENABLED.store(true, Ordering::Release);

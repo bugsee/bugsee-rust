@@ -154,7 +154,11 @@ impl LaunchOptions {
     /// `DEFAULT` counts only when it is the sole bit set, unknown bits are
     /// dropped, and a non-zero value with no valid bit means `ALL`. See
     /// [`CrashSignals::resolve`]. The set is fixed once the handler is installed
-    /// and a later `launch` may replace it.
+    /// and a later `launch` may replace it (on Windows the first set stays).
+    ///
+    /// Leaving out `ABRT` also means the `abort()` that ends a stack overflow
+    /// handled by Rust's own handler is not seen, so an overflow report then has
+    /// no frames.
     pub fn crash_signals(mut self, signals: CrashSignals) -> Self {
         self.crash_signals = signals;
         self

@@ -297,16 +297,16 @@ fn check_relaunch(marker: &str) {
 }
 
 #[cfg(unix)]
-static HOST_PREVIOUS: std::sync::Mutex<Option<libc::sigaction>> = std::sync::Mutex::new(None);
+static HOST_PREVIOUS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A host that installed its handler on top of the SDK's and chains to it.
 #[cfg(unix)]
 extern "C" fn chaining_host(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
     // SAFETY: calls the handler the SDK left behind with the arguments it was given.
     unsafe {
-        let prev = HOST_PREVIOUS.lock().unwrap().unwrap();
+        let prev = HOST_PREVIOUS.load(std::sync::atomic::Ordering::SeqCst);
         let f: unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
-            std::mem::transmute(prev.sa_sigaction);
+            std::mem::transmute(prev);
         f(sig, info, uc);
     }
 }
@@ -326,7 +326,7 @@ fn left_behind(stage: &str, marker: &str) {
         libc::sigemptyset(&mut sa.sa_mask);
         let mut prev: libc::sigaction = std::mem::zeroed();
         assert_eq!(libc::sigaction(libc::SIGSEGV, &sa, &mut prev), 0);
-        *HOST_PREVIOUS.lock().unwrap() = Some(prev);
+        HOST_PREVIOUS.store(prev.sa_sigaction, std::sync::atomic::Ordering::SeqCst);
     }
     let _second = install(CrashSignals::ABRT.bits(), marker);
     let _third = (stage == "reselected").then(|| install(CrashSignals::SEGV.bits(), marker));

@@ -226,34 +226,27 @@ mod imp {
         }
         #[cfg(windows)]
         {
-            // The filter is live before the hooks are, so an early event is already
-            // judged by the new set; a failed install gives the old one back.
-            let before = SELECTED.swap(signals.bits(), std::sync::atomic::Ordering::AcqRel);
             let selection = windows_hooks::Selection {
+                bits: signals.bits(),
                 // With `ABRT` clear the CRT hooks (abort, invalid parameter,
                 // purecall, heap corruption) are not installed at all.
                 crt_hooks: signals.contains(CrashSignals::ABRT),
                 accepts: accepts_code,
             };
             windows_hooks::install(handle_event, discard_marker, selection).map_err(|e| {
-                SELECTED.store(before, std::sync::atomic::Ordering::Release);
                 std::io::Error::new(e.kind(), format!("crash handler attach failed: {e}"))
             })?;
             Ok(InProcessGuard { _private: () })
         }
     }
 
-    /// The resolved `CrashSignals` bits of the installed set (Windows).
+    /// Is an event with this exception code one of the kinds in `selected` (a
+    /// resolved set)? Consulted by the Windows hooks before anything is recorded;
+    /// an event that is not passes on untouched. A code with no kind (a C++
+    /// exception, say) is not one a host can deselect, and what reaches the filter
+    /// unhandled is a real crash: it is reported whenever any kind is selected.
     #[cfg(windows)]
-    static SELECTED: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
-
-    /// Is an event with this exception code one of the selected kinds? Consulted
-    /// by the Windows hooks before anything is recorded; a code that is not
-    /// selected passes on untouched. A code with no kind (a C++ exception, say) is
-    /// reported only when every kind is selected, as before the set existed.
-    #[cfg(windows)]
-    fn accepts_code(code: i32) -> bool {
-        let selected = SELECTED.load(std::sync::atomic::Ordering::Acquire);
+    fn accepts_code(code: i32, selected: u16) -> bool {
         match signal_kind(exception_to_signal(code)) {
             0 => selected != 0,
             bit => selected & bit != 0,
@@ -2594,6 +2587,7 @@ mod imp {
                 sa.sa_sigaction = handler as *const () as usize;
                 sa.sa_flags = libc::SA_ONSTACK | libc::SA_SIGINFO;
                 let before = ARMED_MASK.load(Ordering::Acquire);
+                let selected_before = SELECTED_MASK.load(Ordering::Acquire);
                 let mut now = before;
                 for (i, sig) in SIGNALS.iter().enumerate() {
                     let bit = SIGNAL_BITS[i];
@@ -2611,10 +2605,14 @@ mod imp {
                             }
                         }
                         ARMED_MASK.store(before, Ordering::Release);
+                        SELECTED_MASK.store(selected_before, Ordering::Release);
                         return Err(err);
                     }
                     now |= bit;
                     ARMED_MASK.store(now, Ordering::Release);
+                    // Selected from the moment it is armed: a fault arriving now is
+                    // recorded, not passed on.
+                    SELECTED_MASK.fetch_or(bit, Ordering::AcqRel);
                 }
                 SELECTED_MASK.store(mask & now, Ordering::Release);
                 for (i, bit) in SIGNAL_BITS.iter().enumerate() {
@@ -3033,8 +3031,10 @@ mod imp {
                     .cast::<libc::sigaction>()
                     .add(idx);
                 match prev.sa_sigaction {
-                    libc::SIG_IGN => {}
-                    libc::SIG_DFL => die_of(sig, info),
+                    // An ignored signal that was only sent is dropped; a real fault
+                    // cannot be ignored (the retry would fault forever).
+                    libc::SIG_IGN if is_sent((*info).si_code) => {}
+                    libc::SIG_IGN | libc::SIG_DFL => die_of(sig, info),
                     h if prev.sa_flags & libc::SA_SIGINFO != 0 => {
                         let f: unsafe extern "C" fn(
                             libc::c_int,
@@ -3561,14 +3561,9 @@ mod imp {
         #[cfg(windows)]
         #[test]
         fn exception_kinds_follow_the_selected_set() {
-            use super::{accepts_code, SELECTED};
+            use super::accepts_code;
             use bugsee_native_api::CrashSignals as C;
-            use std::sync::atomic::Ordering::SeqCst;
-            let was = SELECTED.load(SeqCst);
-            let probe = |set: C, code: u32| {
-                SELECTED.store(set.bits(), SeqCst);
-                accepts_code(code as i32)
-            };
+            let probe = |set: C, code: u32| accepts_code(code as i32, set.bits());
             const AV: u32 = 0xC000_0005;
             const STACK: u32 = 0xC000_00FD;
             const BOUNDS: u32 = 0xC000_008C;
@@ -3595,7 +3590,6 @@ mod imp {
             assert!(probe(C::ALL, CPP));
             assert!(!probe(C::NONE, CPP));
             assert!(probe(C::ALL, AV));
-            SELECTED.store(was, SeqCst);
         }
 
         use super::*;
