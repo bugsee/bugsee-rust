@@ -176,6 +176,8 @@ Global base scope behind `RwLock`; `with_scope` pushes a thread-local overlay. *
 <data>/queue/                                finished *.bundle.zip awaiting upload
 ```
 
+*Target layout (#118, not yet implemented):* `capture/generations/<id>/{scope.json, context.json, parts/, crash/}` replaces `gen`, `parts/<gen>/` and `sessions/`; see `docs/design/crash-pipeline.md` section 3.4.
+
 **Record format** (ours — JSON wire lets us skip msgpack): `[u64 LE timestamp][u32 LE len][entry-as-JSON-bytes]`. Payoffs: timestamp-filter without parsing; parse-free export (concat payloads into the envelope). A per-stream **codec flag** (mirrors mobile's descriptor bit) allows swapping in a compact codec later; **JSON is the default**. Parts stay uncompressed on disk (bounded by eviction); compression happens once in the bundle ZIP.
 
 **Rotation + hybrid eviction (the sliding window):** ~1 s timer rolls the active part (also on a size cap); after each roll, evict oldest parts while **any** cap is exceeded — `max_window` (time), `max_bytes` (global), `max_events`/per-channel count caps (breadcrumbs 100). Eviction = `unlink` (refcount-safe vs. live snapshots). The worker recv's with a timeout bounded by the next rotation deadline and runs the rotation/eviction/telemetry tick whenever that deadline passes — via a message OR a timeout — so **sustained capture traffic can't starve the window** (an earlier "only on recv-timeout" placement let steady messages reset the timer forever, bypassing `max_bytes`/`max_window`).
