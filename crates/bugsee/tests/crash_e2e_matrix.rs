@@ -78,6 +78,19 @@ fn fault_divide_by_zero() {
     }
 }
 
+/// A real breakpoint trap (`int3` / `brk`): SIGTRAP on Unix, a breakpoint
+/// exception on Windows.
+#[inline(never)]
+fn fault_breakpoint() {
+    // SAFETY: deliberately trapping.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        std::arch::asm!("int3");
+        #[cfg(target_arch = "aarch64")]
+        std::arch::asm!("brk #0xf000");
+    }
+}
+
 fn run_child(kind: &str, dir: &str) -> ! {
     let guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
@@ -107,6 +120,7 @@ fn run_child(kind: &str, dir: &str) -> ! {
             .join();
         }
         "illegal_instruction" => fault_illegal_instruction(),
+        "breakpoint" => fault_breakpoint(),
         #[cfg(target_arch = "x86_64")]
         "divide_by_zero" => fault_divide_by_zero(),
         "abort" => std::process::abort(),
@@ -195,6 +209,10 @@ fn cases() -> Vec<Case> {
         Case {
             kind: "illegal_instruction",
             expect: Expect::Native("SIGILL"),
+        },
+        Case {
+            kind: "breakpoint",
+            expect: Expect::Native("SIGTRAP"),
         },
         Case {
             kind: "unwinding_panic",
