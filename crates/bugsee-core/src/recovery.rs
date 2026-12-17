@@ -948,15 +948,104 @@ fn is_fresh(signal: &SignalInfo, info: &PanicInfo) -> bool {
         && (signal.time - info.timestamp).abs() <= CORRELATION_WINDOW_MS
 }
 
-/// POSIX signal name for a number (common fatal signals).
+/// POSIX signal name for a number, in the numbering of the platform this build
+/// runs on.
+///
+/// Recovery runs at the next launch of the same application on the same OS that
+/// wrote the marker, so the build's own numbering is the right one. Windows
+/// exception codes are translated to the Linux numbering by the native crate
+/// (so `7` is `SIGBUS` there). Apple numbers `SIGBUS` as `10` (and `7` is
+/// `SIGEMT`); the native marker records an Apple `SIGBUS` as `SIGSEGV`, so `10`
+/// is named only for completeness. `0` (no marker) and anything else is
+/// `UNKNOWN`.
 fn signal_name(number: i32) -> &'static str {
+    signal_name_for(
+        number,
+        cfg!(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )),
+    )
+}
+
+/// [`signal_name`] with the numbering family explicit: `bsd` selects the
+/// Apple/BSD numbering (`SIGBUS` is `10`), otherwise the Linux/Windows one
+/// (`SIGBUS` is `7`).
+fn signal_name_for(number: i32, bsd: bool) -> &'static str {
     match number {
         4 => "SIGILL",
+        5 => "SIGTRAP",
         6 => "SIGABRT",
-        7 => "SIGBUS",
+        7 if !bsd => "SIGBUS",
         8 => "SIGFPE",
+        10 if bsd => "SIGBUS",
         11 => "SIGSEGV",
         _ => "UNKNOWN",
+    }
+}
+
+#[cfg(test)]
+mod signal_name_tests {
+    use super::{signal_name, signal_name_for};
+
+    #[test]
+    fn linux_and_windows_numbering() {
+        for (n, name) in [
+            (4, "SIGILL"),
+            (5, "SIGTRAP"),
+            (6, "SIGABRT"),
+            (7, "SIGBUS"),
+            (8, "SIGFPE"),
+            (11, "SIGSEGV"),
+        ] {
+            assert_eq!(signal_name_for(n, false), name);
+        }
+        assert_eq!(signal_name_for(10, false), "UNKNOWN");
+        assert_eq!(signal_name_for(0, false), "UNKNOWN");
+    }
+
+    #[test]
+    fn apple_and_bsd_numbering() {
+        for (n, name) in [
+            (4, "SIGILL"),
+            (5, "SIGTRAP"),
+            (6, "SIGABRT"),
+            (8, "SIGFPE"),
+            (10, "SIGBUS"),
+            (11, "SIGSEGV"),
+        ] {
+            assert_eq!(signal_name_for(n, true), name);
+        }
+        // SIGEMT on Apple/BSD, never SIGBUS.
+        assert_eq!(signal_name_for(7, true), "UNKNOWN");
+        assert_eq!(signal_name_for(0, true), "UNKNOWN");
+    }
+
+    /// The build-host table names every signal the SDK can select, by the
+    /// platform's own `libc` number.
+    #[cfg(unix)]
+    #[test]
+    fn host_table_names_every_selectable_signal() {
+        for (sig, name) in [
+            (libc::SIGABRT, "SIGABRT"),
+            (libc::SIGSEGV, "SIGSEGV"),
+            (libc::SIGBUS, "SIGBUS"),
+            (libc::SIGILL, "SIGILL"),
+            (libc::SIGFPE, "SIGFPE"),
+            (libc::SIGTRAP, "SIGTRAP"),
+        ] {
+            assert_eq!(signal_name(sig), name);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_table_names_windows_numbers() {
+        assert_eq!(signal_name(5), "SIGTRAP");
+        assert_eq!(signal_name(7), "SIGBUS");
     }
 }
 
