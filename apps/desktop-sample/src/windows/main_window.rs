@@ -127,7 +127,7 @@ impl Render for Main {
             .child(ui::hint(
                 &colors,
                 format!(
-                    "Defaults come from {} and {}. Nothing is stored on disk.",
+                    "Defaults come from {} and {}. These fields are not saved.",
                     crate::config::TOKEN_ENV,
                     crate::config::ENDPOINT_ENV
                 ),
@@ -380,6 +380,9 @@ pub fn open_main(config: LaunchConfig, cx: &mut App) {
         |_window, cx| cx.new(|cx| Main::new(config, cx)),
     );
     if let Err(e) = result {
-        console::error(format!("could not open the main window: {e}"));
+        // Without a window there is nothing to see the console in, and the app
+        // would otherwise run on with no way to close it.
+        eprintln!("could not open the main window: {e}");
+        cx.quit();
     }
 }

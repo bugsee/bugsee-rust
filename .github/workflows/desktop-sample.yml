@@ -5,9 +5,10 @@ name: Desktop sample
 # newer Rust than the SDK's MSRV), and it is a large dependency graph. Keeping it
 # out of ci.yml means the SDK's matrix stays as fast and as strict as it was.
 #
-# It still runs for every change that could break it: the app itself, the SDK crates
-# it depends on by path (and the root manifest they inherit from), and this file. Pull requests that touch none of those skip
-# it entirely.
+# It still runs for every change that could break it: the app itself, the SDK
+# crates it depends on by path (and the root manifest they inherit from), and this
+# file. Pull requests that touch none of those skip it entirely, so do not make it
+# a required check.
 on:
   push:
     branches: [master, main]

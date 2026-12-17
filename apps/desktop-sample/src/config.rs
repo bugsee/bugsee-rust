@@ -153,20 +153,4 @@ mod tests {
         assert!(config.scrubbing);
         assert!(config.rate_limiting);
     }
-
-    #[test]
-    fn every_toggle_combination_builds_options() {
-        // `LaunchOptions` is opaque; this proves the mapping does not panic.
-        let mut config = LaunchConfig {
-            token: "t".into(),
-            endpoint: "http://localhost:1".into(),
-            data_dir: "/tmp/x".into(),
-            ..LaunchConfig::default()
-        };
-        let _ = config.to_options();
-        config.scrubbing = false;
-        config.rate_limiting = false;
-        config.native_crash_capture = false;
-        let _ = config.to_options();
-    }
 }

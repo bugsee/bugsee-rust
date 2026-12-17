@@ -287,7 +287,11 @@ impl Actions {
                 tracing::info!("{text}");
             }
         }
-        console::action("emitted the line through log:: and tracing::");
+        console::action(if level == LogLevel::Error {
+            "emitted the line through log:: and tracing:: (an error event also raises an error report)"
+        } else {
+            "emitted the line through log:: and tracing::"
+        });
     }
 
     fn burst(&mut self, _cx: &mut Context<Self>) {

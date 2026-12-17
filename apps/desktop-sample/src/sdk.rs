@@ -179,4 +179,16 @@ mod tests {
         let err = launch(&LaunchConfig::default()).unwrap_err();
         assert!(err.contains(crate::config::TOKEN_ENV), "{err}");
     }
+
+    #[test]
+    fn no_launch_is_accepted_once_the_app_is_quitting() {
+        // Sets a process-wide flag; the other test only needs the token check,
+        // which comes first.
+        QUITTING.store(true, Ordering::SeqCst);
+        let config = LaunchConfig {
+            token: "t".into(),
+            ..LaunchConfig::default()
+        };
+        assert!(launch(&config).unwrap_err().contains("quitting"));
+    }
 }

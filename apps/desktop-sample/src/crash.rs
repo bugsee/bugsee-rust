@@ -104,7 +104,7 @@ impl CrashKind {
             #[cfg(unix)]
             CrashKind::Breakpoint => "SIGTRAP (breakpoint)",
             #[cfg(windows)]
-            CrashKind::Breakpoint => "Breakpoint (int3)",
+            CrashKind::Breakpoint => "Breakpoint (int3 / brk)",
             #[cfg(unix)]
             CrashKind::Abort => "SIGABRT (C abort)",
             #[cfg(windows)]
@@ -129,6 +129,9 @@ impl CrashKind {
                 Some("Only x86 traps on integer division by zero; here it does nothing.")
             }
             CrashKind::IllegalInstruction if !HAS_ASM_FAULTS => {
+                Some("Not implemented for this CPU architecture.")
+            }
+            CrashKind::Breakpoint if !HAS_ASM_FAULTS => {
                 Some("Not implemented for this CPU architecture.")
             }
             #[cfg(windows)]
@@ -315,7 +318,7 @@ fn fault_bus() {
     unsafe {
         let fd = libc::open(
             path_c.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             0o600,
         );
         if fd < 0 {

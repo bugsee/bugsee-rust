@@ -442,7 +442,6 @@ impl Playground {
                 colors,
                 "Drag the title bar to another display and watch this change.",
             ));
-        let _ = cx;
 
         let long_text = ui::card(colors, "Vertical scroll").child(
             div()

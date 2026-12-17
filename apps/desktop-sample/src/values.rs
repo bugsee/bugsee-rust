@@ -18,7 +18,8 @@ pub fn parse_value(text: &str) -> Value {
 }
 
 /// Parse `key=value` pairs, one per line (or separated by `;`), into a JSON
-/// object. Blank lines and lines without `=` are skipped.
+/// object. Blank lines and lines without `=` are skipped. A value cannot contain
+/// `;` or a newline, because those end the pair.
 pub fn parse_params(text: &str) -> Map<String, Value> {
     text.split(['\n', ';'])
         .filter_map(|part| {

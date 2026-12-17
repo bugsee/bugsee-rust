@@ -44,7 +44,9 @@ fn main() {
             cx.bind_keys(default_bindings().as_keybindings(Some(DEFAULT_INPUT_CONTEXT)));
             // Closing the last window quits, and on some platforms `run` never
             // returns, so end the SDK session here: a quit is a clean stop, not a
-            // crash to report on the next launch.
+            // crash to report on the next launch. This blocks for up to the flush
+            // timeout plus the SDK's own stop bounds (a few seconds in the worst
+            // case); gpui cannot cut it short, which is fine for a sample.
             cx.on_app_quit(|_| async { sdk::shutdown_for_quit(sdk::QUIT_TIMEOUT) })
                 .detach();
             // Open the first window from a task, not from this callback: in
