@@ -1,0 +1,48 @@
+[package]
+name = "bugsee-desktop-sample"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+license = "MIT"
+publish = false
+description = "Interactive desktop sample app for trying the Bugsee Rust SDK. Not part of the SDK."
+
+# An empty table makes this package its own workspace root: it is NOT a member of
+# the SDK workspace two directories up, so `cargo build --workspace` there never
+# compiles it, and it keeps its own Cargo.lock.
+[workspace]
+
+[dependencies]
+# The SDK, by path. Default features: HTTP transport, panic observer, native crash
+# handler and system telemetry.
+bugsee = { path = "../../crates/bugsee" }
+bugsee-log = { path = "../../crates/bugsee-log" }
+bugsee-tracing = { path = "../../crates/bugsee-tracing" }
+bugsee-reqwest = { path = "../../crates/bugsee-reqwest" }
+
+# The UI framework (Apache-2.0), pinned to an exact release. `gpui-ce` is imported
+# as `gpui`; the three packages are released together and must stay on one version.
+gpui = { package = "gpui-ce", version = "=0.3.0" }
+gpui_platform = { package = "gpui_ce_platform", version = "=0.3.0" }
+gpui_ce_elements = "=0.3.0"
+
+log = "0.4"
+serde_json = "1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
+
+# Network-capture demo: a reqwest client with the Bugsee middleware, driven from a
+# worker thread. `rustls-no-provider` plus the `ring` provider avoids the aws-lc-rs
+# build (cmake and a C toolchain).
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+reqwest-middleware = "0.5"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["rt", "time", "net"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Match the SDK: panics must unwind so the panic observer and the unwinding-panic
+# trigger behave like a real host application.
+[profile.release]
+panic = "unwind"
