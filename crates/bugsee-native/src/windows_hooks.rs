@@ -433,7 +433,9 @@ unsafe extern "C-unwind" fn invalid_parameter(
         // No host handler: the CRT default is to fail fast. We are the registered
         // handler, so take that path ourselves - unless we were uninstalled and are
         // only reachable because a host handler chained to us as its "previous".
-        if !ENABLED.load(Ordering::Acquire) {
+        // Also inert when the CRT hooks were not installed by the current install
+        // (`ABRT` clear): then this one is a leftover of an earlier install.
+        if !ENABLED.load(Ordering::Acquire) || !CRT_INSTALLED.load(Ordering::Acquire) {
             return;
         }
         // SAFETY: CRT entry point.
