@@ -20,15 +20,29 @@ pub fn install_tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-/// `GET url` through the middleware; returns the status and body length.
+/// The whole request, body included, must finish within this.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `GET url` through the middleware; returns the status and body length. The
+/// body is counted chunk by chunk, never held whole, and the total time is capped.
 async fn fetch(url: &str) -> Result<(reqwest::StatusCode, usize), String> {
+    tokio::time::timeout(REQUEST_TIMEOUT, fetch_inner(url))
+        .await
+        .map_err(|_| format!("timed out after {} s", REQUEST_TIMEOUT.as_secs()))?
+}
+
+async fn fetch_inner(url: &str) -> Result<(reqwest::StatusCode, usize), String> {
     let client = ClientBuilder::new(reqwest::Client::new())
         .with(BugseeMiddleware::new())
         .build();
     let response = client.get(url).send().await.map_err(|e| e.to_string())?;
     let status = response.status();
-    let body = response.bytes().await.map_err(|e| e.to_string())?;
-    Ok((status, body.len()))
+    let mut response = response;
+    let mut len = 0;
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        len += chunk.len();
+    }
+    Ok((status, len))
 }
 
 /// `GET url` on a short-lived worker thread (the UI never blocks), reporting the

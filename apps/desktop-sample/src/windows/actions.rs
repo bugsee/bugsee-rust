@@ -42,6 +42,36 @@ impl Tab {
     ];
 }
 
+/// Read a regular file of at most [`MAX_ATTACHMENT_BYTES`]. It runs on the UI
+/// thread, so anything that could block or grow without bound (a FIFO, a device
+/// such as `/dev/zero`, a file growing while it is read) is refused.
+fn read_attachment(path: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let describe = |e: std::io::Error| format!("could not read {path}: {e}");
+    let meta = std::fs::metadata(path).map_err(describe)?;
+    if !meta.is_file() {
+        return Err(format!("{path} is not a regular file"));
+    }
+    if meta.len() > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "{path} is {} bytes; the sample attaches files up to {MAX_ATTACHMENT_BYTES} bytes",
+            meta.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(describe)?
+        .take(MAX_ATTACHMENT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(describe)?;
+    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "{path} grew past {MAX_ATTACHMENT_BYTES} bytes while reading"
+        ));
+    }
+    Ok(bytes)
+}
+
 /// The largest file the Attachments tab will queue.
 const MAX_ATTACHMENT_BYTES: u64 = 5 << 20;
 
@@ -357,28 +387,10 @@ impl Actions {
         let data = if path.trim().is_empty() {
             self.text(&self.att_text, cx).into_bytes()
         } else {
-            // The file is read on the UI thread and held in memory until upload, so
-            // refuse anything large rather than freeze or exhaust memory.
-            match std::fs::metadata(path.trim()) {
-                Ok(meta) if meta.len() > MAX_ATTACHMENT_BYTES => {
-                    console::error(format!(
-                        "{} is {} bytes; the sample attaches files up to {} bytes",
-                        path.trim(),
-                        meta.len(),
-                        MAX_ATTACHMENT_BYTES
-                    ));
-                    return;
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    console::error(format!("could not read {}: {e}", path.trim()));
-                    return;
-                }
-            }
-            match std::fs::read(path.trim()) {
+            match read_attachment(path.trim()) {
                 Ok(bytes) => bytes,
                 Err(e) => {
-                    console::error(format!("could not read {}: {e}", path.trim()));
+                    console::error(e);
                     return;
                 }
             }
@@ -388,6 +400,11 @@ impl Actions {
     }
 
     fn upload_with_attachments(&mut self, _cx: &mut Context<Self>) {
+        // Without a launched SDK the upload does nothing: keep the queue for a retry.
+        if !Bugsee::is_launched() {
+            console::warn("the SDK is not launched; the queued attachments are kept");
+            return;
+        }
         let mut report = Bugsee::create_report();
         report.set_summary("Report with attachments");
         for a in self.pending.drain(..) {
@@ -941,5 +958,35 @@ impl Render for Actions {
                     .p_3()
                     .child(body),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_small_regular_file() {
+        let path = std::env::temp_dir().join(format!("bugsee-sample-att-{}", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(read_attachment(path.to_str().unwrap()).unwrap(), b"abc");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn refuses_directories_and_missing_files() {
+        let dir = std::env::temp_dir();
+        assert!(read_attachment(dir.to_str().unwrap())
+            .unwrap_err()
+            .contains("regular"));
+        assert!(read_attachment("/definitely/not/here").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_device_file() {
+        assert!(read_attachment("/dev/zero")
+            .unwrap_err()
+            .contains("regular"));
     }
 }
