@@ -206,19 +206,34 @@ impl Bugsee {
         // Install the native crash handler pointing at this generation's marker.
         // Replace under a brief lock, then drop the OLD handler outside it.
         #[cfg(feature = "native")]
-        if options.native_crash_capture && persistent {
-            if let Ok(handler) = bugsee_native::install(recorder.crash_info_path()) {
-                let old = NATIVE.lock().replace(handler);
+        {
+            let none = options.crash_signals.resolve() == crate::CrashSignals::NONE;
+            if none {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                bugsee_core::util::warn_once(
+                    &WARNED,
+                    "crash signals are NONE; native crashes will not be reported",
+                );
+            }
+            if !none && persistent {
+                let config = bugsee_native::BackendConfig::new(recorder.crash_info_path())
+                    .with_crash_signals(options.crash_signals);
+                if let Ok(handler) =
+                    bugsee_native::install_with(&*bugsee_native::default_backend(), config)
+                {
+                    let old = NATIVE.lock().replace(handler);
+                    drop(old);
+                }
+            } else {
+                // Native capture is off on this (re)launch (no crash kinds, or no
+                // data directory to write a marker to): uninstall any handler a
+                // prior launch installed, so it stops intercepting fatal signals
+                // (it would otherwise also point at a stale generation's marker
+                // path and conflict with a host-owned crash handler). Take under
+                // the lock, drop outside it - mirrors `stop()`.
+                let old = NATIVE.lock().take();
                 drop(old);
             }
-        } else {
-            // Native capture is disabled on this (re)launch: uninstall any handler
-            // a prior launch installed, so it stops intercepting fatal signals (it
-            // would otherwise also point at a stale generation's marker path and
-            // conflict with a host-owned crash handler). Take under the lock, drop
-            // outside it — mirrors `stop()`.
-            let old = NATIVE.lock().take();
-            drop(old);
         }
 
         // Install the new recorder and drop any previous one OUTSIDE the lock:

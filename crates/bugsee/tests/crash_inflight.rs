@@ -71,7 +71,7 @@ fn run_child(kind: &str, dir: &str) -> ! {
     let _guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(dir)
-            .native_crash_capture(true)
+            .crash_signals(bugsee::CrashSignals::DEFAULT)
             // Runs on the capture worker: wedging it stands in for a worker blocked
             // on a dead disk or a host callback that never returns.
             .before_send(move |_| {
@@ -148,7 +148,7 @@ fn recover(dir: &std::path::Path) -> Vec<Vec<u8>> {
     let guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(dir)
-            .native_crash_capture(false)
+            .crash_signals(bugsee::CrashSignals::NONE)
             .with_transport(mock.clone()),
     )
     .expect("relaunch");

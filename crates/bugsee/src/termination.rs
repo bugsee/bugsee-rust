@@ -479,7 +479,7 @@ mod imp {
                 let guard = Bugsee::launch_with(
                     crate::LaunchOptions::new("APP_TOKEN")
                         .data_dir(&dir)
-                        .native_crash_capture(false)
+                        .crash_signals(crate::CrashSignals::NONE)
                         .with_transport(mock.clone()),
                 )
                 .expect("launch");

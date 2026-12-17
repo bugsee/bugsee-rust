@@ -298,7 +298,13 @@ impl BugseeOptions {
             o = o.app_package_id(v.clone());
         }
         if let Some(v) = self.native_crash_capture {
-            o = o.native_crash_capture(v);
+            // The C setter is an on/off switch: on is the SDK's choice of kinds,
+            // off is none. (Choosing kinds is not exposed over the C ABI yet.)
+            o = o.crash_signals(if v {
+                bugsee::CrashSignals::DEFAULT
+            } else {
+                bugsee::CrashSignals::NONE
+            });
         }
         if let Some(v) = self.system_telemetry {
             o = o.system_telemetry(v);

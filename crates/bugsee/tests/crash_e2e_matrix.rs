@@ -82,7 +82,7 @@ fn run_child(kind: &str, dir: &str) -> ! {
     let guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(dir)
-            .native_crash_capture(true)
+            .crash_signals(bugsee::CrashSignals::DEFAULT)
             // The child never delivers; the parent recovers and delivers.
             .with_transport(Arc::new(MockTransport::default())),
     )
@@ -257,7 +257,7 @@ fn relaunch_and_collect(dir: &std::path::Path) -> Vec<Vec<u8>> {
     let guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(dir)
-            .native_crash_capture(false)
+            .crash_signals(bugsee::CrashSignals::NONE)
             .with_transport(mock.clone()),
     )
     .expect("relaunch");

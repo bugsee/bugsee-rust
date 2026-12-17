@@ -92,13 +92,13 @@ Global singleton (mobile parity); `launch` returns a guard whose `Drop` persists
 let _guard = Bugsee::launch("APP_TOKEN")?;
 let _guard = Bugsee::launch_with(LaunchOptions::new("APP_TOKEN")
     .max_window(Duration::from_secs(60)).max_events(10_000).max_bytes(8 << 20)
-    .sample_rate(1.0).native_crash_capture(true).system_telemetry(true)
+    .sample_rate(1.0).crash_signals(CrashSignals::DEFAULT).system_telemetry(true)
     .before_send(|r: &mut ReportMeta| { r.severity = Severity::High; true })
     .before_breadcrumb(|c| Some(c)))?;
 // Experimental, off by default: `release_health(bool)` (see §10, Release health).
 // Real builder set (see `crates/bugsee/src/options.rs`): data_dir, max_window,
 // max_bytes, max_events, endpoint, with_transport, before_send,
-// before_breadcrumb, sample_rate, native_crash_capture, system_telemetry,
+// before_breadcrumb, sample_rate, crash_signals, system_telemetry,
 // report_panics_from_hook (opt-in immediate panic reporting — see §9).
 // (`capture_logs` / `network_default_sanitizer` / a dedicated `on_report` are
 // not part of the current surface — capture toggles and a network sanitizer
@@ -345,7 +345,8 @@ Documented limits. Records of legacy and extra recovery directories are not surf
 
 **Recursion guard:** `NORMAL→PANICKING→HANDLING_FATAL→SECONDARY`; second fatal → tiny marker + terminate, no re-entry.
 **Quarantine:** Class A (continue) / B (restart) / C (rebuild instance) / D (disable); restart budget (1 immediate, 3/10 min, then disable) — never infinite.
-**Coexistence:** chain prior hook + signal handlers; never destructive-uninstall; `native_crash_capture=false` when host owns native.
+**Coexistence:** chain prior hook + signal handlers; never destructive-uninstall; `crash_signals(CrashSignals::NONE)` when host owns native, or leave out just the kinds the host runtime uses (e.g. `SEGV`/`BUS` for a runtime that turns them into null-reference exceptions).
+**Crash-kind set (`CrashSignals`, a 16-bit flag set in `bugsee-native-api`, re-exported by `bugsee`):** `ABRT`=1, `SEGV`=2, `BUS`=4, `ILL`=8, `FPE`=16, `TRAP`=32, `ALL`=0x3F, `DEFAULT`=0x80 (the SDK chooses; counts only as the sole bit; resolves to `ALL`). Bit 6 and bits 8-15 are reserved. Same low-byte values as the Bugsee mobile SDKs. Resolution: explicit 0 is `NONE` (no native capture, one warning); `DEFAULT` beside other bits is ignored; unknown bits are dropped; a non-zero value left with no valid bit is `ALL`, so a typo cannot switch reporting off. Unix: `sigaction` is never called for a clear bit, so its previous owner keeps it untouched; selected signals chain as before; the SDK's own internal signals (the watchdog alarm) are not selectable. Windows: the bits filter exception kinds (`SEGV` access violation, stack overflow, array bounds; `BUS` misalignment and in-page error; `ILL` illegal and privileged instruction; `FPE` integer and floating-point faults; `TRAP` breakpoint; `ABRT` CRT abort, invalid parameter, purecall, heap corruption and the fail-fast codes); an unselected kind passes on with nothing recorded, an exception with no kind (a C++ exception) is reported only when every kind is selected, and with `ABRT` clear the CRT hooks and the heap-corruption handler are not installed at all. The set is fixed while a handler is installed; a later `launch` replaces it on Unix (the Windows hooks are one set per process, so a relaunch keeps the first set). The C ABI keeps its on/off setter (on is `DEFAULT`, off is `NONE`).
 **Windows termination paths (what each yields).** `bugsee-native` hooks, with its own code in `windows_hooks.rs`, the unhandled-exception filter, a first-position vectored handler (heap corruption only), the CRT invalid-parameter and purecall handlers, and CRT `SIGABRT`. Anything the kernel ends without dispatching an exception to the process cannot be seen in-process; the result is then whatever the panic observer or session marker left behind.
 
 | Termination path | Observable in-process? | Next-launch report |

@@ -66,6 +66,16 @@ pub(crate) struct CrashContext {
     pub may_recover: bool,
 }
 
+/// Which events the hooks take, chosen at install time.
+pub(crate) struct Selection {
+    /// Install the CRT hooks and the heap-corruption handler (the `ABRT` kind).
+    /// Clear, the process's CRT handlers are not touched at all.
+    pub crt_hooks: bool,
+    /// Is an event with this exception code of a selected kind? An event that is
+    /// not passes on (`EXCEPTION_CONTINUE_SEARCH`) with nothing recorded.
+    pub accepts: fn(i32) -> bool,
+}
+
 /// Called for every event, on the faulting thread, one event at a time.
 pub(crate) type OnEvent = fn(&CrashContext);
 /// Called when the host's own handler returned from an invalid-parameter event,
@@ -128,6 +138,10 @@ unsafe extern "C" {
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static ON_EVENT: AtomicUsize = AtomicUsize::new(0);
 static ON_RECOVERED: AtomicUsize = AtomicUsize::new(0);
+/// The installed `Selection::accepts` (0 = none installed: accept nothing).
+static ACCEPTS: AtomicUsize = AtomicUsize::new(0);
+/// Whether the CRT hooks and the heap-corruption handler were installed.
+static CRT_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// What was in force when we installed (0 = none). Kept after [`uninstall`] so a
 /// hook that is still reachable keeps chaining to the right place.
@@ -278,6 +292,11 @@ fn dispatch(ptrs: *const ExceptionPointers, code: i32, may_recover: bool) -> Opt
     }
     let cb = ON_EVENT.load(Ordering::Acquire);
     if cb == 0 {
+        return None;
+    }
+    let accepts = ACCEPTS.load(Ordering::Acquire);
+    // SAFETY: only ever stored from a `fn(i32) -> bool` in `install`.
+    if accepts == 0 || !unsafe { core::mem::transmute::<usize, fn(i32) -> bool>(accepts) }(code) {
         return None;
     }
     // SAFETY: plain Win32 call with no arguments.
@@ -572,7 +591,11 @@ fn settle(slot: &AtomicUsize, left: &AtomicUsize, current: usize, ours: usize) -
 }
 
 /// Install every hook. Fails if hooks are already installed (one set per process).
-pub(crate) fn install(on_event: OnEvent, on_recovered: OnRecovered) -> std::io::Result<()> {
+pub(crate) fn install(
+    on_event: OnEvent,
+    on_recovered: OnRecovered,
+    selection: Selection,
+) -> std::io::Result<()> {
     if INSTALLED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
@@ -587,6 +610,8 @@ pub(crate) fn install(on_event: OnEvent, on_recovered: OnRecovered) -> std::io::
     FATAL_EXC_THREAD.store(0, Ordering::Release);
     ON_EVENT.store(on_event as usize, Ordering::Release);
     ON_RECOVERED.store(on_recovered as usize, Ordering::Release);
+    ACCEPTS.store(selection.accepts as usize, Ordering::Release);
+    CRT_INSTALLED.store(selection.crt_hooks, Ordering::Release);
     ENABLED.store(true, Ordering::Release);
 
     // SAFETY: documented Win32/CRT registration calls with valid handlers.
@@ -596,27 +621,29 @@ pub(crate) fn install(on_event: OnEvent, on_recovered: OnRecovered) -> std::io::
         if settle(&PREV_FILTER, &LEFT_FILTER, current, ours) {
             SetUnhandledExceptionFilter(from_usize::<ExceptionFilter>(current));
         }
-        let ours = invalid_parameter as InvalidParameterHandler as usize;
-        let current = as_usize(_set_invalid_parameter_handler(Some(invalid_parameter)));
-        if settle(&PREV_IPH, &LEFT_IPH, current, ours) {
-            _set_invalid_parameter_handler(from_usize::<InvalidParameterHandler>(current));
+        if selection.crt_hooks {
+            let ours = invalid_parameter as InvalidParameterHandler as usize;
+            let current = as_usize(_set_invalid_parameter_handler(Some(invalid_parameter)));
+            if settle(&PREV_IPH, &LEFT_IPH, current, ours) {
+                _set_invalid_parameter_handler(from_usize::<InvalidParameterHandler>(current));
+            }
+            let ours = pure_virtual_call as PurecallHandler as usize;
+            let current = as_usize(_set_purecall_handler(Some(pure_virtual_call)));
+            if settle(&PREV_PURECALL, &LEFT_PURECALL, current, ours) {
+                _set_purecall_handler(from_usize::<PurecallHandler>(current));
+            }
+            let ours = abort_signal as *const () as usize;
+            let current = signal(SIGABRT, ours);
+            if current != SIG_ERR && settle(&PREV_ABORT, &LEFT_ABORT, current, ours) {
+                signal(SIGABRT, current);
+            }
+            // Position 1: ahead of every handler that was already there, so heap
+            // corruption is seen before a host handler can swallow it.
+            VEH_HANDLE.store(
+                AddVectoredExceptionHandler(1, Some(vectored_filter)) as usize,
+                Ordering::Release,
+            );
         }
-        let ours = pure_virtual_call as PurecallHandler as usize;
-        let current = as_usize(_set_purecall_handler(Some(pure_virtual_call)));
-        if settle(&PREV_PURECALL, &LEFT_PURECALL, current, ours) {
-            _set_purecall_handler(from_usize::<PurecallHandler>(current));
-        }
-        let ours = abort_signal as *const () as usize;
-        let current = signal(SIGABRT, ours);
-        if current != SIG_ERR && settle(&PREV_ABORT, &LEFT_ABORT, current, ours) {
-            signal(SIGABRT, current);
-        }
-        // Position 1: ahead of every handler that was already there, so heap
-        // corruption is seen before a host handler can swallow it.
-        VEH_HANDLE.store(
-            AddVectoredExceptionHandler(1, Some(vectored_filter)) as usize,
-            Ordering::Release,
-        );
     }
     INSTALLING.store(false, Ordering::Release);
     Ok(())
@@ -657,45 +684,48 @@ pub(crate) fn uninstall() {
             });
         }
 
-        let ours = invalid_parameter as InvalidParameterHandler as usize;
-        let prev = PREV_IPH.load(Ordering::Acquire);
-        let current = as_usize(_set_invalid_parameter_handler(if prev == 0 {
-            None
-        } else {
-            Some(core::mem::transmute::<usize, InvalidParameterHandler>(prev))
-        }));
-        if current != ours {
-            LEFT_IPH.store(current, Ordering::Release);
-            _set_invalid_parameter_handler(if current == 0 {
+        // Only if they were installed: with `ABRT` clear the CRT was never touched.
+        if CRT_INSTALLED.swap(false, Ordering::AcqRel) {
+            let ours = invalid_parameter as InvalidParameterHandler as usize;
+            let prev = PREV_IPH.load(Ordering::Acquire);
+            let current = as_usize(_set_invalid_parameter_handler(if prev == 0 {
                 None
             } else {
-                Some(core::mem::transmute::<usize, InvalidParameterHandler>(
-                    current,
-                ))
-            });
-        }
+                Some(core::mem::transmute::<usize, InvalidParameterHandler>(prev))
+            }));
+            if current != ours {
+                LEFT_IPH.store(current, Ordering::Release);
+                _set_invalid_parameter_handler(if current == 0 {
+                    None
+                } else {
+                    Some(core::mem::transmute::<usize, InvalidParameterHandler>(
+                        current,
+                    ))
+                });
+            }
 
-        let ours = pure_virtual_call as PurecallHandler as usize;
-        let prev = PREV_PURECALL.load(Ordering::Acquire);
-        let current = as_usize(_set_purecall_handler(if prev == 0 {
-            None
-        } else {
-            Some(core::mem::transmute::<usize, PurecallHandler>(prev))
-        }));
-        if current != ours {
-            LEFT_PURECALL.store(current, Ordering::Release);
-            _set_purecall_handler(if current == 0 {
+            let ours = pure_virtual_call as PurecallHandler as usize;
+            let prev = PREV_PURECALL.load(Ordering::Acquire);
+            let current = as_usize(_set_purecall_handler(if prev == 0 {
                 None
             } else {
-                Some(core::mem::transmute::<usize, PurecallHandler>(current))
-            });
-        }
+                Some(core::mem::transmute::<usize, PurecallHandler>(prev))
+            }));
+            if current != ours {
+                LEFT_PURECALL.store(current, Ordering::Release);
+                _set_purecall_handler(if current == 0 {
+                    None
+                } else {
+                    Some(core::mem::transmute::<usize, PurecallHandler>(current))
+                });
+            }
 
-        let ours = abort_signal as *const () as usize;
-        let current = signal(SIGABRT, PREV_ABORT.load(Ordering::Acquire));
-        if current != ours && current != SIG_ERR {
-            LEFT_ABORT.store(current, Ordering::Release);
-            signal(SIGABRT, current);
+            let ours = abort_signal as *const () as usize;
+            let current = signal(SIGABRT, PREV_ABORT.load(Ordering::Acquire));
+            if current != ours && current != SIG_ERR {
+                LEFT_ABORT.store(current, Ordering::Release);
+                signal(SIGABRT, current);
+            }
         }
     }
     INSTALLED.store(false, Ordering::Release);

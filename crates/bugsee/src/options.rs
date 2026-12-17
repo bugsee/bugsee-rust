@@ -19,6 +19,8 @@ use bugsee_core::reporting::ReportMeta;
 use bugsee_core::runtime::{BeforeBreadcrumb, BeforeSend};
 use bugsee_core::transport::Transport;
 
+use crate::CrashSignals;
+
 /// Configuration passed to [`crate::Bugsee::launch_with`].
 pub struct LaunchOptions {
     pub(crate) app_token: String,
@@ -33,7 +35,7 @@ pub struct LaunchOptions {
     pub(crate) rotate_interval: Duration,
     pub(crate) endpoint: Option<String>,
     pub(crate) transport: Option<Arc<dyn Transport>>,
-    pub(crate) native_crash_capture: bool,
+    pub(crate) crash_signals: crate::CrashSignals,
     pub(crate) report_panics_from_hook: bool,
     pub(crate) system_telemetry: bool,
     pub(crate) before_send: Option<BeforeSend>,
@@ -62,7 +64,7 @@ impl LaunchOptions {
             rotate_interval: Duration::from_secs(1),
             endpoint: None,
             transport: None,
-            native_crash_capture: true,
+            crash_signals: crate::CrashSignals::DEFAULT,
             report_panics_from_hook: false,
             system_telemetry: true,
             before_send: None,
@@ -140,10 +142,21 @@ impl LaunchOptions {
         self
     }
 
-    /// Enable/disable installing the native fatal-crash handler (default `true`).
-    /// Disable when the host already owns native crash handling.
-    pub fn native_crash_capture(mut self, enabled: bool) -> Self {
-        self.native_crash_capture = enabled;
+    /// Choose which native crash kinds the SDK intercepts (default
+    /// [`CrashSignals::DEFAULT`], which currently means every kind).
+    ///
+    /// Leave out the kinds a host runtime uses itself, for example `SEGV` and
+    /// `BUS` for a managed runtime that turns them into null-reference
+    /// exceptions: the SDK then never touches those signals (Unix) or passes
+    /// those exceptions on unrecorded (Windows). [`CrashSignals::NONE`] turns
+    /// native crash capture off, for a host that owns it; the SDK logs a warning.
+    ///
+    /// `DEFAULT` counts only when it is the sole bit set, unknown bits are
+    /// dropped, and a non-zero value with no valid bit means `ALL`. See
+    /// [`CrashSignals::resolve`]. The set is fixed once the handler is installed
+    /// and a later `launch` may replace it.
+    pub fn crash_signals(mut self, signals: CrashSignals) -> Self {
+        self.crash_signals = signals;
         self
     }
 
@@ -750,6 +763,17 @@ fn short_token(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crash_signals_default_and_setter() {
+        assert_eq!(
+            LaunchOptions::new("T").crash_signals,
+            CrashSignals::DEFAULT,
+            "the SDK chooses unless told"
+        );
+        let o = LaunchOptions::new("T").crash_signals(CrashSignals::ABRT | CrashSignals::ILL);
+        assert_eq!(o.crash_signals.bits(), 0b1001);
+    }
 
     fn scratch() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

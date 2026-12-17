@@ -55,6 +55,14 @@
 //!   handler: those are reported from the panic snapshot when one exists, and as
 //!   an abnormal exit otherwise. The full table is in DESIGN.md section 12.
 //!
+//! # Choosing which crashes are intercepted
+//!
+//! [`CrashSignals`] (carried by [`BackendConfig`]) selects the kinds. On Unix a
+//! signal whose bit is clear is never passed to `sigaction`, so its previous owner
+//! keeps it untouched. On Windows an event of an unselected kind passes on with
+//! nothing recorded, and with `ABRT` clear the CRT hooks are not installed. `NONE`
+//! installs nothing. See [`CrashSignals::resolve`] for the value rules.
+//!
 //! # Supported platforms
 //!
 //! Linux, Android, macOS and Windows. Unix targets use the SDK's own signal
@@ -74,6 +82,7 @@ mod windows_hooks;
     target_os = "windows"
 ))]
 mod imp {
+    use bugsee_native_api::CrashSignals;
     use std::path::PathBuf;
 
     #[cfg(windows)]
@@ -125,6 +134,10 @@ mod imp {
 
     impl bugsee_native_api::BackendGuard for InProcessGuard {}
 
+    /// What installing with no crash kinds selected returns.
+    struct NoopGuard;
+    impl bugsee_native_api::BackendGuard for NoopGuard {}
+
     /// The in-process backend: a signal / Mach-exception / SEH handler written in
     /// Rust (the unhandled-exception filter and CRT hooks on Windows) that writes an
     /// async-signal-safe marker for next-launch recovery. Needs no helper process
@@ -141,7 +154,12 @@ mod imp {
             &self,
             config: &bugsee_native_api::BackendConfig,
         ) -> std::io::Result<Box<dyn bugsee_native_api::BackendGuard>> {
-            let guard = install_in_process(config.crash_info_path.clone())?;
+            // `NONE` installs nothing at all (the facade does not even ask).
+            let signals = config.crash_signals.resolve();
+            if signals == CrashSignals::NONE {
+                return Ok(Box::new(NoopGuard));
+            }
+            let guard = install_in_process(config.crash_info_path.clone(), signals)?;
             Ok(Box::new(guard))
         }
     }
@@ -181,7 +199,10 @@ mod imp {
 
     /// Install the native crash handler, writing the marker to `crash_info_path` on
     /// a fatal crash. Keep the returned guard alive for the handler to stay active.
-    fn install_in_process(crash_info_path: PathBuf) -> std::io::Result<InProcessGuard> {
+    fn install_in_process(
+        crash_info_path: PathBuf,
+        signals: CrashSignals,
+    ) -> std::io::Result<InProcessGuard> {
         #[cfg(unix)]
         install_fork_hook();
         publish_marker_path(&crash_info_path);
@@ -200,15 +221,57 @@ mod imp {
 
         #[cfg(unix)]
         {
-            posix::install()?;
+            posix::install(signals.bits())?;
             Ok(InProcessGuard { _private: () })
         }
         #[cfg(windows)]
         {
-            windows_hooks::install(handle_event, discard_marker).map_err(|e| {
+            // The filter is live before the hooks are, so an early event is already
+            // judged by the new set; a failed install gives the old one back.
+            let before = SELECTED.swap(signals.bits(), std::sync::atomic::Ordering::AcqRel);
+            let selection = windows_hooks::Selection {
+                // With `ABRT` clear the CRT hooks (abort, invalid parameter,
+                // purecall, heap corruption) are not installed at all.
+                crt_hooks: signals.contains(CrashSignals::ABRT),
+                accepts: accepts_code,
+            };
+            windows_hooks::install(handle_event, discard_marker, selection).map_err(|e| {
+                SELECTED.store(before, std::sync::atomic::Ordering::Release);
                 std::io::Error::new(e.kind(), format!("crash handler attach failed: {e}"))
             })?;
             Ok(InProcessGuard { _private: () })
+        }
+    }
+
+    /// The resolved `CrashSignals` bits of the installed set (Windows).
+    #[cfg(windows)]
+    static SELECTED: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+    /// Is an event with this exception code one of the selected kinds? Consulted
+    /// by the Windows hooks before anything is recorded; a code that is not
+    /// selected passes on untouched. A code with no kind (a C++ exception, say) is
+    /// reported only when every kind is selected, as before the set existed.
+    #[cfg(windows)]
+    fn accepts_code(code: i32) -> bool {
+        let selected = SELECTED.load(std::sync::atomic::Ordering::Acquire);
+        match signal_kind(exception_to_signal(code)) {
+            0 => selected == CrashSignals::ALL.bits(),
+            bit => selected & bit != 0,
+        }
+    }
+
+    /// The `CrashSignals` bit of a signal number from [`exception_to_signal`]
+    /// (0 for none).
+    #[cfg(windows)]
+    fn signal_kind(signo: i32) -> u16 {
+        match signo {
+            4 => CrashSignals::ILL.bits(),
+            5 => CrashSignals::TRAP.bits(),
+            6 => CrashSignals::ABRT.bits(),
+            7 => CrashSignals::BUS.bits(),
+            8 => CrashSignals::FPE.bits(),
+            11 => CrashSignals::SEGV.bits(),
+            _ => 0,
         }
     }
 
@@ -2209,7 +2272,7 @@ mod imp {
         use super::*;
         use core::cell::UnsafeCell;
         use core::mem::MaybeUninit;
-        use core::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+        use core::sync::atomic::{AtomicI32, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
         const SIGNALS: [libc::c_int; 6] = [
             libc::SIGABRT,
@@ -2219,6 +2282,26 @@ mod imp {
             libc::SIGSEGV,
             libc::SIGTRAP,
         ];
+        /// The `CrashSignals` bit that selects each entry of [`SIGNALS`], in order.
+        const SIGNAL_BITS: [u16; 6] = [
+            CrashSignals::ABRT.bits(),
+            CrashSignals::BUS.bits(),
+            CrashSignals::FPE.bits(),
+            CrashSignals::ILL.bits(),
+            CrashSignals::SEGV.bits(),
+            CrashSignals::TRAP.bits(),
+        ];
+        /// Which entries of [`SIGNALS`] the SDK currently owns (a `CrashSignals`
+        /// resolved mask). Written under `STATE`; read by the crash path.
+        static ARMED_MASK: AtomicU16 = AtomicU16::new(0);
+
+        /// Whether the SDK's handler is installed for `sig`.
+        fn owns(sig: libc::c_int) -> bool {
+            SIGNALS
+                .iter()
+                .position(|&s| s == sig)
+                .is_some_and(|i| ARMED_MASK.load(Ordering::Acquire) & SIGNAL_BITS[i] != 0)
+        }
         /// Size of the alternate stack we provide when the thread's own is missing
         /// or too small to unwind on (Rust sizes its threads' for its own tiny
         /// handler, and a modern CPU's signal frame alone can be several KiB).
@@ -2450,18 +2533,46 @@ mod imp {
             }
         }
 
-        pub(super) fn install() -> std::io::Result<()> {
+        /// Arm the handler for the signals in `mask` (a resolved `CrashSignals`
+        /// value); a signal whose bit is clear is never passed to `sigaction`, so
+        /// its previous owner keeps it untouched.
+        ///
+        /// A second install while one is live (a relaunch installs the new handler
+        /// before the old guard drops) makes `mask` the active set: signals newly
+        /// selected are armed, ones no longer selected are given back.
+        pub(super) fn install(mask: u16) -> std::io::Result<()> {
             let mut count = STATE.lock().unwrap_or_else(|e| e.into_inner());
             if *count > 0 {
+                // SAFETY: `STATE` is held, the only writer of `PREVIOUS` and the mask.
+                unsafe { rearm(mask) }?;
                 *count += 1;
                 return Ok(());
             }
             ensure_alt_stack();
             #[cfg(any(target_os = "linux", target_os = "android"))]
             super::pivot::ensure();
-            // SAFETY: sigaction with zeroed + filled structs. `ARMED` goes up first
-            // so a signal arriving mid-install is handled; each handler is armed in
-            // the same call that saves its `PREVIOUS` entry.
+            // SAFETY: `STATE` is held; `ARMED` goes up first so a signal arriving
+            // mid-install is handled.
+            unsafe {
+                ARMED.store(1, Ordering::Release);
+                if let Err(err) = rearm(mask) {
+                    ARMED.store(0, Ordering::Release);
+                    restore_alt_stack();
+                    return Err(err);
+                }
+            }
+            *count = 1;
+            Ok(())
+        }
+
+        /// Make `mask` the set of signals the handler owns, saving each newly
+        /// armed signal's previous disposition in the same call that arms it. On
+        /// failure what this call changed is put back.
+        ///
+        /// # Safety
+        /// `STATE` must be held.
+        unsafe fn rearm(mask: u16) -> std::io::Result<()> {
+            // SAFETY: sigaction with zeroed + filled structs.
             unsafe {
                 let prev = (*PREVIOUS.0.get()).as_mut_ptr().cast::<libc::sigaction>();
                 let mut sa: libc::sigaction = core::mem::zeroed();
@@ -2476,22 +2587,51 @@ mod imp {
                 libc::sigemptyset(&mut sa.sa_mask);
                 sa.sa_sigaction = handler as *const () as usize;
                 sa.sa_flags = libc::SA_ONSTACK | libc::SA_SIGINFO;
-                ARMED.store(1, Ordering::Release);
+                let before = ARMED_MASK.load(Ordering::Acquire);
+                let mut now = before;
                 for (i, sig) in SIGNALS.iter().enumerate() {
-                    if libc::sigaction(*sig, &sa, prev.add(i)) != 0 {
-                        let err = std::io::Error::last_os_error();
-                        // Roll back what was already taken over.
-                        for (j, done) in SIGNALS.iter().enumerate().take(i) {
-                            libc::sigaction(*done, prev.add(j), core::ptr::null_mut());
+                    let bit = SIGNAL_BITS[i];
+                    let want = mask & bit != 0;
+                    let have = before & bit != 0;
+                    if want && !have {
+                        if libc::sigaction(*sig, &sa, prev.add(i)) != 0 {
+                            let err = std::io::Error::last_os_error();
+                            // Roll back what this call took over.
+                            for (j, done) in SIGNALS.iter().enumerate().take(i) {
+                                if now & SIGNAL_BITS[j] != 0 && before & SIGNAL_BITS[j] == 0 {
+                                    libc::sigaction(*done, prev.add(j), core::ptr::null_mut());
+                                }
+                            }
+                            ARMED_MASK.store(before, Ordering::Release);
+                            return Err(err);
                         }
-                        ARMED.store(0, Ordering::Release);
-                        restore_alt_stack();
-                        return Err(err);
+                        now |= bit;
+                        ARMED_MASK.store(now, Ordering::Release);
+                    } else if have && !want {
+                        give_back(i, prev);
+                        now &= !bit;
+                        ARMED_MASK.store(now, Ordering::Release);
                     }
                 }
             }
-            *count = 1;
             Ok(())
+        }
+
+        /// Put back signal `i`'s saved disposition, but only if it is still ours: a
+        /// host that installed its own handler on top since must not be clobbered.
+        ///
+        /// # Safety
+        /// `prev` is the `PREVIOUS` array, and signal `i` was armed.
+        unsafe fn give_back(i: usize, prev: *const libc::sigaction) {
+            // SAFETY: per the contract.
+            unsafe {
+                let mut cur: libc::sigaction = core::mem::zeroed();
+                if libc::sigaction(SIGNALS[i], core::ptr::null(), &mut cur) == 0
+                    && cur.sa_sigaction == handler as *const () as usize
+                {
+                    libc::sigaction(SIGNALS[i], prev.add(i), core::ptr::null_mut());
+                }
+            }
         }
 
         pub(super) fn uninstall() {
@@ -2504,16 +2644,13 @@ mod imp {
             // SAFETY: restores the dispositions saved by `install`.
             unsafe {
                 let prev = (*PREVIOUS.0.get()).as_ptr().cast::<libc::sigaction>();
-                for (i, sig) in SIGNALS.iter().enumerate() {
-                    let mut cur: libc::sigaction = core::mem::zeroed();
-                    // Only undo what is still ours: a host that installed its own
-                    // handler on top since must not be clobbered.
-                    if libc::sigaction(*sig, core::ptr::null(), &mut cur) == 0
-                        && cur.sa_sigaction == handler as *const () as usize
-                    {
-                        libc::sigaction(*sig, prev.add(i), core::ptr::null_mut());
+                let armed = ARMED_MASK.load(Ordering::Acquire);
+                for (i, bit) in SIGNAL_BITS.iter().enumerate() {
+                    if armed & bit != 0 {
+                        give_back(i, prev);
                     }
                 }
+                ARMED_MASK.store(0, Ordering::Release);
             }
             restore_alt_stack();
         }
@@ -2531,8 +2668,12 @@ mod imp {
                 libc::sigaction(sig, &dfl, core::ptr::null_mut());
                 // A protection fault is SIGBUS on some platforms and SIGSEGV on
                 // others: whichever way the retry would go, it must not find us.
-                libc::sigaction(libc::SIGSEGV, &dfl, core::ptr::null_mut());
-                libc::sigaction(libc::SIGBUS, &dfl, core::ptr::null_mut());
+                // A signal we never took over is left to its owner.
+                for other in [libc::SIGSEGV, libc::SIGBUS] {
+                    if owns(other) {
+                        libc::sigaction(other, &dfl, core::ptr::null_mut());
+                    }
+                }
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 let failed = {
                     let tid = libc::syscall(libc::SYS_gettid) as i32;
@@ -3361,6 +3502,45 @@ mod imp {
 
     #[cfg(test)]
     mod windows_signal_tests {
+        #[cfg(windows)]
+        #[test]
+        fn exception_kinds_follow_the_selected_set() {
+            use super::{accepts_code, SELECTED};
+            use bugsee_native_api::CrashSignals as C;
+            use std::sync::atomic::Ordering::SeqCst;
+            let was = SELECTED.load(SeqCst);
+            let probe = |set: C, code: u32| {
+                SELECTED.store(set.bits(), SeqCst);
+                accepts_code(code as i32)
+            };
+            const AV: u32 = 0xC000_0005;
+            const STACK: u32 = 0xC000_00FD;
+            const BOUNDS: u32 = 0xC000_008C;
+            const MISALIGN: u32 = 0x8000_0002;
+            const ILLEGAL: u32 = 0xC000_001D;
+            const DIV0: u32 = 0xC000_0094;
+            const BREAK: u32 = 0x8000_0003;
+            const HEAP: u32 = 0xC000_0374;
+            const CPP: u32 = 0xE06D_7363;
+            for (set, yes) in [
+                (C::SEGV, vec![AV, STACK, BOUNDS]),
+                (C::BUS, vec![MISALIGN]),
+                (C::ILL, vec![ILLEGAL]),
+                (C::FPE, vec![DIV0]),
+                (C::TRAP, vec![BREAK]),
+                (C::ABRT, vec![HEAP]),
+            ] {
+                for code in [AV, STACK, BOUNDS, MISALIGN, ILLEGAL, DIV0, BREAK, HEAP] {
+                    assert_eq!(probe(set, code), yes.contains(&code), "{set:?} {code:#x}");
+                }
+                // A code with no kind is dropped unless every kind is selected.
+                assert!(!probe(set, CPP));
+            }
+            assert!(probe(C::ALL, CPP));
+            assert!(probe(C::ALL, AV));
+            SELECTED.store(was, SeqCst);
+        }
+
         use super::*;
 
         #[test]
@@ -3515,7 +3695,7 @@ mod unsupported {
 )))]
 pub use unsupported::*;
 
-pub use bugsee_native_api::{BackendConfig, BackendGuard, CrashBackend};
+pub use bugsee_native_api::{BackendConfig, BackendGuard, CrashBackend, CrashSignals};
 
 use std::path::PathBuf;
 
