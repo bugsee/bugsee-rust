@@ -160,7 +160,10 @@ impl Actions {
         cx: &mut Context<Self>,
         f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
-        ui::button(colors, id, label).on_click(cx.listener(move |this, _, _, cx| f(this, cx)))
+        ui::button(colors, id, label).on_click(cx.listener(move |this, _, _, cx| {
+            f(this, cx);
+            cx.notify();
+        }))
     }
 
     fn choice(
@@ -396,6 +399,9 @@ impl Actions {
         let go = move || {
             std::thread::sleep(Duration::from_millis(150));
             kind.trigger();
+            // Only reached when the process survived (a host handler swallowed it,
+            // or the fault could not be set up).
+            console::error(format!("{} returned: the process survived", kind.label()));
         };
         if self.on_worker {
             let _ = std::thread::Builder::new()

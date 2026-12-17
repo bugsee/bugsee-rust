@@ -17,8 +17,6 @@ use bugsee::LaunchOptions;
 pub const TOKEN_ENV: &str = "BUGSEE_APP_TOKEN";
 /// Environment variable overriding the API base URL.
 pub const ENDPOINT_ENV: &str = "BUGSEE_ENDPOINT";
-/// Environment variable naming the SDK data directory (read by the SDK itself).
-pub const DATA_DIR_ENV: &str = bugsee::DATA_DIR_ENV;
 
 /// Everything the launch form edits.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,7 +25,8 @@ pub struct LaunchConfig {
     /// Empty means the SDK default.
     pub endpoint: String,
     /// Empty means the SDK's own resolution (`BUGSEE_DATA_DIR`, then the platform
-    /// default, then the temp directory).
+    /// default, then the temp directory). Deliberately not pre-filled from the
+    /// environment, so the SDK does that itself and the status shows the source.
     pub data_dir: String,
     pub native_crash_capture: bool,
     pub report_panics_from_hook: bool,
@@ -54,8 +53,9 @@ impl Default for LaunchConfig {
 }
 
 impl LaunchConfig {
-    /// Read the defaults through `lookup` (the process environment in the app, a
-    /// map in the tests).
+    /// Read the token and endpoint through `lookup` (the process environment in the
+    /// app, a map in the tests). The data directory is left to the SDK, which reads
+    /// `BUGSEE_DATA_DIR` itself.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         let get = |name: &str| {
             lookup(name)
@@ -65,7 +65,6 @@ impl LaunchConfig {
         LaunchConfig {
             token: get(TOKEN_ENV),
             endpoint: get(ENDPOINT_ENV),
-            data_dir: get(DATA_DIR_ENV),
             ..LaunchConfig::default()
         }
     }
@@ -125,15 +124,16 @@ mod tests {
     }
 
     #[test]
-    fn reads_token_endpoint_and_data_dir_trimmed() {
+    fn reads_token_and_endpoint_trimmed_and_leaves_the_data_dir_to_the_sdk() {
         let config = LaunchConfig::from_lookup(lookup(&[
             (TOKEN_ENV, "  tok-123 \n"),
             (ENDPOINT_ENV, "http://localhost:9000/v2"),
-            (DATA_DIR_ENV, "/var/tmp/bugsee"),
+            (bugsee::DATA_DIR_ENV, "/var/tmp/bugsee"),
         ]));
         assert_eq!(config.token, "tok-123");
         assert_eq!(config.endpoint, "http://localhost:9000/v2");
-        assert_eq!(config.data_dir, "/var/tmp/bugsee");
+        // The SDK reads the data directory variable itself; the form stays empty.
+        assert!(config.data_dir.is_empty());
         assert!(config.is_launchable());
     }
 

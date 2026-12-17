@@ -30,8 +30,8 @@ pub enum CrashKind {
     IllegalInstruction,
     /// Integer divide by zero: SIGFPE. Only x86 traps on it.
     DivideByZero,
-    /// Execute a breakpoint instruction: SIGTRAP.
-    #[cfg(unix)]
+    /// Execute a breakpoint instruction: SIGTRAP on unix, a breakpoint exception on
+    /// Windows.
     Breakpoint,
     /// `abort()` from the C runtime: SIGABRT on unix, the CRT abort on Windows.
     Abort,
@@ -55,7 +55,6 @@ impl CrashKind {
         CrashKind::BusError,
         CrashKind::IllegalInstruction,
         CrashKind::DivideByZero,
-        #[cfg(unix)]
         CrashKind::Breakpoint,
         CrashKind::Abort,
         CrashKind::RustAbort,
@@ -74,7 +73,6 @@ impl CrashKind {
             CrashKind::BusError => "bus_error",
             CrashKind::IllegalInstruction => "illegal_instruction",
             CrashKind::DivideByZero => "divide_by_zero",
-            #[cfg(unix)]
             CrashKind::Breakpoint => "breakpoint",
             CrashKind::Abort => "abort",
             CrashKind::RustAbort => "rust_abort",
@@ -105,6 +103,8 @@ impl CrashKind {
             CrashKind::DivideByZero => "Integer divide by zero",
             #[cfg(unix)]
             CrashKind::Breakpoint => "SIGTRAP (breakpoint)",
+            #[cfg(windows)]
+            CrashKind::Breakpoint => "Breakpoint (int3)",
             #[cfg(unix)]
             CrashKind::Abort => "SIGABRT (C abort)",
             #[cfg(windows)]
@@ -145,7 +145,6 @@ impl CrashKind {
         match self {
             CrashKind::DivideByZero => HAS_DIVIDE_TRAP,
             CrashKind::IllegalInstruction => HAS_ASM_FAULTS,
-            #[cfg(unix)]
             CrashKind::Breakpoint => HAS_ASM_FAULTS,
             _ => true,
         }
@@ -160,7 +159,6 @@ impl CrashKind {
             CrashKind::BusError => fault_bus(),
             CrashKind::IllegalInstruction => fault_illegal_instruction(),
             CrashKind::DivideByZero => fault_divide_by_zero(),
-            #[cfg(unix)]
             CrashKind::Breakpoint => fault_breakpoint(),
             CrashKind::Abort => c_abort(),
             CrashKind::RustAbort => std::process::abort(),
@@ -229,7 +227,7 @@ impl PanicKind {
             PanicKind::WorkerThread => "Reported, then the thread dies; the app keeps running.",
             PanicKind::Guarded => "Contained by the SDK's boundary guard and reported as handled.",
             PanicKind::Caught => {
-                "Swallowed by plain catch_unwind: reported only with \"report panics from hook\"."
+                "Swallowed by plain catch_unwind. Reported only with \"report panics from hook\", and then as an unhandled panic."
             }
         }
     }
@@ -290,7 +288,6 @@ fn fault_divide_by_zero() {
     }
 }
 
-#[cfg(unix)]
 #[inline(never)]
 fn fault_breakpoint() {
     // SAFETY: deliberately trapping.
@@ -311,6 +308,9 @@ fn fault_bus() {
     let Ok(path_c) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
         return;
     };
+    // A leftover from an earlier run with the same pid would make the exclusive
+    // create below fail.
+    let _ = std::fs::remove_file(&path);
     // SAFETY: plain libc calls; the final write is the deliberate fault.
     unsafe {
         let fd = libc::open(

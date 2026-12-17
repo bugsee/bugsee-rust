@@ -144,7 +144,7 @@ impl Render for Main {
             ))
             .child(ui::labeled(
                 &colors,
-                "Data directory (empty = automatic)",
+                "Data directory (empty = automatic, honours BUGSEE_DATA_DIR)",
                 ui::field("data-dir", &self.data_dir, "/path/to/dir", &colors),
             ))
             .child(

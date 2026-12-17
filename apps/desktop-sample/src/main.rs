@@ -45,7 +45,7 @@ fn main() {
             // Closing the last window quits, and on some platforms `run` never
             // returns, so end the SDK session here: a quit is a clean stop, not a
             // crash to report on the next launch.
-            cx.on_app_quit(|_| async { sdk::shutdown(sdk::QUIT_TIMEOUT) })
+            cx.on_app_quit(|_| async { sdk::shutdown_for_quit(sdk::QUIT_TIMEOUT) })
                 .detach();
             // Open the first window from a task, not from this callback: in
             // gpui-ce 0.3.0 the macOS backend holds its state lock while it runs

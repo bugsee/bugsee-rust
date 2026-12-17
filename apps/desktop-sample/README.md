@@ -18,7 +18,8 @@ nothing in `crates/` depends on it. It is never published or released.
 ## What it does
 
 A main window and three kinds of window you can open any number of times, on any
-display, and drag anywhere afterwards.
+display, and drag anywhere afterwards. The app quits when the last window closes, so
+keep the main window open if you want to launch, relaunch or open more windows.
 
 - **Main window.** Launch options (app token, endpoint, data directory, and the
   options that toggle native crash capture, panic reporting from the hook, system
@@ -50,19 +51,19 @@ display, and drag anywhere afterwards.
   follows it when you drag it to another monitor.
 - **Console.** Everything the sample did plus what the SDK called back about
   (`before_send`, `on_report_dropped`, flush results), with filters, text search,
-  follow and clear.
+  follow and clear. Times are UTC.
 
 ### Native crash buttons
 
 | Platform | Kinds |
 |---|---|
 | macOS, Linux | `SIGSEGV` (null write), `SIGBUS` (mapped-file overrun), `SIGILL`, `SIGFPE` (x86-64 only), `SIGTRAP`, `SIGABRT` (C `abort` and Rust `process::abort`), stack overflow |
-| Windows | access violation, illegal instruction, integer divide by zero (x86-64 only), CRT `abort()`, Rust `process::abort` (a fast-fail that no in-process handler sees), stack overflow, CRT invalid parameter, pure virtual call |
+| Windows | access violation, illegal instruction, integer divide by zero (x86-64 only), breakpoint (`int3`), CRT `abort()`, Rust `process::abort` (a fast-fail that no in-process handler sees), stack overflow, CRT invalid parameter, pure virtual call |
 
 These are real faults, not `raise(sig)`. Each can run on the UI thread or on a worker
 thread. To see a crash reported, relaunch with the same data directory and wait for the
 SDK to deliver it; the console shows `report queued` when the recovered crash is handed to the SDK's
-upload queue (`before_send`), and `report dropped` if the server turns it away.
+upload queue (`before_send`), and `report dropped` when the SDK abandons it (rejected, rate-limited, retries exhausted).
 
 ## Configuration
 
@@ -99,8 +100,10 @@ cargo fmt --check
 
 Install Xcode (from the App Store or Apple Developer downloads), start it once and
 install its components, then `xcode-select --install` and select it with
-`sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer`. Rendering uses
-Metal. Tested on Apple silicon.
+`sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer`. That is what
+gpui-ce's own guide asks for; the Command Line Tools alone may be enough, since this
+release compiles its Metal shaders at run time, but that is untested here. Rendering
+uses Metal. Tested on Apple silicon.
 
 ### Linux
 

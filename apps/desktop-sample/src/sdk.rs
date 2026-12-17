@@ -9,6 +9,7 @@
 //! small wrappers the UI buttons call. Every wrapper writes a line to the console
 //! so you can see what the sample did.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -19,6 +20,10 @@ use crate::console;
 
 /// How long `flush` and the Shutdown button wait.
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Set once the app is quitting, so a launch queued behind the final shutdown does
+/// not bring the SDK back up in a process that is about to exit.
+static QUITTING: AtomicBool = AtomicBool::new(false);
 
 /// Serialises launch, stop and shutdown. Each can take seconds (a flush, the SDK's
 /// own stop bounds), and the SDK is a process-wide singleton: without this a
@@ -64,6 +69,9 @@ pub fn launch(config: &LaunchConfig) -> Result<(), String> {
         ));
     }
     let _lifecycle = lifecycle();
+    if QUITTING.load(Ordering::SeqCst) {
+        return Err("the app is quitting".to_string());
+    }
     // Stop a running instance first: only one SDK can be launched per process.
     drop(guard().take());
     let options = config
@@ -86,6 +94,12 @@ pub fn launch(config: &LaunchConfig) -> Result<(), String> {
         }
         Err(e) => Err(format!("launch failed: {e}")),
     }
+}
+
+/// The app is quitting: flush for up to `timeout`, stop, and refuse further launches.
+pub fn shutdown_for_quit(timeout: Duration) {
+    QUITTING.store(true, Ordering::SeqCst);
+    shutdown(timeout);
 }
 
 /// Flush for up to `timeout`, then stop: what a host calls before a deliberate exit.
@@ -154,4 +168,15 @@ pub fn status_lines() -> Vec<(&'static str, String)> {
         None => rows.push(("storage", "not launched".into())),
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launching_without_a_token_is_refused_with_a_hint() {
+        let err = launch(&LaunchConfig::default()).unwrap_err();
+        assert!(err.contains(crate::config::TOKEN_ENV), "{err}");
+    }
 }

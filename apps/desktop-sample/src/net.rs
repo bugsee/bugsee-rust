@@ -105,8 +105,13 @@ mod tests {
 
     #[test]
     fn a_refused_connection_is_an_error_not_a_panic() {
-        // Port 9 (discard) is closed on a normal machine; either way no panic.
-        let result = run(fetch("http://127.0.0.1:9/"));
+        // Bind to learn a free port, then close it again so the connect is refused.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let result = run(fetch(&format!("http://127.0.0.1:{port}/")));
         assert!(result.is_err());
     }
 }
