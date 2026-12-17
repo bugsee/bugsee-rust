@@ -42,6 +42,9 @@ impl Tab {
     ];
 }
 
+/// The largest file the Attachments tab will queue.
+const MAX_ATTACHMENT_BYTES: u64 = 5 << 20;
+
 const LOG_LEVELS: [(&str, LogLevel); 5] = [
     ("error", LogLevel::Error),
     ("warning", LogLevel::Warning),
@@ -354,6 +357,24 @@ impl Actions {
         let data = if path.trim().is_empty() {
             self.text(&self.att_text, cx).into_bytes()
         } else {
+            // The file is read on the UI thread and held in memory until upload, so
+            // refuse anything large rather than freeze or exhaust memory.
+            match std::fs::metadata(path.trim()) {
+                Ok(meta) if meta.len() > MAX_ATTACHMENT_BYTES => {
+                    console::error(format!(
+                        "{} is {} bytes; the sample attaches files up to {} bytes",
+                        path.trim(),
+                        meta.len(),
+                        MAX_ATTACHMENT_BYTES
+                    ));
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    console::error(format!("could not read {}: {e}", path.trim()));
+                    return;
+                }
+            }
             match std::fs::read(path.trim()) {
                 Ok(bytes) => bytes,
                 Err(e) => {

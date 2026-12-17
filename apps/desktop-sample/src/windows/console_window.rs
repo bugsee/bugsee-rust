@@ -65,10 +65,6 @@ impl ConsoleWindow {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.seen = console::version();
         self.lines = console::lines();
-        if self.follow && !self.lines.is_empty() {
-            self.scroll
-                .scroll_to_item(self.lines.len() - 1, ScrollStrategy::Bottom);
-        }
         cx.notify();
     }
 
@@ -100,6 +96,12 @@ impl Render for ConsoleWindow {
         let visible = self.visible(&needle);
         let count = visible.len();
         let total = self.lines.len();
+        // Follow the newest line of what is shown (after the filters), on every
+        // redraw: new lines, a changed filter and a toggled kind all redraw.
+        if self.follow && count > 0 {
+            self.scroll
+                .scroll_to_item(count - 1, ScrollStrategy::Bottom);
+        }
 
         let toggles = Kind::ALL.iter().enumerate().map(|(ix, kind)| {
             ui::checkbox(&colors, ("show", ix), kind.label(), self.shown[ix]).on_click(cx.listener(
