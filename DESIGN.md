@@ -278,7 +278,7 @@ That last case previously produced **no report whatsoever** — the SDK shut dow
 | uncaught on **main**, unwinding | marker retained → next-launch recovery | crash |
 | uncaught on **main**, aborting | SIGABRT → next-launch correlation | crash |
 
-**Native fatal (`bugsee-native`):** SDK-owned POSIX signal handler on Linux/Android/macOS, own exception filter + CRT hooks on Windows (planned: `minidump-writer`) (in-process, next-launch upload — mobile parity; optional out-of-process `minidumper` monitor on desktop). Crash-time handler does the minimum: write minidump, read `PanicSnapshot`, set marker, re-raise/terminate. **No allocation/JSON/network in-handler.** Alt-signal-stack for stack overflow.
+**Native fatal (`bugsee-native`):** SDK-owned POSIX signal handler on Linux/Android/macOS, own exception filter + CRT hooks on Windows (planned: `minidump-writer`) (in-process, next-launch upload — mobile parity; out-of-process monitor on every platform that can host one, Linux/macOS/Windows with a Windows WER helper, Android and Apple-mobile verdicts included: see `docs/design/out-of-process-monitor.md`, #17). Crash-time handler does the minimum: write minidump, read `PanicSnapshot`, set marker, re-raise/terminate. **No allocation/JSON/network in-handler.** Alt-signal-stack for stack overflow.
 
 **Correlation:** native handler matches `PanicSnapshot` (same tid, READY, close timestamp) → collapses "Rust panic + SIGABRT" into one fatal event (`rust_panic_fatal`), dedup key `(session_id, panic_id)`.
 
@@ -399,7 +399,7 @@ Tests: `crates/bugsee-native/tests/crash_windows.rs` pins the stack-overflow, CR
 - **Phase 3 — Fatal + next-launch + correlation:** `bugsee-native`, recovery, correlation, native signature feed, best-effort flush, abnormal-exit inference.
 - **Phase 4 — Integrations & APM:** `bugsee-reqwest`, telemetry sampler, APM `performance.json` + `/v2/performance`, sessions/release-health.
 - **Phase 5 — Hardening:** retry/backoff maturity, `before_send`/`before_breadcrumb`, default sanitizer, sampling, rate limits, coexistence.
-- **Phase 6 — Mobile/FFI:** `bugsee-ffi` C ABI, per-platform native backend, optional out-of-process minidump (desktop), reflink tier.
+- **Phase 6 — Mobile/FFI:** `bugsee-ffi` C ABI, per-platform native backend, out-of-process monitor on every platform that can host one (see `docs/design/out-of-process-monitor.md`), reflink tier.
 
 **Gate:** a phase ships only when its E2E flows are green **and** unit + property tests pass under the CI job (build/test/clippy/fmt + MSRV). Fuzz/loom/miri are aspirational gates, tracked as planned follow-ups rather than currently enforced.
 
