@@ -254,20 +254,24 @@ impl Bugsee {
         // `Recorder::drop` joins the worker/uploader threads (blocking up to a few
         // seconds), and doing that under the global lock would stall every
         // concurrent capture call — the same hazard `stop()` guards against.
-        // The resolution is published under the same lock as the recorder, so
-        // `storage_status` never pairs one launch's recorder with another's.
+        // The resolution and revive info are published under the same lock as the
+        // recorder, so `storage_status` and a fork child never pair one launch's
+        // recorder with another's.
         let old = {
             let mut slot = RECORDER.lock();
             *RESOLUTION.lock() = Some(resolved);
+            // The revive info goes in under the same lock too, so a fork never
+            // pairs this recorder with an earlier launch's info (a stale crash
+            // signal set would arm the wrong kinds in the child).
+            *REVIVE_INFO.lock() = Some(ReviveInfo {
+                system_telemetry: options.system_telemetry,
+                #[cfg(feature = "native")]
+                crash_signals: options.crash_signals,
+            });
             slot.replace(recorder)
         };
         drop(old);
         PAUSED.store(false, Ordering::SeqCst);
-        *REVIVE_INFO.lock() = Some(ReviveInfo {
-            system_telemetry: options.system_telemetry,
-            #[cfg(feature = "native")]
-            crash_signals: options.crash_signals,
-        });
 
         #[cfg(feature = "panic")]
         {
