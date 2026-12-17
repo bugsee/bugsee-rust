@@ -47,7 +47,7 @@ fn run_as_child_if_requested() {
     let _guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(&dir)
-            .native_crash_capture(true)
+            .crash_signals(bugsee::CrashSignals::DEFAULT)
             // The child must not try to deliver anything; the parent is what
             // recovers and delivers.
             .with_transport(Arc::new(MockTransport::default())),
@@ -110,7 +110,7 @@ fn a_real_native_crash_is_recovered_into_a_deliverable_report() {
     let guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(&dir)
-            .native_crash_capture(false)
+            .crash_signals(bugsee::CrashSignals::NONE)
             .with_transport(mock.clone()),
     )
     .expect("relaunch");

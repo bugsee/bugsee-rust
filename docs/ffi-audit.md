@@ -32,10 +32,10 @@ production-quality binding, **P2** polish / later.
 
 - There is **no configuration surface**. Launch takes a token and (in a second
   function) an endpoint. A host cannot set `data_dir`, app version/build/package
-  id, `sample_rate`, `native_crash_capture`, `system_telemetry`, window/size
+  id, `sample_rate`, `crash_signals`, `system_telemetry`, window/size
   caps, or `report_panics_from_hook` — all of which exist in `LaunchOptions` and
   most of which a managed runtime *must* set (a JVM/V8/CLR host owns native
-  crash handling and needs `native_crash_capture = false`, or the coexistence
+  crash handling and needs `crash_signals = NONE` (or just the kinds it uses itself left out), or the coexistence
   work in #6 has to carry the whole load).
 - Adding `bugsee_launch_with_X` per option does not scale and is exactly the
   shape that breaks ABI each time.

@@ -83,9 +83,12 @@ impl LaunchConfig {
         let mut options = LaunchOptions::new(self.token.trim())
             .app_version(bugsee::app_version!())
             .app_package_id(bugsee::app_package_id!())
-            // Note: a pending SDK change replaces `native_crash_capture(bool)` with
-            // `crash_signals(..)`; whichever change merges second updates this call.
-            .native_crash_capture(self.native_crash_capture)
+            // The toggle maps to the SDK's default set (on) or none (off).
+            .crash_signals(if self.native_crash_capture {
+                bugsee::CrashSignals::DEFAULT
+            } else {
+                bugsee::CrashSignals::NONE
+            })
             .report_panics_from_hook(self.report_panics_from_hook)
             .system_telemetry(self.system_telemetry)
             .release_health(self.release_health);

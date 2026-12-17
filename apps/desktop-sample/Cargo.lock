@@ -714,6 +714,7 @@ dependencies = [
  "backtrace",
  "bugsee-core",
  "bugsee-native",
+ "bugsee-native-api",
  "bugsee-panic",
  "libc",
  "rustls",

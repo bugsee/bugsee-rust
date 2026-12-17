@@ -58,7 +58,7 @@ fn child_entry() {
     let dir = PathBuf::from(std::env::var(DIR_ENV).unwrap());
     let mut options = LaunchOptions::new("APP_TOKEN")
         .data_dir(dir.join("data"))
-        .native_crash_capture(false)
+        .crash_signals(bugsee::CrashSignals::NONE)
         .with_transport(Arc::new(Unreachable));
     if kind == "exit_flush" {
         options = options.flush_at_exit(Duration::from_secs(2));
@@ -91,7 +91,7 @@ fn relaunch(dir: &Path) -> Vec<Value> {
     let guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(dir.join("data"))
-            .native_crash_capture(false)
+            .crash_signals(bugsee::CrashSignals::NONE)
             .with_transport(mock.clone()),
     )
     .expect("relaunch");

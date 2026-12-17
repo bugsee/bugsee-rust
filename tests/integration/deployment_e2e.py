@@ -107,7 +107,7 @@ fn launch(data_dir: &str) -> bugsee::LaunchGuard {
             .app_build("1")
             .data_dir(data_dir)
             .endpoint(env!("BUGSEE_ENDPOINT").to_string())
-            .native_crash_capture(true),
+            .crash_signals(bugsee::CrashSignals::DEFAULT),
     )
     .expect("launch")
 }

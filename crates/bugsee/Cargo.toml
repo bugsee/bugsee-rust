@@ -12,6 +12,9 @@ description = "Bugsee SDK for Rust — crash, panic, and error reporting with ba
 bugsee-core = { workspace = true }
 bugsee-panic = { workspace = true, optional = true }
 bugsee-native = { workspace = true, optional = true }
+# The `CrashSignals` type is part of the facade API even without the `native`
+# feature; the crate is dependency-free.
+bugsee-native-api = { workspace = true }
 serde_json = { workspace = true }
 backtrace = "0.3"
 # ureq 3.6 made aws-lc-rs its default TLS provider (needs cmake + a C toolchain,

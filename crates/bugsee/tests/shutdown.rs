@@ -198,7 +198,7 @@ fn child_entry() {
     }
     let mut options = LaunchOptions::new("APP_TOKEN")
         .data_dir(dir.join("data"))
-        .native_crash_capture(false)
+        .crash_signals(bugsee::CrashSignals::NONE)
         .with_transport(Arc::new(FileTransport {
             dir: dir.clone(),
             fail: std::env::var(FAIL_ENV).is_ok(),
@@ -432,7 +432,7 @@ fn relaunch(dir: &Path) -> Vec<Value> {
     let guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(dir.join("data"))
-            .native_crash_capture(false)
+            .crash_signals(bugsee::CrashSignals::NONE)
             .with_transport(mock.clone()),
     )
     .expect("relaunch");
@@ -702,7 +702,7 @@ fn shutdown_is_idempotent() {
     let guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(&dir)
-            .native_crash_capture(false)
+            .crash_signals(bugsee::CrashSignals::NONE)
             .with_transport(mock.clone()),
     )
     .expect("launch");

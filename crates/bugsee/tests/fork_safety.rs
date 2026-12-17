@@ -163,7 +163,7 @@ fn a_forked_child_keeps_reporting_and_the_parent_is_unaffected() {
     let _guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(&data)
-            .native_crash_capture(false)
+            .crash_signals(bugsee::CrashSignals::NONE)
             .with_transport(FileTransport::new(&out)),
     )
     .expect("launch");
@@ -215,7 +215,7 @@ fn the_child_keeps_the_scope_the_parent_set_before_forking() {
     let _guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(&data)
-            .native_crash_capture(false)
+            .crash_signals(bugsee::CrashSignals::NONE)
             .with_transport(FileTransport::new(&out)),
     )
     .expect("launch");
@@ -264,7 +264,7 @@ fn bundles_via_relaunch(data: &Path) -> Vec<Value> {
     let guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(data)
-            .native_crash_capture(false)
+            .crash_signals(bugsee::CrashSignals::NONE)
             .with_transport(mock.clone()),
     )
     .expect("relaunch");
@@ -283,7 +283,7 @@ fn a_crash_in_the_child_is_recovered_as_the_childs_not_the_parents() {
     let guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(&data)
-            .native_crash_capture(true)
+            .crash_signals(bugsee::CrashSignals::DEFAULT)
             .with_transport(Arc::new(MockTransport::default())),
     )
     .expect("launch");
@@ -335,7 +335,7 @@ fn a_child_that_crashes_before_touching_the_sdk_does_not_blame_its_parent() {
     let guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(&data)
-            .native_crash_capture(true)
+            .crash_signals(bugsee::CrashSignals::DEFAULT)
             .with_transport(Arc::new(MockTransport::default())),
     )
     .expect("launch");
@@ -385,7 +385,7 @@ fn forking_while_another_thread_is_capturing_never_deadlocks_the_child() {
     let _guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(&data)
-            .native_crash_capture(false)
+            .crash_signals(bugsee::CrashSignals::NONE)
             .with_transport(FileTransport::new(&out)),
     )
     .expect("launch");
@@ -467,7 +467,7 @@ fn a_worker_that_crashed_is_recovered_by_the_next_worker_while_the_master_lives(
     let _master = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(&data)
-            .native_crash_capture(true)
+            .crash_signals(bugsee::CrashSignals::DEFAULT)
             .with_transport(FileTransport::new(&out)),
     )
     .expect("launch");
@@ -519,7 +519,7 @@ fn a_panic_in_the_child_before_touching_the_sdk_does_not_write_into_the_parents_
     let _guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(&data)
-            .native_crash_capture(false)
+            .crash_signals(bugsee::CrashSignals::NONE)
             .with_transport(FileTransport::new(&out)),
     )
     .expect("launch");
@@ -561,7 +561,7 @@ fn a_child_that_falls_back_to_memory_does_not_write_into_the_parents_session() {
     let guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(&data)
-            .native_crash_capture(false)
+            .crash_signals(bugsee::CrashSignals::NONE)
             .with_transport(FileTransport::new(&out)),
     )
     .expect("launch");
@@ -646,7 +646,7 @@ fn a_child_in_memory_mode_does_not_resend_the_parents_unsent_reports() {
     let guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(blocker.join("data"))
-            .native_crash_capture(false)
+            .crash_signals(bugsee::CrashSignals::NONE)
             .with_transport(Arc::new(AllowTransport {
                 allow: allow.clone(),
                 inner: FileTransport::new(&out),

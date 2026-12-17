@@ -69,7 +69,7 @@ fn launch(data_dir: &str) -> bugsee::LaunchGuard {
         LaunchOptions::new("E2E_TOKEN")
             .data_dir(data_dir)
             .endpoint("http://127.0.0.1:1/v2".to_string())
-            .native_crash_capture(true),
+            .crash_signals(bugsee::CrashSignals::DEFAULT),
     )
     .expect("launch")
 }
