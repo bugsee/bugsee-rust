@@ -111,6 +111,8 @@ impl Bugsee {
         // waits for the very lock we would be holding.
         RECORDER.ensure_registered();
         RESOLUTION.ensure_registered();
+        // Locked under RECORDER at publication and under REVIVING at revival.
+        REVIVE_INFO.ensure_registered();
         // `revive_after_fork` locks NATIVE under REVIVING; register it here so
         // that lock is never first-registered while another is held.
         #[cfg(feature = "native")]
