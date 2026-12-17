@@ -26,7 +26,7 @@ The proposal is five layers with one contract each:
 
 The out-of-process pieces then become: a **sender sink** composed with the in-process backend by the facade (OOP-2, OOP-4, OOP-6, OOP-7), **evidence writers** that use `bugsee-evidence` and nothing else (the monitor's dump engine, the WER helper, the exit observer, the supervisor), and **resolver and handshake work** in core (OOP-1, OOP-9). None of them re-implements a handler, a marker writer, a lock, or a report builder.
 
-Migration is eleven refactor PRs (M1 to M10, with M6 in two parts) plus one test-only PR (M0), each with byte-identical wire and report output (section 6) and no change of behaviour that an application can observe (M10 changes local paths and identifiers and changes a few local rules on purpose, all listed in the M10 row, and changes the generation id types that `bugsee::core` re-exports, 3.4 rule 10), then the re-scoped OOP-1. One of the refactor PRs (M10) moves the on-disk layout to the owner-decided target of section 3.4: `capture/generations/<id>/` with `parts/` holding only part folders and a `crash/` directory for everything that is not captured data.
+Migration is eleven refactor PRs (M1 to M10, with M6 in two parts) plus one test-only PR (M0), each with byte-identical wire and report output (section 6) and no change of behaviour that an application can observe (M10 changes local paths and identifiers and changes a few local rules on purpose, all listed in the M10 row, and changes the generation id types that `bugsee::core` re-exports and the `bugsee-native-api` config accessor, 3.4 rule 10), then the re-scoped OOP-1. One of the refactor PRs (M10) moves the on-disk layout to the owner-decided target of section 3.4: `capture/generations/<id>/` with `parts/` holding only part folders and a `crash/` directory for everything that is not captured data.
 
 ---
 
@@ -414,7 +414,7 @@ Roles: **FE** front-end, **SK** sink, **WR** evidence writer (a program that wri
 
 **Revised OOP order and scope.**
 
-1. **Base PRs M0 to M10 (section 6)** come first and change no application-visible behaviour (M10 changes local paths and identifiers, the local rules listed in the M10 row, and the id types re-exported through `bugsee::core`, 3.4 rule 10). By decision 5 the recovery-side stage (M0, M1, M8, M9, M10) may be enough to start OOP-1, and the handler-side stage (M2 to M7) must precede OOP-2.
+1. **Base PRs M0 to M10 (section 6)** come first and change no application-visible behaviour (M10 changes local paths and identifiers, the local rules listed in the M10 row, the id types re-exported through `bugsee::core` and the `bugsee-native-api` config accessor, 3.4 rule 10). By decision 5 the recovery-side stage (M0, M1, M8, M9, M10) may be enough to start OOP-1, and the handler-side stage (M2 to M7) must precede OOP-2.
 2. **OOP-1 (#117), re-scoped** onto the base: resolver overlay and handshake reads, the runtime side of `Defer` and the switch of the post-decision sites to `Release`, `gc_orphans` probes, `crash.exit` reader and exit-class domain, the dump-level attach gate (replacing the doc's "attach option": `Stacks` recorded in `crash.done` and still allowed), the boot-clock stall cap, the deferral flag. Fixture writers use `bugsee-evidence::store` and the `layout` path helpers of the new tree (M10), so the files they write, and where, come from the same modules the monitor will use.
 3. **OOP-2** then adds no format or lock code, only the monitor.
 4. **OOP-3, OOP-6, OOP-7, then OOP-4, OOP-5, OOP-8 to OOP-12** keep the doc's dependency order, with the difference that OOP-4 touches no handler logic, and OOP-6 and OOP-7 touch the Unix handler only in the three ways listed in the OOP-6 row.
@@ -434,7 +434,7 @@ The out-of-process doc's section 11 is amended minimally (pointers and the renam
 
 ## 6. Migration plan
 
-Every PR: no behaviour change an application can observe (M10 is the one step with deliberate, listed local changes: paths, identifiers, a stronger `gc_orphans` rule, the dropped order filter, the health guards, the legacy removal and the id types re-exported through `bugsee::core`), byte-identical `crash.info`/`crash.modules` and report output, `cargo build --workspace --all-targets`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all --check` green, plus the Windows host for anything marked W. **Risk** marks: **H** signal-handler code path or Windows hook, **M** moves code that handlers or locks use, **L** additive or test-only.
+Every PR: no behaviour change an application can observe (M10 is the one step with deliberate, listed local changes: paths, identifiers, a stronger `gc_orphans` rule, the dropped order filter, the health guards, the legacy removal, the id types re-exported through `bugsee::core` and the `bugsee-native-api` config accessor), byte-identical `crash.info`/`crash.modules` and report output, `cargo build --workspace --all-targets`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all --check` green, plus the Windows host for anything marked W. **Risk** marks: **H** signal-handler code path or Windows hook, **M** moves code that handlers or locks use, **L** additive or test-only.
 
 | # | PR | What changes | Test strategy | Risk |
 |---|---|---|---|---|
