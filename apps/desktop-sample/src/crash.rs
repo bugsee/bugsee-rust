@@ -400,8 +400,10 @@ mod tests {
         for kind in [
             CrashKind::AccessViolation,
             CrashKind::StackOverflow,
+            CrashKind::Breakpoint,
             CrashKind::Abort,
             CrashKind::InvalidParameter,
+            CrashKind::PureCall,
         ] {
             assert!(CrashKind::ALL.contains(&kind));
         }

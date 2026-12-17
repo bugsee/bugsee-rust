@@ -135,7 +135,14 @@ impl Render for ConsoleWindow {
                                 .text_color(kind_color(line.kind, &row_colors))
                                 .child(line.kind.label()),
                         )
-                        .child(div().flex_1().min_w_0().child(line.text.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(line.text.clone()),
+                        )
                 })
                 .collect()
         })

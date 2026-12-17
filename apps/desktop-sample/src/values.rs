@@ -25,7 +25,7 @@ pub fn parse_params(text: &str) -> Map<String, Value> {
         .filter_map(|part| {
             let (key, value) = part.split_once('=')?;
             let key = key.trim();
-            (!key.is_empty()).then(|| (key.to_string(), parse_value(value)))
+            (!key.is_empty()).then(|| (key.to_string(), parse_value(value.trim())))
         })
         .collect()
 }
@@ -72,6 +72,11 @@ mod tests {
         assert_eq!(params["screen"], json!("home"));
         assert_eq!(params["count"], json!(3));
         assert_eq!(params["ok"], json!(true));
+    }
+
+    #[test]
+    fn param_values_are_trimmed() {
+        assert_eq!(parse_params("screen = home ")["screen"], json!("home"));
     }
 
     #[test]

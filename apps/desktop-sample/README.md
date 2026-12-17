@@ -118,7 +118,7 @@ sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
 Running also needs a graphical session and a Vulkan or OpenGL driver. The build and the
 tests do not need a display; the windows themselves have not been exercised under a
 Linux desktop by the author, only compiled, linted and unit-tested in a Linux container
-and in CI.
+(and by the CI workflow).
 
 ### Windows
 
