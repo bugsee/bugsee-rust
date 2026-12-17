@@ -41,6 +41,8 @@ In-process capture is already shipped on Linux, macOS, Windows and Android (**[V
 
 ## 3. What in-process capture cannot see
 
+> Note: on Windows the in-process backend is no longer `crash-handler`; it is the SDK's own hooks (`crates/bugsee-native/src/windows_hooks.rs`, #41). Mentions of `crash-handler` for Windows below describe the earlier state.
+
 Current handler facts **[V]** from `crates/bugsee-native/src/lib.rs` and PROGRESS.md: Unix uses the SDK's own signal handler writing an allocation-free `crash.info` marker with frame PCs; Windows uses `crash-handler` (SEH/VEH plus unhandled-exception filter); module map snapshotted at install into `crash.modules`; no minidump is actually written in-process today (recovery *consumes* `crash.minidump` if present — **[V]** `recovery.rs:25,110`).
 
 | Crash class | In-process today | Why in-process is limited | What a monitor adds |

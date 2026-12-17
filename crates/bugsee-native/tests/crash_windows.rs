@@ -148,6 +148,14 @@ fn windows_crashes() {
     // The CRT abort() IS observable: SIGABRT, reported as the abort family.
     let (output, marker) = spawn_child("crt_abort");
     assert!(!output.status.success(), "[crt_abort] child must die");
+    // Ended the way an `abort()` ends without the SDK (fast-fail, which Windows
+    // Error Reporting sees), not by an exit(3) from the SIGABRT hook.
+    assert_eq!(
+        output.status.code().map(|c| c as u32),
+        Some(0xC000_0409),
+        "[crt_abort] abort() must still fast-fail: {:?}",
+        output.status
+    );
     assert!(
         marker.contains("signal=6"),
         "[crt_abort] no SIGABRT marker: {marker:?}"
