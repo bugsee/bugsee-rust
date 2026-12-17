@@ -142,6 +142,10 @@ impl BitAnd for CrashSignals {
 
 /// The kinds in `self` that are not in `rhs`: `CrashSignals::ALL - CrashSignals::SEGV
 /// - CrashSignals::BUS` is every kind but the two a managed runtime uses itself.
+///
+/// Subtracting every supported kind leaves only the reserved bits, which
+/// [`CrashSignals::resolve`] treats as "no supported bit" and so as every
+/// supported kind; to select nothing, use [`CrashSignals::NONE`].
 impl Sub for CrashSignals {
     type Output = Self;
     fn sub(self, rhs: Self) -> Self {
