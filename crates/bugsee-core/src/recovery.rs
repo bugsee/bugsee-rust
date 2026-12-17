@@ -959,16 +959,13 @@ fn is_fresh(signal: &SignalInfo, info: &PanicInfo) -> bool {
 /// is named only for completeness. `0` (no marker) and anything else is
 /// `UNKNOWN`.
 fn signal_name(number: i32) -> &'static str {
-    signal_name_for(
-        number,
-        cfg!(any(
-            target_vendor = "apple",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        )),
-    )
+    // Numbering family by the platform's own `SIGBUS` (10 on Apple/BSD/illumos,
+    // 7 on Linux); Windows uses the Linux numbers the native crate translates to.
+    #[cfg(unix)]
+    let bsd = libc::SIGBUS == 10;
+    #[cfg(not(unix))]
+    let bsd = false;
+    signal_name_for(number, bsd)
 }
 
 /// [`signal_name`] with the numbering family explicit: `bsd` selects the
