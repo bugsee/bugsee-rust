@@ -1,0 +1,6 @@
+# gpui-ce 0.3.0 (through its dependencies) needs Rust 1.96, far above the SDK's
+# 1.89 MSRV. This file only affects this directory; the SDK workspace is
+# untouched. CI installs the same exact version.
+[toolchain]
+channel = "1.97.1"
+components = ["clippy", "rustfmt"]

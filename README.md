@@ -63,6 +63,15 @@ cargo fmt --all --check
 
 MSRV is 1.89 and `Cargo.lock` is committed (CI builds with `--locked`).
 
+### Sample app
+
+[`apps/desktop-sample`](./apps/desktop-sample) is a desktop app (a GUI built with
+[gpui-ce](https://github.com/gpui-ce/gpui-ce)) for trying the SDK by hand: launch
+options, reports, errors, panics, native crashes, logs, attachments and network
+capture, across several windows and displays. It is not part of the SDK: it sits outside
+the workspace with its own lockfile and toolchain, so none of the commands above build
+it. See its README for how to run it on macOS, Linux and Windows.
+
 ## License
 
 MIT. See [LICENSE](./LICENSE).
