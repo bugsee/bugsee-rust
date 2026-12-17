@@ -2315,9 +2315,10 @@ mod imp {
         const NESTED_WINDOW: usize = 1 << 20;
 
         struct Previous(UnsafeCell<MaybeUninit<[libc::sigaction; 6]>>);
-        // SAFETY: each entry is written by `install` (as the `oldact` of the
-        // `sigaction` that arms its signal), before the handler can run for that
-        // signal, and only read by the handler afterwards.
+        // SAFETY: each entry is written by `install` (read with `sigaction(NULL)`
+        // and stored before the handler is installed for its signal, and rewritten
+        // only when the saved disposition really changed), and only read by the
+        // handler.
         unsafe impl Sync for Previous {}
         static PREVIOUS: Previous = Previous(UnsafeCell::new(MaybeUninit::zeroed()));
 
@@ -2568,7 +2569,7 @@ mod imp {
         }
 
         /// Make `mask` the selected set, saving each newly armed signal's previous
-        /// disposition in the same call that arms it. Arming comes first and is
+        /// disposition just before the call that arms it. Arming comes first and is
         /// all-or-nothing (a failure puts back what this call armed and changes
         /// nothing else); only then are deselected signals given back.
         ///
@@ -2593,6 +2594,8 @@ mod imp {
                 let before = ARMED_MASK.load(Ordering::Acquire);
                 let selected_before = SELECTED_MASK.load(Ordering::Acquire);
                 let mut now = before;
+                // What THIS call installed (and so may undo on failure).
+                let mut installed = 0u16;
                 for (i, sig) in SIGNALS.iter().enumerate() {
                     let bit = SIGNAL_BITS[i];
                     // Still armed (selected before, or left behind under a host's
@@ -2625,6 +2628,7 @@ mod imp {
                         }
                         let mut old: libc::sigaction = core::mem::zeroed();
                         if libc::sigaction(*sig, &sa, &mut old) == 0 {
+                            installed |= bit;
                             if !same_disposition(&old, &*prev.add(i)) {
                                 *prev.add(i) = old;
                             }
@@ -2632,7 +2636,7 @@ mod imp {
                             let err = std::io::Error::last_os_error();
                             // Roll back what this call took over.
                             for (j, done) in SIGNALS.iter().enumerate().take(i) {
-                                if now & SIGNAL_BITS[j] != 0 && before & SIGNAL_BITS[j] == 0 {
+                                if installed & SIGNAL_BITS[j] != 0 {
                                     libc::sigaction(*done, prev.add(j), core::ptr::null_mut());
                                 }
                             }
