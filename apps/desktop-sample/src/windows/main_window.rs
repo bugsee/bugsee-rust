@@ -47,6 +47,7 @@ impl Main {
             data_dir: ui::new_input(cx, &config.data_dir),
             config,
             outcome: None,
+            launching: false,
         }
     }
 
