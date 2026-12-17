@@ -104,9 +104,9 @@ Two lists of names exist outside the owning modules: `health.rs:397` hard-codes 
  │ panic hook (managed, normal  │── panic.info via layout ──┐               └──────────────┬───────────────┘
  │ thread, not a CrashEvent)    │                           ▼                              │ writes
  └──────────────────────────────┘                 ┌─────────────────────────────────────────▼─────────┐
- out-of-process writers (monitor dump engine,     │ bugsee-evidence: layout · format · parse · store · │
- WER helper, exit observer, supervisor)  ────────▶│ signal · lock · bootclock      (one definition per  │
-                                                  │ format: format/store write, parse reads; versioned) │
+ out-of-process writers (monitor dump engine,     │ bugsee-evidence: layout · format · parse · store ·│
+ WER helper, exit observer, supervisor)  ────────▶│ signal · lock · bootclock  (one definition per    │
+                                                  │ format: format/store write, parse reads; versioned)│
                                                   └─────────────────────────────────────────┬─────────┘
                                                                                             │ reads
                                                   bugsee-core::recovery:  resolve ▶ wait on writers ▶ build report
