@@ -1,0 +1,467 @@
+//
+//  build.rs
+//  bugsee-core
+//
+//  Copyright © 2026 Bugsee. All rights reserved.
+//
+
+//! Building the report from resolved evidence.
+
+use serde_json::Map;
+
+use crate::model::crash::{CrashReport, ExceptionInfo, SOURCE_SDK};
+use crate::model::enums::{IssueType, Severity, TriggerType};
+use crate::model::environment::{source_arch, source_platform};
+use crate::model::report::Source;
+use crate::panic_info::PanicInfo;
+use crate::reporting::{ExtraFile, ReportMeta};
+use crate::signature::panic_signature;
+
+use bugsee_evidence::parse::{parse_crash_info, read_modules, ModuleEntry, SignalInfo};
+use bugsee_evidence::signal::signal_name;
+
+use super::liveness::panic_is_recent;
+use super::resolve::{resolve, ResolvedEvidence};
+use super::{PendingSession, RecoveredReport};
+
+/// POSIX `SIGABRT` — the signal an aborting Rust panic raises.
+const SIGABRT: i32 = 6;
+
+/// Knobs for [`build_report_with`]. None yet; the type is the place for them.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct BuildOptions {}
+
+/// Build the crash report for a pending session. Precedence: a *fresh* aborting
+/// panic (`SIGABRT` + a recent panic snapshot) correlates into one managed event;
+/// any other native signal yields the thin native variant; a lone panic snapshot
+/// is a fatal **unwinding** panic; and a session with neither is an abnormal
+/// termination.
+pub fn build_report(pending: &PendingSession, timestamp: i64) -> RecoveredReport {
+    build_report_with(&resolve(pending), timestamp, &BuildOptions::default())
+}
+
+/// [`build_report`] over already-resolved evidence. Same precedence.
+pub fn build_report_with(
+    evidence: &ResolvedEvidence,
+    timestamp: i64,
+    _options: &BuildOptions,
+) -> RecoveredReport {
+    let has_native = evidence.minidump.is_some() || evidence.crash_info.is_some();
+    let signal = read_signal_info(evidence);
+    let panic = evidence
+        .panic_info
+        .as_ref()
+        .and_then(|p| PanicInfo::read_from(p));
+
+    match (has_native, panic) {
+        // Correlate ONLY a fresh panic snapshot with a SIGABRT — a stale snapshot
+        // left by a caught/foreign-contained panic must not be welded onto an
+        // unrelated later crash.
+        (true, Some(info))
+            if signal.as_ref().map(|s| s.number) == Some(SIGABRT)
+                && signal.as_ref().map(|s| is_fresh(s, &info)).unwrap_or(false) =>
+        {
+            build_correlated(evidence, info, timestamp)
+        }
+        (true, _) => build_native(evidence, timestamp),
+        // A lone panic snapshot with NO native signal is an uncaught UNWINDING
+        // panic — the Rust default, and the case that previously went entirely
+        // unreported. Two invariants make this unambiguous:
+        //   1. `report_caught` DELETES the snapshot for a contained panic, so a
+        //      surviving snapshot means nothing caught it;
+        //   2. the session's liveness marker is only kept across a clean
+        //      shutdown when `Recorder::drop` sees `thread::panicking()`, i.e.
+        //      the process was unwinding out of `main` because of this panic.
+        // So we report the panic itself rather than a generic abnormal exit.
+        //
+        // ...unless the session kept capturing long after the snapshot, in
+        // which case the panic was survived and something else ended it.
+        (false, Some(info)) if panic_is_recent(evidence, &info) => {
+            build_fatal_panic(info, timestamp)
+        }
+        (false, Some(_)) | (false, None) => build_abnormal_exit(evidence, timestamp),
+    }
+}
+
+/// A fatal uncaught **unwinding** panic, recovered on the next launch. Same
+/// managed shape as the aborting-panic path ([`build_correlated`]) — the two
+/// differ only in how the process died, which the contract does not encode for
+/// a managed variant.
+fn build_fatal_panic(info: PanicInfo, timestamp: i64) -> RecoveredReport {
+    build_managed_panic(info, timestamp, Vec::new())
+}
+
+fn read_modules_of(evidence: &ResolvedEvidence) -> Vec<ModuleEntry> {
+    evidence
+        .modules
+        .as_deref()
+        .map(read_modules)
+        .unwrap_or_default()
+}
+
+fn read_signal_info(evidence: &ResolvedEvidence) -> Option<SignalInfo> {
+    let path = evidence.crash_info.as_ref()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(parse_crash_info(&text))
+}
+
+/// A Rust panic that aborted into `SIGABRT` — one managed crash event carrying
+/// the panic frames/message, with the signal recorded via the exception
+/// `domain` (the contract reserves the `signal` object for the native variant,
+/// so a managed variant must not emit it).
+fn build_correlated(
+    evidence: &ResolvedEvidence,
+    info: PanicInfo,
+    timestamp: i64,
+) -> RecoveredReport {
+    build_managed_panic(info, timestamp, read_minidump(evidence))
+}
+
+/// The managed panic report both panic branches build: one crash event carrying
+/// the panic frames and message. A plain managed crash: `domain` is null
+/// (matches the live `build_panic` path and the contract; the SIGABRT of an
+/// aborting panic is implied).
+fn build_managed_panic(
+    info: PanicInfo,
+    timestamp: i64,
+    extra_files: Vec<ExtraFile>,
+) -> RecoveredReport {
+    let frame_sigs: Vec<String> = info
+        .frames
+        .iter()
+        .filter(|f| !f.hidden)
+        .map(|f| f.trace.clone())
+        .collect();
+    let signature = panic_signature("panic", &info.reason, &frame_sigs, false, None);
+    let crash = CrashReport {
+        source_sdk: SOURCE_SDK.to_string(),
+        source_platform: source_platform().to_string(),
+        source_arch: source_arch().to_string(),
+        uuid: None,
+        timestamp,
+        handled: false,
+        obfuscated: false,
+        ndk_crash: false,
+        exception_type: "exception".into(),
+        signatures: vec![signature.clone()],
+        exception: ExceptionInfo {
+            name: "panic".into(),
+            reason: reason_with_location(&info),
+            domain: None,
+            frames: info.frames,
+            cause: None,
+        },
+    };
+    RecoveredReport {
+        meta: crash_meta(vec![signature], TriggerType::Crash),
+        crash_json: crash.to_bytes().unwrap_or_default(),
+        extra_files,
+        session_app: None,
+    }
+}
+
+fn reason_with_location(info: &PanicInfo) -> String {
+    match &info.file {
+        Some(file) => format!("{} ({}:{}:{})", info.reason, file, info.line, info.column),
+        None => info.reason.clone(),
+    }
+}
+
+fn read_minidump(evidence: &ResolvedEvidence) -> Vec<ExtraFile> {
+    let mut extra = Vec::new();
+    if let Some(dump) = &evidence.minidump {
+        if let Ok(data) = std::fs::read(dump) {
+            extra.push(ExtraFile {
+                filename: format!("{}.minidump", crate::util::random_hex(10)),
+                file_type: "minidump".into(),
+                data,
+            });
+        }
+    }
+    extra
+}
+
+/// Attribute keys of the last-known context on an abnormal-exit report. They
+/// live in the report's attributes (the crash document has no place for them),
+/// under a prefix a host's own attributes do not use.
+pub const EXIT_ATTR_PREFIX: &str = "bugsee.exit.";
+
+/// An abnormal termination: the process just stopped. The crash document and its
+/// signature stay the same for every such exit (they group together); what the
+/// dead session left on disk rides alongside, as report attributes (when it
+/// started, how long it ran, what its capture window held, its last handled
+/// errors, each as a scalar) and as the application identity of the release that died.
+fn build_abnormal_exit(evidence: &ResolvedEvidence, timestamp: i64) -> RecoveredReport {
+    let signature = panic_signature(
+        "AppExit",
+        "Application terminated abnormally",
+        &[],
+        true,
+        Some("AppExit::Unknown"),
+    );
+    let crash = CrashReport {
+        source_sdk: SOURCE_SDK.to_string(),
+        source_platform: source_platform().to_string(),
+        source_arch: source_arch().to_string(),
+        uuid: None,
+        timestamp,
+        handled: true,
+        obfuscated: false,
+        ndk_crash: false,
+        exception_type: "exception".into(),
+        signatures: vec![signature.clone()],
+        exception: ExceptionInfo {
+            name: "AppExit".into(),
+            reason: "Application terminated abnormally".into(),
+            domain: Some("AppExit::Unknown".into()),
+            frames: Vec::new(),
+            cause: None,
+        },
+    };
+    let context = crate::context::SessionContext::read(&evidence.parts_dir);
+    let counts = crate::capture::export::channel_counts(&evidence.parts_dir);
+    let mut meta = crash_meta(vec![signature], TriggerType::Crash);
+    // Scalars only: nothing nested, so no consumer has to guess at the shape.
+    let mut put = |key: String, value: serde_json::Value| {
+        meta.attrs.insert(format!("{EXIT_ATTR_PREFIX}{key}"), value);
+    };
+    // The newest thing the session captured is the last sign of life. Without a
+    // single record `timestamp` is just when recovery ran, so say nothing.
+    let captured = !counts.is_empty();
+    if captured {
+        put("last_activity".into(), serde_json::Value::from(timestamp));
+    }
+    if let Some(ctx) = &context {
+        if ctx.started_at > 0 {
+            put(
+                "session_started".into(),
+                serde_json::Value::from(ctx.started_at),
+            );
+            if captured {
+                put(
+                    "session_duration_ms".into(),
+                    serde_json::Value::from(timestamp.saturating_sub(ctx.started_at).max(0)),
+                );
+            }
+        }
+        for (i, e) in ctx.errors.iter().enumerate() {
+            let n = i + 1;
+            put(
+                format!("last_error.{n}"),
+                serde_json::Value::from(e.summary.clone()),
+            );
+            put(
+                format!("last_error.{n}.timestamp"),
+                serde_json::Value::from(e.ts),
+            );
+        }
+    }
+    for (channel, n) in counts {
+        put(format!("capture.{channel}"), serde_json::Value::from(n));
+    }
+    RecoveredReport {
+        meta,
+        crash_json: crash.to_bytes().unwrap_or_default(),
+        extra_files: Vec::new(),
+        // An identity with neither a version nor a build says nothing.
+        session_app: context
+            .map(|c| c.app)
+            .filter(|a| a.version.is_some() || a.build.is_some()),
+    }
+}
+
+fn build_native(evidence: &ResolvedEvidence, timestamp: i64) -> RecoveredReport {
+    // Thin native variant: frames/threads are reconstructed server-side from the
+    // minidump. When the crash handler captured the crashing thread's frames, we
+    // ALSO compute a stable client-side dedup signature from module-relative
+    // offsets (mirroring the other native feeds) — this is what lets the
+    // local blacklist suppress a native crash-on-launch loop.
+    let signal = read_signal_info(evidence);
+    let modules = read_modules_of(evidence);
+    let signature = native_frame_signature(&modules, signal.as_ref());
+    let signatures: Vec<String> = signature.clone().into_iter().collect();
+
+    let mut crash = serde_json::json!({
+        // Same self-describing marker the managed variants carry — this document
+        // is hand-built rather than serialized from `CrashReport`, so it must be
+        // set explicitly here too.
+        "source_sdk": SOURCE_SDK,
+        "source_platform": source_platform(),
+        "source_arch": source_arch(),
+        "uuid": serde_json::Value::Null,
+        "timestamp": timestamp,
+        "handled": false,
+        "obfuscated": false,
+        "ndkCrash": true,
+        "exception_type": "native",
+        "signatures": signatures,
+    });
+
+    // The loaded-module map + the crashing thread's module-relative frames. This
+    // is what lets the backend symbolicate: it looks each module up in the
+    // symbol store by `code_id` (Mach-O LC_UUID / GNU build-id) and resolves
+    // `reladdr` within it. Modules without a code id are still reported (they
+    // give the crash address context) but can never resolve — an ELF needs
+    // `-Wl,--build-id` to be symbolicatable.
+    if !modules.is_empty() {
+        crash["modules"] = serde_json::Value::Array(
+            modules
+                .iter()
+                .map(|m| {
+                    let mut entry = serde_json::json!({
+                        "base_addr": format!("0x{:x}", m.base),
+                        "filename": m.name,
+                    });
+                    if m.size != usize::MAX {
+                        entry["end_addr"] = serde_json::Value::from(format!(
+                            "0x{:x}",
+                            m.base.saturating_add(m.size)
+                        ));
+                    }
+                    if !m.code_id.is_empty() {
+                        entry["code_id"] = serde_json::Value::from(m.code_id.clone());
+                    }
+                    entry
+                })
+                .collect(),
+        );
+    }
+    if let Some(info) = signal.as_ref() {
+        if !info.frames.is_empty() {
+            crash["frames"] = serde_json::Value::Array(
+                info.frames
+                    .iter()
+                    .map(|&pc| {
+                        let mut frame = serde_json::json!({ "addr": format!("0x{pc:x}") });
+                        if let Some((name, offset)) = resolve_module_offset(pc, &modules) {
+                            frame["module"] = serde_json::Value::from(name);
+                            frame["reladdr"] = serde_json::Value::from(offset);
+                        }
+                        frame
+                    })
+                    .collect(),
+            );
+        }
+    }
+    // The native variant always carries a `signal` object (part of its thin
+    // shape). If no crash-info marker was written (e.g. a minidump-only session),
+    // emit it with unknown/nulled fields rather than omitting it entirely.
+    let number = signal.as_ref().map(|s| s.number).unwrap_or(0);
+    crash["signal"] = serde_json::json!({
+        "number": number,
+        "name": signal_name(number),
+        "code": signal.as_ref().map(|s| s.code).unwrap_or(0),
+        "addr": signal.as_ref().map(|s| s.addr.clone()).unwrap_or_else(|| "0x0".into()),
+        "code_name": serde_json::Value::Null,
+        "abort_message": serde_json::Value::Null,
+        "cause": serde_json::Value::Null,
+    });
+    let crash_json = serde_json::to_vec(&crash).unwrap_or_default();
+
+    RecoveredReport {
+        meta: crash_meta(signature.into_iter().collect(), TriggerType::Crash),
+        crash_json,
+        extra_files: read_minidump(evidence),
+        session_app: None,
+    }
+}
+
+/// Compute a native crash dedup signature from the crashing thread's frame PCs
+/// resolved to `(module, offset)` via the install-time module map. Returns `None`
+/// when no frames or module map are available (recovery then sends no client
+/// signature, leaving dedup to the server, rather than a too-coarse one).
+fn native_frame_signature(modules: &[ModuleEntry], signal: Option<&SignalInfo>) -> Option<String> {
+    let signal = signal?;
+    if signal.frames.is_empty() {
+        return None;
+    }
+    if modules.is_empty() {
+        return None;
+    }
+    // Absolute PC → (module, pc - base); frames in modules loaded after the
+    // install-time snapshot resolve to nothing and are skipped.
+    let frames: Vec<(String, u64)> = signal
+        .frames
+        .iter()
+        .filter_map(|&pc| resolve_module_offset(pc, modules))
+        .collect();
+    if frames.is_empty() {
+        return None;
+    }
+    Some(crate::signature::native_signature(
+        signal_name(signal.number),
+        &frames,
+    ))
+}
+
+/// The module whose loaded range `[base, base + size)` contains `pc` (the one
+/// with the largest such base), and the offset within it. A PC outside every
+/// module's range yields `None` — it is SKIPPED rather than misattributed to the
+/// nearest-below module with a bogus, ASLR-unstable offset that would defeat the
+/// crash-loop blacklist (F25).
+fn resolve_module_offset(pc: usize, modules: &[ModuleEntry]) -> Option<(String, u64)> {
+    modules
+        .iter()
+        .filter(|m| m.base <= pc && pc - m.base < m.size)
+        .max_by_key(|m| m.base)
+        .map(|m| (m.name.clone(), (pc - m.base) as u64))
+}
+
+/// Max gap (ms) between a native crash and a panic snapshot for them to be
+/// treated as the same event. Prevents a stale `panic_info.bgsfile` (from a caught /
+/// foreign-contained panic) from being welded onto an unrelated later crash.
+const CORRELATION_WINDOW_MS: i64 = 10_000;
+
+/// Whether a panic snapshot is fresh enough (vs. the crash time) to correlate.
+fn is_fresh(signal: &SignalInfo, info: &PanicInfo) -> bool {
+    signal.time != 0
+        && info.timestamp != 0
+        && (signal.time - info.timestamp).abs() <= CORRELATION_WINDOW_MS
+}
+
+fn crash_meta(signatures: Vec<String>, trigger: TriggerType) -> ReportMeta {
+    ReportMeta {
+        issue_type: IssueType::Crash,
+        summary: None,
+        description: None,
+        labels: Vec::new(),
+        severity: Severity::default(),
+        email: None,
+        signatures,
+        source: Source {
+            trigger,
+            origin: None,
+        },
+        attrs: Map::new(),
+        attachments: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_report_delegates_to_build_report_with() {
+        let dir = std::env::temp_dir().join(format!(
+            "bugsee-build-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pending = PendingSession {
+            generation: 1,
+            parts_dir: dir.clone(),
+            minidump: None,
+            crash_info: None,
+            panic_info: None,
+        };
+        let a = build_report(&pending, 7);
+        let b = build_report_with(&resolve(&pending), 7, &BuildOptions::default());
+        assert_eq!(a.crash_json, b.crash_json);
+        assert_eq!(a.meta.signatures, b.meta.signatures);
+        assert!(String::from_utf8_lossy(&a.crash_json).contains("AppExit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
