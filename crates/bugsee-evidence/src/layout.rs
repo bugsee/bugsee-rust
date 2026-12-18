@@ -1,6 +1,6 @@
 //! File and directory names of the crash evidence, defined once.
 //!
-//! Every file the SDK owns carries a Bugsee-specific extension, so that no name
+//! Every file the SDK names itself carries a Bugsee-specific extension, so that no name
 //! can clash with one the operating system treats specially: data files use
 //! [`FILE_EXT`] and markers use [`META_EXT`] (lock files will use `bgslock`).
 //!
