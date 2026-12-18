@@ -9,8 +9,8 @@
 //! # Async-signal-safety
 //!
 //! Everything here is built and read at crash time, from a signal handler, an
-//! unhandled-exception filter or a CRT hook. So every type in this module is
-//! `Copy`, has no `Drop` glue, owns no heap memory and takes no lock; none of
+//! unhandled-exception filter or a CRT hook. So every value type in this
+//! module is `Copy`, has no `Drop` glue, owns no heap memory and takes no lock; none of
 //! its methods allocates. Keep it that way: a field that needs a destructor or a
 //! heap allocation does not belong in [`CrashEvent`].
 
