@@ -348,7 +348,7 @@ fn check(expect: Expect, crash: &Value) -> Result<(), String> {
     }
 }
 
-/// Every `crash.info` under `dir`, flattened onto one line (diagnostics only).
+/// Every `crash_info.bgsfile` under `dir`, flattened onto one line (diagnostics only).
 fn crash_info_files(dir: &std::path::Path) -> String {
     fn walk(dir: &std::path::Path, out: &mut Vec<String>) {
         let Ok(read) = std::fs::read_dir(dir) else {
@@ -358,7 +358,7 @@ fn crash_info_files(dir: &std::path::Path) -> String {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, out);
-            } else if path.file_name().is_some_and(|n| n == "crash.info") {
+            } else if path.file_name().is_some_and(|n| n == "crash_info.bgsfile") {
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
                 out.push(text.replace('\n', " | "));
             }
@@ -418,7 +418,7 @@ fn run_case(case: &Case) -> Result<(), String> {
         let crash = crash_json_from(&bundles[0]);
         check(case.expect, &crash).map_err(|e| {
             format!(
-                "{e}\n    crash.info left by the child: {left_behind}\n    child status: {:?}, stderr: {}",
+                "{e}\n    crash_info.bgsfile left by the child: {left_behind}\n    child status: {:?}, stderr: {}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
             )

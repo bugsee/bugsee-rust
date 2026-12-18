@@ -198,7 +198,7 @@ jobs:
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
 
       - name: Clippy (core, native, ffi)
-        run: cargo clippy --target "$TARGET" -p bugsee-core -p bugsee-native -p bugsee-ffi --all-targets -- -D warnings
+        run: cargo clippy --target "$TARGET" -p bugsee-evidence -p bugsee-core -p bugsee-native -p bugsee-ffi --all-targets -- -D warnings
 
       # Linking the cdylib proves the whole dependency graph (including the C
       # code in zstd-sys) cross-compiles, which clippy alone does not.
@@ -227,7 +227,7 @@ jobs:
           key: ios-${{ matrix.target }}
 
       - name: Clippy (core, native, ffi)
-        run: cargo clippy --target ${{ matrix.target }} -p bugsee-core -p bugsee-native -p bugsee-ffi --all-targets -- -D warnings
+        run: cargo clippy --target ${{ matrix.target }} -p bugsee-evidence -p bugsee-core -p bugsee-native -p bugsee-ffi --all-targets -- -D warnings
 
       - name: Build C ABI (staticlib)
         run: cargo build --release --target ${{ matrix.target }} -p bugsee-ffi

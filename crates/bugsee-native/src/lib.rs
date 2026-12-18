@@ -99,10 +99,10 @@ mod imp {
         target_os = "android"
     ))]
     const MAX_FRAMES: usize = 64;
-    /// Module-map file (base→name) written next to `crash.info` at install time and
-    /// read back by recovery to turn crash-time frame PCs into stable module offsets.
-    /// MUST match `bugsee_core::recovery::MODULES_NAME`.
-    const MODULES_NAME: &str = "crash.modules";
+    // `MODULES_NAME`: the module-map file (base→name) written next to `crash_info.bgsfile`
+    // at install time and read back by recovery to turn crash-time frame PCs into
+    // stable module offsets. Defined once, in the evidence layout.
+    use bugsee_evidence::layout::MODULES_NAME;
 
     /// Keeps the in-process crash handler installed for its lifetime (dropping it
     /// puts the previously installed handlers back).
@@ -1101,52 +1101,14 @@ mod imp {
     /// uses, mirroring `mach_to_signal` on Apple.
     ///
     /// `crash.json`'s `signal` object is shared across SDKs and consumers read a
-    /// POSIX signal there, so the platform vocabulary is translated once, here.
+    /// POSIX signal there, so the platform vocabulary is translated once, in
+    /// `bugsee_evidence::signal`; this is a thin call to it.
     /// An unrecognised exception reports 0 rather than being rounded to SIGABRT —
     /// the same choice the Apple mapping makes, because a wrong signal is worse
     /// than an honestly unknown one.
     #[cfg(any(windows, test))]
     fn exception_to_signal(code: i32) -> i32 {
-        const SIGILL: i32 = 4;
-        const SIGTRAP: i32 = 5;
-        const SIGABRT: i32 = 6;
-        const SIGBUS: i32 = 7;
-        const SIGFPE: i32 = 8;
-        const SIGSEGV: i32 = 11;
-
-        match code as u32 {
-            0xC000_0005 => SIGSEGV, // ACCESS_VIOLATION
-            // A stack overflow IS a memory fault; reporting it as SIGSEGV keeps it
-            // with the other faults rather than inventing a Windows-only number.
-            0xC000_00FD => SIGSEGV, // STACK_OVERFLOW
-            0xC000_001D => SIGILL,  // ILLEGAL_INSTRUCTION
-            0xC000_0096 => SIGILL,  // PRIVILEGED_INSTRUCTION
-            0x8000_0002 => SIGBUS,  // DATATYPE_MISALIGNMENT
-            0xC000_008C => SIGSEGV, // ARRAY_BOUNDS_EXCEEDED
-            0xC000_0094 => SIGFPE,  // INT_DIVIDE_BY_ZERO
-            0xC000_0095 => SIGFPE,  // INT_OVERFLOW
-            0xC000_008E => SIGFPE,  // FLT_DIVIDE_BY_ZERO
-            0x8000_0003 => SIGTRAP, // BREAKPOINT
-            // The CRT/abort family: these really are "the program gave up".
-            0xC000_0374 => SIGABRT, // HEAP_CORRUPTION
-            0x4000_0015 => SIGABRT, // FATAL_APP_EXIT
-            0xC000_000D => SIGABRT, // INVALID_PARAMETER
-            0xC000_0025 => SIGABRT, // NONCONTINUABLE_EXCEPTION (purecall)
-            // The fast-fail family. A real `__fastfail` (`int 0x29`) and
-            // `RaiseFailFastException` never reach an in-process handler, but the
-            // same codes DO arrive when raised as ordinary exceptions: 0xC0000420
-            // from `__int2c`/`NT_ASSERT`, and third-party `RaiseException` calls
-            // using these codes. They mean "the program gave up" like the above.
-            0xC000_0409 => SIGABRT, // STACK_BUFFER_OVERRUN (fast-fail / `/GS`)
-            0xC000_0602 => SIGABRT, // FAIL_FAST_EXCEPTION
-            0xC000_0420 => SIGABRT, // ASSERTION_FAILURE
-            0xC000_0006 => SIGBUS,  // IN_PAGE_ERROR (a failed mapped-file read)
-            0xC000_0090 | 0xC000_0091 | 0xC000_0093 => SIGFPE, // FLT_INVALID_OPERATION/OVERFLOW/UNDERFLOW
-            0xC000_008F | 0xC000_0092 => SIGFPE, // FLT_INEXACT_RESULT / FLT_STACK_CHECK
-            0xC000_02B4 | 0xC000_02B5 => SIGFPE, // FLT_MULTIPLE_FAULTS / FLT_MULTIPLE_TRAPS
-            0xC000_008D => SIGFPE,               // FLT_DENORMAL_OPERAND
-            _ => 0,
-        }
+        bugsee_evidence::signal::windows_exception_signal(code as u32)
     }
 
     /// The faulting ADDRESS for an access violation, or 0.
@@ -2416,9 +2378,9 @@ mod imp {
         const RETRY_LIMIT: usize = 16;
 
         /// How many faults are between "header written" and "outcome known". Only
-        /// the first writes `crash.info` up front (see `record_header`).
+        /// the first writes `crash_info.bgsfile` up front (see `record_header`).
         static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-        /// The generation of the header currently in `crash.info` (0 = none): a
+        /// The generation of the header currently in `crash_info.bgsfile` (0 = none): a
         /// handler may delete or extend the marker only while it is still its own.
         static OWNER: AtomicU64 = AtomicU64::new(0);
 
@@ -2760,7 +2722,7 @@ mod imp {
         }
 
         /// Append the unwound frames to the marker THIS handler wrote (generation
-        /// `generation`) — unless something else owns `crash.info` by now.
+        /// `generation`) — unless something else owns `crash_info.bgsfile` by now.
         unsafe fn complete_report(tid: i32, path: &[PathChar], regs: Regs, generation: u64) {
             lock_writing(tid);
             if OWNER.load(Ordering::Acquire) == generation
@@ -2883,7 +2845,7 @@ mod imp {
             }
         }
 
-        /// Does `crash.info` already hold a COMPLETE report of a fatal fault? Nothing
+        /// Does `crash_info.bgsfile` already hold a COMPLETE report of a fatal fault? Nothing
         /// may replace it: the process is dying of that one.
         fn report_is_complete() -> bool {
             let owner = OWNER.load(Ordering::Acquire);
@@ -2918,7 +2880,7 @@ mod imp {
             WRITING.store(0, Ordering::Release);
         }
 
-        /// The process is going to die of this fault: make sure `crash.info` has a
+        /// The process is going to die of this fault: make sure `crash_info.bgsfile` has a
         /// complete report of it.
         #[inline(never)]
         unsafe fn finish_fatal(
@@ -3708,6 +3670,30 @@ mod imp {
             assert_eq!(exception_to_signal(0xDEAD_BEEFu32 as i32), 0);
             assert_eq!(exception_to_signal(0), 0);
         }
+
+        #[test]
+        fn remaining_mapped_codes_are_pinned() {
+            assert_eq!(exception_to_signal(0xC000_0096u32 as i32), 4, "SIGILL");
+            assert_eq!(exception_to_signal(0xC000_008Cu32 as i32), 11, "SIGSEGV");
+            assert_eq!(exception_to_signal(0xC000_0095u32 as i32), 8, "SIGFPE");
+            assert_eq!(exception_to_signal(0xC000_008Eu32 as i32), 8, "SIGFPE");
+        }
+
+        /// Every number the mapping produces for a mapped code is named by the
+        /// Windows/Linux numbering family the reader uses (not `signal_name`,
+        /// which follows the build host).
+        #[test]
+        fn every_mapped_signal_is_named_by_the_reader() {
+            for &(code, expected) in bugsee_evidence::signal::WINDOWS_EXCEPTION_SIGNALS {
+                let n = exception_to_signal(code as i32);
+                assert_eq!(n, expected, "code {code:#x}");
+                assert_ne!(
+                    bugsee_evidence::signal::signal_name_for(n, false),
+                    "UNKNOWN",
+                    "code {code:#x}"
+                );
+            }
+        }
     }
 
     #[cfg(test)]
@@ -3881,10 +3867,11 @@ mod backend_plumbing_tests {
             dropped: dropped.clone(),
             seen: Default::default(),
         };
-        let handler = install_with(&fake, BackendConfig::new("/tmp/sess/crash.info")).unwrap();
+        let handler =
+            install_with(&fake, BackendConfig::new("/tmp/sess/crash_info.bgsfile")).unwrap();
         assert_eq!(
             fake.seen.lock().unwrap().as_deref(),
-            Some(std::path::Path::new("/tmp/sess/crash.info"))
+            Some(std::path::Path::new("/tmp/sess/crash_info.bgsfile"))
         );
         assert!(!dropped.load(Ordering::SeqCst), "installed while held");
         drop(handler);
@@ -3901,7 +3888,7 @@ mod backend_plumbing_tests {
 
     #[test]
     fn the_session_dir_is_the_markers_parent() {
-        let c = BackendConfig::new("/data/gen-3/crash.info");
+        let c = BackendConfig::new("/data/gen-3/crash_info.bgsfile");
         assert_eq!(c.session_dir(), Some(std::path::Path::new("/data/gen-3")));
     }
 

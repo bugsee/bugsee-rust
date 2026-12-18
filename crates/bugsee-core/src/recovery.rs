@@ -22,13 +22,14 @@ use crate::panic_info::{PanicInfo, PANIC_INFO_NAME};
 use crate::reporting::{ExtraFile, ReportMeta};
 use crate::signature::panic_signature;
 
-/// The native minidump file name written by the crash handler under a part dir.
-pub const MINIDUMP_NAME: &str = "crash.minidump";
-/// The async-signal-safe crash-info marker written by the native handler.
-pub const CRASH_INFO_NAME: &str = "crash.info";
-/// The install-time module map (`base→name`) written by the native handler.
-/// MUST match `bugsee_native`'s `MODULES_NAME`.
-pub const MODULES_NAME: &str = "crash.modules";
+// The evidence file names are defined once, in `bugsee_evidence::layout`.
+pub use bugsee_evidence::layout::{CRASH_INFO_NAME, MINIDUMP_NAME, MODULES_NAME};
+pub use bugsee_evidence::parse::ModuleEntry;
+use bugsee_evidence::parse::{parse_crash_info, read_modules, SignalInfo};
+use bugsee_evidence::signal::signal_name;
+// Only the unit tests below name this one directly.
+#[cfg(test)]
+use bugsee_evidence::signal::signal_name_for;
 /// POSIX `SIGABRT` — the signal an aborting Rust panic raises.
 const SIGABRT: i32 = 6;
 
@@ -825,19 +826,6 @@ fn native_frame_signature(pending: &PendingSession, signal: Option<&SignalInfo>)
     ))
 }
 
-/// A module from the install-time map.
-#[derive(Clone)]
-pub struct ModuleEntry {
-    pub base: usize,
-    /// Loaded address extent; `usize::MAX` when unknown (legacy map).
-    pub size: usize,
-    /// Mach-O `LC_UUID` / GNU build-id, lowercase hex. Empty when the module
-    /// carries none — the backend symbol store is keyed on this, so such a
-    /// module can never be symbolicated.
-    pub code_id: String,
-    pub name: String,
-}
-
 /// The module whose loaded range `[base, base + size)` contains `pc` (the one
 /// with the largest such base), and the offset within it. A PC outside every
 /// module's range yields `None` — it is SKIPPED rather than misattributed to the
@@ -851,93 +839,8 @@ fn resolve_module_offset(pc: usize, modules: &[ModuleEntry]) -> Option<(String, 
         .map(|m| (m.name.clone(), (pc - m.base) as u64))
 }
 
-/// Read the install-time module map. Current format is
-/// `<base_hex>\t<size_hex>\t<code_id>\t<name>`; two older shapes are still
-/// accepted so a marker written by a previous SDK build (and recovered after an
-/// upgrade) still yields a report:
-/// - `base \t size \t name` — no code id (pre-symbolication builds)
-/// - `base \t name`         — no size either; treated as unbounded, preserving
-///   the old nearest-module behavior for that entry only.
-fn read_modules(path: &Path) -> Vec<ModuleEntry> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    text.lines()
-        .filter_map(|line| {
-            let parts: Vec<&str> = line.splitn(4, '\t').collect();
-            let base = usize::from_str_radix(parts.first()?.trim(), 16).ok()?;
-            let size_of = |s: &str| usize::from_str_radix(s.trim(), 16).unwrap_or(usize::MAX);
-            match parts.len() {
-                4 => Some(ModuleEntry {
-                    base,
-                    size: size_of(parts[1]),
-                    code_id: parts[2].trim().to_string(),
-                    name: parts[3].to_string(),
-                }),
-                3 => Some(ModuleEntry {
-                    base,
-                    size: size_of(parts[1]),
-                    code_id: String::new(),
-                    name: parts[2].to_string(),
-                }),
-                2 => Some(ModuleEntry {
-                    base,
-                    size: usize::MAX,
-                    code_id: String::new(),
-                    name: parts[1].to_string(),
-                }),
-                _ => None,
-            }
-        })
-        .collect()
-}
-
-/// Parsed native crash-info marker.
-struct SignalInfo {
-    number: i32,
-    code: i32,
-    addr: String,
-    /// Crash time (epoch ms) written by the native handler; `0` if unknown.
-    time: i64,
-    /// Absolute PCs of the crashing thread's frames (resolved to module offsets
-    /// at signature time); empty if the handler captured none.
-    frames: Vec<usize>,
-}
-
-/// Parse the async-signal-safe `key=value` crash-info marker.
-fn parse_crash_info(text: &str) -> SignalInfo {
-    let mut number = 0;
-    let mut code = 0;
-    let mut addr = "0x0".to_string();
-    let mut time = 0;
-    let mut frames = Vec::new();
-    for line in text.lines() {
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        match k.trim() {
-            "signal" => number = v.trim().parse().unwrap_or(0),
-            "code" => code = v.trim().parse().unwrap_or(0),
-            "address" | "addr" => addr = v.trim().to_string(),
-            "time" => time = v.trim().parse().unwrap_or(0),
-            "frame" => {
-                let hex = v.trim().trim_start_matches("0x");
-                if let Ok(pc) = usize::from_str_radix(hex, 16) {
-                    frames.push(pc);
-                }
-            }
-            _ => {}
-        }
-    }
-    SignalInfo {
-        number,
-        code,
-        addr,
-        time,
-        frames,
-    }
-}
-
 /// Max gap (ms) between a native crash and a panic snapshot for them to be
-/// treated as the same event. Prevents a stale `panic.info` (from a caught /
+/// treated as the same event. Prevents a stale `panic_info.bgsfile` (from a caught /
 /// foreign-contained panic) from being welded onto an unrelated later crash.
 const CORRELATION_WINDOW_MS: i64 = 10_000;
 
@@ -946,42 +849,6 @@ fn is_fresh(signal: &SignalInfo, info: &PanicInfo) -> bool {
     signal.time != 0
         && info.timestamp != 0
         && (signal.time - info.timestamp).abs() <= CORRELATION_WINDOW_MS
-}
-
-/// POSIX signal name for a number, in the numbering of the platform this build
-/// runs on.
-///
-/// Recovery runs at the next launch of the same application on the same OS that
-/// wrote the marker, so the build's own numbering is the right one. Windows
-/// exception codes are translated to the Linux numbering by the native crate
-/// (so `7` is `SIGBUS` there). Apple numbers `SIGBUS` as `10` (and `7` is
-/// `SIGEMT`); the native marker records an Apple `SIGBUS` as `SIGSEGV`, so `10`
-/// is named only for completeness. `0` (no marker) and anything else is
-/// `UNKNOWN`.
-fn signal_name(number: i32) -> &'static str {
-    // Numbering family by the platform's own `SIGBUS` (10 on Apple/BSD/illumos and Linux on mips/sparc,
-    // 7 on Linux); Windows uses the Linux numbers the native crate translates to.
-    #[cfg(unix)]
-    let bsd = libc::SIGBUS == 10;
-    #[cfg(not(unix))]
-    let bsd = false;
-    signal_name_for(number, bsd)
-}
-
-/// [`signal_name`] with the numbering family explicit: `bsd` selects the
-/// Apple/BSD numbering (`SIGBUS` is `10`), otherwise the Linux/Windows one
-/// (`SIGBUS` is `7`).
-fn signal_name_for(number: i32, bsd: bool) -> &'static str {
-    match number {
-        4 => "SIGILL",
-        5 => "SIGTRAP",
-        6 => "SIGABRT",
-        7 if !bsd => "SIGBUS",
-        8 => "SIGFPE",
-        10 if bsd => "SIGBUS",
-        11 => "SIGSEGV",
-        _ => "UNKNOWN",
-    }
 }
 
 #[cfg(test)]
@@ -1108,7 +975,7 @@ mod tests {
                 parts_dir: parts,
                 minidump: None,
                 crash_info: None,
-                panic_info: panic_info.then(|| dir.join("panic.info")),
+                panic_info: panic_info.then(|| dir.join("panic_info.bgsfile")),
             };
             if panic_info {
                 crate::panic_info::PanicInfo {
@@ -1119,7 +986,7 @@ mod tests {
                     timestamp: crate::util::epoch_ms(),
                     frames: Vec::new(),
                 }
-                .write_to(&dir.join("panic.info"))
+                .write_to(&dir.join("panic_info.bgsfile"))
                 .unwrap();
             }
             discard(&dir, &pending);
@@ -1144,7 +1011,7 @@ mod tests {
         std::fs::create_dir_all(&parts).unwrap();
         // A worker-thread panic long ago (its snapshot was never deleted), then
         // the session kept capturing until it was killed.
-        let snapshot = dir.join("panic.info");
+        let snapshot = dir.join("panic_info.bgsfile");
         PanicInfo {
             reason: "old".into(),
             file: None,

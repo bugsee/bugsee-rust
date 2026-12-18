@@ -356,7 +356,7 @@ fn spawn_child(kind: &str) -> (std::process::Output, String, String) {
     let dir = std::env::temp_dir().join(format!("bugsee-hooks-{}-{kind}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let marker = dir.join("crash.info");
+    let marker = dir.join("crash_info.bgsfile");
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["windows_hooks", "--exact", "--nocapture"])
         .env(KIND_ENV, kind)

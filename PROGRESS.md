@@ -16,6 +16,7 @@ in [`DESIGN.md`](./DESIGN.md); the wire contract is `bugsee/specs` (`sdk/reporti
 
 | Crate | Role |
 |---|---|
+| `bugsee-evidence` | Std-only (`libc` on Unix) on-disk crash evidence contract: file names, `crash_info` and `crash_modules` readers, signal vocabulary. |
 | `bugsee-core` | Pure-`std` capture/persistence/export engine; recovery; queue; signatures. One contained `unsafe` (`kill(pid,0)` liveness probe, unix). |
 | `bugsee-panic` | Chained global panic observer + `catch_unwind` boundary guards. |
 | `bugsee-native-api` | Dependency-free contract for native fatal-crash backends (`CrashBackend`, `BackendGuard`, `BackendConfig`). Backend crates — in-process, and planned PLCrashReporter (Apple mobile) and Crashpad (Android) — depend on this, not on the SDK or each other. |
@@ -251,7 +252,7 @@ and build/MSRV. Fixed (all validated):
 - **Native crash dedup signature (new capability):** crash handler captures the crashing
   thread's frame PCs async-signal-safely (Apple: `ucontext` pc/fp + fault-safe
   `mach_vm_read_overwrite` FP-walk; Linux/Android: `backtrace::trace_unsynchronized`);
-  module map snapshotted at install (`crash.modules`); recovery computes
+  module map snapshotted at install (`crash_modules.bgsfile`); recovery computes
   `native_signature` from ASLR-invariant `pc − base` offsets → local blacklist can now
   suppress a native crash-on-launch loop. Proven by a real macOS SIGSEGV subprocess test.
 - **Build:** MSRV → 1.86 (icu/idna floor), `Cargo.lock` committed, CI msrv `--locked`.

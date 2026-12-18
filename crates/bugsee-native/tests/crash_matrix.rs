@@ -233,12 +233,12 @@ fn scratch_dir(kind: &str) -> PathBuf {
 
 fn crash(kind: &str) -> Crashed {
     let dir = scratch_dir(kind);
-    let marker = dir.join("crash.info");
+    let marker = dir.join("crash_info.bgsfile");
     let output = spawn_child(kind, &marker);
 
     let c = Crashed {
         marker: std::fs::read_to_string(&marker).unwrap_or_default(),
-        modules: std::fs::read_to_string(dir.join("crash.modules")).unwrap_or_default(),
+        modules: std::fs::read_to_string(dir.join("crash_modules.bgsfile")).unwrap_or_default(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         status: output.status,
     };
@@ -359,7 +359,7 @@ fn crash_matrix() {
 #[test]
 fn a_hung_handler_is_killed_instead_of_hanging() {
     let dir = scratch_dir("hung");
-    let marker = dir.join("crash.info");
+    let marker = dir.join("crash_info.bgsfile");
     let c_path = std::ffi::CString::new(marker.to_str().unwrap()).unwrap();
     // SAFETY: valid NUL-terminated path.
     assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
@@ -387,7 +387,7 @@ fn a_hung_handler_is_killed_instead_of_hanging() {
 #[test]
 fn a_previously_installed_handler_still_runs_after_ours() {
     let dir = scratch_dir("host");
-    let marker = dir.join("crash.info");
+    let marker = dir.join("crash_info.bgsfile");
     let output = spawn_child("host_handler", &marker);
     let written = std::fs::read_to_string(&marker).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&dir);

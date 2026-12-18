@@ -442,7 +442,7 @@ fn run_child(mode: &str, kind: &str, set: u16, host: bool) -> Outcome {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let marker = dir.join("crash.info");
+    let marker = dir.join("crash_info.bgsfile");
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["child_entry", "--exact", "--nocapture"])
         .env(MODE_ENV, mode)

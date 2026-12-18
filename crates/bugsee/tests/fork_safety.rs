@@ -359,7 +359,7 @@ fn a_child_that_crashes_before_touching_the_sdk_does_not_blame_its_parent() {
         .into_iter()
         .flatten()
         .flatten()
-        .map(|d| d.path().join("crash.info"))
+        .map(|d| d.path().join("crash_info.bgsfile"))
         .filter(|p| p.exists())
         .collect();
     assert!(
@@ -539,7 +539,7 @@ fn a_panic_in_the_child_before_touching_the_sdk_does_not_write_into_the_parents_
         .into_iter()
         .flatten()
         .flatten()
-        .map(|d| d.path().join("panic.info"))
+        .map(|d| d.path().join("panic_info.bgsfile"))
         .filter(|p| p.exists())
         .collect();
     assert!(
@@ -594,7 +594,7 @@ fn a_child_that_falls_back_to_memory_does_not_write_into_the_parents_session() {
         .into_iter()
         .flatten()
         .flatten()
-        .map(|d| d.path().join("panic.info"))
+        .map(|d| d.path().join("panic_info.bgsfile"))
         .filter(|p| p.exists())
         .collect();
     assert!(

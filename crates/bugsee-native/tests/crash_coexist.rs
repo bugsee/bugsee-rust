@@ -703,7 +703,7 @@ fn child() {
 fn run(kind: &str, test: &str) -> (std::process::Output, String) {
     let dir = std::env::temp_dir().join(format!("bugsee-coexist-{kind}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let marker = dir.join("crash.info");
+    let marker = dir.join("crash_info.bgsfile");
     let child = Command::new(std::env::current_exe().unwrap())
         .args([test, "--exact", "--nocapture"])
         .env(KIND_ENV, kind)
@@ -738,7 +738,7 @@ fn run(kind: &str, test: &str) -> (std::process::Output, String) {
                 })
                 .unwrap_or_default();
             let left = std::fs::read_to_string(&marker).unwrap_or_default();
-            panic!("{kind}: the child hung; {seen}; crash.info={left:?}");
+            panic!("{kind}: the child hung; {seen}; crash_info.bgsfile={left:?}");
         }
     };
     let written = std::fs::read_to_string(&marker).unwrap_or_default();

@@ -15,7 +15,7 @@
 //! when it started, which application version and build it was, and the last
 //! handled errors it reported.
 //!
-//! One small JSON file, `parts/<gen>/context.json`, with a single writer at a
+//! One small JSON file, `parts/<gen>/context.bgsfile`, with a single writer at a
 //! time: the thread that starts the session's pipeline writes it once, then the
 //! capture worker owns it and rewrites it each time a handled error is going
 //! out. Never on the crash path. It is temp-file-and-rename (not fsynced), so a
@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::environment::{App, Environment};
 
 /// The context file's name under a session's part directory.
-pub const CONTEXT_FILE: &str = "context.json";
+pub const CONTEXT_FILE: &str = bugsee_evidence::layout::CONTEXT_NAME;
 /// Handled errors kept (the newest).
 pub const MAX_ERRORS: usize = 5;
 /// Characters of an error's description kept.
@@ -128,7 +128,7 @@ mod tests {
         ctx.note_error(2_000, "io::Error: disk gone");
         ctx.write(&d).unwrap();
         assert_eq!(SessionContext::read(&d), Some(ctx));
-        assert!(!d.join("context.json.tmp").exists());
+        assert!(!d.join("context.bgsfile.tmp").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

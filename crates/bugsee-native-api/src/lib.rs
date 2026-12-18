@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn backend_config_defaults_to_default() {
-        let c = BackendConfig::new("/x/crash.info");
+        let c = BackendConfig::new("/x/crash_info.bgsfile");
         assert_eq!(c.crash_signals, CrashSignals::DEFAULT);
         let c = c.with_crash_signals(CrashSignals::SEGV);
         assert_eq!(c.crash_signals, CrashSignals::SEGV);
@@ -405,7 +405,7 @@ mod tests {
         // SAFETY: does nothing.
         unsafe impl CrashObserver for O {}
 
-        let c = BackendConfig::new("/x/crash.info");
+        let c = BackendConfig::new("/x/crash_info.bgsfile");
         assert_eq!(c.dump_level, DumpLevel::Minimal);
         assert_eq!(c.sinks().len(), 0);
         assert_eq!(c.observers().len(), 0);

@@ -113,19 +113,19 @@ fn output_with_timeout(mut cmd: Command, limit: std::time::Duration) -> std::pro
     }
 }
 
-/// Returns the child's output, its `crash.info` and its `crash.modules`.
+/// Returns the child's output, its `crash_info.bgsfile` and its `crash_modules.bgsfile`.
 fn spawn_child(kind: &str) -> (std::process::Output, String, String) {
     let dir = std::env::temp_dir().join(format!("bugsee-win-{}-{kind}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let marker = dir.join("crash.info");
+    let marker = dir.join("crash_info.bgsfile");
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["windows_crashes", "--exact", "--nocapture"])
         .env(KIND_ENV, kind)
         .env(PATH_ENV, &marker);
     let output = output_with_timeout(cmd, std::time::Duration::from_secs(60));
     let written = std::fs::read_to_string(&marker).unwrap_or_default();
-    let modules = std::fs::read_to_string(dir.join("crash.modules")).unwrap_or_default();
+    let modules = std::fs::read_to_string(dir.join("crash_modules.bgsfile")).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&dir);
     (output, written, modules)
 }
