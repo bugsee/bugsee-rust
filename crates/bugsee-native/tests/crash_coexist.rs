@@ -738,7 +738,7 @@ fn run(kind: &str, test: &str) -> (std::process::Output, String) {
                 })
                 .unwrap_or_default();
             let left = std::fs::read_to_string(&marker).unwrap_or_default();
-            panic!("{kind}: the child hung; {seen}; crash.info={left:?}");
+            panic!("{kind}: the child hung; {seen}; crash_info.bgsfile={left:?}");
         }
     };
     let written = std::fs::read_to_string(&marker).unwrap_or_default();
