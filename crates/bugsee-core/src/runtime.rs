@@ -594,6 +594,10 @@ enum UploadMsg {
     Stop(Sender<()>),
 }
 
+/// The fork epoch ([`crate::fork::fork_epoch`]) whose lock registry has been reset
+/// (0: the original process, whose registry is its own).
+static REGISTRY_RESET_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The running capture pipeline.
 pub struct Recorder {
     tx: Sender<Msg>,
@@ -612,12 +616,6 @@ pub struct Recorder {
     /// Lets a crash handler ask the worker to drain in-flight entries
     /// ([`crate::crash_flush`]). `None` in memory mode (nothing to flush to).
     crash_flush: Option<CrashFlush>,
-    /// The fork epoch ([`crate::fork::fork_epoch`]) whose lock registry this
-    /// recorder has already dealt with: the epoch it was built in (the registry is
-    /// its own, nothing to reset) or the one a revival reset it for. A retried
-    /// revival then does not reset again under threads an earlier attempt may
-    /// have started, and a recorder revived outside a fork resets nothing.
-    registry_reset_epoch: u64,
 }
 
 /// The two pipeline threads and the channels that feed them.
@@ -808,7 +806,6 @@ impl Recorder {
             worker: Some(pipeline.worker),
             uploader: Some(pipeline.uploader),
             crash_flush: pipeline.crash_flush,
-            registry_reset_epoch: crate::fork::fork_epoch(),
         })
     }
 
@@ -835,20 +832,18 @@ impl Recorder {
         sampler: Option<Box<dyn TelemetrySampler>>,
     ) -> std::io::Result<()> {
         // The registry of held claims is the parent's, and may be mid-update.
-        // Once per child: a retry after a failed attempt may already have
-        // threads (the uploader) taking claims.
+        // Once per fork epoch for the whole process (not per recorder): a retry
+        // after a failed attempt, or a second recorder, may already have threads
+        // taking claims. The original process is epoch 0 and never resets.
         let epoch = crate::fork::fork_epoch();
-        if self.registry_reset_epoch != epoch {
-            // SAFETY: the threads that use the registry (this recorder's worker,
-            // uploader and crash-flush helper, and the recovery pass) were the
-            // parent's and do not exist in the child, and a thread of this
-            // recorder is started only after this point (a retry skips the reset,
-            // by the epoch check above, and a recorder not in a fork child never
-            // gets here: the epoch is unchanged since it was built). Other
-            // facade entry points wait on the revival lock, so none runs
-            // concurrently.
+        if REGISTRY_RESET_EPOCH.swap(epoch, Ordering::SeqCst) != epoch {
+            // SAFETY: the threads that use the registry (the worker, uploader and
+            // crash-flush helper of every recorder, and the recovery pass) were
+            // the parent's and do not exist in the child, and the first revival
+            // of an epoch resets before it starts any thread of its own (every
+            // later one skips, by the swap above). Other facade entry points wait
+            // on the revival lock, so none runs concurrently.
             unsafe { crate::claim::reset_after_fork() };
-            self.registry_reset_epoch = epoch;
         }
 
         // The parent's threads are not ours to join; drop their handles without

@@ -1,3 +1,9 @@
+//
+//  claim_dying.rs
+//  bugsee-core
+//
+//  Copyright © 2026 Bugsee. All rights reserved.
+//
 //! A process a fatal-crash handler has declared dying starts no claim and does
 //! not sweep leftover lock files either. One test, so the process-wide flag is
 //! this process's own.

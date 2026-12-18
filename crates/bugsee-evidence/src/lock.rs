@@ -59,8 +59,8 @@
 //! its "a fatal-crash handler has declared the process dying" refusal in front
 //! of [`try_claim`], [`try_claim_lenient`] and [`remove_if_free`] (these three
 //! are ungated here: a writer that can be dying must add its own check), and
-//! calls [`reset_after_fork`] when it revives a fork child. Scratch-file names and the once-only warnings use the
-//! small local helpers below.
+//! calls [`reset_after_fork`] when it revives a fork child. Scratch-file names
+//! and the once-only warnings use the small local helpers below.
 
 use std::cell::UnsafeCell;
 use std::fs::{File, OpenOptions};
@@ -769,6 +769,7 @@ mod os {
         Ok(Lock::Unsupported)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
