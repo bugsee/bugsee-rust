@@ -728,6 +728,7 @@ name = "bugsee-core"
 version = "0.1.0"
 dependencies = [
  "backtrace",
+ "bugsee-evidence",
  "getrandom 0.4.4",
  "libc",
  "serde",
@@ -760,6 +761,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bugsee-evidence"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "bugsee-log"
 version = "0.1.0"
 dependencies = [
@@ -773,6 +781,7 @@ version = "0.1.0"
 dependencies = [
  "backtrace",
  "bugsee-core",
+ "bugsee-evidence",
  "bugsee-native-api",
  "libc",
  "mach2 0.8.1",
