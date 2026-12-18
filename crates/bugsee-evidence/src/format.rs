@@ -187,6 +187,14 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_header_fits_without_truncation() {
+        let mut w = ByteWriter::new();
+        crash_info::header(&mut w, i32::MIN, i32::MIN, usize::MAX, i64::MIN, usize::MAX);
+        assert!(w.as_bytes().len() < CAPACITY);
+        assert!(text(&w).ends_with(&format!("frame=0x{:x}\n", usize::MAX)));
+    }
+
+    #[test]
     fn extremes_and_truncation() {
         let mut w = ByteWriter::new();
         w.dec(i64::MIN);
