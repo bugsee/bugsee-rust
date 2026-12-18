@@ -612,10 +612,12 @@ pub struct Recorder {
     /// Lets a crash handler ask the worker to drain in-flight entries
     /// ([`crate::crash_flush`]). `None` in memory mode (nothing to flush to).
     crash_flush: Option<CrashFlush>,
-    /// The pid of the fork child whose lock registry this recorder already reset,
-    /// so a retried revival does not reset it again under the threads an earlier
-    /// attempt may have started. 0 until the first revival.
-    registry_reset_pid: u32,
+    /// The fork epoch ([`crate::fork::fork_epoch`]) whose lock registry this
+    /// recorder has already dealt with: the epoch it was built in (the registry is
+    /// its own, nothing to reset) or the one a revival reset it for. A retried
+    /// revival then does not reset again under threads an earlier attempt may
+    /// have started, and a recorder revived outside a fork resets nothing.
+    registry_reset_epoch: u64,
 }
 
 /// The two pipeline threads and the channels that feed them.
@@ -806,7 +808,7 @@ impl Recorder {
             worker: Some(pipeline.worker),
             uploader: Some(pipeline.uploader),
             crash_flush: pipeline.crash_flush,
-            registry_reset_pid: 0,
+            registry_reset_epoch: crate::fork::fork_epoch(),
         })
     }
 
@@ -835,16 +837,18 @@ impl Recorder {
         // The registry of held claims is the parent's, and may be mid-update.
         // Once per child: a retry after a failed attempt may already have
         // threads (the uploader) taking claims.
-        let pid = std::process::id();
-        if self.registry_reset_pid != pid {
+        let epoch = crate::fork::fork_epoch();
+        if self.registry_reset_epoch != epoch {
             // SAFETY: the threads that use the registry (this recorder's worker,
             // uploader and crash-flush helper, and the recovery pass) were the
             // parent's and do not exist in the child, and a thread of this
             // recorder is started only after this point (a retry skips the reset,
-            // by the pid check above). Other facade entry points wait on the
-            // revival lock, so none runs concurrently.
+            // by the epoch check above, and a recorder not in a fork child never
+            // gets here: the epoch is unchanged since it was built). Other
+            // facade entry points wait on the revival lock, so none runs
+            // concurrently.
             unsafe { crate::claim::reset_after_fork() };
-            self.registry_reset_pid = pid;
+            self.registry_reset_epoch = epoch;
         }
 
         // The parent's threads are not ours to join; drop their handles without

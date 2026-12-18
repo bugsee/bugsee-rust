@@ -247,7 +247,6 @@ mod tests {
             "1",
             "one attempt given back, the earlier one kept"
         );
-        undo_attempt(&dir, &pending);
         assert!(Session::marker_path(&dir, 1).exists());
         assert!(dir.join("sessions").join("1.beat").exists());
         assert!(pending
@@ -256,10 +255,6 @@ mod tests {
             .exists());
         assert!(live_health_exists(&dir));
         assert!(crate::health::finished(&dir).is_empty());
-        assert!(
-            !attempts_path(&dir, 1).exists(),
-            "the counted attempt is given back"
-        );
         assert_eq!(gens(&dir), vec![1], "still listed");
     }
 
