@@ -20,8 +20,8 @@ use crate::reporting::{ExtraFile, ReportMeta};
 
 pub use build::{build_report, build_report_with, BuildOptions, EXIT_ATTR_PREFIX};
 pub use liveness::{
-    bump_attempts, claim_pending, discard, find_pending, find_pending_bounded, gc_orphans,
-    undo_attempt,
+    bump_attempts, claim_pending, discard, discard_with, find_pending, find_pending_bounded,
+    gc_orphans, undo_attempt, DiscardMode,
 };
 pub use resolve::{resolve, ResolvedEvidence};
 
@@ -198,6 +198,90 @@ mod tests {
             got,
             vec![(1, SessionStatus::Crashed), (2, SessionStatus::Abnormal)]
         );
+    }
+
+    /// A dead session with a marker, heartbeat, attempt counter, a live health
+    /// record and an evidence directory holding a snapshot.
+    fn dead_session(dir: &Path) -> PendingSession {
+        use crate::health::HealthTracker;
+        let env = crate::model::environment::Environment::detect_with(
+            "0",
+            &Default::default(),
+            &Default::default(),
+        );
+        marker(dir, 1, "0");
+        HealthTracker::start(dir, 1, &env).unwrap();
+        let parts = dir.join("parts").join("1");
+        std::fs::create_dir_all(&parts).unwrap();
+        std::fs::write(parts.join("crash.info"), "x").unwrap();
+        let pending = find_pending(dir, u64::MAX).pop().expect("pending");
+        assert_eq!(bump_attempts(dir, &pending), 1);
+        // A stale heartbeat (a fresh one would make the session look alive).
+        let beat = dir.join("sessions").join("1.beat");
+        let f = std::fs::File::create(&beat).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+        pending
+    }
+
+    fn live_health_exists(dir: &Path) -> bool {
+        std::fs::read_dir(dir.join("health"))
+            .map(|r| {
+                r.flatten()
+                    .any(|e| e.file_name().to_string_lossy().ends_with(".live.json"))
+            })
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn deferring_a_discard_leaves_the_session_pending_and_undoes_the_attempt() {
+        let dir = tmp();
+        let pending = dead_session(&dir);
+        assert!(live_health_exists(&dir), "precondition");
+        discard_with(&dir, &pending, DiscardMode::Defer);
+        assert!(Session::marker_path(&dir, 1).exists());
+        assert!(dir.join("sessions").join("1.beat").exists());
+        assert!(pending.parts_dir.join("crash.info").exists());
+        assert!(live_health_exists(&dir));
+        assert!(crate::health::finished(&dir).is_empty());
+        assert!(
+            !attempts_path(&dir, 1).exists(),
+            "the counted attempt is given back"
+        );
+        assert_eq!(gens(&dir), vec![1], "still listed");
+    }
+
+    #[test]
+    fn releasing_a_discard_settles_the_session_but_keeps_its_evidence() {
+        use crate::health::SessionStatus;
+        let dir = tmp();
+        let pending = dead_session(&dir);
+        discard_with(&dir, &pending, DiscardMode::Release);
+        assert!(!Session::marker_path(&dir, 1).exists());
+        assert!(!dir.join("sessions").join("1.beat").exists());
+        assert!(!attempts_path(&dir, 1).exists());
+        assert!(
+            pending.parts_dir.join("crash.info").exists(),
+            "evidence kept"
+        );
+        assert!(!live_health_exists(&dir));
+        let got: Vec<_> = crate::health::finished(&dir)
+            .iter()
+            .map(|r| (r.generation, r.status))
+            .collect();
+        assert_eq!(got, vec![(1, SessionStatus::Abnormal)]);
+        assert!(gens(&dir).is_empty(), "no longer pending");
+    }
+
+    #[test]
+    fn deleting_a_discard_removes_the_evidence_too() {
+        let dir = tmp();
+        let pending = dead_session(&dir);
+        discard_with(&dir, &pending, DiscardMode::Delete);
+        assert!(!pending.parts_dir.exists());
+        assert!(!Session::marker_path(&dir, 1).exists());
+        assert!(!attempts_path(&dir, 1).exists());
+        assert!(gens(&dir).is_empty());
     }
 
     #[test]

@@ -222,11 +222,40 @@ fn marker_is_fresh(marker: &Path) -> bool {
         .unwrap_or(true)
 }
 
+/// What [`discard_with`] does with a session's on-disk state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscardMode {
+    /// Settle the health record, then remove the marker, heartbeat, attempt
+    /// counter and the evidence directory: the evidence is spent. This is what
+    /// [`discard`] does.
+    Delete,
+    /// Settle the health record and remove the marker, heartbeat and attempt
+    /// counter, so the session is neither recovered nor delivered twice, but
+    /// **keep** the evidence directory for a later sweep. For a writer that may
+    /// still be alive.
+    Release,
+    /// Leave everything in place (marker, heartbeat, evidence, the live health
+    /// record), write no finished health record, and give back the attempt that
+    /// [`bump_attempts`] counted, so the session is found again by the next scan.
+    Defer,
+}
+
 /// Remove a recovered session's on-disk state. The liveness marker is removed
 /// **first**: a crash between the steps then leaks a parts directory (later
 /// GC'able via [`gc_orphans`]) rather than leaving a marker that would re-recover
 /// a phantom empty report or duplicate the already-delivered one.
+///
+/// Equivalent to [`discard_with`] with [`DiscardMode::Delete`].
 pub fn discard(data_dir: &Path, pending: &PendingSession) {
+    discard_with(data_dir, pending, DiscardMode::Delete);
+}
+
+/// [`discard`] with a choice of what is kept; see [`DiscardMode`].
+pub fn discard_with(data_dir: &Path, pending: &PendingSession, mode: DiscardMode) {
+    if mode == DiscardMode::Defer {
+        undo_attempt(data_dir, pending);
+        return;
+    }
     // The session's health record is settled here, whatever became of its report
     // (delivered, deduplicated, dropped by `before_send`): the session crashed
     // either way. Callers hold the recovery claim, and `discard` runs only once
@@ -242,7 +271,9 @@ pub fn discard(data_dir: &Path, pending: &PendingSession) {
     let _ = std::fs::remove_file(sessions.join(format!("{}.alive", pending.generation)));
     let _ = std::fs::remove_file(sessions.join(format!("{}.beat", pending.generation)));
     let _ = std::fs::remove_file(sessions.join(format!("{}.attempts", pending.generation)));
-    let _ = std::fs::remove_dir_all(&pending.parts_dir);
+    if mode == DiscardMode::Delete {
+        let _ = std::fs::remove_dir_all(&pending.parts_dir);
+    }
 }
 
 /// How a dead session ended: `Crashed` when the crash handlers left evidence (a

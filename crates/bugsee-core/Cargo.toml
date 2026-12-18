@@ -24,5 +24,6 @@ backtrace = "0.3"
 libc = "0.2"
 
 [dev-dependencies]
+bugsee-evidence = { workspace = true, features = ["test-hooks"] }
 serde_json = { workspace = true }
 proptest = "1"
