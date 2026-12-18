@@ -1,7 +1,7 @@
 //! File and directory names of the crash evidence, defined once.
 //!
-//! The helpers here describe the layout as it is today; the names are what every
-//! writer and the reader share, so none of them may be spelled anywhere else.
+//! The names are what every writer and the reader share, so none of them may be
+//! spelled anywhere else. Path helpers are added by the steps that need them.
 
 /// The native minidump file name written by the crash handler under a part dir.
 pub const MINIDUMP_NAME: &str = "crash.minidump";

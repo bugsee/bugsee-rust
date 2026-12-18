@@ -1101,7 +1101,8 @@ mod imp {
     /// uses, mirroring `mach_to_signal` on Apple.
     ///
     /// `crash.json`'s `signal` object is shared across SDKs and consumers read a
-    /// POSIX signal there, so the platform vocabulary is translated once, here.
+    /// POSIX signal there, so the platform vocabulary is translated once, in
+    /// `bugsee_evidence::signal`; this is a thin call to it.
     /// An unrecognised exception reports 0 rather than being rounded to SIGABRT —
     /// the same choice the Apple mapping makes, because a wrong signal is worse
     /// than an honestly unknown one.
@@ -3668,6 +3669,14 @@ mod imp {
             // "could not be named".
             assert_eq!(exception_to_signal(0xDEAD_BEEFu32 as i32), 0);
             assert_eq!(exception_to_signal(0), 0);
+        }
+
+        #[test]
+        fn remaining_mapped_codes_are_pinned() {
+            assert_eq!(exception_to_signal(0xC000_0096u32 as i32), 4, "SIGILL");
+            assert_eq!(exception_to_signal(0xC000_008Cu32 as i32), 11, "SIGSEGV");
+            assert_eq!(exception_to_signal(0xC000_0095u32 as i32), 8, "SIGFPE");
+            assert_eq!(exception_to_signal(0xC000_008Eu32 as i32), 8, "SIGFPE");
         }
 
         /// Every number the mapping produces for a mapped code is named by the
