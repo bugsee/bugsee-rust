@@ -14,7 +14,7 @@
 //!
 //! What core adds is one rule: a process that a fatal-crash handler has declared
 //! dying starts no claim, so [`try_claim`], [`try_claim_lenient`] and
-//! [`remove_if_free`] refuse while `crash_flush::is_dying()` is set.
+//! `remove_if_free` refuse while `crash_flush::is_dying()` is set.
 
 use std::path::Path;
 
