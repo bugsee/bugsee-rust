@@ -58,6 +58,7 @@ impl ByteWriter {
     }
 
     /// Append a signed decimal.
+    #[inline(never)]
     pub fn dec(&mut self, v: i64) {
         // Work in unsigned magnitude so `i64::MIN` (whose negation overflows) is
         // handled correctly: `(v as u64).wrapping_neg()` is the two's-complement
@@ -88,6 +89,7 @@ impl ByteWriter {
     }
 
     /// Append lowercase hex with no prefix and no leading zeros (`0` for zero).
+    #[inline(never)]
     pub fn hex(&mut self, mut v: usize) {
         if v == 0 {
             self.byte(b'0');
@@ -114,10 +116,15 @@ impl ByteWriter {
 pub mod crash_info {
     use super::ByteWriter;
 
+    // `header` and `frame` are `inline(always)` and `dec`/`hex` are
+    // `inline(never)` on purpose: that reproduces the stack frames the handler
+    // had when this code lived in `bugsee-native` (measured, see the PR), so the
+    // formatter adds nothing to the small-alternate-stack budget.
+
     /// The guaranteed header: signal, code, fault address and crash time
     /// (epoch ms), then, when `pc` is non-zero, the interrupted instruction as
     /// the first `frame=` line.
-    #[inline(never)]
+    #[inline(always)]
     pub fn header(w: &mut ByteWriter, signo: i32, code: i32, addr: usize, time_ms: i64, pc: usize) {
         w.s(b"signal=");
         w.dec(signo as i64);
@@ -134,7 +141,7 @@ pub mod crash_info {
     }
 
     /// One `frame=0x<pc>` line.
-    #[inline(never)]
+    #[inline(always)]
     pub fn frame(w: &mut ByteWriter, pc: usize) {
         w.s(b"frame=0x");
         w.hex(pc);
