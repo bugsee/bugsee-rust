@@ -703,7 +703,7 @@ fn child() {
 fn run(kind: &str, test: &str) -> (std::process::Output, String) {
     let dir = std::env::temp_dir().join(format!("bugsee-coexist-{kind}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let marker = dir.join("crash.info");
+    let marker = dir.join("crash_info.bgsfile");
     let child = Command::new(std::env::current_exe().unwrap())
         .args([test, "--exact", "--nocapture"])
         .env(KIND_ENV, kind)

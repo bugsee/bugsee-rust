@@ -64,7 +64,7 @@ fn records_on_disk(data: &Path) -> usize {
             let p = e.path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.to_string_lossy().ends_with("events.user.part") {
+            } else if p.to_string_lossy().ends_with("events.user.bgsfile") {
                 n += RecordIter::new(&std::fs::read(&p).unwrap()).count();
             }
         }
@@ -336,7 +336,7 @@ fn a_dying_process_recovers_nothing_and_leaves_the_session_pending() {
     let payload = br#"{"timestamp":100,"level":1,"source":2,"message":"x"}"#;
     let mut bytes = Vec::new();
     bugsee_core::capture::record::frame(100, payload, &mut bytes);
-    std::fs::write(part.join("log.part"), &bytes).unwrap();
+    std::fs::write(part.join("log.bgsfile"), &bytes).unwrap();
     std::fs::create_dir_all(dir.0.join("sessions")).unwrap();
     std::fs::write(dir.0.join("sessions/1.alive"), "0").unwrap();
 

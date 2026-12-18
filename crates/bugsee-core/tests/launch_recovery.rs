@@ -414,7 +414,7 @@ fn measure_launch_latency() {
                 record::frame(ts, payload.as_bytes(), &mut buf);
                 ts += 1;
             }
-            std::fs::write(part.join("log.part"), &buf).unwrap();
+            std::fs::write(part.join("log.bgsfile"), &buf).unwrap();
         }
     }
     for (label, sessions, bytes) in [

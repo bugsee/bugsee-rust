@@ -13,6 +13,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use bugsee_evidence::layout::PART_SUFFIX;
+
 use super::record::RecordIter;
 
 /// One exported per-type capture document.
@@ -47,7 +49,7 @@ pub fn export_report(
         for file in entries.flatten() {
             let fname = file.file_name();
             let fname = fname.to_string_lossy();
-            let channel = match fname.strip_suffix(".part") {
+            let channel = match fname.strip_suffix(PART_SUFFIX) {
                 Some(c) => c.to_string(),
                 None => continue,
             };
@@ -98,7 +100,7 @@ pub fn channel_counts(report_dir: &Path) -> Vec<(String, u64)> {
             let fname = file.file_name();
             let Some(channel) = fname
                 .to_string_lossy()
-                .strip_suffix(".part")
+                .strip_suffix(PART_SUFFIX)
                 .map(String::from)
             else {
                 continue;
@@ -128,7 +130,7 @@ pub fn report_span(report_dir: &Path) -> std::io::Result<Option<(i64, i64)>> {
             Err(_) => continue,
         };
         for file in entries.flatten() {
-            if !file.file_name().to_string_lossy().ends_with(".part") {
+            if !file.file_name().to_string_lossy().ends_with(PART_SUFFIX) {
                 continue;
             }
             let data = std::fs::read(file.path())?;

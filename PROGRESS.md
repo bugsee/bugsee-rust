@@ -251,7 +251,7 @@ and build/MSRV. Fixed (all validated):
 - **Native crash dedup signature (new capability):** crash handler captures the crashing
   thread's frame PCs async-signal-safely (Apple: `ucontext` pc/fp + fault-safe
   `mach_vm_read_overwrite` FP-walk; Linux/Android: `backtrace::trace_unsynchronized`);
-  module map snapshotted at install (`crash.modules`); recovery computes
+  module map snapshotted at install (`crash_modules.bgsfile`); recovery computes
   `native_signature` from ASLR-invariant `pc − base` offsets → local blacklist can now
   suppress a native crash-on-launch loop. Proven by a real macOS SIGSEGV subprocess test.
 - **Build:** MSRV → 1.86 (icu/idna floor), `Cargo.lock` committed, CI msrv `--locked`.

@@ -8,7 +8,7 @@
 //! The disk-backed part store: append streams, ~time/byte-bounded eviction, and
 //! hard-link snapshots.
 //!
-//! Layout: `<parts_root>/<part_num>/<channel>.part`, where `<parts_root>` is
+//! Layout: `<parts_root>/<part_num>/<channel>.bgsfile`, where `<parts_root>` is
 //! `<data>/parts/<gen>`. Each part is a directory of per-channel append files.
 //! Rotation starts a new part; eviction `unlink`s whole old parts (refcount-safe
 //! against live snapshots). A snapshot hard-links the parts intersecting a
@@ -18,6 +18,8 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use bugsee_evidence::layout::PART_SUFFIX;
 
 use super::record;
 
@@ -102,7 +104,9 @@ impl PartStore {
     /// Append a framed `payload` for `channel`, stamped `ts` (epoch ms).
     pub fn append(&mut self, channel: &str, ts: i64, payload: &[u8]) -> std::io::Result<()> {
         if !self.open.contains_key(channel) {
-            let path = self.part_dir(self.current).join(format!("{channel}.part"));
+            let path = self
+                .part_dir(self.current)
+                .join(format!("{channel}{PART_SUFFIX}"));
             let file = OpenOptions::new().create(true).append(true).open(path)?;
             self.open.insert(channel.to_string(), file);
         }

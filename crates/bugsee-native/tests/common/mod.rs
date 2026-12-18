@@ -8,7 +8,7 @@
 //! (`crash_subprocess.rs`, `crash_matrix.rs`, `crash_windows.rs`).
 //!
 //! These goldens pin the exact bytes of the evidence a real crash leaves behind
-//! (`crash.info`, `crash.modules`), so that later work on the writers can show
+//! (`crash_info.bgsfile`, `crash_modules.bgsfile`), so that later work on the writers can show
 //! it changed nothing. They are characterization tests: they describe what the
 //! code does today, not what it ought to do.
 //!
@@ -16,12 +16,12 @@
 //!
 //! Only what legitimately differs between two runs of the same crash:
 //!
-//! * `crash.info`: the value of `time=`, the value of `address=`, and every
+//! * `crash_info.bgsfile`: the value of `time=`, the value of `address=`, and every
 //!   `frame=` address (consecutive frame lines collapse into one, because the
 //!   depth depends on the build profile and the toolchain's own frames).
 //!   Everything else, including the key order, the `signal=` and `code=`
 //!   values and the line endings, is compared byte for byte.
-//! * `crash.modules`: every line must have the four tab-separated columns
+//! * `crash_modules.bgsfile`: every line must have the four tab-separated columns
 //!   `<base_hex>\t<size_hex>\t<code_id>\t<name>`. Base, size and code id are
 //!   masked, and so is the directory of the path (it changes with every
 //!   rebuild and runner). The set of modules is the machine's, so it is not
@@ -97,7 +97,7 @@ pub fn check_golden(name: &str, actual: &str) {
     );
 }
 
-/// Mask the run-dependent parts of a `crash.info` (see the module docs).
+/// Mask the run-dependent parts of a `crash_info.bgsfile` (see the module docs).
 pub fn mask_crash_info(text: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     for line in text.split('\n') {
@@ -161,7 +161,7 @@ fn stem_of(path: &str) -> String {
     }
 }
 
-/// Mask a `crash.modules` and reduce it to the golden text: after checking that
+/// Mask a `crash_modules.bgsfile` and reduce it to the golden text: after checking that
 /// every line has the four-column shape, only the line of the test binary
 /// `binary_stem` is kept, with base, size, code id and directory masked.
 ///
@@ -173,7 +173,7 @@ pub fn mask_modules(text: &str, binary_stem: &str) -> String {
     let mut lines = 0;
     assert!(
         text.ends_with('\n') && !text.contains('\r'),
-        "crash.modules must be LF-terminated lines: {text:?}"
+        "crash_modules.bgsfile must be LF-terminated lines: {text:?}"
     );
     for line in text.split_terminator('\n') {
         lines += 1;
@@ -181,7 +181,7 @@ pub fn mask_modules(text: &str, binary_stem: &str) -> String {
         assert_eq!(
             cols.len(),
             4,
-            "crash.modules line is not 4 columns: {line:?}"
+            "crash_modules.bgsfile line is not 4 columns: {line:?}"
         );
         assert!(is_hex(cols[0]), "base is not hex: {line:?}");
         assert!(is_hex(cols[1]), "size is not hex: {line:?}");
@@ -194,7 +194,7 @@ pub fn mask_modules(text: &str, binary_stem: &str) -> String {
             own.push(format!("<BASE>\t<SIZE>\t<CODEID>\t<DIR>/{binary_stem}\n"));
         }
     }
-    assert!(lines > 0, "crash.modules is empty");
+    assert!(lines > 0, "crash_modules.bgsfile is empty");
     assert_eq!(
         own.len(),
         1,

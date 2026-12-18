@@ -187,11 +187,11 @@ fn native_crash_json_matches_contract_4_14() {
     let gen_dir = dir.path.join("parts").join("1");
     std::fs::create_dir_all(&gen_dir).unwrap();
     std::fs::write(
-        gen_dir.join("crash.info"),
+        gen_dir.join("crash_info.bgsfile"),
         "signal=11\ncode=1\naddress=0xdeadbeef\n",
     )
     .unwrap();
-    std::fs::write(gen_dir.join("crash.minidump"), b"MDMP\x00fake-bytes").unwrap();
+    std::fs::write(gen_dir.join("minidump.bgsfile"), b"MDMP\x00fake-bytes").unwrap();
 
     let pending = find_pending(&dir.path, 2);
     assert_eq!(pending.len(), 1, "the crashed generation is pending");
@@ -238,14 +238,14 @@ fn native_crash_signature_from_module_offsets() {
 
     // Crashing thread frames (absolute PCs) + the install-time module map.
     std::fs::write(
-        gen_dir.join("crash.info"),
+        gen_dir.join("crash_info.bgsfile"),
         "signal=11\ncode=1\naddress=0x0\ntime=0\nframe=0x1100\nframe=0x2200\n",
     )
     .unwrap();
     // base<TAB>size<TAB>name — 0x1100 falls in MyApp [0x1000,0x2000) at offset
     // 0x100; 0x2200 falls in libsystem [0x2000,0x3000) at offset 0x200.
     std::fs::write(
-        gen_dir.join("crash.modules"),
+        gen_dir.join("crash_modules.bgsfile"),
         "1000\t1000\tMyApp\n2000\t1000\tlibsystem.dylib\n",
     )
     .unwrap();
@@ -269,7 +269,7 @@ fn native_crash_signature_from_module_offsets() {
 
     // A different crash site (different frame offsets) yields a different sig.
     std::fs::write(
-        gen_dir.join("crash.info"),
+        gen_dir.join("crash_info.bgsfile"),
         "signal=11\ncode=1\naddress=0x0\ntime=0\nframe=0x1900\n",
     )
     .unwrap();
@@ -330,7 +330,7 @@ fn every_crash_json_variant_identifies_its_source_sdk() {
             "native",
             Box::new(|gen_dir: &Path| {
                 std::fs::write(
-                    gen_dir.join("crash.info"),
+                    gen_dir.join("crash_info.bgsfile"),
                     "signal=11\ncode=1\naddress=0x0\ntime=0\n",
                 )
                 .unwrap();
@@ -340,7 +340,7 @@ fn every_crash_json_variant_identifies_its_source_sdk() {
             "correlated aborting panic",
             Box::new(|gen_dir: &Path| {
                 std::fs::write(
-                    gen_dir.join("crash.info"),
+                    gen_dir.join("crash_info.bgsfile"),
                     "signal=6\ncode=0\naddress=0x0\ntime=1720531200000\n",
                 )
                 .unwrap();
@@ -492,13 +492,13 @@ fn native_crash_json_carries_modules_with_code_id_and_relative_frames() {
     let gen_dir = dir.path.join("parts").join("1");
     std::fs::create_dir_all(&gen_dir).unwrap();
     std::fs::write(
-        gen_dir.join("crash.info"),
+        gen_dir.join("crash_info.bgsfile"),
         "signal=11\ncode=1\naddress=0x0\ntime=0\nframe=0x1100\nframe=0x2200\n",
     )
     .unwrap();
     // base <TAB> size <TAB> code_id <TAB> name
     std::fs::write(
-        gen_dir.join("crash.modules"),
+        gen_dir.join("crash_modules.bgsfile"),
         "1000\t1000\tabcdef0123456789abcdef0123456789\tMyApp\n\
          2000\t1000\t\tlibnoid.so\n",
     )
@@ -546,11 +546,11 @@ fn legacy_module_map_formats_still_recover() {
         let gen_dir = dir.path.join("parts").join("1");
         std::fs::create_dir_all(&gen_dir).unwrap();
         std::fs::write(
-            gen_dir.join("crash.info"),
+            gen_dir.join("crash_info.bgsfile"),
             "signal=11\ncode=1\naddress=0x0\ntime=0\nframe=0x1100\n",
         )
         .unwrap();
-        std::fs::write(gen_dir.join("crash.modules"), map).unwrap();
+        std::fs::write(gen_dir.join("crash_modules.bgsfile"), map).unwrap();
 
         let report = build_report(&find_pending(&dir.path, 2)[0], 1);
         let crash: Value = serde_json::from_slice(&report.crash_json).unwrap();
@@ -578,11 +578,11 @@ fn native_signature_skips_pc_outside_every_module_range() {
         let gen_dir = dir.path.join("parts").join("1");
         std::fs::create_dir_all(&gen_dir).unwrap();
         std::fs::write(
-            gen_dir.join("crash.info"),
+            gen_dir.join("crash_info.bgsfile"),
             format!("signal=11\ncode=1\naddress=0x0\ntime=0\n{frames}"),
         )
         .unwrap();
-        std::fs::write(gen_dir.join("crash.modules"), module_map).unwrap();
+        std::fs::write(gen_dir.join("crash_modules.bgsfile"), module_map).unwrap();
         let report = build_report(&find_pending(&dir.path, 2)[0], 1);
         let crash: Value = serde_json::from_slice(&report.crash_json).unwrap();
         crash["signatures"][0].as_str().unwrap().to_string()
@@ -607,7 +607,7 @@ fn native_crash_json_without_crash_info_still_emits_signal() {
     seed_alive_marker(&dir.path, 1);
     let gen_dir = dir.path.join("parts").join("1");
     std::fs::create_dir_all(&gen_dir).unwrap();
-    std::fs::write(gen_dir.join("crash.minidump"), b"MDMP\x00only").unwrap();
+    std::fs::write(gen_dir.join("minidump.bgsfile"), b"MDMP\x00only").unwrap();
 
     let pending = find_pending(&dir.path, 2);
     assert_eq!(pending.len(), 1);
@@ -638,7 +638,7 @@ fn correlated_panic_crash_json_matches_contract_4_14() {
     // timestamp is within the correlation window: the two fold into ONE managed
     // crash event carrying the panic frames (not a thin native variant).
     std::fs::write(
-        gen_dir.join("crash.info"),
+        gen_dir.join("crash_info.bgsfile"),
         "signal=6\ncode=0\naddress=0x0\ntime=1000\n",
     )
     .unwrap();
@@ -659,7 +659,7 @@ fn correlated_panic_crash_json_matches_contract_4_14() {
             },
         }],
     };
-    info.write_to(&gen_dir.join("panic.info")).unwrap();
+    info.write_to(&gen_dir.join("panic_info.bgsfile")).unwrap();
 
     let pending = find_pending(&dir.path, 2);
     assert_eq!(pending.len(), 1);

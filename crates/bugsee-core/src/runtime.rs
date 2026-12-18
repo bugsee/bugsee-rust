@@ -379,7 +379,7 @@ struct ScopeWritten {
     /// The scope on disk at `path` (empty when there is no file).
     scope: Scope,
     /// A temp file a failed rename left behind, with its version and scope: the
-    /// newest complete snapshot, which recovery prefers over `scope.json`.
+    /// newest complete snapshot, which recovery prefers over `scope.bgsfile`.
     kept_tmp: Option<(u64, Scope)>,
 }
 

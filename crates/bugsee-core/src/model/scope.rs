@@ -58,7 +58,7 @@ impl Staged {
             Staged::Remove => remove(),
             // A failed rename keeps the temp file: it is a complete snapshot of the
             // newest scope, which `load_recovering` prefers over a stale
-            // `scope.json`. A later commit's `sweep_older` removes it.
+            // `scope.bgsfile`. A later commit's `sweep_older` removes it.
             Staged::Ready(tmp) => std::fs::rename(&tmp, path).inspect_err(|_| {
                 if !keep_stale {
                     let _ = remove();
@@ -82,7 +82,7 @@ impl Staged {
 }
 
 /// File name of the persisted scope inside a session's parts directory.
-pub const SCOPE_FILE: &str = "scope.json";
+pub const SCOPE_FILE: &str = bugsee_evidence::layout::SCOPE_NAME;
 /// Largest persisted scope that recovery will read.
 const MAX_PERSISTED_BYTES: u64 = 1 << 20;
 
@@ -422,7 +422,7 @@ mod tests {
         let torn = die_before_rename(&scope_with_email("v11@b.c"), &path, 11);
         std::fs::write(&torn, b"{\"email\":\"v11").unwrap();
         let dir = path.parent().unwrap();
-        std::fs::write(dir.join("scope.json.bak"), b"{\"email\":\"x@b.c\"}").unwrap();
+        std::fs::write(dir.join("scope.bgsfile.bak"), b"{\"email\":\"x@b.c\"}").unwrap();
         std::fs::write(dir.join("other.json.99.tmp"), b"{\"email\":\"y@b.c\"}").unwrap();
         let back = Scope::load_recovering(&path).unwrap();
         assert_eq!(back.email.as_deref(), Some("v10@b.c"));
@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn a_stale_temp_file_after_a_removal_recovers_no_scope() {
-        // Logout (version 2) removed scope.json; version 1's temp file survives.
+        // Logout (version 2) removed scope.bgsfile; version 1's temp file survives.
         let path = tmp();
         die_before_rename(&scope_with_email("a@x"), &path, 1);
         Scope::default()
@@ -497,7 +497,7 @@ mod tests {
         let path = tmp();
         std::fs::write(&path.file, br#"{"email":"committed@x"}"#).unwrap();
         std::fs::write(
-            path.with_file_name("scope.json.0.tmp"),
+            path.with_file_name("scope.bgsfile.0.tmp"),
             br#"{"email":"temp@x"}"#,
         )
         .unwrap();
@@ -546,7 +546,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_failed_rename_leaves_the_complete_temp_file_for_recovery() {
-        // A directory where `scope.json` should go makes the rename fail (and the
+        // A directory where `scope.bgsfile` should go makes the rename fail (and the
         // old file impossible to remove), standing in for a dest held open.
         let path = tmp();
         std::fs::create_dir(&path.file).unwrap();

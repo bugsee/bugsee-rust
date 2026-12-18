@@ -5,7 +5,7 @@
 //! defined once:
 //!
 //! - [`layout`]: file and directory names;
-//! - [`parse`]: the readers of `crash.info` and `crash.modules`;
+//! - [`parse`]: the readers of `crash_info.bgsfile` and `crash_modules.bgsfile`;
 //! - [`signal`]: the signal vocabulary, including the Windows exception mapping.
 //!
 //! The crate depends on no other `bugsee-*` crate and contains no `unsafe` code.

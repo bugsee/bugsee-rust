@@ -26,7 +26,7 @@
 //!
 //! The `ReportMeta` is rendered with `{:#?}`, which is not the wire format: a
 //! renamed or added field changes the golden without changing anything sent.
-//! `fatal_panic` takes the `panic.unwinding` branch of `panic_is_recent`; the
+//! `fatal_panic` takes the `panic_unwinding.bgsmeta` branch of `panic_is_recent`; the
 //! file-time branch is not covered, since it depends on the clock.
 //!
 //! # What is masked
@@ -76,19 +76,19 @@ struct Layout {
 
 impl Layout {
     fn crash_info(&self) -> PathBuf {
-        self.evidence.join("crash.info")
+        self.evidence.join("crash_info.bgsfile")
     }
     fn modules(&self) -> PathBuf {
-        self.evidence.join("crash.modules")
+        self.evidence.join("crash_modules.bgsfile")
     }
     fn minidump(&self) -> PathBuf {
-        self.evidence.join("crash.minidump")
+        self.evidence.join("minidump.bgsfile")
     }
     fn panic_info(&self) -> PathBuf {
-        self.evidence.join("panic.info")
+        self.evidence.join("panic_info.bgsfile")
     }
     fn panic_unwinding(&self) -> PathBuf {
-        self.evidence.join("panic.unwinding")
+        self.evidence.join("panic_unwinding.bgsmeta")
     }
     /// A numbered capture part folder.
     fn part(&self, n: u32) -> PathBuf {
@@ -133,7 +133,7 @@ struct Evidence {
     modules: Option<&'static str>,
     minidump: Option<&'static [u8]>,
     panic: Option<PanicInfo>,
-    /// The `panic.unwinding` marker.
+    /// The `panic_unwinding.bgsmeta` marker.
     unwinding: bool,
     /// Write a context file and a capture window.
     context: bool,
@@ -154,7 +154,7 @@ fn seed(data: &Path, ev: Evidence) {
             let payload = format!(r#"{{"timestamp":{ts},"level":1,"source":2,"message":"{msg}"}}"#);
             record::frame(ts, payload.as_bytes(), &mut bytes);
         }
-        std::fs::write(l.part(0).join("log.part"), &bytes).unwrap();
+        std::fs::write(l.part(0).join("log.bgsfile"), &bytes).unwrap();
 
         let mut ctx = SessionContext {
             v: 1,
@@ -187,7 +187,7 @@ fn seed(data: &Path, ev: Evidence) {
     }
 }
 
-/// A crash.info as the handler writes it: a SIGSEGV with three frames. The
+/// A crash_info.bgsfile as the handler writes it: a SIGSEGV with three frames. The
 /// first two fall in the first module, the third in the second.
 const SEGV_INFO: &str = "signal=11\ncode=1\naddress=0x10\ntime=1699999999000\n\
                          frame=0x100001040\nframe=0x100001080\nframe=0x7ff800002010\n";

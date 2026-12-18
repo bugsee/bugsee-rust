@@ -48,7 +48,7 @@ fn native_handler_writes_marker_on_segfault() {
     let mut dir = std::env::temp_dir();
     dir.push(format!("bugsee-native-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let marker = dir.join("crash.info");
+    let marker = dir.join("crash_info.bgsfile");
 
     let exe = std::env::current_exe().unwrap();
     let output = Command::new(exe)
@@ -88,7 +88,7 @@ fn native_handler_writes_marker_on_segfault() {
     );
 
     // The module map was snapshotted at install time (base<TAB>name entries).
-    let modules = dir.join("crash.modules");
+    let modules = dir.join("crash_modules.bgsfile");
     assert!(modules.exists(), "module map written at install");
     let mods = std::fs::read_to_string(&modules).unwrap();
     assert!(

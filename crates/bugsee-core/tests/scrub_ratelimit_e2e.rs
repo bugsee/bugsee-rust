@@ -406,7 +406,7 @@ fn recovered_crash_from_a_dead_session_is_scrubbed() {
     .unwrap();
     let mut bytes = Vec::new();
     record::frame(100, &payload, &mut bytes);
-    std::fs::write(part.join("log.part"), &bytes).unwrap();
+    std::fs::write(part.join("log.bgsfile"), &bytes).unwrap();
     std::fs::create_dir_all(dir.0.join("sessions")).unwrap();
     std::fs::write(dir.0.join("sessions").join("1.alive"), "0").unwrap();
     std::fs::write(dir.0.join("gen"), "1").unwrap();

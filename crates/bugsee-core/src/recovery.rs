@@ -840,7 +840,7 @@ fn resolve_module_offset(pc: usize, modules: &[ModuleEntry]) -> Option<(String, 
 }
 
 /// Max gap (ms) between a native crash and a panic snapshot for them to be
-/// treated as the same event. Prevents a stale `panic.info` (from a caught /
+/// treated as the same event. Prevents a stale `panic_info.bgsfile` (from a caught /
 /// foreign-contained panic) from being welded onto an unrelated later crash.
 const CORRELATION_WINDOW_MS: i64 = 10_000;
 
@@ -975,7 +975,7 @@ mod tests {
                 parts_dir: parts,
                 minidump: None,
                 crash_info: None,
-                panic_info: panic_info.then(|| dir.join("panic.info")),
+                panic_info: panic_info.then(|| dir.join("panic_info.bgsfile")),
             };
             if panic_info {
                 crate::panic_info::PanicInfo {
@@ -986,7 +986,7 @@ mod tests {
                     timestamp: crate::util::epoch_ms(),
                     frames: Vec::new(),
                 }
-                .write_to(&dir.join("panic.info"))
+                .write_to(&dir.join("panic_info.bgsfile"))
                 .unwrap();
             }
             discard(&dir, &pending);
@@ -1011,7 +1011,7 @@ mod tests {
         std::fs::create_dir_all(&parts).unwrap();
         // A worker-thread panic long ago (its snapshot was never deleted), then
         // the session kept capturing until it was killed.
-        let snapshot = dir.join("panic.info");
+        let snapshot = dir.join("panic_info.bgsfile");
         PanicInfo {
             reason: "old".into(),
             file: None,

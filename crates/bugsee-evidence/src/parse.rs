@@ -246,7 +246,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("bugsee-evidence-parse-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("crash.modules");
+        let p = dir.join("crash_modules.bgsfile");
         std::fs::write(&p, "10\t20\tid\tn\n").unwrap();
         let m = read_modules(&p);
         let _ = std::fs::remove_dir_all(&dir);

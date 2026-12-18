@@ -271,7 +271,7 @@ fn legacy_directory_leftovers_are_delivered_once_and_cleaned_up() {
     let mut bytes = Vec::new();
     let payload = br#"{"timestamp":100,"level":1,"source":2,"message":"legacy crash line"}"#;
     record::frame(100, payload, &mut bytes);
-    std::fs::write(part.join("log.part"), &bytes).unwrap();
+    std::fs::write(part.join("log.bgsfile"), &bytes).unwrap();
     std::fs::create_dir_all(legacy.join("sessions")).unwrap();
     std::fs::write(legacy.join("sessions").join("1.alive"), "0").unwrap();
     std::fs::write(legacy.join("gen"), "1").unwrap();
@@ -502,7 +502,7 @@ fn seed_leftovers(dir: &Path) {
     let mut bytes = Vec::new();
     let payload = br#"{"timestamp":100,"level":1,"source":2,"message":"earlier crash"}"#;
     record::frame(100, payload, &mut bytes);
-    std::fs::write(part.join("log.part"), &bytes).unwrap();
+    std::fs::write(part.join("log.bgsfile"), &bytes).unwrap();
     std::fs::create_dir_all(dir.join("sessions")).unwrap();
     std::fs::write(dir.join("sessions").join("1.alive"), "0").unwrap();
     std::fs::write(dir.join("gen"), "1").unwrap();

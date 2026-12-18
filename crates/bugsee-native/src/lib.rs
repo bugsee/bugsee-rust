@@ -99,7 +99,7 @@ mod imp {
         target_os = "android"
     ))]
     const MAX_FRAMES: usize = 64;
-    // `MODULES_NAME`: the module-map file (base→name) written next to `crash.info`
+    // `MODULES_NAME`: the module-map file (base→name) written next to `crash_info.bgsfile`
     // at install time and read back by recovery to turn crash-time frame PCs into
     // stable module offsets. Defined once, in the evidence layout.
     use bugsee_evidence::layout::MODULES_NAME;
@@ -2378,9 +2378,9 @@ mod imp {
         const RETRY_LIMIT: usize = 16;
 
         /// How many faults are between "header written" and "outcome known". Only
-        /// the first writes `crash.info` up front (see `record_header`).
+        /// the first writes `crash_info.bgsfile` up front (see `record_header`).
         static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-        /// The generation of the header currently in `crash.info` (0 = none): a
+        /// The generation of the header currently in `crash_info.bgsfile` (0 = none): a
         /// handler may delete or extend the marker only while it is still its own.
         static OWNER: AtomicU64 = AtomicU64::new(0);
 
@@ -2722,7 +2722,7 @@ mod imp {
         }
 
         /// Append the unwound frames to the marker THIS handler wrote (generation
-        /// `generation`) — unless something else owns `crash.info` by now.
+        /// `generation`) — unless something else owns `crash_info.bgsfile` by now.
         unsafe fn complete_report(tid: i32, path: &[PathChar], regs: Regs, generation: u64) {
             lock_writing(tid);
             if OWNER.load(Ordering::Acquire) == generation
@@ -2845,7 +2845,7 @@ mod imp {
             }
         }
 
-        /// Does `crash.info` already hold a COMPLETE report of a fatal fault? Nothing
+        /// Does `crash_info.bgsfile` already hold a COMPLETE report of a fatal fault? Nothing
         /// may replace it: the process is dying of that one.
         fn report_is_complete() -> bool {
             let owner = OWNER.load(Ordering::Acquire);
@@ -2880,7 +2880,7 @@ mod imp {
             WRITING.store(0, Ordering::Release);
         }
 
-        /// The process is going to die of this fault: make sure `crash.info` has a
+        /// The process is going to die of this fault: make sure `crash_info.bgsfile` has a
         /// complete report of it.
         #[inline(never)]
         unsafe fn finish_fatal(
@@ -3867,10 +3867,11 @@ mod backend_plumbing_tests {
             dropped: dropped.clone(),
             seen: Default::default(),
         };
-        let handler = install_with(&fake, BackendConfig::new("/tmp/sess/crash.info")).unwrap();
+        let handler =
+            install_with(&fake, BackendConfig::new("/tmp/sess/crash_info.bgsfile")).unwrap();
         assert_eq!(
             fake.seen.lock().unwrap().as_deref(),
-            Some(std::path::Path::new("/tmp/sess/crash.info"))
+            Some(std::path::Path::new("/tmp/sess/crash_info.bgsfile"))
         );
         assert!(!dropped.load(Ordering::SeqCst), "installed while held");
         drop(handler);
@@ -3887,7 +3888,7 @@ mod backend_plumbing_tests {
 
     #[test]
     fn the_session_dir_is_the_markers_parent() {
-        let c = BackendConfig::new("/data/gen-3/crash.info");
+        let c = BackendConfig::new("/data/gen-3/crash_info.bgsfile");
         assert_eq!(c.session_dir(), Some(std::path::Path::new("/data/gen-3")));
     }
 
