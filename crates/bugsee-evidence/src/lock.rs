@@ -46,20 +46,18 @@
 //! **Locks that succeed but do not exclude** (Docker Desktop bind mounts, WSL2
 //! drvfs/9p, NFS mounted `nolock`). [`probe_exclusion`] catches the ones that
 //! grant overlapping locks to two handles of one process (Linux, Windows) and
-//! the SDK warns once at launch; a mount that excludes locally but not across
+//! the SDK can warn once at launch ([`warn_if_locks_do_not_exclude`]); a mount that excludes locally but not across
 //! hosts cannot be detected from one host. Processes sharing a directory over
 //! such a mount can deliver a report twice; run one SDK host per directory there.
 //!
-//! The SDK relies on no file timestamps for claims; the only ones it reads are
-//! the grace windows for half-written files in `recovery` and `queue`, which
-//! assume clocks that agree to within seconds.
+//! Claims rely on no file timestamps.
 //!
 //! None of this runs on the crash path; it allocates freely.
-
 //!
 //! **Hooks.** The primitive depends on nothing outside this crate. Core adds
 //! its "a fatal-crash handler has declared the process dying" refusal in front
-//! of [`try_claim`] and [`try_claim_lenient`], and calls [`reset_after_fork`]
+//! of [`try_claim`], [`try_claim_lenient`] and [`remove_if_free`] (these three
+//! are ungated here: a writer that can be dying must add its own check), and calls [`reset_after_fork`]
 //! from its fork hook. Scratch-file names and the once-only warnings use the
 //! small local helpers below.
 
@@ -429,6 +427,7 @@ enum Peek {
 thread_local! {
     /// Test hook: make this thread's lock calls behave as on a filesystem that
     /// rejects locks.
+    #[doc(hidden)]
     pub static FORCE_UNSUPPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -436,6 +435,7 @@ thread_local! {
 thread_local! {
     /// Test hook: make this thread's per-handle lock calls always succeed, as on
     /// a filesystem that grants every lock.
+    #[doc(hidden)]
     pub static FORCE_NONEXCLUSIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -446,6 +446,7 @@ type Hook = Box<dyn Fn()>;
 thread_local! {
     /// Test hook: runs inside `probe` just before it opens the file, to simulate
     /// the lock file vanishing between a caller's existence check and the probe.
+    #[doc(hidden)]
     pub static BEFORE_PROBE_OPEN: std::cell::RefCell<Option<Hook>> =
         const { std::cell::RefCell::new(None) };
 }

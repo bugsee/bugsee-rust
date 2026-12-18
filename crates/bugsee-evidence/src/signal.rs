@@ -5,6 +5,8 @@
 //! and arithmetic, no allocation, so a crash handler may call it), and
 //! [`signal_name`] / [`signal_name_for`], the reader's naming of those numbers.
 
+#![forbid(unsafe_code)]
+
 /// POSIX `SIGILL` (Linux and Apple numbering agree).
 pub const SIGILL: i32 = 4;
 /// POSIX `SIGTRAP`.

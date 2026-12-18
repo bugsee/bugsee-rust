@@ -201,7 +201,7 @@ mod tests {
     }
 
     /// A dead session with a marker, heartbeat, attempt counter, a live health
-    /// record and an evidence directory holding a snapshot.
+    /// record and an evidence directory holding a crash info file (so it settles as a crash).
     fn dead_session(dir: &Path) -> PendingSession {
         use crate::health::HealthTracker;
         let env = crate::model::environment::Environment::detect_with(
@@ -213,7 +213,7 @@ mod tests {
         HealthTracker::start(dir, 1, &env).unwrap();
         let parts = dir.join("parts").join("1");
         std::fs::create_dir_all(&parts).unwrap();
-        std::fs::write(parts.join("crash.info"), "x").unwrap();
+        std::fs::write(parts.join(bugsee_evidence::layout::CRASH_INFO_NAME), "x").unwrap();
         let pending = find_pending(dir, u64::MAX).pop().expect("pending");
         assert_eq!(bump_attempts(dir, &pending), 1);
         // A stale heartbeat (a fresh one would make the session look alive).
@@ -238,10 +238,22 @@ mod tests {
         let dir = tmp();
         let pending = dead_session(&dir);
         assert!(live_health_exists(&dir), "precondition");
+        assert_eq!(bump_attempts(&dir, &pending), 2);
         discard_with(&dir, &pending, DiscardMode::Defer);
+        assert_eq!(
+            std::fs::read_to_string(attempts_path(&dir, 1))
+                .unwrap()
+                .trim(),
+            "1",
+            "one attempt given back, the earlier one kept"
+        );
+        undo_attempt(&dir, &pending);
         assert!(Session::marker_path(&dir, 1).exists());
         assert!(dir.join("sessions").join("1.beat").exists());
-        assert!(pending.parts_dir.join("crash.info").exists());
+        assert!(pending
+            .parts_dir
+            .join(bugsee_evidence::layout::CRASH_INFO_NAME)
+            .exists());
         assert!(live_health_exists(&dir));
         assert!(crate::health::finished(&dir).is_empty());
         assert!(
@@ -261,7 +273,10 @@ mod tests {
         assert!(!dir.join("sessions").join("1.beat").exists());
         assert!(!attempts_path(&dir, 1).exists());
         assert!(
-            pending.parts_dir.join("crash.info").exists(),
+            pending
+                .parts_dir
+                .join(bugsee_evidence::layout::CRASH_INFO_NAME)
+                .exists(),
             "evidence kept"
         );
         assert!(!live_health_exists(&dir));
@@ -269,7 +284,7 @@ mod tests {
             .iter()
             .map(|r| (r.generation, r.status))
             .collect();
-        assert_eq!(got, vec![(1, SessionStatus::Abnormal)]);
+        assert_eq!(got, vec![(1, SessionStatus::Crashed)]);
         assert!(gens(&dir).is_empty(), "no longer pending");
     }
 
