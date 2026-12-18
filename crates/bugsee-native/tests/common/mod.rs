@@ -63,6 +63,18 @@ fn golden_path(name: &str) -> PathBuf {
 /// `BUGSEE_BLESS=1` is set (loudly, on stderr).
 pub fn check_golden(name: &str, actual: &str) {
     let path = golden_path(name);
+    // A host with no golden directory at all (a platform nobody has blessed)
+    // skips loudly; CI and every blessed platform still fail on a missing file.
+    if std::env::var_os("CI").is_none()
+        && !path.parent().unwrap().exists()
+        && !std::env::var("BUGSEE_BLESS").is_ok_and(|v| v == "1")
+    {
+        eprintln!(
+            "SKIPPING golden {name}: no goldens for {} (run with BUGSEE_BLESS=1 to create them)",
+            platform_dir()
+        );
+        return;
+    }
     if std::env::var("BUGSEE_BLESS").is_ok_and(|v| v == "1") {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, actual).unwrap();
