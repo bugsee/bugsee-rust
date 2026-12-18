@@ -60,7 +60,7 @@ pub const WINDOWS_EXCEPTION_SIGNALS: &[(u32, i32)] = &[
 ];
 
 /// Map a Windows exception code onto the POSIX signal number the wire contract
-/// uses, mirroring the Apple Mach mapping in the native crate.
+/// uses.
 ///
 /// An unrecognised exception reports 0 rather than being rounded to SIGABRT —
 /// the same choice the Apple mapping makes, because a wrong signal is worse
