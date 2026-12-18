@@ -12,7 +12,7 @@ description = "On-disk crash evidence contract for the Bugsee Rust SDK: file nam
 # Thread-local switches that make the lock calls misbehave, for tests of callers.
 test-hooks = []
 
-# Std-only apart from `libc`, used on Unix for the host's own signal numbering.
+# Std-only apart from `libc`, used on Unix for the host's own signal numbering and for the lock calls.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

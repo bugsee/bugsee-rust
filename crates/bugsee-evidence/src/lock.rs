@@ -46,7 +46,8 @@
 //! **Locks that succeed but do not exclude** (Docker Desktop bind mounts, WSL2
 //! drvfs/9p, NFS mounted `nolock`). [`probe_exclusion`] catches the ones that
 //! grant overlapping locks to two handles of one process (Linux, Windows) and
-//! the SDK can warn once at launch ([`warn_if_locks_do_not_exclude`]); a mount that excludes locally but not across
+//! the SDK can warn once at launch ([`warn_if_locks_do_not_exclude`]); a mount
+//! that excludes locally but not across
 //! hosts cannot be detected from one host. Processes sharing a directory over
 //! such a mount can deliver a report twice; run one SDK host per directory there.
 //!
@@ -57,8 +58,8 @@
 //! **Hooks.** The primitive depends on nothing outside this crate. Core adds
 //! its "a fatal-crash handler has declared the process dying" refusal in front
 //! of [`try_claim`], [`try_claim_lenient`] and [`remove_if_free`] (these three
-//! are ungated here: a writer that can be dying must add its own check), and calls [`reset_after_fork`]
-//! from its fork hook. Scratch-file names and the once-only warnings use the
+//! are ungated here: a writer that can be dying must add its own check), and
+//! calls [`reset_after_fork`] from its fork hook. Scratch-file names and the once-only warnings use the
 //! small local helpers below.
 
 use std::cell::UnsafeCell;
