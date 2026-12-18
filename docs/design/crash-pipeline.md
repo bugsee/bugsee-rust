@@ -468,7 +468,7 @@ Notes on order: M0 first; M10 follows M8 and M9 (it edits the split `liveness` a
 
 The owner decided all six items below on 2026-12-18, each as recommended. Mobile SDK behaviour is not a deciding factor here: these are structure and naming decisions, and none but decision 6 changes what an application observes (decision 6 drops crashed sessions that an earlier build left in the primary data directory, the trusted recovery directories or the legacy default location; rule 8 also removes the unacknowledged `health/<n>.json` records of every scanned directory, so `finished_sessions()` stops returning them, which is part of the layout move).
 
-**The on-disk layout of 3.4 is also an owner decision:** the generation id is `<ms>-<pid>` under `capture/generations/`, and the pid suffix means two processes never share a generation; `parts/` holds only 14-digit part folders; and `crash/` is folded into the generation (there is no separate per-run tree).
+**The on-disk layout of 3.4 is also an owner decision:** the generation id is `<ms>-<pid>` under `capture/generations/`, and the pid suffix keeps ids distinct within one pid namespace, while the exclusive `mkdir` with the ms + 1 retry (rule 1) makes each generation exclusive to one process; `parts/` holds only 14-digit part folders; and `crash/` is folded into the generation (there is no separate per-run tree).
 
 **1. Where the evidence format lives. Decided: (A), a new std-only crate `bugsee-evidence`.**
 Options: (A) a new std-only crate `bugsee-evidence`; (B) a module in `bugsee-native-api`; (C) a feature of `bugsee-core`.
@@ -484,7 +484,7 @@ Rationale: (on Unix, faults on Rust-spawned threads, which have the small altern
 
 **4. Names. Decided: `EvidenceSink`, `CrashEvent` and `bugsee-evidence`.**
 Options for the sink: `EvidenceSink` (this document) or `CrashSink` (the out-of-process doc, 5.1 and D12); for the event: `CrashEvent` or `FaultEvent`; for the crate: `bugsee-evidence` or `bugsee-crash-format`.
-Rationale: the sink does not only handle crashes (it also retracts), and the crate holds more than a format. Rename the out-of-process doc's `CrashSink` to match when it is next edited.
+Rationale: the sink does not only handle crashes (it also retracts), and the crate holds more than a format. The out-of-process doc's `CrashSink` is renamed to match in this PR.
 
 **5. Whether the base lands as one chain or in two stages. Decided: (B), two stages.**
 Options: (A) M0 to M10 as twelve PRs before OOP-1; (B) stage 1 = M0, M1, M8, M9, M10 (the recovery side and the layout move) and start OOP-1, stage 2 = M2 to M7 (the handler side) in parallel with OOP-1 and before OOP-2.

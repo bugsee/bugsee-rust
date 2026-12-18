@@ -186,10 +186,10 @@ Sections 5.1 to 5.4 are the revision 1 design, updated where `main` moved (the b
 host process (SDK linked)                     monitor process (bugsee-monitor binary, or same exe re-exec'd by opt-in)
  ├ bugsee-core  (capture, marker, recovery)    ├ IPC server
  ├ bugsee-native (the one fault handler:      ├ crash-context receiver + dump writer (engine)
- │    marker path + send points via CrashSink)
+ │    marker path + send points via EvidenceSink)
  └ bugsee-monitor client                       ├ heartbeat mirror (last RSS, threads, app state)
      ├ spawn / connect / heartbeat             └ exit watcher (process handle / pidfd)
-     └ fills the CrashSink slot that bugsee-native's handler
+     └ fills the EvidenceSink slot that bugsee-native's handler
         uses to send + block (5.3)
 ```
 
