@@ -228,7 +228,7 @@ mod tests {
         std::fs::read_dir(dir.join("health"))
             .map(|r| {
                 r.flatten()
-                    .any(|e| e.file_name().to_string_lossy().ends_with(".live.json"))
+                    .any(|e| e.file_name().to_string_lossy().ends_with(".live"))
             })
             .unwrap_or(false)
     }

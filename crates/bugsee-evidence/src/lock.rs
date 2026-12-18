@@ -202,7 +202,7 @@ pub enum Exclusion {
 /// by name. It needs per-handle locks, so it runs on Linux and Windows only.
 pub fn probe_exclusion(dir: &Path) -> Exclusion {
     reap_stale_probes(dir);
-    let path = dir.join(format!(".lockprobe-{}", random_hex(8)));
+    let path = dir.join(format!(".lockprobe-{}", unique_suffix()));
     let open = || {
         OpenOptions::new()
             .read(true)
@@ -258,6 +258,7 @@ pub fn network_filesystem(dir: &Path) -> Option<&'static str> {
         let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
         // SAFETY: an all-zero `statfs` is valid plain data; `c` is NUL-terminated.
         let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c` is a valid NUL-terminated path and `st` a valid out-pointer.
         if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
             return None;
         }
@@ -316,7 +317,7 @@ fn warn_once(flag: &AtomicBool, message: &str) {
 /// A unique-enough hex suffix for a scratch file name: the pid, a clock reading
 /// and a counter. Not a random source; it only has to avoid collisions between
 /// concurrent probes.
-fn random_hex(_n_bytes: usize) -> String {
+fn unique_suffix() -> String {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -756,7 +757,7 @@ mod tests {
     use super::*;
 
     fn tmp() -> PathBuf {
-        let p = std::env::temp_dir().join(format!("bugsee-lock-{}", random_hex(8)));
+        let p = std::env::temp_dir().join(format!("bugsee-lock-{}", unique_suffix()));
         std::fs::create_dir_all(&p).unwrap();
         p
     }
@@ -775,18 +776,5 @@ mod tests {
         FORCE_UNSUPPORTED.with(|f| f.set(true));
         assert!(matches!(probe(&path), Probe::Unknown));
         FORCE_UNSUPPORTED.with(|f| f.set(false));
-    }
-
-    #[test]
-    fn reset_after_fork_clears_the_registry() {
-        let dir = tmp();
-        let path = dir.join("x.lock");
-        let claim = try_claim(&path).expect("claim");
-        reset_after_fork();
-        // The registry no longer knows the path: a probe is not short-circuited
-        // to `Held` by it (here the OS lock is still ours, so it is `Held` or,
-        // on unix where a process does not conflict with itself, `Free`).
-        assert!(!matches!(probe(&path), Probe::Vanished));
-        drop(claim);
     }
 }

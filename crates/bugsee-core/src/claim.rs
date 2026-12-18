@@ -6,55 +6,15 @@
 //
 //! Cross-process exclusive claims on on-disk work items, and session liveness.
 //!
-//! Several processes can share one data directory — a prefork server's master
-//! and its workers, containers sharing a volume — and the work items in it (a
-//! crashed session to recover, a queued report to upload) must each be handled
-//! by exactly one of them, or the backend receives duplicates.
+//! The primitive itself (OS byte-range locks, the in-process registry, `probe`,
+//! the exclusion self-test and the fork reset) lives in
+//! [`bugsee_evidence::lock`], where writers other than this crate can use it, and
+//! is re-exported here under the same names. Read its module documentation for
+//! the design.
 //!
-//! A claim is an **OS byte-range lock** on a small `*.lock` file:
-//!
-//! * unix: `fcntl(F_SETLK)`, a *process-scoped* lock. The kernel releases it the
-//!   instant the process dies, however it dies, and a `fork` child does not
-//!   inherit it.
-//! * Windows: `LockFileEx` on the handle, released when the handle closes or the
-//!   process exits.
-//!
-//! Because the kernel is the arbiter there is nothing to go stale: no owner pid
-//! to probe, no start time, no lease to expire, no takeover protocol. That is
-//! also why it is correct across **pid namespaces** (two containers sharing a
-//! volume, both with a pid 1) and across pid reuse, where recording a pid in a
-//! file is not. The lock file itself may be left behind by a dead holder; it is
-//! just an unlocked file, and anyone may lock it.
-//!
-//! Two costs of process-scoped locks, both handled here:
-//!
-//! * They do not exclude *threads* of one process, so an in-process registry of
-//!   held paths does that.
-//! * POSIX drops a process's locks on a file when it closes **any** descriptor
-//!   for that file. So a lock file is never opened twice by one process: every
-//!   open (claim or probe) registers the path first, and a claim closes its
-//!   descriptor *before* leaving the registry. Registry keys are canonicalised
-//!   (`/tmp` and `/private/tmp`, relative and absolute, are one file).
-//!
-//! **Unsupported locks.** Some filesystems reject byte-range locks outright (NFS
-//! without lockd: `ENOLCK`; FUSE/9p: `EOPNOTSUPP`/`ENOSYS`/`EINVAL`). The base
-//! scheme (`O_EXCL` files) worked there, so refusing to claim would be a
-//! regression: a queue that never drains. Instead such a claim degrades to
-//! thread-only exclusion (announced once on stderr), and a probe reports
-//! [`Probe::Unknown`] so the caller falls back to its pid check.
-//!
-//! **Locks that succeed but do not exclude** (Docker Desktop bind mounts, WSL2
-//! drvfs/9p, NFS mounted `nolock`). [`probe_exclusion`] catches the ones that
-//! grant overlapping locks to two handles of one process (Linux, Windows) and
-//! the SDK warns once at launch; a mount that excludes locally but not across
-//! hosts cannot be detected from one host. Processes sharing a directory over
-//! such a mount can deliver a report twice; run one SDK host per directory there.
-//!
-//! The SDK relies on no file timestamps for claims; the only ones it reads are
-//! the grace windows for half-written files in `recovery` and `queue`, which
-//! assume clocks that agree to within seconds.
-//!
-//! None of this runs on the crash path; it allocates freely.
+//! What core adds is one rule: a process that a fatal-crash handler has declared
+//! dying starts no claim, so [`try_claim`], [`try_claim_lenient`] and
+//! [`remove_if_free`] refuse while `crash_flush::is_dying()` is set.
 
 use std::path::Path;
 
@@ -64,9 +24,7 @@ use std::path::PathBuf;
 
 #[cfg(test)]
 pub(crate) use bugsee_evidence::lock::{network_filesystem, probe_exclusion, Exclusion};
-pub(crate) use bugsee_evidence::lock::{
-    probe, remove_if_free, warn_if_locks_do_not_exclude, Probe,
-};
+pub(crate) use bugsee_evidence::lock::{probe, warn_if_locks_do_not_exclude, Probe};
 #[cfg(test)]
 pub(crate) use bugsee_evidence::lock::{BEFORE_PROBE_OPEN, FORCE_NONEXCLUSIVE, FORCE_UNSUPPORTED};
 
@@ -78,6 +36,14 @@ pub fn try_claim(path: &Path) -> Option<Claim> {
         return None;
     }
     bugsee_evidence::lock::try_claim(path)
+}
+
+/// Remove the lock file at `path` if nobody holds it (a dead holder's leftover).
+pub(crate) fn remove_if_free(path: &Path) {
+    if let Some(claim) = try_claim(path) {
+        let _ = std::fs::remove_file(path);
+        drop(claim);
+    }
 }
 
 /// Like [`try_claim`] for a directory that may be full or read-only, where the
