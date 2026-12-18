@@ -24,6 +24,7 @@ use super::PendingSession;
 /// The evidence files of one crashed generation, after resolution. Each slot is
 /// `Some` only if the file exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ResolvedEvidence {
     /// The generation's captured parts directory (capture window, session
     /// context and the markers kept beside the evidence).

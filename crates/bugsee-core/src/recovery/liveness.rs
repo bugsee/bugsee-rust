@@ -247,7 +247,7 @@ pub fn discard(data_dir: &Path, pending: &PendingSession) {
 
 /// How a dead session ended: `Crashed` when the crash handlers left evidence (a
 /// native signal, a minidump or an uncaught panic's snapshot, the same evidence
-/// [`build_report`] reports as a crash), `Abnormal` when the process just
+/// [`super::build_report`] reports as a crash), `Abnormal` when the process just
 /// vanished (SIGKILL, OOM kill, power loss).
 pub(super) fn dead_status(pending: &PendingSession) -> crate::health::SessionStatus {
     let evidence = resolve(pending);

@@ -275,7 +275,7 @@ fn build_native(evidence: &ResolvedEvidence, timestamp: i64) -> RecoveredReport 
     // Thin native variant: frames/threads are reconstructed server-side from the
     // minidump. When the crash handler captured the crashing thread's frames, we
     // ALSO compute a stable client-side dedup signature from module-relative
-    // offsets (mirroring the iOS/Android native feed) — this is what lets the
+    // offsets (mirroring the other native feeds) — this is what lets the
     // local blacklist suppress a native crash-on-launch loop.
     let signal = read_signal_info(evidence);
     let modules = read_modules_of(evidence);
@@ -435,5 +435,33 @@ fn crash_meta(signatures: Vec<String>, trigger: TriggerType) -> ReportMeta {
         },
         attrs: Map::new(),
         attachments: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_report_delegates_to_build_report_with() {
+        let dir = std::env::temp_dir().join(format!(
+            "bugsee-build-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pending = PendingSession {
+            generation: 1,
+            parts_dir: dir.clone(),
+            minidump: None,
+            crash_info: None,
+            panic_info: None,
+        };
+        let a = build_report(&pending, 7);
+        let b = build_report_with(&resolve(&pending), 7, &BuildOptions::default());
+        assert_eq!(a.crash_json, b.crash_json);
+        assert_eq!(a.meta.signatures, b.meta.signatures);
+        assert!(String::from_utf8_lossy(&a.crash_json).contains("AppExit"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
