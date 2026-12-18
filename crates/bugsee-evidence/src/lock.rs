@@ -59,7 +59,7 @@
 //! its "a fatal-crash handler has declared the process dying" refusal in front
 //! of [`try_claim`], [`try_claim_lenient`] and [`remove_if_free`] (these three
 //! are ungated here: a writer that can be dying must add its own check), and
-//! calls [`reset_after_fork`] from its fork hook. Scratch-file names and the once-only warnings use the
+//! calls [`reset_after_fork`] when it revives a fork child. Scratch-file names and the once-only warnings use the
 //! small local helpers below.
 
 use std::cell::UnsafeCell;
@@ -336,14 +336,16 @@ fn unique_suffix() -> String {
 /// anything: the child inherits the parent's registry (entries it does not own,
 /// possibly mid-update under the parent's spin lock) and none of its locks.
 ///
-/// Sound to call from any thread at any time: it takes the registry's spin lock
-/// like every other access (breaking it if the parent's thread held it at the
-/// fork), so it cannot race a concurrent claim or probe. It drops only the
-/// entries of other processes, so it is a no-op outside a fork child and never
-/// revokes this process's own claims. (A child that keeps its parent's pid, as in
-/// a fork into a new pid namespace, cannot be told from the parent by pid: its
-/// entries are kept, and an inherited lock word is cleared after a short wait.)
-pub fn reset_after_fork() {
+/// # Safety
+///
+/// No other thread of this process may be using the lock registry (claiming,
+/// probing, dropping a claim or calling this) while it runs, and the process's
+/// own live claims are forgotten too, so none may be held. A fork child that has
+/// not yet started any thread that claims satisfies both. It overwrites the
+/// registry without taking its spin lock, because the lock word may have been
+/// left held by a parent's thread that does not exist here, and leaks the old
+/// contents because the parent's allocator state may be mid-update.
+pub unsafe fn reset_after_fork() {
     registry().reset();
 }
 
@@ -492,7 +494,7 @@ fn test_is_locked(file: &File) -> std::io::Result<Peek> {
 ///
 /// A hand-rolled spin lock rather than a `Mutex`: if another thread held a
 /// `Mutex` at the instant of `fork`, the child's copy would stay locked forever
-/// and its first claim would deadlock. The fork hook calls [`reset_after_fork`]
+/// and its first claim would deadlock. The fork-child revival calls [`reset_after_fork`]
 /// to clear it; as a second line the lock word records the holder's pid, so a
 /// child that finds it held by a different pid breaks it.
 struct Registry {
@@ -502,10 +504,6 @@ struct Registry {
 
 // SAFETY: `held` is only touched while `owner` is held (see `with`).
 unsafe impl Sync for Registry {}
-
-/// How long [`Registry::reset`] waits for a lock word naming this process before
-/// treating it as inherited from a fork parent.
-const RESET_PATIENCE: std::time::Duration = std::time::Duration::from_millis(100);
 
 static REGISTRY: Registry = Registry {
     owner: AtomicU32::new(0),
@@ -569,34 +567,16 @@ impl Registry {
         self.with(|held| held.retain(|(p, q)| !(*p == pid && q == path)));
     }
 
-    /// Discard the entries that are not this process's own (a fork parent's).
-    /// Goes through the spin lock, which also replaces, leaking the old one, a
-    /// vector left mid-update by a parent's thread that does not exist here.
-    /// This process's own entries stay, so calling it outside a fork child
-    /// revokes nothing.
-    ///
-    /// One case the pid cannot tell apart: a child that has the same pid as its
-    /// parent (a fork into a new pid namespace without exec) finds a lock word the
-    /// parent's thread left held that looks like its own. A live holder keeps the
-    /// word for nanoseconds, so a word that stays set for [`RESET_PATIENCE`] is
-    /// taken to be inherited and is cleared, as a fork child always did.
+    /// Discard everything, including a lock word left held by a thread that does
+    /// not exist in this process. Only for a freshly forked child with no other
+    /// thread using the registry (see [`reset_after_fork`]).
     fn reset(&self) {
-        let pid = std::process::id();
-        let deadline = std::time::Instant::now() + RESET_PATIENCE;
-        while self.owner.load(Ordering::Acquire) == pid {
-            if std::time::Instant::now() >= deadline {
-                // SAFETY: the word has named this very process for the whole
-                // patience window, so no live thread of it is inside `with`; it is
-                // the parent's thread's, and the child has no other thread yet
-                // (the same assumption the fork hook always made). The old vector
-                // is leaked: its allocator state may be mid-update.
-                unsafe { std::ptr::write(self.held.get(), Vec::new()) };
-                self.owner.store(0, Ordering::Release);
-                return;
-            }
-            std::thread::yield_now();
-        }
-        self.with(|held| held.retain(|(p, _)| *p == pid));
+        // SAFETY: the caller guarantees no thread of this process is using the
+        // registry, so nothing else can be inside `with`; the old vector is leaked,
+        // not dropped, as its allocator state may be mid-update from the parent's
+        // other threads.
+        unsafe { std::ptr::write(self.held.get(), Vec::new()) };
+        self.owner.store(0, Ordering::Release);
     }
 }
 
@@ -797,31 +777,6 @@ mod tests {
         let p = std::env::temp_dir().join(format!("bugsee-lock-{}", unique_suffix()));
         std::fs::create_dir_all(&p).unwrap();
         p
-    }
-
-    #[test]
-    fn reset_after_fork_keeps_this_process_s_own_claims() {
-        let dir = tmp();
-        let path = dir.join("x.lock");
-        let claim = try_claim(&path).expect("claim");
-        reset_after_fork();
-        assert!(try_claim(&path).is_none(), "still excluded");
-        assert!(matches!(probe(&path), Probe::Held));
-        drop(claim);
-        assert!(try_claim(&path).is_some());
-    }
-
-    #[test]
-    fn reset_clears_a_lock_word_inherited_with_the_same_pid() {
-        // A fork child in a new pid namespace sees the parent's stuck lock word
-        // naming its own pid. A private registry stands in for the static one.
-        let reg = Registry {
-            owner: AtomicU32::new(std::process::id()),
-            held: UnsafeCell::new(vec![(std::process::id(), PathBuf::from("x"))]),
-        };
-        reg.reset();
-        assert_eq!(reg.owner.load(Ordering::Acquire), 0);
-        assert!(reg.insert(Path::new("y")), "usable again, without a hang");
     }
 
     #[test]

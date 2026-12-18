@@ -612,6 +612,10 @@ pub struct Recorder {
     /// Lets a crash handler ask the worker to drain in-flight entries
     /// ([`crate::crash_flush`]). `None` in memory mode (nothing to flush to).
     crash_flush: Option<CrashFlush>,
+    /// The pid of the fork child whose lock registry this recorder already reset,
+    /// so a retried revival does not reset it again under the threads an earlier
+    /// attempt may have started. 0 until the first revival.
+    registry_reset_pid: u32,
 }
 
 /// The two pipeline threads and the channels that feed them.
@@ -802,6 +806,7 @@ impl Recorder {
             worker: Some(pipeline.worker),
             uploader: Some(pipeline.uploader),
             crash_flush: pipeline.crash_flush,
+            registry_reset_pid: 0,
         })
     }
 
@@ -828,7 +833,19 @@ impl Recorder {
         sampler: Option<Box<dyn TelemetrySampler>>,
     ) -> std::io::Result<()> {
         // The registry of held claims is the parent's, and may be mid-update.
-        crate::claim::reset_after_fork();
+        // Once per child: a retry after a failed attempt may already have
+        // threads (the uploader) taking claims.
+        let pid = std::process::id();
+        if self.registry_reset_pid != pid {
+            // SAFETY: the threads that use the registry (this recorder's worker,
+            // uploader and crash-flush helper, and the recovery pass) were the
+            // parent's and do not exist in the child, and a thread of this
+            // recorder is started only after this point (a retry skips the reset,
+            // by the pid check above). Other facade entry points wait on the
+            // revival lock, so none runs concurrently.
+            unsafe { crate::claim::reset_after_fork() };
+            self.registry_reset_pid = pid;
+        }
 
         // The parent's threads are not ours to join; drop their handles without
         // running anything.
