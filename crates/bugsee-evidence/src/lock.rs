@@ -338,9 +338,9 @@ fn unique_suffix() -> String {
 ///
 /// Sound to call from any thread at any time: it takes the registry's spin lock
 /// like every other access (breaking it if the parent's thread held it at the
-/// fork), so it cannot race a concurrent claim or probe. It only forgets
-/// entries, so it must be called only where the held paths are not this
-/// process's own (a fork child).
+/// fork), so it cannot race a concurrent claim or probe. It drops only the
+/// entries of other processes, so it is a no-op outside a fork child and never
+/// revokes this process's own claims.
 pub fn reset_after_fork() {
     registry().reset();
 }
@@ -563,12 +563,14 @@ impl Registry {
         self.with(|held| held.retain(|(p, q)| !(*p == pid && q == path)));
     }
 
-    /// Discard every entry. Goes through the spin lock, which also breaks a lock
-    /// word left held by a thread that does not exist in this process. The old
-    /// vector is leaked, not dropped: its allocator state may be mid-update from
-    /// the parent's other threads.
+    /// Discard the entries that are not this process's own (a fork parent's).
+    /// Goes through the spin lock, which also replaces, leaking the old one, a
+    /// vector left mid-update by a parent's thread that does not exist here.
+    /// This process's own entries stay, so calling it outside a fork child
+    /// revokes nothing.
     fn reset(&self) {
-        self.with(|held| std::mem::forget(std::mem::take(held)));
+        let pid = std::process::id();
+        self.with(|held| held.retain(|(p, _)| *p == pid));
     }
 }
 
@@ -769,6 +771,18 @@ mod tests {
         let p = std::env::temp_dir().join(format!("bugsee-lock-{}", unique_suffix()));
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn reset_after_fork_keeps_this_process_s_own_claims() {
+        let dir = tmp();
+        let path = dir.join("x.lock");
+        let claim = try_claim(&path).expect("claim");
+        reset_after_fork();
+        assert!(try_claim(&path).is_none(), "still excluded");
+        assert!(matches!(probe(&path), Probe::Held));
+        drop(claim);
+        assert!(try_claim(&path).is_some());
     }
 
     #[test]
