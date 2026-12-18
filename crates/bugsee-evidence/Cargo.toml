@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "On-disk crash evidence contract for the Bugsee Rust SDK: file names, readers, renderers and signal vocabulary shared by every writer and the recovery reader."
+description = "On-disk crash evidence contract for the Bugsee Rust SDK: file names, readers, renderers, signal vocabulary and the cross-process lock primitive shared by every writer and the recovery reader."
 
 [features]
 # Thread-local switches that make the lock calls misbehave, for tests of callers.

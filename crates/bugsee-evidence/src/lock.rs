@@ -340,7 +340,9 @@ fn unique_suffix() -> String {
 /// like every other access (breaking it if the parent's thread held it at the
 /// fork), so it cannot race a concurrent claim or probe. It drops only the
 /// entries of other processes, so it is a no-op outside a fork child and never
-/// revokes this process's own claims.
+/// revokes this process's own claims. (It tells a parent's entries from its own
+/// by pid, so a child that keeps its parent's pid, a fork into a new pid
+/// namespace without exec, is not covered.)
 pub fn reset_after_fork() {
     registry().reset();
 }
