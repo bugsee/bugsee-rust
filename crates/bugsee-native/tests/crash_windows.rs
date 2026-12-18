@@ -16,6 +16,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+mod common;
+
 const KIND_ENV: &str = "BUGSEE_CRASH_KIND";
 const PATH_ENV: &str = "BUGSEE_CRASH_MARKER";
 
@@ -111,7 +113,8 @@ fn output_with_timeout(mut cmd: Command, limit: std::time::Duration) -> std::pro
     }
 }
 
-fn spawn_child(kind: &str) -> (std::process::Output, String) {
+/// Returns the child's output, its `crash.info` and its `crash.modules`.
+fn spawn_child(kind: &str) -> (std::process::Output, String, String) {
     let dir = std::env::temp_dir().join(format!("bugsee-win-{}-{kind}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -122,8 +125,21 @@ fn spawn_child(kind: &str) -> (std::process::Output, String) {
         .env(PATH_ENV, &marker);
     let output = output_with_timeout(cmd, std::time::Duration::from_secs(60));
     let written = std::fs::read_to_string(&marker).unwrap_or_default();
+    let modules = std::fs::read_to_string(dir.join("crash.modules")).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&dir);
-    (output, written)
+    (output, written, modules)
+}
+
+/// Golden: the exact masked bytes of both evidence files (see `common`).
+fn check_goldens(kind: &str, marker: &str, modules: &str) {
+    common::check_golden(
+        &format!("{kind}.crash.info"),
+        &common::mask_crash_info(marker),
+    );
+    common::check_golden(
+        &format!("{kind}.crash.modules"),
+        &common::mask_modules(modules, &common::test_binary_stem()),
+    );
 }
 
 #[test]
@@ -131,7 +147,7 @@ fn windows_crashes() {
     run_as_child_if_requested();
 
     for kind in ["stack_overflow", "stack_overflow_thread"] {
-        let (output, marker) = spawn_child(kind);
+        let (output, marker, modules) = spawn_child(kind);
         assert!(!output.status.success(), "[{kind}] child must die");
         // A stack overflow is reported as a memory fault, like the other
         // platforms' SIGSEGV.
@@ -143,10 +159,11 @@ fn windows_crashes() {
             marker.contains("frame=0x"),
             "[{kind}] no frames recorded: {marker:?}"
         );
+        check_goldens(kind, &marker, &modules);
     }
 
     // The CRT abort() IS observable: SIGABRT, reported as the abort family.
-    let (output, marker) = spawn_child("crt_abort");
+    let (output, marker, modules) = spawn_child("crt_abort");
     assert!(!output.status.success(), "[crt_abort] child must die");
     // Ended the way an `abort()` ends without the SDK (fast-fail, which Windows
     // Error Reporting sees), not by an exit(3) from the SIGABRT hook.
@@ -160,12 +177,13 @@ fn windows_crashes() {
         marker.contains("signal=6"),
         "[crt_abort] no SIGABRT marker: {marker:?}"
     );
+    check_goldens("crt_abort", &marker, &modules);
 
     // Rust's abort() is NOT: the kernel ends the process with the fast-fail
     // status and nothing in-process runs, so there is no marker. This pins the
     // documented limit (DESIGN.md section 12) - recovery falls back to the panic
     // snapshot, or an abnormal-exit report.
-    let (output, marker) = spawn_child("rust_abort");
+    let (output, marker, _) = spawn_child("rust_abort");
     assert_eq!(
         output.status.code().map(|c| c as u32),
         Some(0xC000_0409),
@@ -179,7 +197,7 @@ fn windows_crashes() {
 
     // A handler that never returns must be ended by the watchdog.
     let started = std::time::Instant::now();
-    let (output, _) = spawn_child("wedged_handler");
+    let (output, _, _) = spawn_child("wedged_handler");
     assert_eq!(
         output.status.code().map(|c| c as u32),
         Some(bugsee_native::WATCHDOG_EXIT_CODE),

@@ -17,6 +17,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+mod common;
+
 const CHILD_ENV: &str = "BUGSEE_CRASH_CHILD";
 const PATH_ENV: &str = "BUGSEE_CRASH_MARKER";
 
@@ -92,6 +94,16 @@ fn native_handler_writes_marker_on_segfault() {
     assert!(
         mods.lines().next().is_some_and(|l| l.contains('\t')),
         "module map has base\\tname rows: {mods:?}"
+    );
+
+    // Golden: the exact masked bytes of both files (see `common`).
+    common::check_golden(
+        "subprocess_segv.crash.info",
+        &common::mask_crash_info(&content),
+    );
+    common::check_golden(
+        "subprocess_segv.crash.modules",
+        &common::mask_modules(&mods, &common::test_binary_stem()),
     );
 
     let _ = std::fs::remove_dir_all(&dir);

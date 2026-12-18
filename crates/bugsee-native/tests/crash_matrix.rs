@@ -21,6 +21,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::Command;
 
+mod common;
+
 const KIND_ENV: &str = "BUGSEE_CRASH_KIND";
 const PATH_ENV: &str = "BUGSEE_CRASH_MARKER";
 
@@ -171,6 +173,7 @@ fn install_host_segv_handler() {
 
 struct Crashed {
     marker: String,
+    modules: String,
     stdout: String,
     status: std::process::ExitStatus,
 }
@@ -235,6 +238,7 @@ fn crash(kind: &str) -> Crashed {
 
     let c = Crashed {
         marker: std::fs::read_to_string(&marker).unwrap_or_default(),
+        modules: std::fs::read_to_string(dir.join("crash.modules")).unwrap_or_default(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         status: output.status,
     };
@@ -336,6 +340,16 @@ fn crash_matrix() {
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _ = crash_fn_from(&c.stdout);
+
+        // Golden: the exact masked bytes of both files (see `common`).
+        common::check_golden(
+            &format!("{kind}.crash.info"),
+            &common::mask_crash_info(&c.marker),
+        );
+        common::check_golden(
+            &format!("{kind}.crash.modules"),
+            &common::mask_modules(&c.modules, &common::test_binary_stem()),
+        );
     }
 }
 
