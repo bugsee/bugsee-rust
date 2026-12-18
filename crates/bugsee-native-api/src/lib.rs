@@ -19,6 +19,8 @@
 mod event;
 mod sink;
 
+const _: () = assert!(std::mem::size_of::<CrashEvent>() <= 128);
+
 pub use event::{
     CrashEvent, DumpLevel, EventKind, FrameDemand, Origin, Outcome, SavedRegs, SetTicket, Ticket,
 };
@@ -255,15 +257,16 @@ impl BackendConfig {
     }
 
     /// Add a secondary evidence sink, in addition to the backend's own writer.
-    /// The `Arc` is the one ownership: whoever installs the sink keeps it alive
-    /// for as long as a crash handler may still call it.
+    /// The `Arc` is the one ownership: the backend keeps a clone until no crash
+    /// handler can still call the sink. A set holds at most two secondary sinks;
+    /// the backend must reject or report any further ones, not drop them silently.
     pub fn with_sink(mut self, sink: Arc<dyn EvidenceSink + Send + Sync>) -> Self {
         self.sinks.push(SinkHandle(sink));
         self
     }
 
     /// Add a crash observer, notified after the sinks. Same ownership rule as
-    /// [`with_sink`](Self::with_sink).
+    /// [`with_sink`](Self::with_sink); a set holds at most two observers.
     pub fn with_observer(mut self, observer: Arc<dyn CrashObserver + Send + Sync>) -> Self {
         self.observers.push(ObserverHandle(observer));
         self
@@ -462,7 +465,10 @@ mod tests {
         assert!(align_of::<CrashEvent>() <= 8);
         assert_eq!(size_of::<CrashEvent>() % align_of::<CrashEvent>(), 0);
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(size_of::<CrashEvent>(), 88);
+        {
+            assert_eq!(size_of::<CrashEvent>(), 88);
+            assert_eq!(align_of::<CrashEvent>(), 8);
+        }
         // repr(C): declaration order, the four one-byte fields first.
         assert_eq!(offset_of!(CrashEvent, kind), 0);
         assert_eq!(offset_of!(CrashEvent, origin), 1);

@@ -65,12 +65,13 @@ pub enum FrameDemand {
 #[repr(C)]
 pub struct SavedRegs {
     _opaque: [u8; 0],
+    _pin: std::marker::PhantomData<(*mut u8, std::marker::PhantomPinned)>,
 }
 
 /// One fault, normalised by a front-end and passed to the sinks.
 ///
-/// Fixed size, `Copy`, no allocation: see the [module notes](self) on
-/// async-signal-safety. `size_of::<CrashEvent>()` is at most 128 bytes (it holds
+/// Async-signal-safety: built and read at crash time, so it is fixed size,
+/// `Copy`, with no `Drop` glue, no heap and no lock. `size_of::<CrashEvent>()` is at most 128 bytes (it holds
 /// a pointer to the saved registers, not the registers).
 ///
 /// The raw pointers make the type neither `Send` nor `Sync`: an event is

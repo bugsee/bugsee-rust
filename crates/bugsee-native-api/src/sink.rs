@@ -15,7 +15,7 @@ use crate::event::{CrashEvent, Outcome, Ticket};
 /// Implementing this trait promises that the methods obey the crash-time rules,
 /// because a front-end calls them from a signal handler, an unhandled-exception
 /// filter or a CRT hook (class S): no heap allocation, no locks other than
-/// atomics and spin latches, no `Drop` side effects, only raw syscalls, bounded
+/// atomics and spin latches, and nothing that drops or frees an owned resource, only raw syscalls, bounded
 /// stack use, and safe to call from several threads at once.
 ///
 /// [`unwind`](Self::unwind), and a [`commit`](Self::commit) under
@@ -64,7 +64,7 @@ pub unsafe trait EvidenceSink: Send + Sync {
 /// # Safety
 ///
 /// Same crash-time rules as [`EvidenceSink`]: the methods run in a signal
-/// handler or a CRT hook, so no allocation, no locks, no `Drop` side effects.
+/// handler or a CRT hook, so no allocation, no locks, and nothing that drops or frees an owned resource.
 /// An observer never owns or references an OS resource except through an `Arc`
 /// the configuration holds.
 pub unsafe trait CrashObserver: Send + Sync {
