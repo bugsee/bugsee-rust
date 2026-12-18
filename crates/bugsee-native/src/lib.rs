@@ -81,10 +81,33 @@ mod windows_hooks;
     target_os = "macos",
     target_os = "windows"
 ))]
+mod budget;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "windows"
+))]
+mod policy;
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "windows"
+))]
 mod imp {
     use bugsee_native_api::CrashSignals;
     use std::path::PathBuf;
 
+    #[cfg(any(unix, windows))]
+    use crate::budget::Watchdog;
+    #[cfg(windows)]
+    use crate::budget::TEST_WEDGE_HANDLER;
+    #[cfg(windows)]
+    pub use crate::budget::{wedge_handler_for_test, WATCHDOG_EXIT_CODE};
+    #[cfg(windows)]
+    use crate::policy::{accepts_code, exception_to_signal};
     #[cfg(windows)]
     use crate::windows_hooks::{self, CrashContext};
 
@@ -242,34 +265,6 @@ mod imp {
         }
     }
 
-    /// Is an event with this exception code one of the kinds in `selected` (a
-    /// resolved set)? Consulted by the Windows hooks before anything is recorded;
-    /// an event that is not passes on untouched. A code with no kind (a C++
-    /// exception, say) is not one a host can deselect, and what reaches the filter
-    /// unhandled is a real crash: it is reported whenever any kind is selected.
-    #[cfg(windows)]
-    fn accepts_code(code: i32, selected: u16) -> bool {
-        match signal_kind(exception_to_signal(code)) {
-            0 => selected != 0,
-            bit => selected & bit != 0,
-        }
-    }
-
-    /// The `CrashSignals` bit of a signal number from [`exception_to_signal`]
-    /// (0 for none).
-    #[cfg(windows)]
-    fn signal_kind(signo: i32) -> u16 {
-        match signo {
-            4 => CrashSignals::ILL.bits(),
-            5 => CrashSignals::TRAP.bits(),
-            6 => CrashSignals::ABRT.bits(),
-            7 => CrashSignals::BUS.bits(),
-            8 => CrashSignals::FPE.bits(),
-            11 => CrashSignals::SEGV.bits(),
-            _ => 0,
-        }
-    }
-
     /// The Windows hooks' callback: runs once per event, on the faulting thread.
     /// Never claims the event - every hook continues to the previous handler, or
     /// the default action, so the process terminates as it would have (and a host
@@ -301,15 +296,9 @@ mod imp {
         }
     }
 
-    /// How long the crash handler may run before the process is killed outright.
-    /// Defined in `bugsee-native-api`, so that a monitor client can size its own
-    /// waits against it without depending on this crate.
-    #[cfg(any(unix, windows))]
-    use bugsee_native_api::HANDLER_BUDGET_SECS;
-
     /// How long a dying process waits for the capture worker to write out the
     /// entries still queued when it faulted (see `bugsee_core::crash_flush`), in
-    /// milliseconds. Small against [`HANDLER_BUDGET_SECS`] on purpose: it is a
+    /// milliseconds. Small against [`bugsee_native_api::HANDLER_BUDGET_SECS`] on purpose: it is a
     /// courtesy, never something the process may be held for, and it runs only
     /// AFTER the marker is complete, so giving up costs the last few events and
     /// nothing else.
@@ -339,230 +328,6 @@ mod imp {
     fn flush_inflight_events() {
         let ms = INFLIGHT_FLUSH_BUDGET_MS.load(core::sync::atomic::Ordering::Relaxed);
         let _ = bugsee_core::crash_flush::flush_for_crash(std::time::Duration::from_millis(ms));
-    }
-
-    /// `ITIMER_REAL` is 0 on every unix we target (the `libc` crate does not export
-    /// it for Android).
-    #[cfg(unix)]
-    const ITIMER_REAL: libc::c_int = 0;
-
-    /// A `SIGALRM`-based deadline for the crash handler. Only async-signal-safe
-    /// calls (`sigaction`, `pthread_sigmask`, `sigpending`, `sigwait`, `setitimer`) are
-    /// used.
-    ///
-    /// The host's own `SIGALRM` disposition, thread signal mask and remaining
-    /// `ITIMER_REAL` time are saved and restored by [`Watchdog::disarm`], because the
-    /// handler can return and the process can go on living (a signal that was
-    /// *sent* rather than faulted, swallowed by a previous handler) — the host's
-    /// timers must survive that.
-    #[cfg(unix)]
-    struct Watchdog {
-        previous: libc::sigaction,
-        old_mask: libc::sigset_t,
-        /// The host's `ITIMER_REAL` (remaining time AND interval) as it was.
-        timer: libc::itimerval,
-        /// A host `SIGALRM` that was already pending and had to be consumed.
-        consumed: bool,
-    }
-
-    #[cfg(unix)]
-    impl Watchdog {
-        fn arm() -> Self {
-            // SAFETY: plain async-signal-safe libc calls on stack data.
-            unsafe {
-                let mut previous: libc::sigaction = core::mem::zeroed();
-                let mut dfl: libc::sigaction = core::mem::zeroed();
-                dfl.sa_sigaction = libc::SIG_DFL;
-                libc::sigemptyset(&mut dfl.sa_mask);
-                let mut set: libc::sigset_t = core::mem::zeroed();
-                libc::sigemptyset(&mut set);
-                libc::sigaddset(&mut set, libc::SIGALRM);
-                let mut old_mask: libc::sigset_t = core::mem::zeroed();
-                // Block SIGALRM first so nothing can be delivered while the
-                // disposition is switched to the default (terminate) action.
-                libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old_mask);
-                libc::sigaction(libc::SIGALRM, &dfl, &mut previous);
-                // A host SIGALRM that already expired is pending: consume it, or
-                // unblocking below would kill the process before the marker is
-                // written.
-                let mut consumed = false;
-                loop {
-                    let mut pending: libc::sigset_t = core::mem::zeroed();
-                    libc::sigemptyset(&mut pending);
-                    if libc::sigpending(&mut pending) != 0
-                        || libc::sigismember(&pending, libc::SIGALRM) != 1
-                    {
-                        break;
-                    }
-                    let mut sig: libc::c_int = 0;
-                    if libc::sigwait(&set, &mut sig) != 0 {
-                        break;
-                    }
-                    consumed = true;
-                }
-                // Start the deadline, then let it be delivered (the default
-                // action only fires if some thread can take it).
-                // `setitimer` hands back the host's previous timer whole (remaining
-                // time to the microsecond, and its repeat interval), which `alarm`
-                // cannot.
-                let budget = libc::itimerval {
-                    it_interval: libc::timeval {
-                        tv_sec: 0,
-                        tv_usec: 0,
-                    },
-                    it_value: libc::timeval {
-                        tv_sec: HANDLER_BUDGET_SECS as _,
-                        tv_usec: 0,
-                    },
-                };
-                let mut timer: libc::itimerval = core::mem::zeroed();
-                libc::setitimer(ITIMER_REAL as _, &budget, &mut timer);
-                libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, core::ptr::null_mut());
-                Watchdog {
-                    previous,
-                    old_mask,
-                    timer,
-                    consumed,
-                }
-            }
-        }
-
-        fn disarm(self) {
-            // SAFETY: as in `arm`.
-            unsafe {
-                // Put the host's timer back exactly (this also cancels ours).
-                libc::setitimer(ITIMER_REAL as _, &self.timer, core::ptr::null_mut());
-                libc::sigaction(libc::SIGALRM, &self.previous, core::ptr::null_mut());
-                if self.consumed {
-                    // SIGALRM is still blocked here, so this stays pending and is
-                    // delivered to the host's handler once the mask is restored:
-                    // the tick we swallowed is not lost.
-                    libc::raise(libc::SIGALRM);
-                }
-                libc::pthread_sigmask(libc::SIG_SETMASK, &self.old_mask, core::ptr::null_mut());
-            }
-        }
-    }
-
-    /// Windows counterpart of the unix `SIGALRM` watchdog. There is no async-signal
-    /// equivalent of `alarm`, so a dedicated thread is created at install time and
-    /// parked on an event; the handler signals it on entry and again on exit. If the
-    /// exit signal does not arrive within the budget the thread ends the process
-    /// with `TerminateProcess` — which, unlike anything the wedged thread could do,
-    /// does not depend on the state the handler is stuck in.
-    #[cfg(windows)]
-    struct Watchdog(u32);
-
-    #[cfg(windows)]
-    static WD_ARM: core::sync::atomic::AtomicPtr<core::ffi::c_void> =
-        core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-    #[cfg(windows)]
-    static WD_DONE: core::sync::atomic::AtomicPtr<core::ffi::c_void> =
-        core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-    /// Generation of the latest arm, and of the latest finished event. The events
-    /// only WAKE the watchdog thread; these say which handler run a wake-up is
-    /// about, so a signal left over from an earlier run (events coalesce, and a
-    /// host that recovers many of them makes many runs) is never paired with a
-    /// later one and cannot end a healthy process.
-    #[cfg(windows)]
-    static WD_ARMED_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    #[cfg(windows)]
-    static WD_DONE_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-    /// Exit status the watchdog ends a wedged process with ("BUGS").
-    #[cfg(windows)]
-    #[doc(hidden)]
-    pub const WATCHDOG_EXIT_CODE: u32 = 0x4255_4753;
-
-    /// Test hook: when set, the handler wedges itself, standing in for a blocked
-    /// filesystem or a deadlock so the watchdog can be exercised on Windows (which
-    /// has no FIFO to block an `open` on).
-    #[cfg(windows)]
-    static TEST_WEDGE_HANDLER: core::sync::atomic::AtomicBool =
-        core::sync::atomic::AtomicBool::new(false);
-
-    /// Make the next crash handler wedge itself. Tests only.
-    #[cfg(windows)]
-    #[doc(hidden)]
-    pub fn wedge_handler_for_test() {
-        TEST_WEDGE_HANDLER.store(true, core::sync::atomic::Ordering::SeqCst);
-    }
-
-    #[cfg(windows)]
-    unsafe extern "system" fn watchdog_thread(_: *mut core::ffi::c_void) -> u32 {
-        use core::sync::atomic::Ordering::SeqCst;
-        const WAIT_TIMEOUT: u32 = 0x102;
-        let finished = |gen: u32| WD_DONE_GEN.load(SeqCst).wrapping_sub(gen) as i32 >= 0;
-        loop {
-            let arm = WD_ARM.load(SeqCst);
-            let done = WD_DONE.load(SeqCst);
-            unsafe { win32::WaitForSingleObject(arm, u32::MAX) };
-            // The run this wake-up is for: the latest one (an older one whose
-            // signal was coalesced is already finished).
-            let gen = WD_ARMED_GEN.load(SeqCst);
-            let started = std::time::Instant::now();
-            let budget = std::time::Duration::from_secs(HANDLER_BUDGET_SECS as u64);
-            while !finished(gen) {
-                let left = budget.saturating_sub(started.elapsed());
-                // A wake-up by a stale "done" just re-checks the generation.
-                let timed_out = left.is_zero()
-                    || unsafe { win32::WaitForSingleObject(done, left.as_millis() as u32) }
-                        == WAIT_TIMEOUT;
-                if timed_out && !finished(gen) {
-                    unsafe {
-                        win32::TerminateProcess(win32::GetCurrentProcess(), WATCHDOG_EXIT_CODE)
-                    };
-                    break;
-                }
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    impl Watchdog {
-        /// Create the events and the parked thread. Idempotent; on any failure the
-        /// watchdog is simply absent (the handler still works, just unbounded).
-        fn start() {
-            use core::sync::atomic::Ordering::SeqCst;
-            if !WD_ARM.load(SeqCst).is_null() {
-                return;
-            }
-            unsafe {
-                let null = core::ptr::null_mut();
-                let arm = win32::CreateEventW(null, 0, 0, core::ptr::null());
-                let done = win32::CreateEventW(null, 0, 0, core::ptr::null());
-                if arm.is_null() || done.is_null() {
-                    return;
-                }
-                WD_DONE.store(done, SeqCst);
-                WD_ARM.store(arm, SeqCst);
-                let th = win32::CreateThread(null, 0, Some(watchdog_thread), null, 0, null.cast());
-                if th.is_null() {
-                    WD_ARM.store(core::ptr::null_mut(), SeqCst);
-                    return;
-                }
-                win32::CloseHandle(th);
-            }
-        }
-
-        fn arm() -> Self {
-            use core::sync::atomic::Ordering::SeqCst;
-            let gen = WD_ARMED_GEN.fetch_add(1, SeqCst).wrapping_add(1);
-            let arm = WD_ARM.load(SeqCst);
-            if !arm.is_null() {
-                unsafe { win32::SetEvent(arm) };
-            }
-            Watchdog(gen)
-        }
-
-        fn disarm(self) {
-            use core::sync::atomic::Ordering::SeqCst;
-            WD_DONE_GEN.store(self.0, SeqCst);
-            let done = WD_DONE.load(SeqCst);
-            if !done.is_null() {
-                unsafe { win32::SetEvent(done) };
-            }
-        }
     }
 
     /// The element type of the prepared path: bytes for the POSIX `open`, UTF-16
@@ -1012,20 +777,6 @@ mod imp {
         unsafe {
             let _ = libc::close(fd);
         }
-    }
-
-    /// Map a Windows exception code onto the POSIX signal number the wire contract
-    /// uses, mirroring `mach_to_signal` on Apple.
-    ///
-    /// `crash.json`'s `signal` object is shared across SDKs and consumers read a
-    /// POSIX signal there, so the platform vocabulary is translated once, in
-    /// `bugsee_evidence::signal`; this is a thin call to it.
-    /// An unrecognised exception reports 0 rather than being rounded to SIGABRT —
-    /// the same choice the Apple mapping makes, because a wrong signal is worse
-    /// than an honestly unknown one.
-    #[cfg(any(windows, test))]
-    fn exception_to_signal(code: i32) -> i32 {
-        bugsee_evidence::signal::windows_exception_signal(code as u32)
     }
 
     /// The faulting ADDRESS for an access violation, or 0.
@@ -1688,7 +1439,7 @@ mod imp {
     /// on Windows targets — the `K32`-prefixed forms exist precisely so `psapi` is
     /// not needed.
     #[cfg(windows)]
-    mod win32 {
+    pub(crate) mod win32 {
         #[repr(C)]
         pub struct ModuleInfo {
             pub base_of_dll: *mut core::ffi::c_void,
@@ -3474,132 +3225,6 @@ mod imp {
             let mut bad_pe = image_with_codeview(&GUID, 1, 0);
             bad_pe[0x3C..0x40].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
             assert_eq!(pe_debug_id(&bad_pe), None, "e_lfanew past the image");
-        }
-    }
-
-    #[cfg(test)]
-    mod windows_signal_tests {
-        #[cfg(windows)]
-        #[test]
-        fn exception_kinds_follow_the_selected_set() {
-            use super::accepts_code;
-            use bugsee_native_api::CrashSignals as C;
-            let probe = |set: C, code: u32| accepts_code(code as i32, set.bits());
-            const AV: u32 = 0xC000_0005;
-            const STACK: u32 = 0xC000_00FD;
-            const BOUNDS: u32 = 0xC000_008C;
-            const MISALIGN: u32 = 0x8000_0002;
-            const ILLEGAL: u32 = 0xC000_001D;
-            const DIV0: u32 = 0xC000_0094;
-            const BREAK: u32 = 0x8000_0003;
-            const HEAP: u32 = 0xC000_0374;
-            const CPP: u32 = 0xE06D_7363;
-            for (set, yes) in [
-                (C::SEGV, vec![AV, STACK, BOUNDS]),
-                (C::BUS, vec![MISALIGN]),
-                (C::ILL, vec![ILLEGAL]),
-                (C::FPE, vec![DIV0]),
-                (C::TRAP, vec![BREAK]),
-                (C::ABRT, vec![HEAP]),
-            ] {
-                for code in [AV, STACK, BOUNDS, MISALIGN, ILLEGAL, DIV0, BREAK, HEAP] {
-                    assert_eq!(probe(set, code), yes.contains(&code), "{set:?} {code:#x}");
-                }
-                // A code with no kind is not a kind a host can deselect.
-                assert!(probe(set, CPP));
-            }
-            assert!(probe(C::ALL, CPP));
-            assert!(!probe(C::NONE, CPP));
-            assert!(probe(C::ALL, AV));
-        }
-
-        use super::*;
-
-        #[test]
-        fn faults_map_to_the_posix_signals_the_contract_uses() {
-            // `crash.json`'s `signal` object is shared across SDKs; consumers read a
-            // POSIX number there, so the Windows vocabulary is translated once.
-            assert_eq!(exception_to_signal(0xC000_0005u32 as i32), 11, "SIGSEGV");
-            assert_eq!(exception_to_signal(0xC000_001Du32 as i32), 4, "SIGILL");
-            assert_eq!(exception_to_signal(0xC000_0094u32 as i32), 8, "SIGFPE");
-            assert_eq!(exception_to_signal(0x8000_0003u32 as i32), 5, "SIGTRAP");
-            assert_eq!(exception_to_signal(0x8000_0002u32 as i32), 7, "SIGBUS");
-        }
-
-        #[test]
-        fn a_stack_overflow_is_reported_as_a_memory_fault() {
-            // It IS one. Grouping it with the other faults beats inventing a
-            // Windows-only number the rest of the pipeline has never seen.
-            assert_eq!(exception_to_signal(0xC000_00FDu32 as i32), 11);
-        }
-
-        #[test]
-        fn the_abort_family_maps_to_sigabrt() {
-            for code in [
-                0xC000_0374u32, // HEAP_CORRUPTION
-                0x4000_0015,    // FATAL_APP_EXIT
-                0xC000_000D,    // INVALID_PARAMETER
-                0xC000_0025,    // NONCONTINUABLE_EXCEPTION (purecall)
-                0xC000_0409,    // STACK_BUFFER_OVERRUN (fast-fail / `/GS`)
-                0xC000_0602,    // FAIL_FAST_EXCEPTION
-                0xC000_0420,    // ASSERTION_FAILURE
-            ] {
-                assert_eq!(exception_to_signal(code as i32), 6, "code {code:#x}");
-            }
-        }
-
-        #[test]
-        fn the_remaining_hardware_faults_keep_their_posix_class() {
-            assert_eq!(
-                exception_to_signal(0xC000_0006u32 as i32),
-                7,
-                "IN_PAGE_ERROR"
-            );
-            for code in [
-                0xC000_0090u32,
-                0xC000_0091,
-                0xC000_0092,
-                0xC000_0093,
-                0xC000_008F,
-                0xC000_008D,
-                0xC000_02B4,
-                0xC000_02B5,
-            ] {
-                assert_eq!(exception_to_signal(code as i32), 8, "code {code:#x}");
-            }
-        }
-
-        #[test]
-        fn an_unknown_exception_is_zero_not_rounded_to_sigabrt() {
-            // Same choice the Apple mapping makes: a wrong signal is worse than an
-            // honestly unknown one, and 0 is what the wire contract expects for
-            // "could not be named".
-            assert_eq!(exception_to_signal(0xDEAD_BEEFu32 as i32), 0);
-            assert_eq!(exception_to_signal(0), 0);
-        }
-
-        #[test]
-        fn remaining_mapped_codes_are_pinned() {
-            assert_eq!(exception_to_signal(0xC000_0096u32 as i32), 4, "SIGILL");
-            assert_eq!(exception_to_signal(0xC000_008Cu32 as i32), 11, "SIGSEGV");
-            assert_eq!(exception_to_signal(0xC000_0095u32 as i32), 8, "SIGFPE");
-            assert_eq!(exception_to_signal(0xC000_008Eu32 as i32), 8, "SIGFPE");
-        }
-
-        /// Every number the mapping produces for a mapped code is named by the
-        /// Windows/Linux numbering family the reader uses (not `signal_name`,
-        /// which follows the build host).
-        #[test]
-        fn every_mapped_signal_is_named_by_the_reader() {
-            for &(code, expected) in bugsee_evidence::signal::WINDOWS_EXCEPTION_SIGNALS {
-                let n = exception_to_signal(code as i32);
-                assert_eq!(n, expected, "code {code:#x}");
-                assert_ne!(
-                    bugsee_evidence::signal::signal_name_for(n, false),
-                    "UNKNOWN",
-                    "code {code:#x}"
-                );
-            }
         }
     }
 
