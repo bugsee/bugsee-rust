@@ -231,12 +231,16 @@ pub enum DiscardMode {
     Delete,
     /// Settle the health record and remove the marker, heartbeat and attempt
     /// counter, so the session is neither recovered nor delivered twice, but
-    /// **keep** the evidence directory for a later sweep. For a writer that may
-    /// still be alive.
+    /// **keep** the evidence directory, for a writer that may still be alive.
+    /// Today's [`gc_orphans`] still removes a marker-less evidence directory on
+    /// its next pass; guarding it (so a released directory survives while its
+    /// writer is alive) is part of the work that first uses this mode.
     Release,
     /// Leave everything in place (marker, heartbeat, evidence, the live health
     /// record), write no finished health record, and give back the attempt that
     /// [`bump_attempts`] counted, so the session is found again by the next scan.
+    /// The caller must have bumped in the same pass: this decrements whatever the
+    /// counter holds.
     Defer,
 }
 
