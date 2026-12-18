@@ -118,8 +118,9 @@ pub mod crash_info {
 
     // `header` and `frame` are `inline(always)` and `dec`/`hex` are
     // `inline(never)` on purpose: that reproduces the stack frames the handler
-    // had when this code lived in `bugsee-native` (measured, see the PR), so the
-    // formatter adds nothing to the small-alternate-stack budget.
+    // had when this code lived in `bugsee-native`, so in optimised builds the
+    // formatter adds nothing to the small-alternate-stack budget (an unoptimised
+    // build keeps a few tens of bytes more for the inlined arguments).
 
     /// The guaranteed header: signal, code, fault address and crash time
     /// (epoch ms), then, when `pc` is non-zero, the interrupted instruction as
