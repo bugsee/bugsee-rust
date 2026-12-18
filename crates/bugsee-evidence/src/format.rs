@@ -1,0 +1,280 @@
+//! Byte renderers of the crash evidence files: the writing counterpart of
+//! [`parse`](crate::parse), defined once.
+//!
+//! Class S (crash time): everything here is `core`-only and allocation-free, so
+//! the in-process handler can format into a fixed stack buffer
+//! ([`ByteWriter`]) and then write it with its own raw syscall. The renderers
+//! never panic: every access is bounds-checked with a non-panicking form and
+//! output that does not fit the buffer is truncated, never an error.
+//!
+//! The exception is [`modules::line`], which is class N (install time) and
+//! writes to any [`core::fmt::Write`]; it still uses `core` only.
+
+/// Capacity of a [`ByteWriter`]. The crash-info header (signal, code, address,
+/// time and one frame) is well under this; sized as the handler's stack budget
+/// requires, so it must not grow.
+pub const CAPACITY: usize = 160;
+
+/// A small stack-only formatter: no heap, no locks, async-signal-safe.
+///
+/// Bytes past [`CAPACITY`] are dropped.
+pub struct ByteWriter {
+    buf: [u8; CAPACITY],
+    len: usize,
+}
+
+impl Default for ByteWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ByteWriter {
+    pub const fn new() -> Self {
+        ByteWriter {
+            buf: [0; CAPACITY],
+            len: 0,
+        }
+    }
+
+    /// The bytes written so far.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.buf.get(..self.len).unwrap_or(&[])
+    }
+
+    /// Append one byte (dropped when the buffer is full).
+    pub fn byte(&mut self, b: u8) {
+        if let Some(slot) = self.buf.get_mut(self.len) {
+            *slot = b;
+            self.len += 1;
+        }
+    }
+
+    /// Append raw bytes.
+    pub fn s(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.byte(b);
+        }
+    }
+
+    /// Append a signed decimal.
+    #[inline(never)]
+    pub fn dec(&mut self, v: i64) {
+        // Work in unsigned magnitude so `i64::MIN` (whose negation overflows) is
+        // handled correctly: `(v as u64).wrapping_neg()` is the two's-complement
+        // magnitude for any negative `v`, including `i64::MIN`.
+        let mut m: u64 = if v < 0 {
+            self.byte(b'-');
+            (v as u64).wrapping_neg()
+        } else {
+            v as u64
+        };
+        if m == 0 {
+            self.byte(b'0');
+            return;
+        }
+        let mut tmp = [0u8; 20];
+        let mut n = 0;
+        while m > 0 {
+            if let Some(slot) = tmp.get_mut(n) {
+                *slot = b'0' + (m % 10) as u8;
+            }
+            m /= 10;
+            n += 1;
+        }
+        while n > 0 {
+            n -= 1;
+            self.byte(tmp.get(n).copied().unwrap_or(b'0'));
+        }
+    }
+
+    /// Append lowercase hex with no prefix and no leading zeros (`0` for zero).
+    #[inline(never)]
+    pub fn hex(&mut self, mut v: usize) {
+        if v == 0 {
+            self.byte(b'0');
+            return;
+        }
+        let mut tmp = [0u8; 16];
+        let mut n = 0;
+        while v > 0 {
+            let d = (v & 0xf) as u8;
+            if let Some(slot) = tmp.get_mut(n) {
+                *slot = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+            }
+            v >>= 4;
+            n += 1;
+        }
+        while n > 0 {
+            n -= 1;
+            self.byte(tmp.get(n).copied().unwrap_or(b'0'));
+        }
+    }
+}
+
+/// `crash_info.bgsfile`: the `key=value` crash-info marker.
+pub mod crash_info {
+    use super::ByteWriter;
+
+    // `header` and `frame` are `inline(always)` and `dec`/`hex` are
+    // `inline(never)` on purpose: that reproduces the stack frames the handler
+    // had when this code lived in `bugsee-native`, so in optimised builds the
+    // formatter adds nothing to the small-alternate-stack budget (an unoptimised
+    // build keeps a few tens of bytes more for the inlined arguments).
+
+    /// The guaranteed header: signal, code, fault address and crash time
+    /// (epoch ms), then, when `pc` is non-zero, the interrupted instruction as
+    /// the first `frame=` line.
+    #[inline(always)]
+    pub fn header(w: &mut ByteWriter, signo: i32, code: i32, addr: usize, time_ms: i64, pc: usize) {
+        w.s(b"signal=");
+        w.dec(signo as i64);
+        w.s(b"\ncode=");
+        w.dec(code as i64);
+        w.s(b"\naddress=0x");
+        w.hex(addr);
+        w.s(b"\ntime=");
+        w.dec(time_ms);
+        w.byte(b'\n');
+        if pc != 0 {
+            frame(w, pc);
+        }
+    }
+
+    /// One `frame=0x<pc>` line.
+    #[inline(always)]
+    pub fn frame(w: &mut ByteWriter, pc: usize) {
+        w.s(b"frame=0x");
+        w.hex(pc);
+        w.byte(b'\n');
+    }
+}
+
+/// `crash_modules.bgsfile`: the install-time module map.
+pub mod modules {
+    use core::fmt::{self, Write};
+
+    /// One `<base_hex>\t<size_hex>\t<code_id>\t<name>\n` line. Class N: it takes
+    /// any [`core::fmt::Write`], since a module name has no fixed bound.
+    pub fn line(
+        out: &mut impl Write,
+        base: usize,
+        size: usize,
+        code_id: &str,
+        name: &str,
+    ) -> fmt::Result {
+        writeln!(out, "{base:x}\t{size:x}\t{code_id}\t{name}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::{parse_crash_info, parse_modules};
+    use proptest::prelude::*;
+
+    fn text(w: &ByteWriter) -> &str {
+        core::str::from_utf8(w.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn header_matches_the_wire_format() {
+        let mut w = ByteWriter::new();
+        crash_info::header(&mut w, 11, 1, 0xdead_beef, 1_700_000_000_123, 0x1000);
+        assert_eq!(
+            text(&w),
+            "signal=11\ncode=1\naddress=0xdeadbeef\ntime=1700000000123\nframe=0x1000\n"
+        );
+    }
+
+    #[test]
+    fn header_without_pc_has_no_frame() {
+        let mut w = ByteWriter::new();
+        crash_info::header(&mut w, 6, 0, 0, 0, 0);
+        assert_eq!(text(&w), "signal=6\ncode=0\naddress=0x0\ntime=0\n");
+    }
+
+    #[test]
+    fn the_longest_header_fits_without_truncation() {
+        let mut w = ByteWriter::new();
+        crash_info::header(&mut w, i32::MIN, i32::MIN, usize::MAX, i64::MIN, usize::MAX);
+        assert!(w.as_bytes().len() < CAPACITY);
+        assert!(text(&w).ends_with(&format!("frame=0x{:x}\n", usize::MAX)));
+    }
+
+    #[test]
+    fn extremes_and_truncation() {
+        let mut w = ByteWriter::new();
+        w.dec(i64::MIN);
+        w.byte(b' ');
+        w.dec(i64::MAX);
+        w.byte(b' ');
+        w.hex(usize::MAX);
+        assert_eq!(
+            text(&w),
+            format!("{} {} {:x}", i64::MIN, i64::MAX, usize::MAX)
+        );
+        let mut w = ByteWriter::new();
+        w.s(&[b'x'; CAPACITY + 10]);
+        assert_eq!(w.as_bytes().len(), CAPACITY);
+    }
+
+    #[test]
+    fn a_number_cut_off_by_a_full_buffer_is_a_prefix() {
+        let mut w = ByteWriter::default();
+        w.s(&[b'x'; CAPACITY - 3]);
+        w.dec(1_234_567);
+        assert_eq!(w.as_bytes().len(), CAPACITY);
+        assert!(text(&w).ends_with("123"));
+    }
+
+    proptest! {
+        #[test]
+        fn crash_info_roundtrip(
+            signo in any::<i32>(),
+            code in any::<i32>(),
+            addr in any::<usize>(),
+            time in any::<i64>(),
+            pc in any::<usize>(),
+            frames in proptest::collection::vec(any::<usize>(), 0..8),
+        ) {
+            let mut out = std::string::String::new();
+            let mut w = ByteWriter::new();
+            crash_info::header(&mut w, signo, code, addr, time, pc);
+            out.push_str(text(&w));
+            let mut expected = std::vec::Vec::new();
+            if pc != 0 {
+                expected.push(pc);
+            }
+            for &f in &frames {
+                let mut w = ByteWriter::new();
+                crash_info::frame(&mut w, f);
+                out.push_str(text(&w));
+                expected.push(f);
+            }
+            let info = parse_crash_info(&out);
+            prop_assert_eq!(info.number, signo);
+            prop_assert_eq!(info.code, code);
+            prop_assert_eq!(info.addr, format!("0x{addr:x}"));
+            prop_assert_eq!(info.time, time);
+            prop_assert_eq!(info.frames, expected);
+        }
+
+        #[test]
+        fn modules_roundtrip(
+            base in any::<usize>(),
+            size in any::<usize>(),
+            code_id in "[0-9a-f]{0,40}",
+            name in "[A-Za-z0-9_. :\\\\/-]{1,200}",
+        ) {
+            let mut out = std::string::String::new();
+            modules::line(&mut out, base, size, &code_id, &name).unwrap();
+            let parsed = parse_modules(&out);
+            prop_assert_eq!(parsed.len(), 1);
+            prop_assert_eq!(parsed[0].base, base);
+            prop_assert_eq!(parsed[0].size, size);
+            prop_assert_eq!(&parsed[0].code_id, &code_id);
+            prop_assert_eq!(&parsed[0].name, &name);
+        }
+    }
+}

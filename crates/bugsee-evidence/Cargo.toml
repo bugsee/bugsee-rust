@@ -6,8 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "On-disk crash evidence contract for the Bugsee Rust SDK: file names, readers and signal vocabulary shared by every writer and the recovery reader."
+description = "On-disk crash evidence contract for the Bugsee Rust SDK: file names, readers, renderers and signal vocabulary shared by every writer and the recovery reader."
 
 # Std-only apart from `libc`, used on Unix for the host's own signal numbering.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+proptest = "1"

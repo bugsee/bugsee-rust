@@ -40,7 +40,7 @@ next launch, so give the process a data directory that survives restarts
 |---|---|
 | `bugsee` | Public facade, default HTTP transport, APM. Start here. |
 | `bugsee-core` | Capture, persistence and export engine. |
-| `bugsee-evidence` | On-disk crash evidence contract: file names, readers, signal vocabulary. |
+| `bugsee-evidence` | On-disk crash evidence contract: file names, readers, renderers, signal vocabulary. |
 | `bugsee-panic` | Panic observer and `catch_unwind` boundary guards. |
 | `bugsee-native`, `bugsee-native-api` | Native fatal-crash handler and its backend contract. |
 | `bugsee-reqwest` | `reqwest` network-capture middleware. |
