@@ -219,6 +219,15 @@ mod tests {
         assert_eq!(w.as_bytes().len(), CAPACITY);
     }
 
+    #[test]
+    fn a_number_cut_off_by_a_full_buffer_is_a_prefix() {
+        let mut w = ByteWriter::default();
+        w.s(&[b'x'; CAPACITY - 3]);
+        w.dec(1_234_567);
+        assert_eq!(w.as_bytes().len(), CAPACITY);
+        assert!(text(&w).ends_with("123"));
+    }
+
     proptest! {
         #[test]
         fn crash_info_roundtrip(
