@@ -535,8 +535,8 @@ fn native_crash_json_carries_modules_with_code_id_and_relative_frames() {
 
 #[test]
 fn legacy_module_map_formats_still_recover() {
-    // A marker written by an older SDK build and recovered after an upgrade must
-    // still produce a report (no code_id, and for the 2-field form no bounds).
+    // The older module-map shapes must still produce a report (no code_id, and
+    // for the 2-field form no bounds).
     for map in [
         "1000\t1000\tMyApp\n", // base, size, name
         "1000\tMyApp\n",       // base, name

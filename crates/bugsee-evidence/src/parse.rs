@@ -1,5 +1,5 @@
 //! Readers of the crash evidence files, tolerant of unknown keys and of the
-//! legacy shapes an earlier build may have left behind.
+//! older module-map shapes.
 
 use std::path::Path;
 
@@ -25,8 +25,8 @@ pub fn read_modules(path: &Path) -> Vec<ModuleEntry> {
 
 /// Parse the install-time module map. Current format is
 /// `<base_hex>\t<size_hex>\t<code_id>\t<name>`; two older shapes are still
-/// accepted so a marker written by a previous SDK build (and recovered after an
-/// upgrade) still yields a report:
+/// accepted (no writer under the current file names produces them, but the
+/// reader stays tolerant of them):
 /// - `base \t size \t name` — no code id (pre-symbolication builds)
 /// - `base \t name`         — no size either; treated as unbounded, preserving
 ///   the old nearest-module behavior for that entry only.
