@@ -1,0 +1,48 @@
+== meta ==
+ReportMeta {
+    issue_type: Crash,
+    summary: None,
+    description: None,
+    labels: [],
+    severity: High,
+    email: None,
+    signatures: [],
+    source: Source {
+        trigger: Crash,
+        origin: None,
+    },
+    attrs: {},
+    attachments: [],
+}
+
+== crash_json (raw) ==
+{"exception_type":"native","handled":false,"ndkCrash":true,"obfuscated":false,"signal":{"abort_message":null,"addr":"0x0","cause":null,"code":0,"code_name":null,"name":"UNKNOWN","number":0},"signatures":[],"source_arch":"<ARCH>","source_platform":"<OS>","source_sdk":"rust","timestamp":1700000000000,"uuid":null}
+
+== crash_json (pretty) ==
+{
+  "exception_type": "native",
+  "handled": false,
+  "ndkCrash": true,
+  "obfuscated": false,
+  "signal": {
+    "abort_message": null,
+    "addr": "0x0",
+    "cause": null,
+    "code": 0,
+    "code_name": null,
+    "name": "UNKNOWN",
+    "number": 0
+  },
+  "signatures": [],
+  "source_arch": "<ARCH>",
+  "source_platform": "<OS>",
+  "source_sdk": "rust",
+  "timestamp": 1700000000000,
+  "uuid": null
+}
+
+== extra_files ==
+type=minidump filename=<RANDOM>.minidump data=4d444d5000676f6c64656e2d6d696e6964756d702d6279746573
+
+== session_app ==
+None

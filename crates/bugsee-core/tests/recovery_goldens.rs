@@ -1,0 +1,383 @@
+//
+//  recovery_goldens.rs
+//  bugsee-core
+//
+//  Copyright © 2026 Bugsee. All rights reserved.
+//
+//! Characterization (golden) tests for next-launch recovery: the `crash_json`,
+//! the `ReportMeta`, the extra files and the session identity that
+//! `find_pending` + `build_report` produce for each branch of `build_report`:
+//!
+//! * `native`: a native signal, a module map and a minidump;
+//! * `correlated`: a `SIGABRT` plus a fresh panic snapshot (one managed event);
+//! * `fatal_panic`: a lone panic snapshot of an unwinding panic;
+//! * `abnormal_exit`: neither, with a context file and a capture window;
+//! * `minidump_only`: a minidump and nothing else.
+//!
+//! They pin what the code does today so that a later refactor can show it
+//! changed nothing. They are not a statement that this output is right.
+//!
+//! # Fixtures and the layout
+//!
+//! Every fixture tree is built by [`seed`], and every path in it comes from
+//! [`layout`], the single function that knows where the evidence lives. The
+//! goldens contain no paths, so a change of the on-disk layout is one edit to
+//! [`layout`] and leaves the goldens as they are.
+//!
+//! # What is masked
+//!
+//! Only what differs by host: the `source_platform` and `source_arch` values in
+//! `crash_json`, and the random part of an extra file's name. Timestamps are
+//! the fixtures' own, so they are exact.
+//!
+//! # Regenerating
+//!
+//! Goldens are never rewritten implicitly. To regenerate them deliberately:
+//!
+//! ```text
+//! BUGSEE_BLESS=1 cargo test -p bugsee-core --test recovery_goldens
+//! ```
+//!
+//! then review `git diff`. Without the variable a missing or differing golden
+//! fails the test. The goldens are the same on every OS.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use bugsee_core::capture::record;
+use bugsee_core::context::SessionContext;
+use bugsee_core::model::crash::{Frame, FrameData};
+use bugsee_core::model::environment::{source_arch, source_platform, App};
+use bugsee_core::panic_info::PanicInfo;
+use bugsee_core::recovery::{build_report, find_pending};
+
+/// The generation the fixtures crash in; recovery runs as generation 2.
+const CRASHED: u64 = 1;
+const CURRENT: u64 = 2;
+/// The `timestamp` handed to `build_report`.
+const NOW: i64 = 1_700_000_000_000;
+/// The crash time of the signal fixtures, and of the panic snapshots, so that
+/// the correlation window holds.
+const CRASH_TIME: i64 = 1_699_999_999_000;
+
+/// Where a crashed generation's files live. The ONLY place that knows the
+/// layout of the data directory.
+struct Layout {
+    /// The liveness marker of the crashed session.
+    marker: PathBuf,
+    /// The directory holding the crash evidence and the session files.
+    evidence: PathBuf,
+}
+
+impl Layout {
+    fn crash_info(&self) -> PathBuf {
+        self.evidence.join("crash.info")
+    }
+    fn modules(&self) -> PathBuf {
+        self.evidence.join("crash.modules")
+    }
+    fn minidump(&self) -> PathBuf {
+        self.evidence.join("crash.minidump")
+    }
+    fn panic_info(&self) -> PathBuf {
+        self.evidence.join("panic.info")
+    }
+    fn panic_unwinding(&self) -> PathBuf {
+        self.evidence.join("panic.unwinding")
+    }
+    /// A numbered capture part folder.
+    fn part(&self, n: u32) -> PathBuf {
+        self.evidence.join(n.to_string())
+    }
+    /// Where `SessionContext` is written (it takes the same directory as the
+    /// evidence today).
+    fn context_dir(&self) -> &Path {
+        &self.evidence
+    }
+}
+
+fn layout(data: &Path, generation: u64) -> Layout {
+    Layout {
+        marker: data.join("sessions").join(format!("{generation}.alive")),
+        evidence: data.join("parts").join(generation.to_string()),
+    }
+}
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "bugsee-golden-{tag}-{}-{}",
+            std::process::id(),
+            bugsee_core::util::random_hex(6)
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Which pieces of evidence a fixture leaves.
+#[derive(Default)]
+struct Evidence {
+    crash_info: Option<&'static str>,
+    modules: Option<&'static str>,
+    minidump: Option<&'static [u8]>,
+    panic: Option<PanicInfo>,
+    /// The `panic.unwinding` marker.
+    unwinding: bool,
+    /// Write a context file and a capture window.
+    context: bool,
+}
+
+/// Lay a crashed generation down under `data`: its dead liveness marker, one
+/// capture part, and `ev`.
+fn seed(data: &Path, ev: Evidence) {
+    let l = layout(data, CRASHED);
+    std::fs::create_dir_all(l.marker.parent().unwrap()).unwrap();
+    // Marker records a dead owner: "0" is the portable "owner gone" sentinel.
+    std::fs::write(&l.marker, "0").unwrap();
+    std::fs::create_dir_all(l.part(0)).unwrap();
+
+    if ev.context {
+        let mut bytes = Vec::new();
+        for (ts, msg) in [(100i64, "line A"), (200, "line B"), (300, "line C")] {
+            let payload = format!(r#"{{"timestamp":{ts},"level":1,"source":2,"message":"{msg}"}}"#);
+            record::frame(ts, payload.as_bytes(), &mut bytes);
+        }
+        std::fs::write(l.part(0).join("log.part"), &bytes).unwrap();
+
+        let mut ctx = SessionContext {
+            v: 1,
+            started_at: NOW - 90_000,
+            app: App {
+                package_id: Some("golden-app".into()),
+                version: Some("1.2.3".into()),
+                build: Some("456".into()),
+            },
+            errors: Vec::new(),
+        };
+        ctx.note_error(NOW - 5_000, "io::Error: disk full");
+        ctx.note_error(NOW - 2_000, "ParseError: bad input");
+        ctx.write(l.context_dir()).unwrap();
+    }
+    if let Some(text) = ev.crash_info {
+        std::fs::write(l.crash_info(), text).unwrap();
+    }
+    if let Some(text) = ev.modules {
+        std::fs::write(l.modules(), text).unwrap();
+    }
+    if let Some(bytes) = ev.minidump {
+        std::fs::write(l.minidump(), bytes).unwrap();
+    }
+    if let Some(info) = ev.panic {
+        info.write_to(&l.panic_info()).unwrap();
+    }
+    if ev.unwinding {
+        std::fs::write(l.panic_unwinding(), b"").unwrap();
+    }
+}
+
+/// A crash.info as the handler writes it: a SIGSEGV with three frames. The
+/// first two fall in the first module, the third in the second.
+const SEGV_INFO: &str = "signal=11\ncode=1\naddress=0x10\ntime=1699999999000\n\
+                         frame=0x100001040\nframe=0x100001080\nframe=0x7ff800002010\n";
+/// A SIGABRT as the handler writes it (no fault address).
+const ABRT_INFO: &str = "signal=6\ncode=0\naddress=0x0\ntime=1699999999000\nframe=0x100001040\n";
+/// `<base>\t<size>\t<code_id>\t<name>`: one module with a code id and one
+/// without.
+const MODULES: &str =
+    "100000000\t10000\t0123456789abcdef0123456789abcdef01234567\t/app/golden-app\n\
+                       7ff800000000\t4000\t\t/lib/libgolden.so\n";
+const MINIDUMP: &[u8] = b"MDMP\x00golden-minidump-bytes";
+
+fn panic_snapshot() -> PanicInfo {
+    PanicInfo {
+        reason: "index out of bounds".into(),
+        file: Some("src/checkout.rs".into()),
+        line: 42,
+        column: 9,
+        timestamp: CRASH_TIME,
+        frames: vec![
+            Frame {
+                trace: "app::checkout::settle".into(),
+                hidden: false,
+                data: FrameData {
+                    source: Some("src/checkout.rs".into()),
+                    member_class: Some("app::checkout".into()),
+                    member: Some("settle".into()),
+                    line: 42,
+                },
+            },
+            Frame {
+                trace: "core::panicking::panic_bounds_check".into(),
+                hidden: true,
+                data: FrameData {
+                    source: None,
+                    member_class: None,
+                    member: Some("panic_bounds_check".into()),
+                    line: 0,
+                },
+            },
+        ],
+    }
+}
+
+/// Recover the one crashed session under `data` and render everything the
+/// report holds.
+fn render(data: &Path) -> String {
+    let pending = find_pending(data, CURRENT);
+    assert_eq!(pending.len(), 1, "exactly one crashed session is found");
+    let r = build_report(&pending[0], NOW);
+
+    let mut out = String::new();
+    writeln!(out, "== meta ==\n{:#?}\n", r.meta).unwrap();
+
+    // `crash_json` verbatim (so key order and spacing are pinned), with the
+    // host's platform and architecture masked.
+    let raw = String::from_utf8(r.crash_json.clone()).expect("crash_json is UTF-8");
+    let raw = raw
+        .replace(
+            &format!("\"source_platform\":\"{}\"", source_platform()),
+            "\"source_platform\":\"<OS>\"",
+        )
+        .replace(
+            &format!("\"source_arch\":\"{}\"", source_arch()),
+            "\"source_arch\":\"<ARCH>\"",
+        );
+    assert!(
+        raw.contains("<OS>") && raw.contains("<ARCH>"),
+        "platform fields not found to mask: {raw}"
+    );
+    writeln!(out, "== crash_json (raw) ==\n{raw}\n").unwrap();
+    let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    writeln!(
+        out,
+        "== crash_json (pretty) ==\n{}\n",
+        serde_json::to_string_pretty(&value).unwrap()
+    )
+    .unwrap();
+
+    writeln!(out, "== extra_files ==").unwrap();
+    for f in &r.extra_files {
+        // The name is `<random hex>.<ext>`.
+        let (stem, ext) = f.filename.split_once('.').expect("extra file extension");
+        assert!(
+            stem.len() == 20 && stem.bytes().all(|b| b.is_ascii_hexdigit()),
+            "random file stem: {}",
+            f.filename
+        );
+        let hex: String = f.data.iter().map(|b| format!("{b:02x}")).collect();
+        writeln!(
+            out,
+            "type={} filename=<RANDOM>.{ext} data={hex}",
+            f.file_type
+        )
+        .unwrap();
+    }
+    writeln!(out, "\n== session_app ==\n{:#?}", r.session_app).unwrap();
+    out
+}
+
+fn golden_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("goldens")
+        .join("recovery")
+        .join(format!("{name}.golden"))
+}
+
+/// Compare with the golden, or rewrite it when `BUGSEE_BLESS=1` (loudly).
+fn check_golden(name: &str, actual: &str) {
+    let path = golden_path(name);
+    if std::env::var("BUGSEE_BLESS").is_ok_and(|v| v == "1") {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, actual).unwrap();
+        eprintln!("BUGSEE_BLESS=1: wrote golden {}", path.display());
+        return;
+    }
+    let expected = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "golden {} is unreadable ({e}); run with BUGSEE_BLESS=1 to create it, then review \
+             it\nactual:\n{actual}",
+            path.display()
+        )
+    });
+    assert_eq!(
+        expected,
+        actual,
+        "golden {} differs; if the change is deliberate, re-run with BUGSEE_BLESS=1 and review \
+         the diff",
+        path.display()
+    );
+}
+
+fn run(name: &str, ev: Evidence) {
+    let dir = TempDir::new(name);
+    seed(&dir.0, ev);
+    check_golden(name, &render(&dir.0));
+}
+
+#[test]
+fn native() {
+    run(
+        "native",
+        Evidence {
+            crash_info: Some(SEGV_INFO),
+            modules: Some(MODULES),
+            minidump: Some(MINIDUMP),
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn correlated() {
+    run(
+        "correlated",
+        Evidence {
+            crash_info: Some(ABRT_INFO),
+            minidump: Some(MINIDUMP),
+            panic: Some(panic_snapshot()),
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn fatal_panic() {
+    run(
+        "fatal_panic",
+        Evidence {
+            panic: Some(panic_snapshot()),
+            unwinding: true,
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn abnormal_exit() {
+    run(
+        "abnormal_exit",
+        Evidence {
+            context: true,
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn minidump_only() {
+    run(
+        "minidump_only",
+        Evidence {
+            minidump: Some(MINIDUMP),
+            ..Default::default()
+        },
+    );
+}

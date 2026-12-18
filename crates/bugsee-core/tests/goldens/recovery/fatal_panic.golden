@@ -1,0 +1,65 @@
+== meta ==
+ReportMeta {
+    issue_type: Crash,
+    summary: None,
+    description: None,
+    labels: [],
+    severity: High,
+    email: None,
+    signatures: [
+        "d6924cf7983e4b513041c13f126496b2a6405f31",
+    ],
+    source: Source {
+        trigger: Crash,
+        origin: None,
+    },
+    attrs: {},
+    attachments: [],
+}
+
+== crash_json (raw) ==
+{"source_sdk":"rust","source_platform":"<OS>","source_arch":"<ARCH>","timestamp":1700000000000,"handled":false,"obfuscated":false,"ndkCrash":false,"exception_type":"exception","signatures":["d6924cf7983e4b513041c13f126496b2a6405f31"],"exception":{"name":"panic","reason":"index out of bounds (src/checkout.rs:42:9)","frames":[{"trace":"app::checkout::settle","hidden":false,"data":{"source":"src/checkout.rs","member_class":"app::checkout","member":"settle","line":42}},{"trace":"core::panicking::panic_bounds_check","hidden":true,"data":{"member":"panic_bounds_check","line":0}}]}}
+
+== crash_json (pretty) ==
+{
+  "exception": {
+    "frames": [
+      {
+        "data": {
+          "line": 42,
+          "member": "settle",
+          "member_class": "app::checkout",
+          "source": "src/checkout.rs"
+        },
+        "hidden": false,
+        "trace": "app::checkout::settle"
+      },
+      {
+        "data": {
+          "line": 0,
+          "member": "panic_bounds_check"
+        },
+        "hidden": true,
+        "trace": "core::panicking::panic_bounds_check"
+      }
+    ],
+    "name": "panic",
+    "reason": "index out of bounds (src/checkout.rs:42:9)"
+  },
+  "exception_type": "exception",
+  "handled": false,
+  "ndkCrash": false,
+  "obfuscated": false,
+  "signatures": [
+    "d6924cf7983e4b513041c13f126496b2a6405f31"
+  ],
+  "source_arch": "<ARCH>",
+  "source_platform": "<OS>",
+  "source_sdk": "rust",
+  "timestamp": 1700000000000
+}
+
+== extra_files ==
+
+== session_app ==
+None
