@@ -72,6 +72,8 @@
 //! rather than failing the build, which is what lets the iOS C ABI link at all.
 //! Native crash capture for iOS needs its own backend; it is not provided here.
 
+#[cfg(any(windows, test))]
+mod sinks;
 #[cfg(windows)]
 mod windows_hooks;
 
@@ -109,7 +111,11 @@ mod imp {
     #[cfg(windows)]
     use crate::policy::{accepts_code, exception_to_signal};
     #[cfg(windows)]
+    use crate::sinks::SinkSet;
+    #[cfg(windows)]
     use crate::windows_hooks::{self, CrashContext};
+    #[cfg(windows)]
+    use bugsee_native_api::{CrashEvent, EvidenceSink, FrameDemand, Outcome, Ticket};
 
     /// Max crashing-thread frames captured for the dedup signature.
     // Gated to the platforms whose handler actually captures frames. Widening
@@ -258,7 +264,8 @@ mod imp {
                 crt_hooks: signals.contains(CrashSignals::ABRT),
                 accepts: accepts_code,
             };
-            windows_hooks::install(handle_event, discard_marker, selection).map_err(|e| {
+            let sinks: &'static SinkSet = Box::leak(Box::new(build_sink_set()));
+            windows_hooks::install(sinks, handle_event, selection).map_err(|e| {
                 std::io::Error::new(e.kind(), format!("crash handler attach failed: {e}"))
             })?;
             Ok(InProcessGuard { _private: () })
@@ -269,31 +276,319 @@ mod imp {
     /// Never claims the event - every hook continues to the previous handler, or
     /// the default action, so the process terminates as it would have (and a host
     /// reporter also sees it).
+    ///
+    /// Builds the [`CrashEvent`] and drives the sink set: `begin` (the header),
+    /// then, for an event the process is not expected to survive, the fixed fatal
+    /// sequence of [`SinkSet::fatal`]; for one the host may recover from, the
+    /// frames only (no decision is made here: the hooks' settle point retracts the
+    /// event if the host recovers). Records the event's ticket for that settle
+    /// point.
     #[cfg(windows)]
-    fn handle_event(cc: &CrashContext) {
+    fn handle_event(sinks: &'static SinkSet, cc: &CrashContext) {
         // The watchdog ends the process when the handler overruns its budget, which
         // is only right for an event the process is not expected to survive. For one
         // the host may recover, a slow marker write must not kill a healthy process.
         let watchdog = (!cc.may_recover).then(Watchdog::arm);
-        let path = MARKER_PATH.load(std::sync::atomic::Ordering::Acquire);
-        if !path.is_null() {
-            // SAFETY: only ever a leaked `Box<Vec<_>>`, never freed.
-            on_crash(unsafe { &*path }, cc);
+        // SAFETY: `cc` was built by the hooks from the OS's exception pointers, and
+        // the hooks call this with their owner lock held.
+        let ev = unsafe { build_event(cc) };
+        let t = sinks.begin(ev);
+        if cc.may_recover {
+            sinks.unwind(ev, &t);
+        } else {
+            // The flush marks the runtime as dying for good, so only a dying
+            // process runs it, and only when there was a marker to complete.
+            sinks.fatal(ev, &t, false, !t.get(0).is_none());
         }
+        windows_hooks::record_ticket(&t);
         if let Some(watchdog) = watchdog {
             watchdog.disarm();
+        }
+    }
+
+    /// Where the event being handled lives. The hooks serve one event at a time
+    /// (their owner lock is held for the whole callback, and a fault inside the
+    /// callback passes through instead of re-entering), so one slot is enough, and
+    /// keeping the event here rather than on the stack keeps the handler's frames
+    /// no deeper than before the sink set.
+    #[cfg(windows)]
+    struct EventSlot(core::cell::UnsafeCell<core::mem::MaybeUninit<CrashEvent>>);
+
+    // SAFETY: only written and read by the thread that holds the hooks' owner lock.
+    #[cfg(windows)]
+    unsafe impl Sync for EventSlot {}
+
+    #[cfg(windows)]
+    static EVENT_SLOT: EventSlot =
+        EventSlot(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+
+    /// The Windows [`CrashEvent`] of a hook's [`CrashContext`], built in
+    /// [`EVENT_SLOT`].
+    ///
+    /// # Safety
+    /// `cc.exception_pointers` is null or valid (the hooks' own contract), and the
+    /// caller holds the hooks' owner lock, so no other thread uses the slot, and drops
+    /// the returned reference before the callback returns (the lock is released
+    /// after that).
+    #[cfg(windows)]
+    #[inline(never)]
+    unsafe fn build_event(cc: &CrashContext) -> &'static CrashEvent {
+        let mut pc = 0usize;
+        if !cc.exception_pointers.is_null() {
+            let record = unsafe { (*cc.exception_pointers).ExceptionRecord };
+            if !record.is_null() {
+                pc = unsafe { (*record).ExceptionAddress } as usize;
+            }
+        }
+        let ev = CrashEvent {
+            kind: cc.kind,
+            origin: cc.origin,
+            may_recover: cc.may_recover,
+            frames: FrameDemand::Full,
+            signo: exception_to_signal(cc.exception_code),
+            // Mirrors POSIX `si_code`, which Windows has no equivalent of: the access
+            // type IS available in ExceptionInformation[0], but putting it in a field
+            // consumers read as an si_code would be a wrong answer in a right-shaped
+            // slot.
+            code: 0,
+            native_code: cc.exception_code,
+            address: unsafe { fault_address(cc) },
+            pc,
+            fp: 0,
+            sp: 0,
+            tid: unsafe { win32::GetCurrentThreadId() },
+            fault_seq: u64::from(cc.seq),
+            // The writer stamps the time when it writes the header.
+            time_ms: 0,
+            saved: core::ptr::null(),
+            ctx: cc.exception_pointers.cast(),
+        };
+        // SAFETY: per the contract, nobody else uses the slot; it is initialised here
+        // and stays so (an event is `Copy`, with no destructor).
+        unsafe { (*EVENT_SLOT.0.get()).write(ev) }
+    }
+
+    /// The primary sink: writes `crash_info.bgsfile` at the marker path. `begin`
+    /// reads the path from [`MARKER_PATH`], so a rebound handler writes to its new
+    /// session, and the event's ticket carries it from there on; the writer itself
+    /// holds no state.
+    #[cfg(windows)]
+    pub(crate) struct InProcessWriter;
+
+    #[cfg(windows)]
+    static WRITER: InProcessWriter = InProcessWriter;
+
+    #[cfg(windows)]
+    impl InProcessWriter {
+        /// The marker path published right now, if any (read by `begin`, and by a
+        /// `commit` under `Ticket::NONE`, which has no event path to follow).
+        fn current_path() -> Option<&'static Vec<PathChar>> {
+            let path = MARKER_PATH.load(std::sync::atomic::Ordering::Acquire);
+            // SAFETY: only ever a leaked `Box<Vec<_>>`, never freed.
+            (!path.is_null()).then(|| unsafe { &*path })
+        }
+
+        /// The path an event's ticket names: the one `begin` wrote its header to,
+        /// whatever has been published since (a handler that is rebound mid-event
+        /// must not split one event over two sessions).
+        ///
+        /// # Safety
+        /// `t` is `NONE` or a ticket this writer's `begin` returned.
+        unsafe fn path_of(t: Ticket) -> Option<&'static [PathChar]> {
+            if t.is_none() {
+                return None;
+            }
+            // SAFETY: per the contract, `t` holds the address of a leaked
+            // `Vec<PathChar>` (see `begin`), which is never freed.
+            Some(unsafe { &*(t.raw() as usize as *const Vec<PathChar>) }.as_slice())
+        }
+    }
+
+    /// `begin` is the header, `unwind` the frames, `commit` finalises (there is
+    /// nothing left to do on Windows: the flush belongs to [`SinkSet::fatal`]) and
+    /// `retract` removes the marker. There is no in-flight count on Windows (the
+    /// hooks serialise events under their owner lock), so `end` stays a no-op. A
+    /// ticket is the address of the leaked marker path the header went to, so every
+    /// later call of the event acts on that same file; it is `NONE` when no path
+    /// was published.
+    // SAFETY: class S. `begin` and `retract` do raw `CreateFileW`, `WriteFile` and
+    // `DeleteFileW` calls on fixed buffers; `unwind` (and a `commit` under
+    // `Ticket::NONE`) walks the stack, best effort.
+    #[cfg(windows)]
+    unsafe impl EvidenceSink for InProcessWriter {
+        #[inline(never)]
+        fn begin(&self, ev: &CrashEvent) -> Ticket {
+            let Some(path) = Self::current_path() else {
+                return Ticket::NONE;
+            };
+            if TEST_WEDGE_HANDLER.load(core::sync::atomic::Ordering::SeqCst) {
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+            // Header first and independently: it must survive even if the capture
+            // after it faults (F29).
+            unsafe { write_marker(path, ev.signo, ev.code, ev.address, ev.time_ms) };
+            Ticket::from_raw(path as *const Vec<PathChar> as usize as u64)
+        }
+
+        #[inline(never)]
+        fn unwind(&self, ev: &CrashEvent, t: Ticket) {
+            // SAFETY: the ticket came from `begin` (the sink set only hands a sink its own).
+            if let Some(path) = unsafe { Self::path_of(t) } {
+                write_frames(path, ev);
+            }
+        }
+
+        #[inline(never)]
+        fn commit(&self, ev: &CrashEvent, t: Ticket) -> Outcome {
+            // Under a ticket the header and the frames are already on disk. With
+            // none (no `begin` ran for this event) the whole report is written.
+            if t.is_none() {
+                if let Some(path) = Self::current_path() {
+                    unsafe { write_marker(path, ev.signo, ev.code, ev.address, ev.time_ms) };
+                    write_frames(path, ev);
+                }
+            }
+            Outcome::Done
+        }
+
+        #[inline(never)]
+        fn retract(&self, t: Ticket) {
+            // SAFETY: as in `unwind`.
+            if let Some(path) = unsafe { Self::path_of(t) } {
+                discard_marker(path);
+            }
+        }
+    }
+
+    /// Capture the crashing thread's frames and append them to the marker.
+    ///
+    /// Always inlined into its caller (`unwind`, which has the same stack frame as
+    /// the old `on_crash` and is `inline(never)`), so the walk sees the same number
+    /// of handler frames above the host's as before the sink set.
+    #[cfg(windows)]
+    #[inline(always)]
+    fn write_frames(path: &[PathChar], ev: &CrashEvent) {
+        let mut frames = [0usize; MAX_FRAMES];
+        let n = unsafe { capture_frames(ev, &mut frames) };
+        if n > 0 {
+            unsafe { append_frames(path, &frames[..n]) };
         }
     }
 
     /// The host's own invalid-parameter handler returned, so the process goes on
     /// and the marker written for the event is not a crash: remove it.
     #[cfg(windows)]
-    fn discard_marker() {
-        let path = MARKER_PATH.load(std::sync::atomic::Ordering::Acquire);
-        if !path.is_null() {
-            // SAFETY: a leaked, NUL-terminated UTF-16 path, never freed.
-            unsafe { win32::DeleteFileW((*path).as_ptr()) };
+    fn discard_marker(path: &[PathChar]) {
+        // SAFETY: a leaked, NUL-terminated UTF-16 path, never freed.
+        unsafe { win32::DeleteFileW(path.as_ptr()) };
+    }
+
+    /// Test-only seams, so the call sequence of a real hooked event can be
+    /// observed before the sink set is published through `with_sink` (which
+    /// arrives later). The sinks are taken when a handler is installed; the flush
+    /// tap is read at every flush.
+    #[cfg(windows)]
+    mod test_seams {
+        use super::*;
+        use std::sync::{Arc, Mutex};
+
+        type Shared = Arc<dyn EvidenceSink + Send + Sync>;
+
+        pub(super) static SECONDARIES: Mutex<Vec<Shared>> = Mutex::new(Vec::new());
+        pub(super) static PRIMARY_TAP: Mutex<Option<Shared>> = Mutex::new(None);
+        pub(super) static FLUSH_TAP: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+
+        /// The real writer, with every call mirrored to a recording sink first.
+        pub(super) struct TappedPrimary {
+            pub(super) tap: &'static (dyn EvidenceSink + Send + Sync),
         }
+
+        // SAFETY: test only; forwards to the real writer after the tap.
+        unsafe impl EvidenceSink for TappedPrimary {
+            fn begin(&self, ev: &CrashEvent) -> Ticket {
+                let _ = self.tap.begin(ev);
+                WRITER.begin(ev)
+            }
+            fn unwind(&self, ev: &CrashEvent, t: Ticket) {
+                self.tap.unwind(ev, t);
+                WRITER.unwind(ev, t);
+            }
+            fn commit(&self, ev: &CrashEvent, t: Ticket) -> Outcome {
+                let _ = self.tap.commit(ev, t);
+                WRITER.commit(ev, t)
+            }
+            fn fatal_decided(&self, t: Ticket) {
+                self.tap.fatal_decided(t);
+                WRITER.fatal_decided(t);
+            }
+            fn end(&self) {
+                self.tap.end();
+                WRITER.end();
+            }
+            fn retract(&self, t: Ticket) {
+                self.tap.retract(t);
+                WRITER.retract(t);
+            }
+        }
+
+        /// Leak an `Arc` so a `&'static` reference to its sink can be kept.
+        pub(super) fn leak(sink: Shared) -> &'static (dyn EvidenceSink + Send + Sync) {
+            let leaked: &'static Shared = Box::leak(Box::new(sink));
+            &**leaked
+        }
+    }
+
+    /// Add a secondary sink to the set the next [`install`](crate::install) builds
+    /// (at most two; the rest are ignored). Tests only.
+    #[cfg(windows)]
+    #[doc(hidden)]
+    pub fn add_secondary_sink_for_test(sink: std::sync::Arc<dyn EvidenceSink + Send + Sync>) {
+        if let Ok(mut v) = test_seams::SECONDARIES.lock() {
+            v.push(sink);
+        }
+    }
+
+    /// Mirror every call the next installed set makes on its primary sink to
+    /// `sink`, which observes and decides nothing. Tests only.
+    #[cfg(windows)]
+    #[doc(hidden)]
+    pub fn tap_primary_sink_for_test(sink: std::sync::Arc<dyn EvidenceSink + Send + Sync>) {
+        if let Ok(mut tap) = test_seams::PRIMARY_TAP.lock() {
+            *tap = Some(sink);
+        }
+    }
+
+    /// Call `f` where the in-flight flush runs (just before it). Tests only.
+    #[cfg(windows)]
+    #[doc(hidden)]
+    pub fn tap_flush_for_test(f: fn()) {
+        test_seams::FLUSH_TAP.store(f as usize, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The set a handler is installed with: the in-process writer and, only when
+    /// a test asked for them, a tap on it and secondary sinks.
+    #[cfg(windows)]
+    fn build_sink_set() -> SinkSet {
+        let primary: &'static dyn EvidenceSink = match test_seams::PRIMARY_TAP
+            .lock()
+            .ok()
+            .and_then(|mut tap| tap.take())
+        {
+            Some(tap) => Box::leak(Box::new(test_seams::TappedPrimary {
+                tap: test_seams::leak(tap),
+            })),
+            None => &WRITER,
+        };
+        let mut set = SinkSet::new(primary, flush_inflight_events);
+        if let Ok(mut secondaries) = test_seams::SECONDARIES.lock() {
+            for sink in secondaries.drain(..) {
+                set.add_secondary(test_seams::leak(sink));
+            }
+        }
+        set
     }
 
     /// How long a dying process waits for the capture worker to write out the
@@ -326,6 +621,14 @@ mod imp {
     #[cfg(any(unix, windows))]
     #[inline(never)]
     fn flush_inflight_events() {
+        #[cfg(windows)]
+        {
+            let tap = test_seams::FLUSH_TAP.load(core::sync::atomic::Ordering::SeqCst);
+            if tap != 0 {
+                // SAFETY: only ever stored from a `fn()` by `tap_flush_for_test`.
+                unsafe { core::mem::transmute::<usize, fn()>(tap)() };
+            }
+        }
         let ms = INFLIGHT_FLUSH_BUDGET_MS.load(core::sync::atomic::Ordering::Relaxed);
         let _ = bugsee_core::crash_flush::flush_for_crash(std::time::Duration::from_millis(ms));
     }
@@ -804,6 +1107,19 @@ mod imp {
         record.ExceptionInformation[1]
     }
 
+    /// How many of the innermost frames of the walk the sink set added. The walk
+    /// keeps the handler's own frames for an event with no register context, and
+    /// moving the writer behind the sink set must not add to them. The front-end
+    /// callback now reaches the walk through the writer's `unwind` (a call through
+    /// the sink trait, so a frame of its own, with the walk folded into it in an
+    /// optimised build) where it used to call the walk directly (inlined into the
+    /// callback), so an optimised build skips that one frame. A debug build keeps
+    /// the walk as a separate function, which takes the place of the old one. Pinned
+    /// by `crash_frames_windows.rs`, per profile (the default dev and release ones: the
+    /// choice follows `debug_assertions` as the stand-in for the optimisation level).
+    #[cfg(windows)]
+    const SINK_FRAMES_TO_SKIP: u32 = if cfg!(debug_assertions) { 0 } else { 1 };
+
     /// Capture the crashing thread's PCs.
     ///
     /// The handler runs ON the faulting thread (SEH delivers it there), so the
@@ -822,28 +1138,25 @@ mod imp {
     /// deterministic, so grouping is unaffected (the dedup signature is built from
     /// module+offset pairs), but a displayed stack can carry them until a
     /// CONTEXT-based `RtlVirtualUnwind` replaces this.
+    // Folded into `unwind` in an optimised build, as it was into `on_crash`.
     #[cfg(windows)]
-    unsafe fn capture_frames(cc: &CrashContext, out: &mut [usize; MAX_FRAMES]) -> usize {
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    unsafe fn capture_frames(ev: &CrashEvent, out: &mut [usize; MAX_FRAMES]) -> usize {
         let mut n = 0;
 
         // The faulting instruction first, so the crash site is right even if the
         // walk below yields nothing (a stack overflow leaves almost no stack).
-        if !cc.exception_pointers.is_null() {
-            let record = unsafe { (*cc.exception_pointers).ExceptionRecord };
-            if !record.is_null() {
-                let pc = unsafe { (*record).ExceptionAddress } as usize;
-                if pc != 0 {
-                    out[0] = pc;
-                    n = 1;
-                }
-            }
+        if ev.pc != 0 {
+            out[0] = ev.pc;
+            n = 1;
         }
 
         let mut raw =
             [core::ptr::null_mut::<core::ffi::c_void>(); MAX_FRAMES + HANDLER_FRAME_SLACK];
         let got = unsafe {
             win32::RtlCaptureStackBackTrace(
-                0,
+                SINK_FRAMES_TO_SKIP,
                 raw.len() as u32,
                 raw.as_mut_ptr(),
                 core::ptr::null_mut(),
@@ -875,38 +1188,6 @@ mod imp {
         }
 
         n
-    }
-
-    #[cfg(windows)]
-    fn on_crash(path_cbytes: &[PathChar], cc: &CrashContext) {
-        if TEST_WEDGE_HANDLER.load(core::sync::atomic::Ordering::SeqCst) {
-            loop {
-                core::hint::spin_loop();
-            }
-        }
-        let signo = exception_to_signal(cc.exception_code);
-        let addr = unsafe { fault_address(cc) };
-        // `code` stays 0: it mirrors POSIX `si_code`, and Windows has no equivalent
-        // vocabulary. The access type IS available in ExceptionInformation[0], but
-        // putting it in a field consumers read as an si_code would be a wrong
-        // answer in a right-shaped slot.
-        // Header first and independently: it must survive even if the capture
-        // below faults (F29).
-        unsafe {
-            write_marker(path_cbytes, signo, 0, addr);
-        }
-
-        let mut frames = [0usize; MAX_FRAMES];
-        let n = unsafe { capture_frames(cc, &mut frames) };
-        if n > 0 {
-            unsafe { append_frames(path_cbytes, &frames[..n]) };
-        }
-        // The marker is complete; now give the worker a moment to write out what
-        // was still queued.
-        // Only a dying process may do this: it marks the runtime as dying for good.
-        if !cc.may_recover {
-            flush_inflight_events();
-        }
     }
 
     /// Open the marker for writing, creating/truncating it. Returns the raw handle
@@ -959,7 +1240,13 @@ mod imp {
     /// Write the crash-info marker. Byte-for-byte the same document the unix path
     /// writes, so recovery parses it with no platform knowledge at all.
     #[cfg(windows)]
-    unsafe fn write_marker(path_cbytes: &[PathChar], signo: i32, code: i32, addr: usize) {
+    unsafe fn write_marker(
+        path_cbytes: &[PathChar],
+        signo: i32,
+        code: i32,
+        addr: usize,
+        time_ms: i64,
+    ) {
         const INVALID_HANDLE_VALUE: isize = -1;
 
         let handle = unsafe { open_marker(path_cbytes, false) };
@@ -968,14 +1255,19 @@ mod imp {
         }
 
         // Crash time (epoch ms), so next-launch recovery can bound panic<->crash
-        // correlation by freshness exactly as it does on unix. FILETIME counts
-        // 100ns ticks from 1601; the constant is the offset to the Unix epoch.
-        const TICKS_PER_MS: u64 = 10_000;
-        const EPOCH_DELTA_MS: u64 = 11_644_473_600_000;
-        let mut ft = win32::FileTime { low: 0, high: 0 };
-        unsafe { win32::GetSystemTimeAsFileTime(&mut ft) };
-        let ticks = ((ft.high as u64) << 32) | ft.low as u64;
-        let time_ms = (ticks / TICKS_PER_MS).saturating_sub(EPOCH_DELTA_MS) as i64;
+        // correlation by freshness exactly as it does on unix. The event carries 0
+        // when the writer is to stamp it. FILETIME counts 100ns ticks from 1601; the
+        // constant is the offset to the Unix epoch.
+        let time_ms = if time_ms != 0 {
+            time_ms
+        } else {
+            const TICKS_PER_MS: u64 = 10_000;
+            const EPOCH_DELTA_MS: u64 = 11_644_473_600_000;
+            let mut ft = win32::FileTime { low: 0, high: 0 };
+            unsafe { win32::GetSystemTimeAsFileTime(&mut ft) };
+            let ticks = ((ft.high as u64) << 32) | ft.low as u64;
+            (ticks / TICKS_PER_MS).saturating_sub(EPOCH_DELTA_MS) as i64
+        };
 
         let mut b = ByteWriter::new();
         crash_info::header(&mut b, signo, code, addr, time_ms, 0);
@@ -1455,6 +1747,7 @@ mod imp {
 
         unsafe extern "system" {
             pub fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            pub fn GetCurrentThreadId() -> u32;
             pub fn TerminateProcess(process: *mut core::ffi::c_void, exit_code: u32) -> i32;
             pub fn CreateEventW(
                 attrs: *mut core::ffi::c_void,
