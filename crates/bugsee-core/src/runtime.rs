@@ -828,10 +828,7 @@ impl Recorder {
         sampler: Option<Box<dyn TelemetrySampler>>,
     ) -> std::io::Result<()> {
         // The registry of held claims is the parent's, and may be mid-update.
-        // SAFETY: this runs in a freshly forked child that holds the only
-        // thread, so nothing else touches the registry (the contract of
-        // `reset_after_fork`).
-        unsafe { crate::claim::reset_after_fork() };
+        crate::claim::reset_after_fork();
 
         // The parent's threads are not ours to join; drop their handles without
         // running anything.

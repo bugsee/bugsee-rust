@@ -115,8 +115,11 @@ pub fn try_claim_lenient(path: &Path) -> Option<Option<Claim>> {
 }
 
 /// Whether the lock file at `path` is held by a live process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Probe {
+    /// A live process (or another thread of this one) holds it.
     Held,
+    /// Nobody holds it: a dead holder's leftover.
     Free,
     /// There is no lock file (any longer). Not the same as [`Probe::Free`]: a
     /// caller that saw the file exist and finds it gone must not conclude that its
@@ -332,13 +335,12 @@ fn unique_suffix() -> String {
 /// anything: the child inherits the parent's registry (entries it does not own,
 /// possibly mid-update under the parent's spin lock) and none of its locks.
 ///
-/// # Safety
-///
-/// Call it only in a freshly forked child, before any other thread of the
-/// process exists, and with no claim, probe or other registry access running
-/// concurrently: it overwrites the registry without taking its lock, and leaks
-/// the old contents because the parent's allocator state may be mid-update.
-pub unsafe fn reset_after_fork() {
+/// Sound to call from any thread at any time: it takes the registry's spin lock
+/// like every other access (breaking it if the parent's thread held it at the
+/// fork), so it cannot race a concurrent claim or probe. It only forgets
+/// entries, so it must be called only where the held paths are not this
+/// process's own (a fork child).
+pub fn reset_after_fork() {
     registry().reset();
 }
 
@@ -560,14 +562,12 @@ impl Registry {
         self.with(|held| held.retain(|(p, q)| !(*p == pid && q == path)));
     }
 
-    /// Discard everything, including a lock word left held by a thread that does
-    /// not exist in this process. Only for a freshly forked, single-threaded child.
+    /// Discard every entry. Goes through the spin lock, which also breaks a lock
+    /// word left held by a thread that does not exist in this process. The old
+    /// vector is leaked, not dropped: its allocator state may be mid-update from
+    /// the parent's other threads.
     fn reset(&self) {
-        // SAFETY: the caller is the only thread in the process, so nothing else
-        // can be using the registry; the old vector is leaked, not dropped, as its
-        // allocator state may be mid-update from the parent's other threads.
-        unsafe { std::ptr::write(self.held.get(), Vec::new()) };
-        self.owner.store(0, Ordering::Release);
+        self.with(|held| std::mem::forget(std::mem::take(held)));
     }
 }
 
