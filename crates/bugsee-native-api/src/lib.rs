@@ -16,9 +16,38 @@
 //! crates (which may wrap large third-party C/C++ code and carry its licence)
 //! depend on the contract rather than on the SDK or on each other.
 
+mod event;
+mod sink;
+
+pub use event::{
+    CrashEvent, DumpLevel, EventKind, FrameDemand, Origin, Outcome, SavedRegs, SetTicket, Ticket,
+};
+pub use sink::{CrashObserver, EvidenceSink};
+
+use std::fmt;
 use std::io;
 use std::ops::{BitAnd, BitOr, BitOrAssign, Sub};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long the crash handler may run before the process is killed outright, in
+/// seconds.
+///
+/// The handler must never be able to turn a crash into a hang: it takes locks
+/// (the allocator inside the unwinder), writes to the filesystem (which can block
+/// forever on a dead network mount), and can itself fault with a different
+/// signal than the one it is handling.
+pub const HANDLER_BUDGET_SECS: u32 = 5;
+
+/// The longest an out-of-process acknowledgement may be waited for, given
+/// `reserve` kept back for the local fallback write:
+/// `ack_timeout + reserve <= HANDLER_BUDGET_SECS`. Saturates at zero when the
+/// reserve is the whole budget or more. A caller clamps its configured timeout
+/// to the result.
+pub const fn ack_budget(reserve: Duration) -> Duration {
+    Duration::from_secs(HANDLER_BUDGET_SECS as u64).saturating_sub(reserve)
+}
 
 /// Which native crash kinds the SDK intercepts: a 16-bit flag set.
 ///
@@ -173,6 +202,32 @@ pub struct BackendConfig {
     /// Which crash kinds to intercept. A backend calls
     /// [`CrashSignals::resolve`] on it; `NONE` means install nothing.
     pub crash_signals: CrashSignals,
+    /// How much an out-of-process dump engine records (default
+    /// [`DumpLevel::Minimal`]). The in-process backend carries it without
+    /// interpreting it.
+    pub dump_level: DumpLevel,
+    sinks: Vec<SinkHandle>,
+    observers: Vec<ObserverHandle>,
+}
+
+/// A configured sink, wrapped so `BackendConfig` keeps `Debug` and `Clone`.
+#[derive(Clone)]
+struct SinkHandle(Arc<dyn EvidenceSink + Send + Sync>);
+
+impl fmt::Debug for SinkHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EvidenceSink")
+    }
+}
+
+/// A configured observer, wrapped like [`SinkHandle`].
+#[derive(Clone)]
+struct ObserverHandle(Arc<dyn CrashObserver + Send + Sync>);
+
+impl fmt::Debug for ObserverHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CrashObserver")
+    }
 }
 
 impl BackendConfig {
@@ -181,6 +236,9 @@ impl BackendConfig {
         Self {
             crash_info_path: crash_info_path.into(),
             crash_signals: CrashSignals::DEFAULT,
+            dump_level: DumpLevel::default(),
+            sinks: Vec::new(),
+            observers: Vec::new(),
         }
     }
 
@@ -188,6 +246,39 @@ impl BackendConfig {
     pub fn with_crash_signals(mut self, crash_signals: CrashSignals) -> Self {
         self.crash_signals = crash_signals;
         self
+    }
+
+    /// Choose the dump level (default [`DumpLevel::Minimal`]).
+    pub fn with_dump_level(mut self, dump_level: DumpLevel) -> Self {
+        self.dump_level = dump_level;
+        self
+    }
+
+    /// Add a secondary evidence sink, in addition to the backend's own writer.
+    /// The `Arc` is the one ownership: whoever installs the sink keeps it alive
+    /// for as long as a crash handler may still call it.
+    pub fn with_sink(mut self, sink: Arc<dyn EvidenceSink + Send + Sync>) -> Self {
+        self.sinks.push(SinkHandle(sink));
+        self
+    }
+
+    /// Add a crash observer, notified after the sinks. Same ownership rule as
+    /// [`with_sink`](Self::with_sink).
+    pub fn with_observer(mut self, observer: Arc<dyn CrashObserver + Send + Sync>) -> Self {
+        self.observers.push(ObserverHandle(observer));
+        self
+    }
+
+    /// The configured secondary sinks, in the order they were added.
+    pub fn sinks(&self) -> impl ExactSizeIterator<Item = &Arc<dyn EvidenceSink + Send + Sync>> {
+        self.sinks.iter().map(|h| &h.0)
+    }
+
+    /// The configured observers, in the order they were added.
+    pub fn observers(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &Arc<dyn CrashObserver + Send + Sync>> {
+        self.observers.iter().map(|h| &h.0)
     }
 
     /// The session's capture directory (the marker's parent), if it has one.
@@ -295,5 +386,159 @@ mod tests {
         assert_eq!(c.crash_signals, CrashSignals::DEFAULT);
         let c = c.with_crash_signals(CrashSignals::SEGV);
         assert_eq!(c.crash_signals, CrashSignals::SEGV);
+    }
+
+    #[test]
+    fn backend_config_new_fields_default_and_set() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct S(AtomicUsize);
+        // SAFETY: only touches an atomic.
+        unsafe impl EvidenceSink for S {
+            fn end(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        struct O;
+        // SAFETY: does nothing.
+        unsafe impl CrashObserver for O {}
+
+        let c = BackendConfig::new("/x/crash.info");
+        assert_eq!(c.dump_level, DumpLevel::Minimal);
+        assert_eq!(c.sinks().len(), 0);
+        assert_eq!(c.observers().len(), 0);
+
+        let s = Arc::new(S(AtomicUsize::new(0)));
+        let c = c
+            .with_dump_level(DumpLevel::Stacks)
+            .with_sink(s.clone())
+            .with_observer(Arc::new(O));
+        assert_eq!(c.dump_level, DumpLevel::Stacks);
+        // Clone and Debug still work, and share the same sink.
+        let d = c.clone();
+        assert!(format!("{d:?}").contains("EvidenceSink"));
+        d.sinks().next().unwrap().end();
+        assert_eq!(s.0.load(Ordering::Relaxed), 1);
+        assert_eq!(Arc::strong_count(&s), 3);
+        assert_eq!(c.observers().len(), 1);
+    }
+
+    #[test]
+    fn handler_budget_and_ack_budget() {
+        assert_eq!(HANDLER_BUDGET_SECS, 5);
+        assert_eq!(ack_budget(Duration::from_secs(1)), Duration::from_secs(4));
+        assert_eq!(ack_budget(Duration::ZERO), Duration::from_secs(5));
+        assert_eq!(ack_budget(Duration::from_secs(5)), Duration::ZERO);
+        assert_eq!(ack_budget(Duration::from_secs(60)), Duration::ZERO);
+        // The rule it encodes.
+        let reserve = Duration::from_millis(1500);
+        assert!(ack_budget(reserve) + reserve <= Duration::from_secs(HANDLER_BUDGET_SECS as u64));
+    }
+
+    fn sample_event() -> CrashEvent {
+        CrashEvent {
+            kind: EventKind::Signal,
+            origin: Origin::Fault,
+            may_recover: false,
+            frames: FrameDemand::Full,
+            signo: 11,
+            code: 1,
+            native_code: 0,
+            address: 0xdead,
+            pc: 1,
+            fp: 2,
+            sp: 3,
+            tid: 4,
+            fault_seq: 5,
+            time_ms: 0,
+            saved: std::ptr::null(),
+            ctx: std::ptr::null(),
+        }
+    }
+
+    #[test]
+    fn crash_event_layout() {
+        use std::mem::{align_of, needs_drop, offset_of, size_of};
+        assert!(size_of::<CrashEvent>() <= 128);
+        assert!(align_of::<CrashEvent>() <= 8);
+        assert_eq!(size_of::<CrashEvent>() % align_of::<CrashEvent>(), 0);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<CrashEvent>(), 88);
+        // repr(C): declaration order, the four one-byte fields first.
+        assert_eq!(offset_of!(CrashEvent, kind), 0);
+        assert_eq!(offset_of!(CrashEvent, origin), 1);
+        assert_eq!(offset_of!(CrashEvent, may_recover), 2);
+        assert_eq!(offset_of!(CrashEvent, frames), 3);
+        assert_eq!(offset_of!(CrashEvent, signo), 4);
+        assert!(offset_of!(CrashEvent, ctx) > offset_of!(CrashEvent, saved));
+        // Class S: plain data.
+        assert!(!needs_drop::<CrashEvent>());
+        assert!(!needs_drop::<Ticket>());
+        assert!(!needs_drop::<SetTicket>());
+        assert_eq!(size_of::<EventKind>(), 1);
+        assert_eq!(size_of::<Origin>(), 1);
+        assert_eq!(size_of::<FrameDemand>(), 1);
+        assert_eq!(size_of::<Outcome>(), 1);
+        assert_eq!(size_of::<DumpLevel>(), 1);
+        // Copy: the event is passed by value into a copy and compares equal.
+        let e = sample_event();
+        let f = e;
+        assert_eq!(e.address, f.address);
+    }
+
+    #[test]
+    fn ticket_size_and_semantics() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<Ticket>(), 8);
+        assert_eq!(size_of::<SetTicket>(), 3 * size_of::<Ticket>());
+        assert!(Ticket::NONE.is_none());
+        assert_eq!(Ticket::default(), Ticket::NONE);
+        assert_eq!(Ticket::from_raw(0), Ticket::NONE);
+        let t = Ticket::from_raw(7);
+        assert!(!t.is_none());
+        assert_eq!(t.raw(), 7);
+
+        let mut s = SetTicket::NONE;
+        assert_eq!(s, SetTicket::default());
+        s.set(1, t);
+        assert_eq!(s.get(1), t);
+        assert_eq!(s.get(0), Ticket::NONE);
+        // Out of range is ignored and reads as NONE.
+        s.set(SetTicket::LEN, t);
+        assert_eq!(s.get(SetTicket::LEN), Ticket::NONE);
+    }
+
+    #[test]
+    fn default_sink_methods_are_noops() {
+        struct Bare;
+        // SAFETY: relies only on the no-op defaults.
+        unsafe impl EvidenceSink for Bare {}
+        struct BareObserver;
+        // SAFETY: relies only on the no-op defaults.
+        unsafe impl CrashObserver for BareObserver {}
+
+        let ev = sample_event();
+        let s = Bare;
+        assert_eq!(s.begin(&ev), Ticket::NONE);
+        s.unwind(&ev, Ticket::NONE);
+        assert_eq!(s.commit(&ev, Ticket::NONE), Outcome::Done);
+        assert_eq!(s.commit(&ev, Ticket::from_raw(9)), Outcome::Done);
+        s.fatal_decided(Ticket::NONE);
+        s.end();
+        s.retract(Ticket::from_raw(9));
+        s.after_fork_child();
+
+        let o = BareObserver;
+        o.on_commit(&ev);
+        o.on_retract();
+        o.after_fork_child();
+
+        // Usable as trait objects, as `with_sink` and `with_observer` need.
+        let _: Arc<dyn EvidenceSink + Send + Sync> = Arc::new(Bare);
+        let _: Arc<dyn CrashObserver + Send + Sync> = Arc::new(BareObserver);
+    }
+
+    #[test]
+    fn dump_level_default_is_minimal() {
+        assert_eq!(DumpLevel::default(), DumpLevel::Minimal);
     }
 }

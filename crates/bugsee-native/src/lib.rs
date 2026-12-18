@@ -300,15 +300,10 @@ mod imp {
     }
 
     /// How long the crash handler may run before the process is killed outright.
-    ///
-    /// The handler must never be able to turn a crash into a HANG: it takes locks
-    /// (the allocator inside the unwinder), writes to the
-    /// filesystem (which can block forever on a dead network mount), and can itself
-    /// fault with a *different* signal than the one it is handling. A crashed
-    /// process that never exits holds its resources, blocks a supervisor's restart
-    /// and — for a service — is strictly worse than the crash it hides.
+    /// Defined in `bugsee-native-api`, so that a monitor client can size its own
+    /// waits against it without depending on this crate.
     #[cfg(any(unix, windows))]
-    const HANDLER_BUDGET_SECS: u32 = 5;
+    use bugsee_native_api::HANDLER_BUDGET_SECS;
 
     /// How long a dying process waits for the capture worker to write out the
     /// entries still queued when it faulted (see `bugsee_core::crash_flush`), in
@@ -3803,7 +3798,9 @@ mod unsupported {
 )))]
 pub use unsupported::*;
 
-pub use bugsee_native_api::{BackendConfig, BackendGuard, CrashBackend, CrashSignals};
+pub use bugsee_native_api::{
+    BackendConfig, BackendGuard, CrashBackend, CrashSignals, HANDLER_BUDGET_SECS,
+};
 
 use std::path::PathBuf;
 
