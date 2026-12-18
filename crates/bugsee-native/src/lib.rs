@@ -99,6 +99,8 @@ mod imp {
         target_os = "android"
     ))]
     const MAX_FRAMES: usize = 64;
+    #[cfg(any(unix, windows))]
+    use bugsee_evidence::format::{crash_info, ByteWriter};
     // `MODULES_NAME`: the module-map file (base→name) written next to `crash_info.bgsfile`
     // at install time and read back by recovery to turn crash-time frame PCs into
     // stable module offsets. Defined once, in the evidence layout.
@@ -928,78 +930,6 @@ mod imp {
         unsafe { (*si).si_addr() as usize }
     }
 
-    /// A small stack-only formatter — no heap, no locks (async-signal-safe).
-    #[cfg(any(unix, windows))]
-    struct StackBuf {
-        buf: [u8; 160],
-        len: usize,
-    }
-
-    #[cfg(any(unix, windows))]
-    impl StackBuf {
-        fn new() -> Self {
-            StackBuf {
-                buf: [0; 160],
-                len: 0,
-            }
-        }
-        fn byte(&mut self, b: u8) {
-            if self.len < self.buf.len() {
-                self.buf[self.len] = b;
-                self.len += 1;
-            }
-        }
-        fn s(&mut self, bytes: &[u8]) {
-            for &b in bytes {
-                self.byte(b);
-            }
-        }
-        fn dec(&mut self, v: i64) {
-            // Work in unsigned magnitude so `i64::MIN` (whose negation overflows) is
-            // handled correctly: `(v as u64).wrapping_neg()` is the two's-complement
-            // magnitude for any negative `v`, including `i64::MIN`.
-            let mut m: u64 = if v < 0 {
-                self.byte(b'-');
-                (v as u64).wrapping_neg()
-            } else {
-                v as u64
-            };
-            if m == 0 {
-                self.byte(b'0');
-                return;
-            }
-            let mut tmp = [0u8; 20];
-            let mut n = 0;
-            while m > 0 {
-                tmp[n] = b'0' + (m % 10) as u8;
-                m /= 10;
-                n += 1;
-            }
-            while n > 0 {
-                n -= 1;
-                self.byte(tmp[n]);
-            }
-        }
-        fn hex(&mut self, mut v: usize) {
-            if v == 0 {
-                self.byte(b'0');
-                return;
-            }
-            let mut tmp = [0u8; 16];
-            let mut n = 0;
-            while v > 0 {
-                let d = (v & 0xf) as u8;
-                tmp[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
-                v >>= 4;
-                n += 1;
-            }
-            while n > 0 {
-                n -= 1;
-                self.byte(tmp[n]);
-            }
-        }
-    }
-
     /// Write the guaranteed crash-info marker (signal/code/address/time) using only
     /// async-signal-safe primitives. Frame lines are appended separately via
     /// [`append_frames`] so this essential header is persisted BEFORE any (possibly
@@ -1042,23 +972,11 @@ mod imp {
         } else {
             0
         };
-        let mut b = StackBuf::new();
-        b.s(b"signal=");
-        b.dec(signo as i64);
-        b.s(b"\ncode=");
-        b.dec(code as i64);
-        b.s(b"\naddress=0x");
-        b.hex(addr);
-        b.s(b"\ntime=");
-        b.dec(time_ms);
-        b.byte(b'\n');
-        if pc != 0 {
-            b.s(b"frame=0x");
-            b.hex(pc);
-            b.byte(b'\n');
-        }
+        let mut b = ByteWriter::new();
+        crash_info::header(&mut b, signo, code, addr, time_ms, pc);
         unsafe {
-            let _ = libc::write(fd, b.buf.as_ptr() as *const libc::c_void, b.len);
+            let bytes = b.as_bytes();
+            let _ = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
             let _ = libc::close(fd);
         }
     }
@@ -1084,12 +1002,11 @@ mod imp {
             return;
         }
         for &pc in frames {
-            let mut fb = StackBuf::new();
-            fb.s(b"frame=0x");
-            fb.hex(pc);
-            fb.byte(b'\n');
+            let mut fb = ByteWriter::new();
+            crash_info::frame(&mut fb, pc);
             unsafe {
-                let _ = libc::write(fd, fb.buf.as_ptr() as *const libc::c_void, fb.len);
+                let bytes = fb.as_bytes();
+                let _ = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
             }
         }
         unsafe {
@@ -1309,18 +1226,10 @@ mod imp {
         let ticks = ((ft.high as u64) << 32) | ft.low as u64;
         let time_ms = (ticks / TICKS_PER_MS).saturating_sub(EPOCH_DELTA_MS) as i64;
 
-        let mut b = StackBuf::new();
-        b.s(b"signal=");
-        b.dec(signo as i64);
-        b.s(b"\ncode=");
-        b.dec(code as i64);
-        b.s(b"\naddress=0x");
-        b.hex(addr);
-        b.s(b"\ntime=");
-        b.dec(time_ms);
-        b.byte(b'\n');
+        let mut b = ByteWriter::new();
+        crash_info::header(&mut b, signo, code, addr, time_ms, 0);
         unsafe {
-            write_all(handle, &b.buf[..b.len]);
+            write_all(handle, b.as_bytes());
             win32::CloseHandle(handle);
         }
     }
@@ -1341,11 +1250,9 @@ mod imp {
             return;
         }
         for pc in frames {
-            let mut fb = StackBuf::new();
-            fb.s(b"frame=0x");
-            fb.hex(*pc);
-            fb.byte(b'\n');
-            unsafe { write_all(handle, &fb.buf[..fb.len]) };
+            let mut fb = ByteWriter::new();
+            crash_info::frame(&mut fb, *pc);
+            unsafe { write_all(handle, fb.as_bytes()) };
         }
         unsafe { win32::CloseHandle(handle) };
     }

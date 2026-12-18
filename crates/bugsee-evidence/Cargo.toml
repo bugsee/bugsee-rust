@@ -11,3 +11,6 @@ description = "On-disk crash evidence contract for the Bugsee Rust SDK: file nam
 # Std-only apart from `libc`, used on Unix for the host's own signal numbering.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+proptest = "1"
