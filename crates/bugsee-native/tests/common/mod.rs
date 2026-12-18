@@ -90,7 +90,7 @@ pub fn mask_crash_info(text: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     for line in text.split('\n') {
         let masked = if let Some(v) = line.strip_prefix("time=") {
-            if v.parse::<u64>().is_ok() {
+            if is_canonical_decimal(v) {
                 "time=<TIME>".to_string()
             } else {
                 line.to_string()
@@ -111,8 +111,20 @@ pub fn mask_crash_info(text: &str) -> String {
     out.join("\n")
 }
 
+/// Digits only, no leading zero (except a bare `0`): the form the writers emit.
+fn is_canonical_decimal(v: &str) -> bool {
+    !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) && (v == "0" || !v.starts_with('0'))
+}
+
+/// Lowercase hex without leading zeros (except a bare `0`): the form the writers
+/// emit. Anything else is left unmasked so a formatting change shows up.
 fn mask_hex(line: &str, value: &str, masked: &str) -> String {
-    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let canonical = !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && (value == "0" || !value.starts_with('0'));
+    if canonical {
         masked.to_string()
     } else {
         line.to_string()
@@ -147,7 +159,11 @@ pub fn mask_modules(text: &str, binary_stem: &str) -> String {
     let is_hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
     let mut own = Vec::new();
     let mut lines = 0;
-    for line in text.lines() {
+    assert!(
+        text.ends_with('\n') && !text.contains('\r'),
+        "crash.modules must be LF-terminated lines: {text:?}"
+    );
+    for line in text.split_terminator('\n') {
         lines += 1;
         let cols: Vec<&str> = line.split('\t').collect();
         assert_eq!(

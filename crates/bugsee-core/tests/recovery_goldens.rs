@@ -24,6 +24,11 @@
 //! goldens contain no paths, so a change of the on-disk layout is one edit to
 //! [`layout`] and leaves the goldens as they are.
 //!
+//! The `ReportMeta` is rendered with `{:#?}`, which is not the wire format: a
+//! renamed or added field changes the golden without changing anything sent.
+//! `fatal_panic` takes the `panic.unwinding` branch of `panic_is_recent`; the
+//! file-time branch is not covered, since it depends on the clock.
+//!
 //! # What is masked
 //!
 //! Only what differs by host: the `source_platform` and `source_arch` values in
