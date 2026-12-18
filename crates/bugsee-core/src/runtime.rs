@@ -827,6 +827,10 @@ impl Recorder {
     /// mid-enqueue).
     ///
     /// `sampler` replaces the telemetry sampler, which died with the worker.
+    ///
+    /// **Contract** (not enforced by the type): call it only in a fork child, never
+    /// concurrently with another revival, and before any thread of the child uses
+    /// the claim registry. It resets that registry once per fork epoch.
     pub fn revive_after_fork(
         &mut self,
         sampler: Option<Box<dyn TelemetrySampler>>,
@@ -841,8 +845,9 @@ impl Recorder {
             // crash-flush helper of every recorder, and the recovery pass) were
             // the parent's and do not exist in the child, and the first revival
             // of an epoch resets before it starts any thread of its own (every
-            // later one skips, by the swap above). Other facade entry points wait
-            // on the revival lock, so none runs concurrently.
+            // later one skips, by the swap above). The caller (the `bugsee` facade)
+            // serialises revivals and starts no claim on a host thread before the
+            // first one has finished; see the contract on this method.
             unsafe { crate::claim::reset_after_fork() };
         }
 
