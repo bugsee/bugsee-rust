@@ -68,6 +68,8 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::model::environment::Environment;
+use crate::panic_info::{PANIC_INFO_NAME, PANIC_UNWINDING_NAME};
+use crate::recovery::{CRASH_INFO_NAME, MODULES_NAME};
 
 const HEALTH_DIR: &str = "health";
 /// Newest finished records kept; older ones are pruned when a session finishes.
@@ -394,7 +396,7 @@ pub(crate) fn newest_mtime(dir: &Path, depth: u32) -> Option<i64> {
         let name = entry.file_name();
         if matches!(
             name.to_str(),
-            Some("panic.info" | "panic.unwinding" | "crash.info" | "crash.modules")
+            Some(PANIC_INFO_NAME | PANIC_UNWINDING_NAME | CRASH_INFO_NAME | MODULES_NAME)
         ) {
             continue;
         }

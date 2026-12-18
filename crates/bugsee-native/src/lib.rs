@@ -99,10 +99,10 @@ mod imp {
         target_os = "android"
     ))]
     const MAX_FRAMES: usize = 64;
-    /// Module-map file (base→name) written next to `crash.info` at install time and
-    /// read back by recovery to turn crash-time frame PCs into stable module offsets.
-    /// MUST match `bugsee_core::recovery::MODULES_NAME`.
-    const MODULES_NAME: &str = "crash.modules";
+    // `MODULES_NAME`: the module-map file (base→name) written next to `crash.info`
+    // at install time and read back by recovery to turn crash-time frame PCs into
+    // stable module offsets. Defined once, in the evidence layout.
+    use bugsee_evidence::layout::MODULES_NAME;
 
     /// Keeps the in-process crash handler installed for its lifetime (dropping it
     /// puts the previously installed handlers back).
@@ -1107,46 +1107,7 @@ mod imp {
     /// than an honestly unknown one.
     #[cfg(any(windows, test))]
     fn exception_to_signal(code: i32) -> i32 {
-        const SIGILL: i32 = 4;
-        const SIGTRAP: i32 = 5;
-        const SIGABRT: i32 = 6;
-        const SIGBUS: i32 = 7;
-        const SIGFPE: i32 = 8;
-        const SIGSEGV: i32 = 11;
-
-        match code as u32 {
-            0xC000_0005 => SIGSEGV, // ACCESS_VIOLATION
-            // A stack overflow IS a memory fault; reporting it as SIGSEGV keeps it
-            // with the other faults rather than inventing a Windows-only number.
-            0xC000_00FD => SIGSEGV, // STACK_OVERFLOW
-            0xC000_001D => SIGILL,  // ILLEGAL_INSTRUCTION
-            0xC000_0096 => SIGILL,  // PRIVILEGED_INSTRUCTION
-            0x8000_0002 => SIGBUS,  // DATATYPE_MISALIGNMENT
-            0xC000_008C => SIGSEGV, // ARRAY_BOUNDS_EXCEEDED
-            0xC000_0094 => SIGFPE,  // INT_DIVIDE_BY_ZERO
-            0xC000_0095 => SIGFPE,  // INT_OVERFLOW
-            0xC000_008E => SIGFPE,  // FLT_DIVIDE_BY_ZERO
-            0x8000_0003 => SIGTRAP, // BREAKPOINT
-            // The CRT/abort family: these really are "the program gave up".
-            0xC000_0374 => SIGABRT, // HEAP_CORRUPTION
-            0x4000_0015 => SIGABRT, // FATAL_APP_EXIT
-            0xC000_000D => SIGABRT, // INVALID_PARAMETER
-            0xC000_0025 => SIGABRT, // NONCONTINUABLE_EXCEPTION (purecall)
-            // The fast-fail family. A real `__fastfail` (`int 0x29`) and
-            // `RaiseFailFastException` never reach an in-process handler, but the
-            // same codes DO arrive when raised as ordinary exceptions: 0xC0000420
-            // from `__int2c`/`NT_ASSERT`, and third-party `RaiseException` calls
-            // using these codes. They mean "the program gave up" like the above.
-            0xC000_0409 => SIGABRT, // STACK_BUFFER_OVERRUN (fast-fail / `/GS`)
-            0xC000_0602 => SIGABRT, // FAIL_FAST_EXCEPTION
-            0xC000_0420 => SIGABRT, // ASSERTION_FAILURE
-            0xC000_0006 => SIGBUS,  // IN_PAGE_ERROR (a failed mapped-file read)
-            0xC000_0090 | 0xC000_0091 | 0xC000_0093 => SIGFPE, // FLT_INVALID_OPERATION/OVERFLOW/UNDERFLOW
-            0xC000_008F | 0xC000_0092 => SIGFPE, // FLT_INEXACT_RESULT / FLT_STACK_CHECK
-            0xC000_02B4 | 0xC000_02B5 => SIGFPE, // FLT_MULTIPLE_FAULTS / FLT_MULTIPLE_TRAPS
-            0xC000_008D => SIGFPE,               // FLT_DENORMAL_OPERAND
-            _ => 0,
-        }
+        bugsee_evidence::signal::windows_exception_signal(code as u32)
     }
 
     /// The faulting ADDRESS for an access violation, or 0.
@@ -3707,6 +3668,22 @@ mod imp {
             // "could not be named".
             assert_eq!(exception_to_signal(0xDEAD_BEEFu32 as i32), 0);
             assert_eq!(exception_to_signal(0), 0);
+        }
+
+        /// Every number the mapping produces for a mapped code is named by the
+        /// Windows/Linux numbering family the reader uses (not `signal_name`,
+        /// which follows the build host).
+        #[test]
+        fn every_mapped_signal_is_named_by_the_reader() {
+            for &(code, expected) in bugsee_evidence::signal::WINDOWS_EXCEPTION_SIGNALS {
+                let n = exception_to_signal(code as i32);
+                assert_eq!(n, expected, "code {code:#x}");
+                assert_ne!(
+                    bugsee_evidence::signal::signal_name_for(n, false),
+                    "UNKNOWN",
+                    "code {code:#x}"
+                );
+            }
         }
     }
 

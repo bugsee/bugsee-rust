@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/bugsee-evidence",
     "crates/bugsee-core",
     "crates/bugsee-panic",
     "crates/bugsee-native-api",
@@ -21,6 +22,7 @@ repository = "https://github.com/bugsee/bugsee-rust"
 authors = ["Bugsee <support@bugsee.com>"]
 
 [workspace.dependencies]
+bugsee-evidence = { path = "crates/bugsee-evidence", version = "0.1.0" }
 bugsee-core = { path = "crates/bugsee-core", version = "0.1.0" }
 bugsee-panic = { path = "crates/bugsee-panic", version = "0.1.0" }
 bugsee-native-api = { path = "crates/bugsee-native-api", version = "0.1.0" }

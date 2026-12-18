@@ -10,6 +10,7 @@ description = "Native fatal-crash handler (signal/exception) for the Bugsee Rust
 
 [dependencies]
 bugsee-core = { workspace = true }
+bugsee-evidence = { workspace = true }
 bugsee-native-api = { workspace = true }
 
 # Unix (Linux, Android, macOS) uses the SDK's own signal handler and Windows its
