@@ -331,7 +331,14 @@ fn unique_suffix() -> String {
 /// Forget every registry entry. Called in a `fork` child before it claims
 /// anything: the child inherits the parent's registry (entries it does not own,
 /// possibly mid-update under the parent's spin lock) and none of its locks.
-pub fn reset_after_fork() {
+///
+/// # Safety
+///
+/// Call it only in a freshly forked child, before any other thread of the
+/// process exists, and with no claim, probe or other registry access running
+/// concurrently: it overwrites the registry without taking its lock, and leaks
+/// the old contents because the parent's allocator state may be mid-update.
+pub unsafe fn reset_after_fork() {
     registry().reset();
 }
 
