@@ -388,6 +388,9 @@ fn sweep(data_dir: &Path, id: GenerationId) {
             return;
         }
     };
+    // The identity of the lock file we hold, so a cleanup at a path never removes
+    // another file that has since taken that name.
+    let ident = lock_identity(&lock_path);
     #[cfg(test)]
     AFTER_CLAIM.with(|h| {
         if let Some(hook) = h.borrow().as_ref() {
@@ -399,6 +402,11 @@ fn sweep(data_dir: &Path, id: GenerationId) {
     #[cfg(windows)]
     drop(claim);
     if std::fs::rename(&dir, &gc).is_err() {
+        // The directory stays where it was (a leftover `.gc` in the way, say). A
+        // marker may still appear in it, so the lock file we made goes.
+        if !lock_preexisted {
+            remove_lock_if_ours(&lock_path, ident);
+        }
         return;
     }
     #[cfg(test)]
@@ -418,7 +426,7 @@ fn sweep(data_dir: &Path, id: GenerationId) {
         // Another sweep may have restored the directory first (`finish_sweep` leaves
         // a lock that is held, ours): the file is then under the original name.
         if !lock_preexisted {
-            let _ = std::fs::remove_file(lock_in(&dir));
+            remove_lock_if_ours(&lock_in(&dir), ident);
         }
         return;
     }
@@ -427,11 +435,35 @@ fn sweep(data_dir: &Path, id: GenerationId) {
     // were between the rename and this check (its `finish_sweep` cannot take a
     // lock this sweep still holds): the file we made is then under the original
     // name, and must go before we let go of it.
-    if !lock_preexisted && dir.exists() {
-        let _ = std::fs::remove_file(layout::crash_dir(&dir).join(layout::ALIVE_LOCK_NAME));
+    if !lock_preexisted {
+        remove_lock_if_ours(&lock_path, ident);
     }
     #[cfg(not(windows))]
     drop(claim);
+}
+
+/// The `(device, inode)` of the file at `path`, where the OS has such a thing.
+fn lock_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Remove the lock file at `path` only if it is still the file identified by
+/// `ident` (taken while we held it): a replacement session that reused the name
+/// keeps its own. Where there is no identity (Windows, where the sweep has let go
+/// of its claim before the rename) nothing is removed.
+fn remove_lock_if_ours(path: &Path, ident: Option<(u64, u64)>) {
+    if ident.is_some() && lock_identity(path) == ident {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Finish a sweep that was cut short: a `.gc` directory left over.
