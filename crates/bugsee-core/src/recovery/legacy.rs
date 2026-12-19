@@ -41,11 +41,16 @@ pub fn remove_legacy(data_dir: &Path) {
     // Each number is judged when it is first met, in every pass: an older build
     // that starts during the removal (a rolling upgrade) has its marker, lock and
     // parts appear after an earlier pass, and must be left alone as well.
+    // Only what the old layout wrote is removed: `sessions/<n>` and `sessions/<n>.*`,
+    // and `parts/<n>` (all digits). The directories are named generically and may
+    // be a host's own (`data_dir` accepts any path), so anything else stays.
     if let Ok(read) = std::fs::read_dir(&sessions) {
         for entry in read.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let number = name.split('.').next().and_then(|g| g.parse::<u64>().ok());
-            if number.is_some_and(|n| keep.is_kept(n)) {
+            let Some(n) = name.split('.').next().and_then(parse_number) else {
+                continue;
+            };
+            if keep.is_kept(n) {
                 continue;
             }
             remove_entry(&entry.path());
@@ -54,7 +59,10 @@ pub fn remove_legacy(data_dir: &Path) {
     if let Ok(read) = std::fs::read_dir(&parts) {
         for entry in read.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.parse::<u64>().is_ok_and(|n| keep.is_kept(n)) {
+            let Some(n) = parse_number(&name) else {
+                continue;
+            };
+            if keep.is_kept(n) {
                 continue;
             }
             remove_entry(&entry.path());
@@ -68,7 +76,7 @@ pub fn remove_legacy(data_dir: &Path) {
             let Some((stem, _)) = name.split_once('.') else {
                 continue;
             };
-            let Ok(n) = stem.parse::<u64>() else {
+            let Some(n) = parse_number(stem) else {
                 continue;
             };
             if !keep.is_kept(n) {
@@ -77,8 +85,13 @@ pub fn remove_legacy(data_dir: &Path) {
         }
     }
     // The generation counter hint belongs to the old tree as a whole.
-    if !keep.judged.values().any(|kept| *kept) {
-        let _ = std::fs::remove_file(data_dir.join(GEN_FILE));
+    // Only a plain file holding a number is ours.
+    let gen_file = data_dir.join(GEN_FILE);
+    if !keep.judged.values().any(|kept| *kept)
+        && std::fs::symlink_metadata(&gen_file).is_ok_and(|m| m.is_file())
+        && std::fs::read_to_string(&gen_file).is_ok_and(|c| parse_number(c.trim()).is_some())
+    {
+        let _ = std::fs::remove_file(&gen_file);
     }
     // Only if empty: an entry kept for a live older build keeps its directory.
     let _ = std::fs::remove_dir(&sessions);
@@ -108,6 +121,14 @@ impl Keep<'_> {
         self.judged.insert(n, kept);
         kept
     }
+}
+
+/// A generation number as the old layout wrote it: decimal digits only.
+fn parse_number(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
 }
 
 fn remove_entry(path: &Path) {
@@ -319,5 +340,36 @@ mod tests {
         old_session(&data, 1, &std::process::id().to_string());
         remove_legacy(&data);
         assert!(!data.join("parts").exists());
+    }
+
+    #[test]
+    fn entries_the_old_layout_never_wrote_are_left_alone() {
+        let data = tmp();
+        old_session(&data, 1, "0");
+        // A host's own trees under the same generic names, and a `gen` that is
+        // not a counter.
+        std::fs::create_dir_all(data.join("sessions/web")).unwrap();
+        std::fs::write(data.join("sessions/web/s1"), "x").unwrap();
+        std::fs::write(data.join("sessions/notes.txt"), "x").unwrap();
+        std::fs::create_dir_all(data.join("parts/uploads")).unwrap();
+        std::fs::write(data.join("parts/uploads/a"), "x").unwrap();
+        std::fs::write(data.join("parts/12ab"), "x").unwrap();
+        std::fs::write(data.join("health/readme"), "x").unwrap();
+        std::fs::write(data.join("gen"), "not a counter").unwrap();
+
+        remove_legacy(&data);
+
+        assert!(!data.join("sessions/1.alive").exists());
+        assert!(!data.join("parts/1").exists());
+        for kept in [
+            "sessions/web/s1",
+            "sessions/notes.txt",
+            "parts/uploads/a",
+            "parts/12ab",
+            "health/readme",
+            "gen",
+        ] {
+            assert!(data.join(kept).exists(), "{kept} is not the old layout's");
+        }
     }
 }

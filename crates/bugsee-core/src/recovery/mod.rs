@@ -577,6 +577,42 @@ mod tests {
     }
 
     #[test]
+    fn the_unbounded_pass_walks_past_any_number_of_live_peers_to_an_older_crash() {
+        let dir = tmp();
+        marker(&dir, gid(1), "0");
+        let mut locks = Vec::new();
+        for n in 100..110 {
+            marker(&dir, gid(n), "4294967290");
+            locks.push(try_claim(&Session::lock_path(&dir, gid(n))).unwrap());
+        }
+        liveness::HELD_CAP_FOR_TEST.with(|c| c.set(Some(4)));
+        let _reset = scopeguard_cap();
+        // The launch path stops at its cap of probed peers...
+        let bounded: Vec<_> = find_pending_bounded(&dir, None, 8)
+            .iter()
+            .map(|p| p.generation)
+            .collect();
+        assert!(bounded.is_empty(), "the cap is reached first: {bounded:?}");
+        // ...the worker's pass does not.
+        let all: Vec<_> = find_pending(&dir, None)
+            .iter()
+            .map(|p| p.generation)
+            .collect();
+        assert_eq!(all, vec![gid(1)]);
+        drop(locks);
+    }
+
+    struct ResetCap;
+    impl Drop for ResetCap {
+        fn drop(&mut self) {
+            liveness::HELD_CAP_FOR_TEST.with(|c| c.set(None));
+        }
+    }
+    fn scopeguard_cap() -> ResetCap {
+        ResetCap
+    }
+
+    #[test]
     fn an_undone_attempt_is_not_counted() {
         let dir = tmp();
         marker(&dir, gid(1), "0");

@@ -31,6 +31,27 @@ use super::PendingSession;
 /// this cap keeps that scan itself bounded.
 const HELD_PROBE_CAP: usize = 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// Test override of the cap, so a test needs a handful of peers, not 1024.
+    pub(super) static HELD_CAP_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// How many `Held` peers a scan probes before it stops. Only the bounded (launch
+/// path) scan has a cap: the worker's pass (`limit == usize::MAX`) must reach every
+/// marker, or a crash behind that many newer live peers would never be recovered.
+fn held_cap(limit: usize) -> usize {
+    if limit == usize::MAX {
+        return usize::MAX;
+    }
+    #[cfg(test)]
+    if let Some(cap) = HELD_CAP_FOR_TEST.with(|c| c.get()) {
+        return cap;
+    }
+    HELD_PROBE_CAP
+}
+
 /// Find prior generations other than `own` whose liveness marker survived, i.e.
 /// that ended abnormally. `own` is the caller's generation (`None` when it has
 /// none): the only one excluded, since an order filter on ids would postpone a
@@ -56,7 +77,8 @@ pub fn find_pending(data_dir: &Path, own: Option<GenerationId>) -> Vec<PendingSe
 /// `MAX_RECOVERY_ATTEMPTS`, instead of being starved by the newer sessions each
 /// failed recovery leaves behind. At most `limit * 16` candidates are probed, and
 /// a peer whose lock is `Held` is skipped on a cap of its own
-/// ([`HELD_PROBE_CAP`]) instead.
+/// ([`HELD_PROBE_CAP`]) instead. The unbounded pass ([`find_pending`]) has no cap
+/// on either.
 pub fn find_pending_bounded(
     data_dir: &Path,
     own: Option<GenerationId>,
@@ -80,11 +102,12 @@ pub fn find_pending_bounded(
     }
     candidates.sort_unstable_by(|a, b| b.cmp(a));
     let slots = limit.saturating_mul(16);
+    let held_cap = held_cap(limit);
     let mut retried = Vec::new();
     let (mut fresh, mut retries) = (0usize, 0usize);
     let (mut spent, mut held) = (0usize, 0usize);
     for id in candidates {
-        if (fresh >= limit && retries >= limit) || spent >= slots || held >= HELD_PROBE_CAP {
+        if (fresh >= limit && retries >= limit) || spent >= slots || held >= held_cap {
             break;
         }
         let generation_dir = layout::generation_dir(data_dir, id);
