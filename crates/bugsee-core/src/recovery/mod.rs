@@ -1006,6 +1006,27 @@ mod tests {
     }
 
     #[test]
+    fn a_marked_leftover_whose_original_is_the_same_session_rebuilding_is_removed() {
+        let dir = tmp();
+        seed(&dir, gid(1));
+        let gc = layout::gc_dir(&dir, gid(1));
+        std::fs::rename(gen_dir(&dir, gid(1)), &gc).unwrap();
+        std::fs::write(layout::crash_dir(&gc).join(layout::ALIVE_NAME), "4242").unwrap();
+        seed(&dir, gid(1));
+        std::fs::write(Session::marker_path(&dir, gid(1)), "4242").unwrap();
+        sweep_all(&dir, None);
+        assert!(!gc.exists());
+        let moved = layout::GenerationId {
+            ms: gid(1).ms + 1,
+            pid: gid(1).pid,
+        };
+        assert!(
+            !layout::generation_dir(&dir, moved).exists(),
+            "no second copy"
+        );
+    }
+
+    #[test]
     fn an_unmarked_leftover_whose_original_name_is_taken_again_is_removed() {
         let dir = tmp();
         seed(&dir, gid(1));
