@@ -535,6 +535,7 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&target, data.join("sessions/8.alive")).unwrap();
+            std::os::unix::fs::symlink(&target, data.join("sessions/8.lock")).unwrap();
             std::os::unix::fs::symlink(&target, data.join("health/8.live")).unwrap();
         }
         // A plain file of the same family still goes.
@@ -547,7 +548,7 @@ mod tests {
             assert!(data.join(dir).join("host.txt").exists(), "{dir}");
         }
         #[cfg(unix)]
-        for link in ["sessions/8.alive", "health/8.live"] {
+        for link in ["sessions/8.alive", "sessions/8.lock", "health/8.live"] {
             assert!(
                 std::fs::symlink_metadata(data.join(link)).is_ok(),
                 "{link} stays"

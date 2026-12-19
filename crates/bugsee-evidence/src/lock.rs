@@ -42,8 +42,10 @@
 //! A lock file may be unlinked while a peer has it open (a cleanup, or a session
 //! that ends). A claim therefore checks, once locked, that its handle is still the
 //! file the name leads to, and retries (then reports unavailable) if not: on
-//! unix by inode and link count, on Windows by file index, since NTFS lets an open
-//! file be unlinked and its name reused at once.
+//! unix by inode and link count, on Windows by file index, since recent Windows 10 on
+//! NTFS lets an open file be unlinked and its name reused at once. The unix
+//! alias key trusts `(dev, ino)`; a filesystem with colliding inode numbers would
+//! report two distinct lock files as one and refuse the second.
 //!
 //! **Unsupported locks.** Some filesystems reject byte-range locks outright (NFS
 //! without lockd: `ENOLCK`; FUSE/9p: `EOPNOTSUPP`/`ENOSYS`/`EINVAL`). The base
@@ -450,7 +452,7 @@ fn is_the_file_at(file: &std::fs::File, path: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        // Windows 10 and later (NTFS) let a file be unlinked while it is open and
+        // Recent Windows 10 on NTFS lets a file be unlinked while it is open and
         // locked: the name goes at once, and the next creator of it gets a new
         // file. Compare the handle's file index with what the name leads to now.
         use std::os::windows::fs::OpenOptionsExt;
@@ -506,9 +508,8 @@ fn acquire_n(path: &Path, retries: u32) -> Acquire {
         // The name now leads to a file this process holds under another name
         // (a link made between our check and our open). Closing our descriptor
         // would drop that claim, so keep it open: a leak in a corner no caller
-        // reaches (a link made between our check and our open, or a filesystem
-        // that reports a different device for a path than for its handle),
-        // rather than a released claim.
+        // reaches (or a filesystem that reports a different device for a path
+        // than for its handle), rather than a released claim.
         std::mem::forget(file);
         reserved.release();
         return Acquire::Held;
