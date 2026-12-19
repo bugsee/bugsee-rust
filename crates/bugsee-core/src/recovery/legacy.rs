@@ -63,7 +63,9 @@ pub fn remove_legacy(data_dir: &Path) {
             let Some(n) = numbered(&name, SESSION_SUFFIXES) else {
                 continue;
             };
-            if keep.is_kept(n) {
+            // The old layout wrote plain files here; a directory or a link that
+            // happens to carry such a name is not ours.
+            if !is_plain_file(&entry.path()) || keep.is_kept(n) {
                 continue;
             }
             if name.ends_with(".lock") {
@@ -94,7 +96,7 @@ pub fn remove_legacy(data_dir: &Path) {
             let Some(n) = numbered(&name, HEALTH_SUFFIXES) else {
                 continue;
             };
-            if !keep.is_kept(n) {
+            if is_plain_file(&entry.path()) && !keep.is_kept(n) {
                 remove_entry(&entry.path());
             }
         }
@@ -220,6 +222,11 @@ fn looks_like_old_parts(dir: &Path) -> bool {
             }))
             && is_file(&e.path())
     })
+}
+
+/// Whether `path` is a regular file itself, not a link to one or a directory.
+fn is_plain_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
 }
 
 fn remove_entry(path: &Path) {
@@ -510,5 +517,44 @@ mod tests {
         assert!(!keep.is_kept(1), "judged crashed");
         let _held = try_claim(&sessions.join("1.recover.lock")).unwrap();
         assert!(keep.is_kept(1), "an older build began recovering it since");
+    }
+
+    #[test]
+    fn a_directory_or_link_named_like_a_session_or_health_record_is_not_removed() {
+        let data = tmp();
+        std::fs::create_dir_all(data.join("sessions")).unwrap();
+        std::fs::create_dir_all(data.join("health")).unwrap();
+        // Host-owned directories with legacy-looking names, holding something.
+        for dir in ["sessions/7.alive", "sessions/7.beat", "health/7.json"] {
+            std::fs::create_dir_all(data.join(dir)).unwrap();
+            std::fs::write(data.join(dir).join("host.txt"), "mine").unwrap();
+        }
+        // A link to a host file, under legacy-looking names.
+        let target = data.join("host-owned.txt");
+        std::fs::write(&target, "mine").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, data.join("sessions/8.alive")).unwrap();
+            std::os::unix::fs::symlink(&target, data.join("health/8.live")).unwrap();
+        }
+        // A plain file of the same family still goes.
+        std::fs::write(data.join("sessions/9.attempts"), "1").unwrap();
+        std::fs::write(data.join("health/9.live"), b"{}").unwrap();
+
+        remove_legacy(&data);
+
+        for dir in ["sessions/7.alive", "sessions/7.beat", "health/7.json"] {
+            assert!(data.join(dir).join("host.txt").exists(), "{dir}");
+        }
+        #[cfg(unix)]
+        for link in ["sessions/8.alive", "health/8.live"] {
+            assert!(
+                std::fs::symlink_metadata(data.join(link)).is_ok(),
+                "{link} stays"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "mine");
+        assert!(!data.join("sessions/9.attempts").exists());
+        assert!(!data.join("health/9.live").exists());
     }
 }
