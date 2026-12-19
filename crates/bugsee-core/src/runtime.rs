@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use bugsee_evidence::layout::{self, GenerationId};
 use serde_json::Value;
 
 use crate::capture::{export, PartStore, WindowCaps};
@@ -326,7 +327,7 @@ struct Shared {
     /// Generations the launch-path pass claimed, which the worker's pass skips:
     /// one it could only hold in memory still has its evidence on disk, and doing
     /// it again would report it twice.
-    launch_attempted: ForkLock<BTreeSet<u64>>,
+    launch_attempted: ForkLock<BTreeSet<GenerationId>>,
     /// Whether the worker holds its own recovery until the launch-path pass is
     /// over (it is armed and the pass has not finished).
     launch_armed: AtomicBool,
@@ -351,7 +352,8 @@ struct Shared {
 /// What the launch-path recovery pass needs, fixed at launch.
 struct LaunchPlan {
     dir: PathBuf,
-    generation: u64,
+    /// This session's generation; `None` when it has none (memory mode).
+    generation: Option<GenerationId>,
     budget: Duration,
     max_sessions: usize,
     /// This session's marker, whose heartbeat the pass keeps fresh.
@@ -773,7 +775,7 @@ impl Recorder {
         if let (Some(dir), false) = (drain_dir, config.launch_recovery_budget.is_zero()) {
             *shared.launch_plan.lock() = Some(LaunchPlan {
                 dir: dir.to_path_buf(),
-                generation: session.as_ref().map_or(u64::MAX, Session::generation),
+                generation: session.as_ref().map(Session::generation),
                 budget: config.launch_recovery_budget,
                 max_sessions: config.launch_recovery_max_sessions,
                 heartbeat_of: session
@@ -788,7 +790,7 @@ impl Recorder {
             &shared,
             store.is_some().then_some(data_dir.as_path()),
             drain_dir,
-            session.as_ref().map_or(u64::MAX, Session::generation),
+            session.as_ref().map(Session::generation),
             store,
             config.caps,
             config.rotate_interval,
@@ -926,7 +928,7 @@ impl Recorder {
             &self.shared,
             store.is_some().then_some(self.data_dir.as_path()),
             store.is_some().then_some(self.data_dir.as_path()),
-            session.as_ref().map_or(u64::MAX, Session::generation),
+            session.as_ref().map(Session::generation),
             store,
             self.caps,
             self.rotate_interval,
@@ -1088,21 +1090,23 @@ impl Recorder {
 
     /// Path where the native crash handler should write its crash-info marker.
     pub fn crash_info_path(&self) -> PathBuf {
-        self.gen_dir().join(crate::recovery::CRASH_INFO_NAME)
+        self.crash_dir().join(crate::recovery::CRASH_INFO_NAME)
     }
 
     /// Path where the panic observer should persist its snapshot.
     pub fn panic_info_path(&self) -> PathBuf {
-        self.gen_dir().join(crate::panic_info::PANIC_INFO_NAME)
+        self.crash_dir().join(crate::panic_info::PANIC_INFO_NAME)
     }
 
-    fn gen_dir(&self) -> PathBuf {
-        self.data_dir.join("parts").join(
-            self.session
-                .as_ref()
-                .map_or(0, Session::generation)
-                .to_string(),
-        )
+    /// This session's `crash/` directory: where the crash evidence and the panic
+    /// files go. A recorder with no session (memory mode) names a directory that
+    /// never exists, so nothing written there survives.
+    fn crash_dir(&self) -> PathBuf {
+        let generation = self
+            .session
+            .as_ref()
+            .map_or(GenerationId::new(0, 0), Session::generation);
+        layout::crash_dir(&layout::generation_dir(&self.data_dir, generation))
     }
 
     /// Configured window caps.
@@ -1175,7 +1179,8 @@ impl Drop for Recorder {
             // have to guess from the clock whether the panic snapshot is stale
             // (a slow unwind keeps the worker capturing for a while).
             let _ = std::fs::write(
-                self.gen_dir().join(crate::panic_info::PANIC_UNWINDING_NAME),
+                self.crash_dir()
+                    .join(crate::panic_info::PANIC_UNWINDING_NAME),
                 b"",
             );
         }
@@ -1240,7 +1245,7 @@ impl RecorderHandle {
     }
 
     /// Forget a finished session (see [`crate::health::acknowledge`]).
-    pub fn acknowledge_session(&self, generation: u64) {
+    pub fn acknowledge_session(&self, generation: GenerationId) {
         if let Some(dir) = self.health_dir() {
             crate::health::acknowledge(&dir, generation);
         }
@@ -1421,7 +1426,7 @@ fn distinct_extra_dirs(data_dir: &Path, extra: Vec<PathBuf>) -> Vec<PathBuf> {
 /// marker behind (a marker with no store would be recovered as a phantom crash).
 fn open_disk(data_dir: &Path, caps: WindowCaps) -> std::io::Result<(Session, PartStore)> {
     let session = Session::begin(data_dir)?;
-    match PartStore::new(data_dir, session.generation(), caps) {
+    match PartStore::new(&session.generation_dir(), caps) {
         Ok(store) => Ok((session, store)),
         Err(e) => {
             session.end();
@@ -1440,7 +1445,7 @@ fn spawn_pipeline(
     shared: &Arc<Shared>,
     data_dir: Option<&Path>,
     drain_dir: Option<&Path>,
-    generation: u64,
+    generation: Option<GenerationId>,
     store: Option<PartStore>,
     caps: WindowCaps,
     rotate_interval: Duration,
@@ -1478,7 +1483,9 @@ fn spawn_pipeline(
     let worker_data_dir = data_dir.map(Path::to_path_buf);
     let worker_drain_dir = drain_dir.map(Path::to_path_buf);
     let worker_recover_dir = worker_drain_dir.clone();
-    let marker = data_dir.map(|d| Session::marker_path(d, generation));
+    let marker = data_dir
+        .zip(generation)
+        .map(|(d, g)| Session::marker_path(d, g));
     // Recovery can run long (a host `before_send`, many sessions); it keeps this
     // session's heartbeat going meanwhile, as the worker loop is not yet running.
     let beat_marker = marker.clone();
@@ -1488,9 +1495,9 @@ fn spawn_pipeline(
     // `context`). Written here, before the worker starts (which may spend a long
     // time recovering earlier sessions first); the worker owns it from then on.
     // Only a session with a capture window has anywhere to keep it.
-    let context = match (&store, data_dir) {
-        (Some(_), Some(dir)) => Some(SessionContextFile::start(
-            dir.join("parts").join(generation.to_string()),
+    let context = match (&store, data_dir, generation) {
+        (Some(_), Some(dir), Some(generation)) => Some(SessionContextFile::start(
+            layout::generation_dir(dir, generation),
             &shared.env,
         )),
         _ => None,
@@ -1533,6 +1540,11 @@ fn spawn_pipeline(
                     if fresh_launch {
                         wait_for_launch_pass(&worker_shared);
                     }
+                    if fresh_launch {
+                        // Earlier layouts are removed, not migrated (nothing
+                        // shipped with them).
+                        recovery::remove_legacy(dir);
+                    }
                     run_recovery(
                         &worker_shared,
                         dir,
@@ -1552,7 +1564,9 @@ fn spawn_pipeline(
                         worker_shared.mem_blacklist.lock().extend(known);
                     }
                     queue::gc_orphans(dir);
-                    run_recovery(&worker_shared, dir, u64::MAX, beat_marker.as_deref(), false);
+                    // A directory of an earlier layout is cleared (not migrated) first.
+                    recovery::remove_legacy(dir);
+                    run_recovery(&worker_shared, dir, None, beat_marker.as_deref(), false);
                 }
             }));
             legacy_ready.store(true, Ordering::SeqCst);
@@ -1611,7 +1625,7 @@ fn install_crash_flush(tx: &Sender<Msg>) -> Option<CrashFlush> {
 fn run_recovery(
     shared: &Shared,
     data_dir: &Path,
-    current_generation: u64,
+    own: Option<GenerationId>,
     heartbeat_of: Option<&Path>,
     skip_launch_pass: bool,
 ) {
@@ -1626,7 +1640,7 @@ fn run_recovery(
         }
     };
     beat();
-    for pending in recovery::find_pending(data_dir, current_generation) {
+    for pending in recovery::find_pending(data_dir, own) {
         if crate::crash_flush::is_dying() {
             return;
         }
@@ -1636,9 +1650,9 @@ fn run_recovery(
         }
         recover_claimed(shared, data_dir, &pending, false);
     }
-    // Reap parts/attempts left by cleanly-exited or already-recovered generations.
+    // Reap generations left by cleanly-exited or already-recovered sessions.
     if !crate::crash_flush::is_dying() {
-        recovery::gc_orphans(data_dir, current_generation);
+        recovery::gc_orphans(data_dir, own);
     }
 }
 
@@ -1653,7 +1667,7 @@ fn recover_claimed(
 ) -> bool {
     // Several processes share this directory (a prefork master and its
     // workers, above all): exactly one recovers a given session.
-    let Some(_claim) = recovery::claim_pending(data_dir, pending) else {
+    let Some(claim) = recovery::claim_pending(data_dir, pending) else {
         return false;
     };
     if launch_pass {
@@ -1665,6 +1679,10 @@ fn recover_claimed(
     let attempts = recovery::bump_attempts(data_dir, pending);
     if attempts > MAX_RECOVERY_ATTEMPTS {
         recovery::discard(data_dir, pending);
+        // The claim's own file cannot be removed while it is held (Windows): the
+        // caller lets go first, then takes what is left.
+        drop(claim);
+        recovery::collect_remainder(pending);
         return true;
     }
     // Isolate each pending so one corrupt session cannot block recovering the
@@ -1672,6 +1690,8 @@ fn recover_claimed(
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         recover_one(shared, data_dir, pending, launch_pass);
     }));
+    drop(claim);
+    recovery::collect_remainder(pending);
     true
 }
 
@@ -1749,14 +1769,14 @@ fn recover_one(
 ) {
     // Assembling a large crash can outlast the heartbeat window on its own.
     let _keepalive = HeartbeatKeepalive::start();
-    let span = export::report_span(&pending.parts_dir).ok().flatten();
+    let span = export::report_span(&pending.parts_dir()).ok().flatten();
     let now = epoch_ms();
     let (start, end) = span.unwrap_or((now, now));
     let mut built = recovery::build_report(pending, end);
     // A crash can land between the scope temp-file write and its rename; take the
     // freshest complete scope (the parts directory is discarded once queued).
     if let Some(scope) =
-        Scope::load_recovering(&pending.parts_dir.join(crate::model::scope::SCOPE_FILE))
+        Scope::load_recovering(&pending.generation_dir.join(crate::model::scope::SCOPE_FILE))
     {
         apply_scope(&scope, &mut built.meta);
     }
@@ -1806,7 +1826,7 @@ fn recover_one(
     // Scrubbed here, once: the recovered crash's capture channels, crash.json and
     // metadata all pass through `assemble_docs`, whichever way it is delivered.
     let assembled = reporting::assemble_scrubbed(
-        &pending.parts_dir,
+        &pending.parts_dir(),
         window,
         &built.meta,
         session_env.as_ref().unwrap_or(&shared.env),
@@ -1846,11 +1866,8 @@ fn recover_one(
 }
 
 /// The persisted-scope path for `generation`.
-fn scope_file_path(data_dir: &Path, generation: u64) -> PathBuf {
-    data_dir
-        .join("parts")
-        .join(generation.to_string())
-        .join(crate::model::scope::SCOPE_FILE)
+fn scope_file_path(data_dir: &Path, generation: GenerationId) -> PathBuf {
+    layout::generation_dir(data_dir, generation).join(crate::model::scope::SCOPE_FILE)
 }
 
 /// Merge ambient scope (email / labels / attributes) into a report's metadata.
@@ -1883,7 +1900,7 @@ fn worker_loop(
     caps: WindowCaps,
     mut sampler: Option<Box<dyn TelemetrySampler>>,
     upload_tx: Sender<UploadMsg>,
-    generation: u64,
+    generation: Option<GenerationId>,
     recover_dir: Option<PathBuf>,
     mut context: Option<SessionContextFile>,
 ) {
@@ -2031,7 +2048,7 @@ fn touch_heartbeat(marker: &Path) {
 /// degraded: the capture window it had is gone with the removed files.
 ///
 /// The heartbeat file is recreated with it, for every session: the wipe took the
-/// `<gen>.lock` file too (the lock now guards an unlinked inode, invisible to
+/// `alive.bgslock` file too (the lock now guards an unlinked inode, invisible to
 /// peers), so the heartbeat is the only signal a peer in another pid namespace
 /// can see.
 fn ensure_marker(shared: &Shared, marker: &Path) {
@@ -2039,7 +2056,7 @@ fn ensure_marker(shared: &Shared, marker: &Path) {
         // A peer's orphan sweep can delete the heartbeat between the two writes
         // below. With no lock file visible either, the heartbeat is the only
         // liveness signal: put it back.
-        let lock = marker.with_extension("lock");
+        let lock = marker.with_file_name(layout::ALIVE_LOCK_NAME);
         let beat = recovery::heartbeat_path(marker);
         if !lock.exists() && !beat.exists() {
             let _ = std::fs::write(beat, b"");
@@ -2047,6 +2064,8 @@ fn ensure_marker(shared: &Shared, marker: &Path) {
         return;
     }
     shared.degraded.store(true, Ordering::Relaxed);
+    // `crash/` and, with it, the generation directory; `parts/` is recreated by
+    // the part writer.
     if let Some(parent) = marker.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -2432,15 +2451,15 @@ fn process_report(
 
 /// The worker's handle on its session's [`crate::context::SessionContext`] file.
 struct SessionContextFile {
-    parts_dir: PathBuf,
+    generation_dir: PathBuf,
     context: crate::context::SessionContext,
 }
 
 impl SessionContextFile {
     /// Record the session's identity now. Best-effort.
-    fn start(parts_dir: PathBuf, env: &Environment) -> Self {
+    fn start(generation_dir: PathBuf, env: &Environment) -> Self {
         let file = SessionContextFile {
-            parts_dir,
+            generation_dir,
             context: crate::context::SessionContext::new(env, epoch_ms()),
         };
         file.write();
@@ -2448,7 +2467,7 @@ impl SessionContextFile {
     }
 
     fn write(&self) {
-        let _ = self.context.write(&self.parts_dir);
+        let _ = self.context.write(&self.generation_dir);
     }
 
     /// Remember a handled error: its type and message from the report's crash
@@ -3082,7 +3101,7 @@ mod tests {
     #[test]
     fn a_long_step_keeps_the_heartbeat_fresh_and_a_beatless_session_spawns_nothing() {
         let dir = tmp_dir();
-        let marker = dir.join("1.alive");
+        let marker = dir.join(layout::ALIVE_NAME);
         let beat = recovery::heartbeat_path(&marker);
         let age = || {
             std::fs::metadata(&beat)
@@ -3122,29 +3141,24 @@ mod tests {
     #[test]
     fn a_before_send_longer_than_the_beat_interval_keeps_the_heartbeat_fresh() {
         let dir = tmp_dir();
-        let sessions = dir.join("sessions");
-        let list_beats = |sessions: &Path| -> Vec<PathBuf> {
-            std::fs::read_dir(sessions)
+        // Every generation's heartbeat file (here, the one session's).
+        fn list_beats(data: &Path) -> Vec<PathBuf> {
+            std::fs::read_dir(layout::generations_dir(data))
                 .map(|rd| {
                     rd.flatten()
-                        .map(|e| e.path())
-                        .filter(|p| p.extension().is_some_and(|x| x == "beat"))
+                        .map(|e| layout::crash_dir(&e.path()).join(layout::ALIVE_BEAT_NAME))
+                        .filter(|p| p.exists())
                         .collect()
                 })
                 .unwrap_or_default()
-        };
+        }
         let result = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let seen = Arc::clone(&result);
-        let hook_sessions = sessions.clone();
+        let hook_data = dir.clone();
         let mut config = RecorderConfig::new(&dir, "T");
         config.before_send = Some(Box::new(move |_meta| {
             let old = std::time::SystemTime::now() - Duration::from_secs(600);
-            let files: Vec<_> = std::fs::read_dir(&hook_sessions)
-                .unwrap()
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "beat"))
-                .collect();
+            let files = list_beats(&hook_data);
             for f in &files {
                 std::fs::File::options()
                     .write(true)
@@ -3169,7 +3183,7 @@ mod tests {
         let recorder = Recorder::launch(config, Arc::new(MockTransport::default())).unwrap();
         crate::claim::FORCE_UNSUPPORTED.with(|f| f.set(false));
         assert!(
-            !list_beats(&sessions).is_empty(),
+            !list_beats(&dir).is_empty(),
             "a lock-less session keeps a heartbeat"
         );
         recorder.report(crate::reporting::manual_upload_meta(), None);

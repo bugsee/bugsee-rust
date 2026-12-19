@@ -199,7 +199,8 @@ impl BitOrAssign for CrashSignals {
 #[non_exhaustive]
 pub struct BackendConfig {
     /// Where this session's crash marker is written. Its parent directory is the
-    /// session's capture directory, which backends may also use for sidecar files.
+    /// generation's `crash/` directory, which backends may also use for sidecar
+    /// files.
     pub crash_info_path: PathBuf,
     /// Which crash kinds to intercept. A backend calls
     /// [`CrashSignals::resolve`] on it; `NONE` means install nothing.
@@ -284,8 +285,10 @@ impl BackendConfig {
         self.observers.iter().map(|h| &h.0)
     }
 
-    /// The session's capture directory (the marker's parent), if it has one.
-    pub fn session_dir(&self) -> Option<&Path> {
+    /// The generation's `crash/` directory (the marker's parent), if it has one.
+    /// Everything about the run that is not captured data lives there, and an
+    /// out-of-process writer writes only inside it.
+    pub fn crash_dir(&self) -> Option<&Path> {
         self.crash_info_path.parent()
     }
 }

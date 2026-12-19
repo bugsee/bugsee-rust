@@ -9,13 +9,13 @@
 //! files a report is built from. Scanning, discarding and building all go
 //! through here instead of joining evidence file names themselves.
 //!
-//! Today the evidence is read from the root of the generation's parts directory
+//! The evidence is read from the root of the generation's `crash/` directory
 //! only. [`locate`] is the seam where a per-claimant dump directory will be
 //! consulted first; until it exists, it yields the root alone.
 
 use std::path::{Path, PathBuf};
 
-use bugsee_evidence::layout::{CRASH_INFO_NAME, MINIDUMP_NAME, MODULES_NAME};
+use bugsee_evidence::layout::{self, CRASH_INFO_NAME, MINIDUMP_NAME, MODULES_NAME};
 
 use crate::panic_info::PANIC_INFO_NAME;
 
@@ -26,9 +26,9 @@ use super::PendingSession;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ResolvedEvidence {
-    /// The generation's captured parts directory (capture window, session
-    /// context and the markers kept beside the evidence).
-    pub parts_dir: PathBuf,
+    /// The generation directory: `parts/` (the capture window), `crash/` (the
+    /// evidence and the markers kept with it) and the persisted scope and context.
+    pub generation_dir: PathBuf,
     /// The native minidump. This is the slot a dump from an out-of-process
     /// writer will fill.
     pub minidump: Option<PathBuf>,
@@ -40,31 +40,43 @@ pub struct ResolvedEvidence {
     pub modules: Option<PathBuf>,
 }
 
+impl ResolvedEvidence {
+    /// The generation's `parts/` directory, which the capture readers take.
+    pub fn parts_dir(&self) -> PathBuf {
+        layout::parts_dir(&self.generation_dir)
+    }
+
+    /// The generation's `crash/` directory.
+    pub fn crash_dir(&self) -> PathBuf {
+        layout::crash_dir(&self.generation_dir)
+    }
+}
+
 fn exists_opt(p: PathBuf) -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
-/// The directories to look for evidence in, in priority order. Root only for
-/// now.
-fn candidate_dirs(parts_dir: &Path) -> Vec<PathBuf> {
-    vec![parts_dir.to_path_buf()]
+/// The directories to look for evidence in, in priority order. The root of
+/// `crash/` only for now.
+fn candidate_dirs(generation_dir: &Path) -> Vec<PathBuf> {
+    vec![layout::crash_dir(generation_dir)]
 }
 
 /// The first existing `name` among the candidate directories.
-fn locate(parts_dir: &Path, name: &str) -> Option<PathBuf> {
-    candidate_dirs(parts_dir)
+fn locate(generation_dir: &Path, name: &str) -> Option<PathBuf> {
+    candidate_dirs(generation_dir)
         .into_iter()
         .find_map(|dir| exists_opt(dir.join(name)))
 }
 
-/// Resolve the evidence of the generation whose parts are in `parts_dir`.
-pub(super) fn resolve_root(parts_dir: &Path) -> ResolvedEvidence {
+/// Resolve the evidence of the generation in `generation_dir`.
+pub(super) fn resolve_root(generation_dir: &Path) -> ResolvedEvidence {
     ResolvedEvidence {
-        parts_dir: parts_dir.to_path_buf(),
-        minidump: locate(parts_dir, MINIDUMP_NAME),
-        crash_info: locate(parts_dir, CRASH_INFO_NAME),
-        panic_info: locate(parts_dir, PANIC_INFO_NAME),
-        modules: locate(parts_dir, MODULES_NAME),
+        generation_dir: generation_dir.to_path_buf(),
+        minidump: locate(generation_dir, MINIDUMP_NAME),
+        crash_info: locate(generation_dir, CRASH_INFO_NAME),
+        panic_info: locate(generation_dir, PANIC_INFO_NAME),
+        modules: locate(generation_dir, MODULES_NAME),
     }
 }
 
@@ -72,24 +84,26 @@ pub(super) fn resolve_root(parts_dir: &Path) -> ResolvedEvidence {
 /// already carries are taken as given; the rest is located.
 pub fn resolve(pending: &PendingSession) -> ResolvedEvidence {
     ResolvedEvidence {
-        parts_dir: pending.parts_dir.clone(),
+        generation_dir: pending.generation_dir.clone(),
         minidump: pending.minidump.clone(),
         crash_info: pending.crash_info.clone(),
         panic_info: pending.panic_info.clone(),
-        modules: locate(&pending.parts_dir, MODULES_NAME),
+        modules: locate(&pending.generation_dir, MODULES_NAME),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bugsee_evidence::layout::GenerationId;
 
     /// What the code did before this module existed: join each name onto the
-    /// parts directory and keep it if the file is there.
-    fn old_joins(parts: &Path) -> ResolvedEvidence {
-        let join = |name: &str| exists_opt(parts.join(name));
+    /// generation's `crash/` directory and keep it if the file is there.
+    fn old_joins(generation: &Path) -> ResolvedEvidence {
+        let crash = layout::crash_dir(generation);
+        let join = |name: &str| exists_opt(crash.join(name));
         ResolvedEvidence {
-            parts_dir: parts.to_path_buf(),
+            generation_dir: generation.to_path_buf(),
             minidump: join(MINIDUMP_NAME),
             crash_info: join(CRASH_INFO_NAME),
             panic_info: join(PANIC_INFO_NAME),
@@ -113,18 +127,18 @@ mod tests {
         // Every subset of the four evidence files.
         for mask in 0u32..(1 << names.len()) {
             let parts = base.join(mask.to_string());
-            std::fs::create_dir_all(&parts).unwrap();
+            std::fs::create_dir_all(layout::crash_dir(&parts)).unwrap();
             for (i, name) in names.iter().enumerate() {
                 if mask & (1 << i) != 0 {
-                    std::fs::write(parts.join(name), b"x").unwrap();
+                    std::fs::write(layout::crash_dir(&parts).join(name), b"x").unwrap();
                 }
             }
             let expected = old_joins(&parts);
             assert_eq!(resolve_root(&parts), expected, "mask {mask:#06b}");
             // A pending session carrying the scan's own paths resolves alike.
             let pending = PendingSession {
-                generation: 1,
-                parts_dir: parts.clone(),
+                generation: GenerationId::new(1, 1),
+                generation_dir: parts.clone(),
                 minidump: expected.minidump.clone(),
                 crash_info: expected.crash_info.clone(),
                 panic_info: expected.panic_info.clone(),
@@ -141,8 +155,8 @@ mod tests {
     fn resolve_takes_the_pending_paths_as_given() {
         // The paths a caller hands in are not re-derived from the parts dir.
         let pending = PendingSession {
-            generation: 1,
-            parts_dir: PathBuf::from("/nonexistent/parts/1"),
+            generation: GenerationId::new(1, 1),
+            generation_dir: PathBuf::from("/nonexistent/generations/1-1"),
             minidump: Some(PathBuf::from("/elsewhere/dump")),
             crash_info: None,
             panic_info: Some(PathBuf::from("/elsewhere/panic")),

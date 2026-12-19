@@ -19,6 +19,8 @@ use bugsee_core::model::perf::{Span, Status, Transaction};
 use bugsee_core::recovery::{build_report, find_pending};
 use serde_json::{json, Map, Value};
 
+mod common;
+
 // ---------------------------------------------------------------------------
 // §4.12 — APM transaction + nested span golden shape.
 // ---------------------------------------------------------------------------
@@ -173,9 +175,7 @@ impl Drop for TempDir {
 /// (recovery's `process_is_alive` treats pid 0 as dead), so recovery does not
 /// mistake the seeded generation for a still-running peer.
 fn seed_alive_marker(data: &Path, generation: u64) {
-    let sessions = data.join("sessions");
-    std::fs::create_dir_all(&sessions).unwrap();
-    std::fs::write(sessions.join(format!("{generation}.alive")), "0").unwrap();
+    common::seed_marker(data, generation, "0");
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn native_crash_json_matches_contract_4_14() {
     seed_alive_marker(&dir.path, 1);
 
     // Native fault: a crash-info marker + a (fake) minidump under the part dir.
-    let gen_dir = dir.path.join("parts").join("1");
+    let gen_dir = common::crash_dir(&dir.path, 1);
     std::fs::create_dir_all(&gen_dir).unwrap();
     std::fs::write(
         gen_dir.join("crash_info.bgsfile"),
@@ -193,7 +193,7 @@ fn native_crash_json_matches_contract_4_14() {
     .unwrap();
     std::fs::write(gen_dir.join("minidump.bgsfile"), b"MDMP\x00fake-bytes").unwrap();
 
-    let pending = find_pending(&dir.path, 2);
+    let pending = find_pending(&dir.path, None);
     assert_eq!(pending.len(), 1, "the crashed generation is pending");
     let report = build_report(&pending[0], 1_720_531_200_000);
     let crash: Value = serde_json::from_slice(&report.crash_json).expect("parse crash.json");
@@ -233,7 +233,7 @@ fn native_crash_json_matches_contract_4_14() {
 fn native_crash_signature_from_module_offsets() {
     let dir = TempDir::new();
     seed_alive_marker(&dir.path, 1);
-    let gen_dir = dir.path.join("parts").join("1");
+    let gen_dir = common::crash_dir(&dir.path, 1);
     std::fs::create_dir_all(&gen_dir).unwrap();
 
     // Crashing thread frames (absolute PCs) + the install-time module map.
@@ -250,7 +250,7 @@ fn native_crash_signature_from_module_offsets() {
     )
     .unwrap();
 
-    let pending = find_pending(&dir.path, 2);
+    let pending = find_pending(&dir.path, None);
     let report = build_report(&pending[0], 1_720_531_200_000);
     let crash: Value = serde_json::from_slice(&report.crash_json).expect("parse crash.json");
 
@@ -263,7 +263,7 @@ fn native_crash_signature_from_module_offsets() {
         .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
 
     // Deterministic: the same crash on the next launch yields the same signature.
-    let report2 = build_report(&find_pending(&dir.path, 2)[0], 999);
+    let report2 = build_report(&find_pending(&dir.path, None)[0], 999);
     let crash2: Value = serde_json::from_slice(&report2.crash_json).unwrap();
     assert_eq!(crash2["signatures"][0].as_str().unwrap(), sig, "stable");
 
@@ -274,7 +274,7 @@ fn native_crash_signature_from_module_offsets() {
     )
     .unwrap();
     let other: Value =
-        serde_json::from_slice(&build_report(&find_pending(&dir.path, 2)[0], 1).crash_json)
+        serde_json::from_slice(&build_report(&find_pending(&dir.path, None)[0], 1).crash_json)
             .unwrap();
     assert_ne!(
         other["signatures"][0].as_str().unwrap(),
@@ -357,11 +357,11 @@ fn every_crash_json_variant_identifies_its_source_sdk() {
     for (label, seed) in variants {
         let dir = TempDir::new();
         seed_alive_marker(&dir.path, 1);
-        let gen_dir = dir.path.join("parts").join("1");
+        let gen_dir = common::crash_dir(&dir.path, 1);
         std::fs::create_dir_all(&gen_dir).unwrap();
         seed(&gen_dir);
 
-        let report = build_report(&find_pending(&dir.path, 2)[0], 1_720_531_200_000);
+        let report = build_report(&find_pending(&dir.path, None)[0], 1_720_531_200_000);
         let crash: Value = serde_json::from_slice(&report.crash_json).unwrap();
         assert_source_provenance(&crash, label);
     }
@@ -433,11 +433,11 @@ fn lone_panic_snapshot_is_recovered_as_a_fatal_panic() {
     // generic abnormal exit — previously this case went entirely unreported.
     let dir = TempDir::new();
     seed_alive_marker(&dir.path, 1);
-    let gen_dir = dir.path.join("parts").join("1");
+    let gen_dir = common::crash_dir(&dir.path, 1);
     std::fs::create_dir_all(&gen_dir).unwrap();
     seed_panic_info(&gen_dir, "checkout exploded");
 
-    let report = build_report(&find_pending(&dir.path, 2)[0], 1_720_531_200_000);
+    let report = build_report(&find_pending(&dir.path, None)[0], 1_720_531_200_000);
     let crash: Value = serde_json::from_slice(&report.crash_json).expect("parse crash.json");
 
     assert_eq!(
@@ -474,9 +474,8 @@ fn no_panic_snapshot_still_reports_an_abnormal_exit() {
     // still the generic abnormal-exit report.
     let dir = TempDir::new();
     seed_alive_marker(&dir.path, 1);
-    std::fs::create_dir_all(dir.path.join("parts").join("1")).unwrap();
 
-    let report = build_report(&find_pending(&dir.path, 2)[0], 1);
+    let report = build_report(&find_pending(&dir.path, None)[0], 1);
     let crash: Value = serde_json::from_slice(&report.crash_json).unwrap();
     assert_eq!(crash["exception"]["name"], json!("AppExit"));
 }
@@ -489,7 +488,7 @@ fn native_crash_json_carries_modules_with_code_id_and_relative_frames() {
     // what symbols the user uploads.
     let dir = TempDir::new();
     seed_alive_marker(&dir.path, 1);
-    let gen_dir = dir.path.join("parts").join("1");
+    let gen_dir = common::crash_dir(&dir.path, 1);
     std::fs::create_dir_all(&gen_dir).unwrap();
     std::fs::write(
         gen_dir.join("crash_info.bgsfile"),
@@ -504,7 +503,7 @@ fn native_crash_json_carries_modules_with_code_id_and_relative_frames() {
     )
     .unwrap();
 
-    let report = build_report(&find_pending(&dir.path, 2)[0], 1);
+    let report = build_report(&find_pending(&dir.path, None)[0], 1);
     let crash: Value = serde_json::from_slice(&report.crash_json).unwrap();
 
     let modules = crash["modules"].as_array().expect("modules array");
@@ -543,7 +542,7 @@ fn legacy_module_map_formats_still_recover() {
     ] {
         let dir = TempDir::new();
         seed_alive_marker(&dir.path, 1);
-        let gen_dir = dir.path.join("parts").join("1");
+        let gen_dir = common::crash_dir(&dir.path, 1);
         std::fs::create_dir_all(&gen_dir).unwrap();
         std::fs::write(
             gen_dir.join("crash_info.bgsfile"),
@@ -552,7 +551,7 @@ fn legacy_module_map_formats_still_recover() {
         .unwrap();
         std::fs::write(gen_dir.join("crash_modules.bgsfile"), map).unwrap();
 
-        let report = build_report(&find_pending(&dir.path, 2)[0], 1);
+        let report = build_report(&find_pending(&dir.path, None)[0], 1);
         let crash: Value = serde_json::from_slice(&report.crash_json).unwrap();
         let modules = crash["modules"].as_array().expect("modules array");
         assert_eq!(modules[0]["filename"], "MyApp", "map: {map:?}");
@@ -575,7 +574,7 @@ fn native_signature_skips_pc_outside_every_module_range() {
     let sig_for = |frames: &str| -> String {
         let dir = TempDir::new();
         seed_alive_marker(&dir.path, 1);
-        let gen_dir = dir.path.join("parts").join("1");
+        let gen_dir = common::crash_dir(&dir.path, 1);
         std::fs::create_dir_all(&gen_dir).unwrap();
         std::fs::write(
             gen_dir.join("crash_info.bgsfile"),
@@ -583,7 +582,7 @@ fn native_signature_skips_pc_outside_every_module_range() {
         )
         .unwrap();
         std::fs::write(gen_dir.join("crash_modules.bgsfile"), module_map).unwrap();
-        let report = build_report(&find_pending(&dir.path, 2)[0], 1);
+        let report = build_report(&find_pending(&dir.path, None)[0], 1);
         let crash: Value = serde_json::from_slice(&report.crash_json).unwrap();
         crash["signatures"][0].as_str().unwrap().to_string()
     };
@@ -605,11 +604,11 @@ fn native_crash_json_without_crash_info_still_emits_signal() {
     // with unknown/nulled fields.
     let dir = TempDir::new();
     seed_alive_marker(&dir.path, 1);
-    let gen_dir = dir.path.join("parts").join("1");
+    let gen_dir = common::crash_dir(&dir.path, 1);
     std::fs::create_dir_all(&gen_dir).unwrap();
     std::fs::write(gen_dir.join("minidump.bgsfile"), b"MDMP\x00only").unwrap();
 
-    let pending = find_pending(&dir.path, 2);
+    let pending = find_pending(&dir.path, None);
     assert_eq!(pending.len(), 1);
     let report = build_report(&pending[0], 1_720_531_200_000);
     let crash: Value = serde_json::from_slice(&report.crash_json).expect("parse crash.json");
@@ -631,7 +630,7 @@ fn correlated_panic_crash_json_matches_contract_4_14() {
 
     let dir = TempDir::new();
     seed_alive_marker(&dir.path, 1);
-    let gen_dir = dir.path.join("parts").join("1");
+    let gen_dir = common::crash_dir(&dir.path, 1);
     std::fs::create_dir_all(&gen_dir).unwrap();
 
     // A SIGABRT native marker (with a fresh `time=`) + a panic snapshot whose
@@ -661,7 +660,7 @@ fn correlated_panic_crash_json_matches_contract_4_14() {
     };
     info.write_to(&gen_dir.join("panic_info.bgsfile")).unwrap();
 
-    let pending = find_pending(&dir.path, 2);
+    let pending = find_pending(&dir.path, None);
     assert_eq!(pending.len(), 1);
     let report = build_report(&pending[0], 1_720_531_200_000);
     let crash: Value = serde_json::from_slice(&report.crash_json).expect("parse crash.json");
@@ -705,7 +704,7 @@ fn abnormal_exit_crash_json_matches_contract_4_14() {
     // snapshot — so this is an abnormal termination.
     seed_alive_marker(&dir.path, 1);
 
-    let pending = find_pending(&dir.path, 2);
+    let pending = find_pending(&dir.path, None);
     assert_eq!(pending.len(), 1);
     let report = build_report(&pending[0], 1_720_531_200_000);
     let crash: Value = serde_json::from_slice(&report.crash_json).expect("parse crash.json");

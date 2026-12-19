@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod common;
+
 use bugsee_core::capture::record;
 use bugsee_core::{MockTransport, Recorder, RecorderConfig};
 use serde_json::Value;
@@ -38,12 +40,10 @@ impl Drop for TempDir {
     }
 }
 
-/// Lay down a crashed generation `gen` on disk: gen counter, a `.alive` marker,
+/// Lay down a crashed generation `generation` on disk: its `alive.bgsmeta` marker,
 /// and a `log.bgsfile` with two records.
 fn seed_crashed_session(data: &Path, generation: u64) {
-    std::fs::write(data.join("gen"), generation.to_string()).unwrap();
-
-    let part = data.join("parts").join(generation.to_string()).join("0");
+    let part = common::part_dir(data, generation, 0);
     std::fs::create_dir_all(&part).unwrap();
     let mut bytes = Vec::new();
     for (ts, msg) in [(100i64, "pre-crash line A"), (200, "pre-crash line B")] {
@@ -52,11 +52,9 @@ fn seed_crashed_session(data: &Path, generation: u64) {
     }
     std::fs::write(part.join("log.bgsfile"), &bytes).unwrap();
 
-    let sessions = data.join("sessions");
-    std::fs::create_dir_all(&sessions).unwrap();
     // Marker records the (dead) owner pid; "0" is a portable "owner gone"
     // sentinel so recovery's liveness check does not treat it as a live peer.
-    std::fs::write(sessions.join(format!("{generation}.alive")), "0").unwrap();
+    common::seed_marker(data, generation, "0");
 }
 
 #[test]
@@ -119,13 +117,10 @@ fn abnormal_prior_session_is_recovered_on_next_launch() {
     // The recovered generation's on-disk state was cleaned up.
     drop(bundles);
     assert!(
-        !dir.path.join("parts").join("1").exists(),
-        "prior parts removed"
+        !common::gen_dir(&dir.path, 1).exists(),
+        "prior generation removed"
     );
-    assert!(
-        !dir.path.join("sessions").join("1.alive").exists(),
-        "marker removed"
-    );
+    assert!(!common::marker(&dir.path, 1).exists(), "marker removed");
 
     drop(recorder);
 }
@@ -133,10 +128,10 @@ fn abnormal_prior_session_is_recovered_on_next_launch() {
 /// Seed a prior generation that died from a native fault: captured log +
 /// crash-info marker + a (fake) minidump.
 fn seed_native_crash(data: &Path, generation: u64) {
-    std::fs::write(data.join("gen"), generation.to_string()).unwrap();
-    let gen_dir = data.join("parts").join(generation.to_string());
-    let part = gen_dir.join("0");
+    let gen_dir = common::crash_dir(data, generation);
+    let part = common::part_dir(data, generation, 0);
     std::fs::create_dir_all(&part).unwrap();
+    std::fs::create_dir_all(&gen_dir).unwrap();
 
     let mut bytes = Vec::new();
     record::frame(
@@ -157,9 +152,7 @@ fn seed_native_crash(data: &Path, generation: u64) {
     )
     .unwrap();
 
-    let sessions = data.join("sessions");
-    std::fs::create_dir_all(&sessions).unwrap();
-    std::fs::write(sessions.join(format!("{generation}.alive")), "0").unwrap();
+    common::seed_marker(data, generation, "0");
 }
 
 #[test]
@@ -216,9 +209,9 @@ fn seed_aborting_panic(data: &Path, generation: u64) {
     use bugsee_core::model::crash::{Frame, FrameData};
     use bugsee_core::panic_info::PanicInfo;
 
-    std::fs::write(data.join("gen"), generation.to_string()).unwrap();
-    let gen_dir = data.join("parts").join(generation.to_string());
-    std::fs::create_dir_all(gen_dir.join("0")).unwrap();
+    let gen_dir = common::crash_dir(data, generation);
+    std::fs::create_dir_all(common::part_dir(data, generation, 0)).unwrap();
+    std::fs::create_dir_all(&gen_dir).unwrap();
 
     // SIGABRT marker from the native handler. The `time=` matches the panic
     // snapshot's timestamp below so the freshness check correlates them (a stale
@@ -249,9 +242,7 @@ fn seed_aborting_panic(data: &Path, generation: u64) {
     };
     info.write_to(&gen_dir.join("panic_info.bgsfile")).unwrap();
 
-    let sessions = data.join("sessions");
-    std::fs::create_dir_all(&sessions).unwrap();
-    std::fs::write(sessions.join(format!("{generation}.alive")), "0").unwrap();
+    common::seed_marker(data, generation, "0");
 }
 
 #[test]
@@ -320,26 +311,24 @@ fn live_peer_marker_is_skipped_until_owner_exits() {
         .expect("spawn sleep");
     let live_pid = child.id();
 
-    let sessions = dir.path.join("sessions");
-    std::fs::create_dir_all(&sessions).unwrap();
-    std::fs::write(sessions.join("1.alive"), live_pid.to_string()).unwrap();
+    common::seed_marker(&dir.path, 1, &live_pid.to_string());
 
     // Owner alive → skipped (deferred, not resurrected as a crash).
     assert!(
-        find_pending(&dir.path, 2).is_empty(),
+        find_pending(&dir.path, None).is_empty(),
         "a live peer's session must not be recovered"
     );
 
     // Owner exits → the very same marker is now recoverable.
     child.kill().unwrap();
     child.wait().unwrap();
-    let pending = find_pending(&dir.path, 2);
+    let pending = find_pending(&dir.path, None);
     assert_eq!(
         pending.len(),
         1,
         "once the owner is gone the marker is recovered"
     );
-    assert_eq!(pending[0].generation, 1);
+    assert_eq!(pending[0].generation, common::gen_id(1));
 }
 
 #[test]
@@ -395,7 +384,7 @@ fn a_torn_or_garbage_part_tail_is_ignored_on_recovery() {
     for (what, tail) in tails {
         let dir = TempDir::new();
         seed_crashed_session(&dir.path, 1);
-        let log = dir.path.join("parts/1/0/log.bgsfile");
+        let log = common::part_dir(&dir.path, 1, 0).join("log.bgsfile");
         let mut bytes = std::fs::read(&log).unwrap();
         bytes.extend_from_slice(&tail);
         std::fs::write(&log, &bytes).unwrap();
@@ -448,7 +437,7 @@ fn a_scope_that_cannot_be_persisted_degrades_the_recorder_and_drops_the_stale_fi
         Arc::new(MockTransport::default()),
     )
     .unwrap();
-    let scope_file = recorder.crash_info_path().with_file_name("scope.bgsfile");
+    let scope_file = common::generation_of(&recorder.crash_info_path()).join("scope.bgsfile");
     recorder.with_scope(|s| s.set_email(Some("a@example.com".into())));
     assert!(scope_file.exists());
     assert!(!recorder.is_degraded(), "a healthy write is not degraded");
@@ -481,7 +470,7 @@ fn a_failed_additive_scope_write_keeps_the_identity_on_disk() {
         Arc::new(MockTransport::default()),
     )
     .unwrap();
-    let scope_file = recorder.crash_info_path().with_file_name("scope.bgsfile");
+    let scope_file = common::generation_of(&recorder.crash_info_path()).join("scope.bgsfile");
     recorder.with_scope(|s| s.set_email(Some("user@example.com".into())));
     // The next change (the email is untouched) cannot be persisted.
     recorder.with_scope(|s| s.set_attribute("big", Value::from("x".repeat(2 << 20))));
@@ -503,7 +492,7 @@ fn a_transient_write_failure_that_kept_the_old_file_is_retried_on_the_next_call(
         Arc::new(MockTransport::default()),
     )
     .unwrap();
-    let scope_file = recorder.crash_info_path().with_file_name("scope.bgsfile");
+    let scope_file = common::generation_of(&recorder.crash_info_path()).join("scope.bgsfile");
     let parts = scope_file.parent().unwrap().to_path_buf();
     recorder.with_scope(|s| s.set_email(Some("user@example.com".into())));
 
@@ -555,7 +544,7 @@ fn a_failed_write_that_changes_an_attribute_never_keeps_the_old_value() {
         Arc::new(MockTransport::default()),
     )
     .unwrap();
-    let scope_file = recorder.crash_info_path().with_file_name("scope.bgsfile");
+    let scope_file = common::generation_of(&recorder.crash_info_path()).join("scope.bgsfile");
     recorder.with_scope(|s| s.set_attribute("user_id", Value::from("A")));
     assert!(scope_file.exists());
     recorder.with_scope(|s| {
@@ -580,7 +569,7 @@ fn an_identity_change_whose_old_file_cannot_be_removed_is_never_left_as_the_old_
         Arc::new(MockTransport::default()),
     )
     .unwrap();
-    let scope_file = recorder.crash_info_path().with_file_name("scope.bgsfile");
+    let scope_file = common::generation_of(&recorder.crash_info_path()).join("scope.bgsfile");
     let parts = scope_file.parent().unwrap().to_path_buf();
     recorder.with_scope(|s| s.set_email(Some("a@example.com".into())));
 
@@ -614,7 +603,7 @@ fn a_logout_whose_old_file_cannot_be_removed_is_retried_until_it_is_gone() {
         Arc::new(MockTransport::default()),
     )
     .unwrap();
-    let scope_file = recorder.crash_info_path().with_file_name("scope.bgsfile");
+    let scope_file = common::generation_of(&recorder.crash_info_path()).join("scope.bgsfile");
     let parts = scope_file.parent().unwrap().to_path_buf();
     recorder.with_scope(|s| s.set_email(Some("a@example.com".into())));
     assert!(scope_file.exists());
@@ -650,7 +639,7 @@ fn recorder_with_unreplaceable_scope_file(dir: &TempDir) -> (Recorder, PathBuf) 
         Arc::new(MockTransport::default()),
     )
     .unwrap();
-    let scope_file = recorder.crash_info_path().with_file_name("scope.bgsfile");
+    let scope_file = common::generation_of(&recorder.crash_info_path()).join("scope.bgsfile");
     recorder.with_scope(|s| s.set_email(Some("a@example.com".into())));
     std::fs::remove_file(&scope_file).unwrap();
     std::fs::create_dir(&scope_file).unwrap();
@@ -726,7 +715,7 @@ fn a_too_large_identity_change_whose_old_file_cannot_be_removed_is_retried() {
         Arc::new(MockTransport::default()),
     )
     .unwrap();
-    let scope_file = recorder.crash_info_path().with_file_name("scope.bgsfile");
+    let scope_file = common::generation_of(&recorder.crash_info_path()).join("scope.bgsfile");
     let parts = scope_file.parent().unwrap().to_path_buf();
     recorder.with_scope(|s| s.set_email(Some("a@example.com".into())));
 
@@ -761,7 +750,7 @@ fn a_session_persists_its_scope_and_a_crash_recovers_it() {
         Arc::new(MockTransport::default()),
     )
     .unwrap();
-    let scope_file = first.crash_info_path().with_file_name("scope.bgsfile");
+    let scope_file = common::generation_of(&first.crash_info_path()).join("scope.bgsfile");
     assert!(!scope_file.exists(), "nothing to persist yet");
     first.with_scope(|s| {
         s.set_email(Some("crashed@example.com".into()));
@@ -792,7 +781,11 @@ fn a_session_persists_its_scope_and_a_crash_recovers_it() {
     // The crashed session, as a later launch finds it.
     let dir2 = TempDir::new();
     seed_crashed_session(&dir2.path, 1);
-    std::fs::write(dir2.path.join("parts/1/scope.bgsfile"), scope_bytes).unwrap();
+    std::fs::write(
+        common::gen_dir(&dir2.path, 1).join("scope.bgsfile"),
+        scope_bytes,
+    )
+    .unwrap();
 
     let transport = Arc::new(MockTransport::default());
     let recorder =
@@ -813,17 +806,17 @@ fn a_session_persists_its_scope_and_a_crash_recovers_it() {
     assert_eq!(manifest["attrs"]["plan"], "pro");
     assert!(manifest["attrs"].get("new_run_attr").is_none());
     drop(bundles);
-    assert!(!dir2.path.join("parts/1").exists());
+    assert!(!common::gen_dir(&dir2.path, 1).exists());
     drop(recorder);
 }
 
-/// Launch over a crashed session whose `parts/1` holds `files`, and return the
+/// Launch over a crashed session whose generation directory holds `files`, and return the
 /// recovered report's request body.
 fn recover_with_scope_files(files: &[(&str, &[u8])]) -> Value {
     let dir = TempDir::new();
     seed_crashed_session(&dir.path, 1);
     for (name, bytes) in files {
-        std::fs::write(dir.path.join("parts/1").join(name), bytes).unwrap();
+        std::fs::write(common::gen_dir(&dir.path, 1).join(name), bytes).unwrap();
     }
     let transport = Arc::new(MockTransport::default());
     let recorder =
@@ -834,7 +827,7 @@ fn recover_with_scope_files(files: &[(&str, &[u8])]) -> Value {
     let (req, _) = request_and_manifest(&bundles[0]);
     drop(bundles);
     assert!(
-        !dir.path.join("parts/1").exists(),
+        !common::gen_dir(&dir.path, 1).exists(),
         "evidence discarded once queued"
     );
     drop(recorder);
@@ -871,7 +864,11 @@ fn a_crash_before_the_first_scope_rename_still_recovers_it() {
 fn a_corrupt_persisted_scope_does_not_stop_recovery() {
     let dir = TempDir::new();
     seed_crashed_session(&dir.path, 1);
-    std::fs::write(dir.path.join("parts/1/scope.bgsfile"), b"{torn").unwrap();
+    std::fs::write(
+        common::gen_dir(&dir.path, 1).join("scope.bgsfile"),
+        b"{torn",
+    )
+    .unwrap();
     let transport = Arc::new(MockTransport::default());
     let recorder =
         Recorder::launch(RecorderConfig::new(&dir.path, "TOKEN"), transport.clone()).unwrap();
@@ -914,7 +911,7 @@ fn a_session_writes_its_context_and_an_abnormal_exit_recovers_it() {
         Arc::new(MockTransport::default()),
     )
     .unwrap();
-    let context_file = first.crash_info_path().with_file_name("context.bgsfile");
+    let context_file = common::generation_of(&first.crash_info_path()).join("context.bgsfile");
     assert!(context_file.exists(), "written when the session starts");
     let built = bugsee_core::errors::build_message("disk almost full", Vec::new(), 1);
     first.report(built.meta, Some(built.crash_json));
@@ -930,7 +927,7 @@ fn a_session_writes_its_context_and_an_abnormal_exit_recovers_it() {
     let dir2 = TempDir::new();
     seed_crashed_session(&dir2.path, 1);
     std::fs::write(
-        dir2.path.join("parts/1/context.bgsfile"),
+        common::gen_dir(&dir2.path, 1).join("context.bgsfile"),
         serde_json::to_vec(&saved).unwrap(),
     )
     .unwrap();
@@ -978,7 +975,11 @@ fn an_abnormal_exit_without_a_context_file_still_reports_the_window() {
 fn a_corrupt_context_file_does_not_stop_recovery() {
     let dir = TempDir::new();
     seed_crashed_session(&dir.path, 1);
-    std::fs::write(dir.path.join("parts/1/context.bgsfile"), b"{torn").unwrap();
+    std::fs::write(
+        common::gen_dir(&dir.path, 1).join("context.bgsfile"),
+        b"{torn",
+    )
+    .unwrap();
     let (req, manifest) = recover_dir(app_config(&dir.path, "2.0.0", "99"));
     assert_eq!(req["environment"]["app"]["version"], "2.0.0");
     assert_eq!(manifest["attrs"]["bugsee.exit.capture.log"], 2);
@@ -989,7 +990,7 @@ fn a_native_crash_carries_no_abnormal_exit_context() {
     let dir = TempDir::new();
     seed_native_crash(&dir.path, 1);
     std::fs::write(
-        dir.path.join("parts/1/context.bgsfile"),
+        common::gen_dir(&dir.path, 1).join("context.bgsfile"),
         br#"{"v":1,"started_at":5,"app":{"version":"0.9.0"}}"#,
     )
     .unwrap();
@@ -1005,12 +1006,10 @@ fn a_native_crash_carries_no_abnormal_exit_context() {
 #[test]
 fn a_session_that_captured_nothing_reports_no_activity_time_and_a_partial_app_is_ignored() {
     let dir = TempDir::new();
-    std::fs::write(dir.path.join("gen"), "1").unwrap();
-    std::fs::create_dir_all(dir.path.join("parts/1/0")).unwrap();
-    std::fs::create_dir_all(dir.path.join("sessions")).unwrap();
-    std::fs::write(dir.path.join("sessions/1.alive"), "0").unwrap();
+    common::seed_marker(&dir.path, 1, "0");
+    std::fs::create_dir_all(common::part_dir(&dir.path, 1, 0)).unwrap();
     std::fs::write(
-        dir.path.join("parts/1/context.bgsfile"),
+        common::gen_dir(&dir.path, 1).join("context.bgsfile"),
         br#"{"v":1,"started_at":5,"app":{}}"#,
     )
     .unwrap();
@@ -1039,7 +1038,7 @@ fn an_error_in_the_context_file_is_scrubbed_whole_before_it_is_cut() {
     let built = bugsee_core::errors::build_message(&text, Vec::new(), 1);
     first.report(built.meta, Some(built.crash_json));
     assert!(first.flush(Duration::from_secs(5)));
-    let file = first.crash_info_path().with_file_name("context.bgsfile");
+    let file = common::generation_of(&first.crash_info_path()).join("context.bgsfile");
     let saved = std::fs::read_to_string(file).unwrap();
     assert!(!saved.contains("41111111"), "{saved}");
     // A positive check too: an error was recorded, and the card was replaced

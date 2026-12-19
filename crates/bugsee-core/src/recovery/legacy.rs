@@ -1,0 +1,323 @@
+//
+//  legacy.rs
+//  bugsee-core
+//
+//  Copyright © 2026 Bugsee. All rights reserved.
+//
+
+//! Removal of the crash-evidence layout earlier builds used, with no migration.
+//!
+//! Before the layout of `capture/generations/<id>/`, a data directory held
+//! `parts/<n>/` (capture parts and evidence together), `sessions/<n>.*` (liveness
+//! and recovery bookkeeping), a `gen` counter hint and number-named records in
+//! `health/`. No release has shipped with that layout, so none of it is read: the
+//! first launch removes it, in every directory recovery scans. Only the queue,
+//! whose layout did not change, is still delivered from them.
+//!
+//! An older build may still be running in a shared directory. Whatever belongs to
+//! a session that today's rules (the ones the old `session_is_crashed` applied)
+//! would not call crashed is left alone, and retried at the next launch. The old
+//! names are spelled here on purpose: they are not part of the current layout, so
+//! `bugsee-evidence::layout` does not carry them.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+const SESSIONS_DIR: &str = "sessions";
+const PARTS_DIR: &str = "parts";
+const GEN_FILE: &str = "gen";
+const HEALTH_DIR: &str = "health";
+
+/// Best-effort removal of the legacy entries of `data_dir`. Failures are ignored.
+pub fn remove_legacy(data_dir: &Path) {
+    let sessions = data_dir.join(SESSIONS_DIR);
+    let parts = data_dir.join(PARTS_DIR);
+    let mut keep = Keep {
+        sessions: &sessions,
+        self_pid: std::process::id(),
+        judged: BTreeMap::new(),
+    };
+
+    // Each number is judged when it is first met, in every pass: an older build
+    // that starts during the removal (a rolling upgrade) has its marker, lock and
+    // parts appear after an earlier pass, and must be left alone as well.
+    if let Ok(read) = std::fs::read_dir(&sessions) {
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let number = name.split('.').next().and_then(|g| g.parse::<u64>().ok());
+            if number.is_some_and(|n| keep.is_kept(n)) {
+                continue;
+            }
+            remove_entry(&entry.path());
+        }
+    }
+    if let Ok(read) = std::fs::read_dir(&parts) {
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.parse::<u64>().is_ok_and(|n| keep.is_kept(n)) {
+                continue;
+            }
+            remove_entry(&entry.path());
+        }
+    }
+    // The number-named health records: `<n>.live`, `.json`, `.acked` and the temp
+    // forms. Ids of the new layout are not numbers, so they never match.
+    if let Ok(read) = std::fs::read_dir(data_dir.join(HEALTH_DIR)) {
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((stem, _)) = name.split_once('.') else {
+                continue;
+            };
+            let Ok(n) = stem.parse::<u64>() else {
+                continue;
+            };
+            if !keep.is_kept(n) {
+                remove_entry(&entry.path());
+            }
+        }
+    }
+    // The generation counter hint belongs to the old tree as a whole.
+    if !keep.judged.values().any(|kept| *kept) {
+        let _ = std::fs::remove_file(data_dir.join(GEN_FILE));
+    }
+    // Only if empty: an entry kept for a live older build keeps its directory.
+    let _ = std::fs::remove_dir(&sessions);
+    let _ = std::fs::remove_dir(&parts);
+}
+
+/// The legacy generation numbers judged so far, and whether an older build may
+/// still be running each.
+struct Keep<'a> {
+    sessions: &'a Path,
+    self_pid: u32,
+    judged: BTreeMap<u64, bool>,
+}
+
+impl Keep<'_> {
+    /// Whether session `n` is not ours to disturb: it has a marker and today's
+    /// rules (the old `session_is_crashed`) do not call it crashed. The verdict is
+    /// made when the number is first met and then kept, because removing a dead
+    /// session's lock file changes what the rules would answer for the rest of its
+    /// entries.
+    fn is_kept(&mut self, n: u64) -> bool {
+        if let Some(kept) = self.judged.get(&n) {
+            return *kept;
+        }
+        let marker = self.sessions.join(format!("{n}.alive"));
+        let kept = marker.exists() && !legacy_session_is_crashed(self.sessions, n, self.self_pid);
+        self.judged.insert(n, kept);
+        kept
+    }
+}
+
+fn remove_entry(path: &Path) {
+    let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    let _ = if is_dir {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+}
+
+/// Whether the legacy session `n` (marker `sessions/<n>.alive`) is dead, by the
+/// rules the old `session_is_crashed` applied, in its order: a lock file that
+/// exists decides on its own when it probes `Held` (alive) or `Free` (dead, unless
+/// the marker is empty and fresh, a launch in progress); `Vanished` and `Unknown`
+/// fall through to the heartbeat and the pid.
+fn legacy_session_is_crashed(sessions: &Path, n: u64, self_pid: u32) -> bool {
+    let marker: PathBuf = sessions.join(format!("{n}.alive"));
+    let lock = sessions.join(format!("{n}.lock"));
+    if lock.exists() {
+        match crate::claim::probe(&lock) {
+            crate::claim::Probe::Held => return false,
+            crate::claim::Probe::Free => {
+                return !(marker_is_empty(&marker) && marker_is_fresh(&marker));
+            }
+            crate::claim::Probe::Vanished | crate::claim::Probe::Unknown => {}
+        }
+    }
+    marker_is_dead(&marker, sessions.join(format!("{n}.beat")), self_pid)
+}
+
+/// How recently a legacy heartbeat file must have been touched to count as alive.
+const HEARTBEAT_STALE: std::time::Duration = std::time::Duration::from_secs(180);
+/// Grace window for an empty (pid-not-yet-written) legacy marker.
+const EMPTY_MARKER_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn marker_is_dead(marker: &Path, beat: PathBuf, self_pid: u32) -> bool {
+    if std::fs::metadata(beat)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().map(|age| age < HEARTBEAT_STALE).unwrap_or(true))
+    {
+        return false;
+    }
+    let owner = std::fs::read_to_string(marker).unwrap_or_default();
+    let owner = owner.trim();
+    if owner.is_empty() {
+        return !marker_is_fresh(marker);
+    }
+    match owner.parse::<u32>() {
+        // A marker bearing our own pid is a dead prior incarnation.
+        Ok(pid) => pid == self_pid || !crate::process::is_alive(pid),
+        Err(_) => true,
+    }
+}
+
+fn marker_is_empty(marker: &Path) -> bool {
+    std::fs::read_to_string(marker).is_ok_and(|s| s.trim().is_empty())
+}
+
+fn marker_is_fresh(marker: &Path) -> bool {
+    std::fs::metadata(marker)
+        .and_then(|m| m.modified())
+        .map(|modified| {
+            modified
+                .elapsed()
+                .map(|age| age < EMPTY_MARKER_GRACE)
+                .unwrap_or(true)
+        })
+        .unwrap_or(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::claim::try_claim;
+
+    fn tmp() -> PathBuf {
+        let p = std::env::temp_dir().join(format!("bugsee-legacy-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// An old-layout session `n`: marker with `owner`, its parts and a health record.
+    fn old_session(data: &Path, n: u64, owner: &str) {
+        std::fs::create_dir_all(data.join("sessions")).unwrap();
+        std::fs::create_dir_all(data.join("health")).unwrap();
+        std::fs::write(data.join("sessions").join(format!("{n}.alive")), owner).unwrap();
+        let part = data.join("parts").join(n.to_string()).join("0");
+        std::fs::create_dir_all(&part).unwrap();
+        std::fs::write(part.join("log.part"), b"x").unwrap();
+        std::fs::write(
+            data.join("parts").join(n.to_string()).join("crash.info"),
+            b"x",
+        )
+        .unwrap();
+        std::fs::write(data.join("health").join(format!("{n}.live")), b"{}").unwrap();
+    }
+
+    #[test]
+    fn a_dead_old_tree_is_removed_entirely_including_health_records() {
+        let data = tmp();
+        old_session(&data, 1, "0");
+        old_session(&data, 2, "0");
+        std::fs::write(data.join("sessions/1.attempts"), "1").unwrap();
+        std::fs::write(data.join("sessions/1.recover.lock"), "").unwrap();
+        std::fs::write(data.join("sessions/1.lock"), "").unwrap();
+        std::fs::write(data.join("sessions/1.claim"), "").unwrap();
+        std::fs::write(data.join("sessions/1.claim.takeover"), "").unwrap();
+        // A stale heartbeat (a fresh one would mean alive).
+        let beat = data.join("sessions/2.beat");
+        std::fs::write(&beat, "").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&beat)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+        std::fs::write(data.join("gen"), "2").unwrap();
+        // Leftovers of every number-named health form, finished and acknowledged.
+        for name in [
+            "1.json",
+            "2.acked",
+            "3.live.tmp",
+            "3.json.tmp",
+            "3.json",
+            "4.live",
+        ] {
+            std::fs::write(data.join("health").join(name), b"{}").unwrap();
+        }
+        // An orphan parts directory of a session that ended cleanly.
+        std::fs::create_dir_all(data.join("parts/9/0")).unwrap();
+        // What is not legacy: the queue, the new tree, new-style health records.
+        std::fs::create_dir_all(data.join("queue")).unwrap();
+        std::fs::write(data.join("queue/a.bundle"), b"x").unwrap();
+        let new_gen = data.join("capture/generations/5-6/crash");
+        std::fs::create_dir_all(&new_gen).unwrap();
+        std::fs::write(data.join("health/5-6.json"), b"{}").unwrap();
+
+        remove_legacy(&data);
+
+        assert!(!data.join("sessions").exists());
+        assert!(!data.join("parts").exists());
+        assert!(!data.join("gen").exists());
+        let health: Vec<_> = std::fs::read_dir(data.join("health"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(health, vec!["5-6.json".to_string()]);
+        assert!(data.join("queue/a.bundle").exists());
+        assert!(new_gen.exists());
+    }
+
+    #[test]
+    fn a_missing_directory_is_nothing_to_remove() {
+        remove_legacy(&tmp().join("absent"));
+    }
+
+    #[test]
+    fn sessions_an_older_build_may_still_be_running_are_left_for_a_later_launch() {
+        let data = tmp();
+        // 1: holds its lock (alive in any pid namespace). 2: fresh heartbeat, the
+        // only signal on a lock-less filesystem. 3: an empty fresh marker, a launch
+        // in progress. 4: dead. 5: a lock that is free, so dead whatever the pid.
+        old_session(&data, 1, "4294967290");
+        let _held = try_claim(&data.join("sessions/1.lock")).unwrap();
+        old_session(&data, 2, "4294967290");
+        std::fs::write(data.join("sessions/2.beat"), "").unwrap();
+        old_session(&data, 3, "");
+        old_session(&data, 4, "0");
+        old_session(&data, 5, "1");
+        std::fs::write(data.join("sessions/5.lock"), "").unwrap();
+        std::fs::write(data.join("gen"), "5").unwrap();
+
+        remove_legacy(&data);
+
+        for n in [1, 2, 3] {
+            assert!(
+                data.join("sessions").join(format!("{n}.alive")).exists(),
+                "session {n} is not dead and must not be disturbed"
+            );
+            assert!(data.join("parts").join(n.to_string()).exists(), "parts {n}");
+            assert!(data.join("health").join(format!("{n}.live")).exists());
+        }
+        assert!(data.join("sessions/1.lock").exists());
+        for n in [4, 5] {
+            assert!(!data.join("sessions").join(format!("{n}.alive")).exists());
+            assert!(!data.join("parts").join(n.to_string()).exists());
+            assert!(!data.join("health").join(format!("{n}.live")).exists());
+        }
+        assert!(!data.join("sessions/5.lock").exists());
+        assert!(data.join("gen").exists(), "the old tree is still in use");
+
+        // A later launch, once they are gone, finishes the job.
+        drop(_held);
+        std::fs::remove_file(data.join("sessions/2.beat")).unwrap();
+        std::fs::write(data.join("sessions/2.alive"), "0").unwrap();
+        std::fs::write(data.join("sessions/3.alive"), "0").unwrap();
+        std::fs::write(data.join("sessions/1.alive"), "0").unwrap();
+        std::fs::write(data.join("sessions/1.lock"), "").unwrap();
+        remove_legacy(&data);
+        assert!(!data.join("sessions").exists() && !data.join("parts").exists());
+        assert!(!data.join("gen").exists());
+    }
+
+    #[test]
+    fn an_old_marker_naming_our_own_pid_is_a_dead_prior_incarnation() {
+        let data = tmp();
+        old_session(&data, 1, &std::process::id().to_string());
+        remove_legacy(&data);
+        assert!(!data.join("parts").exists());
+    }
+}

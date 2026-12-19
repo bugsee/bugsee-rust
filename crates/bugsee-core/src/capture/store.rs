@@ -9,7 +9,8 @@
 //! hard-link snapshots.
 //!
 //! Layout: `<parts_root>/<part_num>/<channel>.bgsfile`, where `<parts_root>` is
-//! `<data>/parts/<gen>`. Each part is a directory of per-channel append files.
+//! the `parts/` directory of the generation (`capture/generations/<id>/parts`) and
+//! `<part_num>` is zero-padded to 14 digits. Each part is a directory of per-channel append files.
 //! Rotation starts a new part; eviction `unlink`s whole old parts (refcount-safe
 //! against live snapshots). A snapshot hard-links the parts intersecting a
 //! window into a report directory without copying payload bytes.
@@ -19,7 +20,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use bugsee_evidence::layout::PART_SUFFIX;
+use bugsee_evidence::layout::{self, PART_SUFFIX};
 
 use super::record;
 
@@ -68,9 +69,10 @@ pub struct PartStore {
 }
 
 impl PartStore {
-    /// Open (creating) the parts root for `generation` under `data_dir`.
-    pub fn new(data_dir: &Path, generation: u64, caps: WindowCaps) -> std::io::Result<Self> {
-        let parts_root = data_dir.join("parts").join(generation.to_string());
+    /// Open (creating) the `parts/` directory of the generation in
+    /// `generation_dir`. Part folders are named by 14-digit zero-padded numbers.
+    pub fn new(generation_dir: &Path, caps: WindowCaps) -> std::io::Result<Self> {
+        let parts_root = layout::parts_dir(generation_dir);
         let mut store = PartStore {
             parts_root,
             current: 0,
@@ -98,7 +100,7 @@ impl PartStore {
     }
 
     fn part_dir(&self, num: u64) -> PathBuf {
-        self.parts_root.join(num.to_string())
+        self.parts_root.join(layout::part_name(num))
     }
 
     /// Append a framed `payload` for `channel`, stamped `ts` (epoch ms).
@@ -208,7 +210,7 @@ impl PartStore {
                 continue;
             }
             let src_dir = self.part_dir(meta.num);
-            let dst_dir = dest_dir.join(meta.num.to_string());
+            let dst_dir = dest_dir.join(layout::part_name(meta.num));
             std::fs::create_dir_all(&dst_dir)?;
             let entries = match std::fs::read_dir(&src_dir) {
                 Ok(e) => e,
@@ -247,7 +249,7 @@ mod tests {
             max_bytes: u64::MAX,
             max_events: 2,
         };
-        let mut store = PartStore::new(&dir, 0, caps).unwrap();
+        let mut store = PartStore::new(&dir, caps).unwrap();
 
         // One entry per part, rotating after each so eviction has a chance to run.
         for i in 0..6i64 {
@@ -269,6 +271,43 @@ mod tests {
             store.parts.len()
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part_folders_are_padded_and_a_snapshot_names_them_alike() {
+        let dir = tmp_dir();
+        let caps = WindowCaps::default();
+        let mut store = PartStore::new(&dir, caps).unwrap();
+        store.append("log", 1_000, b"a").unwrap();
+        store.rotate().unwrap();
+        store.append("log", 2_000, b"b").unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(layout::parts_dir(&dir))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["00000000000000", "00000000000001"]);
+        // Nothing but part folders is in `parts/`.
+        assert!(std::fs::read_dir(layout::parts_dir(&dir))
+            .unwrap()
+            .flatten()
+            .all(|e| e.file_type().unwrap().is_dir()));
+        let snap = dir.join("snapshot");
+        store.snapshot_into(&snap, 0, i64::MAX).unwrap();
+        let mut snapped: Vec<String> = std::fs::read_dir(&snap)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        snapped.sort();
+        assert_eq!(snapped, names);
+        // And the readers see them, in numeric order.
+        assert_eq!(
+            super::super::export::channel_counts(&layout::parts_dir(&dir)),
+            vec![("log".to_string(), 2)]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -18,7 +18,7 @@
 
 use std::path::Path;
 
-pub use bugsee_evidence::lock::{reset_after_fork, Claim};
+pub use bugsee_evidence::lock::{reset_after_fork, Claim, ClaimOutcome, Unavailable};
 #[cfg(test)]
 use std::path::PathBuf;
 
@@ -26,7 +26,9 @@ use std::path::PathBuf;
 pub(crate) use bugsee_evidence::lock::{network_filesystem, probe_exclusion, Exclusion};
 pub(crate) use bugsee_evidence::lock::{probe, warn_if_locks_do_not_exclude, Probe};
 #[cfg(test)]
-pub(crate) use bugsee_evidence::lock::{BEFORE_PROBE_OPEN, FORCE_NONEXCLUSIVE, FORCE_UNSUPPORTED};
+pub(crate) use bugsee_evidence::lock::{
+    BEFORE_PROBE_OPEN, FORCE_NONEXCLUSIVE, FORCE_UNAVAILABLE, FORCE_UNSUPPORTED,
+};
 
 /// Try to claim `path` (created if absent). `None` if another process, or another
 /// thread of this one, holds it, or if it cannot be claimed.
@@ -57,6 +59,17 @@ pub fn try_claim_lenient(path: &Path) -> Option<Option<Claim>> {
         return None;
     }
     bugsee_evidence::lock::try_claim_lenient(path)
+}
+
+/// [`try_claim`] and [`try_claim_lenient`] with the cause of an unavailable claim
+/// (`ENOENT` for a vanished directory, a full disk, a permission failure), for the
+/// callers that decide differently by cause: the orphan sweep and session
+/// creation. A dying process reports [`ClaimOutcome::Held`], i.e. starts nothing.
+pub fn try_claim_cause(path: &Path) -> ClaimOutcome {
+    if crate::crash_flush::is_dying() {
+        return ClaimOutcome::Held;
+    }
+    bugsee_evidence::lock::try_claim_cause(path)
 }
 
 #[cfg(test)]

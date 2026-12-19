@@ -30,12 +30,13 @@ impl Transport for Offline {
 fn launch_with_queues_the_previous_crash_before_returning() {
     let dir: PathBuf =
         std::env::temp_dir().join(format!("bugsee-fl-{}", bugsee::core::util::random_hex(8)));
-    let sessions = dir.join("sessions");
-    std::fs::create_dir_all(&sessions).unwrap();
     // A crashed earlier session: marker naming no live owner, and its parts.
-    std::fs::write(sessions.join("1.alive"), "0").unwrap();
-    std::fs::create_dir_all(dir.join("parts").join("1")).unwrap();
-    std::fs::write(dir.join("gen"), "1").unwrap();
+    let earlier = bugsee::core::layout::GenerationId::new(1_000, 4242);
+    let generation = bugsee::core::layout::generation_dir(&dir, earlier);
+    let crash = bugsee::core::layout::crash_dir(&generation);
+    std::fs::create_dir_all(&crash).unwrap();
+    std::fs::create_dir_all(bugsee::core::layout::parts_dir(&generation)).unwrap();
+    std::fs::write(crash.join(bugsee::core::layout::ALIVE_NAME), "0").unwrap();
 
     let guard = Bugsee::launch_with(
         LaunchOptions::new("T")

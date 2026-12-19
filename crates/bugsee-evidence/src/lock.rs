@@ -97,7 +97,67 @@ impl Drop for Claim {
 pub fn try_claim(path: &Path) -> Option<Claim> {
     match acquire(path) {
         Acquire::Got(claim) => Some(claim),
-        Acquire::Held | Acquire::Unavailable => None,
+        Acquire::Held | Acquire::Unavailable(_) => None,
+    }
+}
+
+/// Why a claim could not be made at all (see [`ClaimOutcome::Unavailable`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unavailable {
+    /// The error that stopped it.
+    pub kind: std::io::ErrorKind,
+    /// The OS error number, where the error came from the OS.
+    pub raw_os_error: Option<i32>,
+    /// Whether the lock file existed when the attempt failed. A creation that
+    /// failed leaves it `false`.
+    pub existed: bool,
+}
+
+impl Unavailable {
+    /// The disk is full or the quota is used up (`ENOSPC`, `EDQUOT`, or the
+    /// Windows equivalents).
+    pub fn is_out_of_space(&self) -> bool {
+        matches!(
+            self.kind,
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+        )
+    }
+
+    /// The lock file's directory does not exist (`ENOENT`): whoever owned it was
+    /// removed.
+    pub fn is_missing_parent(&self) -> bool {
+        !self.existed && self.kind == std::io::ErrorKind::NotFound
+    }
+
+    fn from_error(e: &std::io::Error, path: &Path) -> Self {
+        Unavailable {
+            kind: e.kind(),
+            raw_os_error: e.raw_os_error(),
+            existed: path.exists(),
+        }
+    }
+}
+
+/// What [`try_claim_cause`] found.
+#[derive(Debug)]
+pub enum ClaimOutcome {
+    /// The claim is made (possibly thread-only: see [`Claim::is_os_locked`]).
+    Got(Claim),
+    /// Another process, or another thread of this one, holds it.
+    Held,
+    /// The lock file could not be opened or locked, and why.
+    Unavailable(Unavailable),
+}
+
+/// [`try_claim`] and [`try_claim_lenient`] with the reason an unavailable claim
+/// failed, so a caller can tell a missing directory or a full disk, where the
+/// work may still be worth doing, from a permission failure, where a live holder
+/// may exist.
+pub fn try_claim_cause(path: &Path) -> ClaimOutcome {
+    match acquire(path) {
+        Acquire::Got(claim) => ClaimOutcome::Got(claim),
+        Acquire::Held => ClaimOutcome::Held,
+        Acquire::Unavailable(cause) => ClaimOutcome::Unavailable(cause),
     }
 }
 
@@ -110,7 +170,7 @@ pub fn try_claim(path: &Path) -> Option<Claim> {
 pub fn try_claim_lenient(path: &Path) -> Option<Option<Claim>> {
     match acquire(path) {
         Acquire::Got(claim) => Some(Some(claim)),
-        Acquire::Unavailable => Some(None),
+        Acquire::Unavailable(_) => Some(None),
         Acquire::Held => None,
     }
 }
@@ -352,13 +412,18 @@ pub unsafe fn reset_after_fork() {
 enum Acquire {
     Got(Claim),
     Held,
-    Unavailable,
+    Unavailable(Unavailable),
 }
 
 fn acquire(path: &Path) -> Acquire {
     let key = key_of(path);
     if !registry().insert(&key) {
         return Acquire::Held; // another thread of this process
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(kind) = FORCE_UNAVAILABLE.with(|f| f.get()) {
+        registry().remove(&key);
+        return Acquire::Unavailable(Unavailable::from_error(&std::io::Error::from(kind), path));
     }
     let file = match OpenOptions::new()
         .read(true)
@@ -368,9 +433,9 @@ fn acquire(path: &Path) -> Acquire {
         .open(path)
     {
         Ok(f) => f,
-        Err(_) => {
+        Err(e) => {
             registry().remove(&key);
-            return Acquire::Unavailable;
+            return Acquire::Unavailable(Unavailable::from_error(&e, path));
         }
     };
     match test_try_lock(&file) {
@@ -397,10 +462,10 @@ fn acquire(path: &Path) -> Acquire {
                 os_locked: false,
             })
         }
-        Err(_) => {
+        Err(e) => {
             drop(file);
             registry().remove(&key);
-            Acquire::Unavailable
+            Acquire::Unavailable(Unavailable::from_error(&e, path))
         }
     }
 }
@@ -451,6 +516,15 @@ thread_local! {
     /// a filesystem that grants every lock.
     #[doc(hidden)]
     pub static FORCE_NONEXCLUSIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    /// Test hook: make this thread's claims fail to open their file with an error
+    /// of this kind (`StorageFull` and `QuotaExceeded` for a full disk).
+    #[doc(hidden)]
+    pub static FORCE_UNAVAILABLE: std::cell::Cell<Option<std::io::ErrorKind>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -778,6 +852,53 @@ mod tests {
         let p = std::env::temp_dir().join(format!("bugsee-lock-{}", unique_suffix()));
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn a_claim_reports_why_it_is_unavailable() {
+        let dir = tmp();
+        // A held lock is held, not unavailable.
+        let path = dir.join("x.bgslock");
+        let held = try_claim(&path).unwrap();
+        assert!(matches!(try_claim_cause(&path), ClaimOutcome::Held));
+        drop(held);
+        assert!(matches!(try_claim_cause(&path), ClaimOutcome::Got(_)));
+
+        // A directory that is gone: the lock file cannot be created.
+        let gone = dir.join("gone").join("x.bgslock");
+        match try_claim_cause(&gone) {
+            ClaimOutcome::Unavailable(cause) => {
+                assert!(cause.is_missing_parent(), "{cause:?}");
+                assert!(!cause.existed && !cause.is_out_of_space());
+            }
+            other => panic!("expected unavailable, got {other:?}"),
+        }
+        assert!(!dir.join("gone").exists(), "nothing was created");
+
+        // A full disk and an exhausted quota are told apart from a refusal.
+        for (kind, space) in [
+            (std::io::ErrorKind::StorageFull, true),
+            (std::io::ErrorKind::QuotaExceeded, true),
+            (std::io::ErrorKind::PermissionDenied, false),
+            (std::io::ErrorKind::Other, false),
+        ] {
+            FORCE_UNAVAILABLE.with(|f| f.set(Some(kind)));
+            let got = try_claim_cause(&dir.join("new.bgslock"));
+            FORCE_UNAVAILABLE.with(|f| f.set(None));
+            match got {
+                ClaimOutcome::Unavailable(cause) => {
+                    assert_eq!(cause.is_out_of_space(), space, "{kind:?}");
+                    assert!(!cause.is_missing_parent(), "{kind:?}");
+                    assert!(!cause.existed);
+                }
+                other => panic!("expected unavailable, got {other:?}"),
+            }
+        }
+        // And the older entry points still read it as "no claim".
+        FORCE_UNAVAILABLE.with(|f| f.set(Some(std::io::ErrorKind::StorageFull)));
+        assert!(try_claim(&path).is_none());
+        assert!(matches!(try_claim_lenient(&path), Some(None)));
+        FORCE_UNAVAILABLE.with(|f| f.set(None));
     }
 
     #[test]

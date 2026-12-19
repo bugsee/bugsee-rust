@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod common;
+
+use bugsee_core::layout;
 use bugsee_core::model::entry::{CaptureEntry, EventEntry};
 use bugsee_core::reporting::manual_upload_meta;
 use bugsee_core::runtime::StorageMode;
@@ -244,37 +247,67 @@ fn queue_write_failure_holds_the_report_in_memory() {
     assert_eq!(leftovers, 0, "reports/<id> snapshot dirs must be reclaimed");
 }
 
-#[test]
-fn legacy_directory_leftovers_are_delivered_once_and_cleaned_up() {
+/// A report an earlier build queued but never delivered, and a session of that
+/// build (under the old on-disk layout: `sessions/`, `parts/<n>`, `gen`, number-named
+/// health records) that died.
+fn seed_old_build_leftovers(dir: &Path) {
     use bugsee_core::capture::record;
     use bugsee_core::model::report::TimeWindow;
     use bugsee_core::reporting::assemble_docs;
 
-    let dir = TempDir::new();
-    let legacy = dir.path.join("legacy");
-    let data_dir = dir.path.join("data");
-
-    // A report an old build queued but never delivered...
-    let meta = manual_upload_meta();
     let env = bugsee_core::model::environment::Environment::detect_with(
         "t",
         &Default::default(),
         &Default::default(),
     );
     let window = TimeWindow { start: 0, end: 1 };
-    let stranded = assemble_docs(Vec::new(), window, &meta, &env, None, &[], "T", 1, None).unwrap();
-    bugsee_core::queue::enqueue(&legacy, &stranded).unwrap();
+    let stranded = assemble_docs(
+        Vec::new(),
+        window,
+        &manual_upload_meta(),
+        &env,
+        None,
+        &[],
+        "T",
+        1,
+        None,
+    )
+    .unwrap();
+    bugsee_core::queue::enqueue(dir, &stranded).unwrap();
 
-    // ...and a session of that build that died (marker left behind, owner gone).
-    let part = legacy.join("parts").join("1").join("0");
+    let part = dir.join("parts").join("1").join("0");
     std::fs::create_dir_all(&part).unwrap();
     let mut bytes = Vec::new();
-    let payload = br#"{"timestamp":100,"level":1,"source":2,"message":"legacy crash line"}"#;
+    let payload = br#"{"timestamp":100,"level":1,"source":2,"message":"old crash line"}"#;
     record::frame(100, payload, &mut bytes);
-    std::fs::write(part.join("log.bgsfile"), &bytes).unwrap();
-    std::fs::create_dir_all(legacy.join("sessions")).unwrap();
-    std::fs::write(legacy.join("sessions").join("1.alive"), "0").unwrap();
-    std::fs::write(legacy.join("gen"), "1").unwrap();
+    std::fs::write(part.join("log.part"), &bytes).unwrap();
+    std::fs::write(
+        dir.join("parts/1/crash.info"),
+        "signal=11\ncode=1\naddress=0x0\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("sessions")).unwrap();
+    std::fs::write(dir.join("sessions").join("1.alive"), "0").unwrap();
+    std::fs::write(dir.join("gen"), "1").unwrap();
+    std::fs::create_dir_all(dir.join("health")).unwrap();
+    std::fs::write(dir.join("health/1.json"), "{}").unwrap();
+}
+
+fn assert_old_layout_gone(dir: &Path) {
+    for gone in ["sessions", "parts", "gen", "health/1.json"] {
+        assert!(!dir.join(gone).exists(), "{gone} must be removed");
+    }
+}
+
+/// Nothing shipped with the old layout, so there is no migration: the queue is
+/// still drained from the legacy default location, but a crashed session found
+/// there is removed without a report.
+#[test]
+fn the_legacy_directory_queue_is_delivered_but_its_old_crash_entries_are_removed_unreported() {
+    let dir = TempDir::new();
+    let legacy = dir.path.join("legacy");
+    let data_dir = dir.path.join("data");
+    seed_old_build_leftovers(&legacy);
 
     let transport = Arc::new(MockTransport::default());
     let mut config = RecorderConfig::new(&data_dir, "T");
@@ -286,20 +319,42 @@ fn legacy_directory_leftovers_are_delivered_once_and_cleaned_up() {
     assert!(recorder.flush(Duration::from_secs(10)));
     assert_eq!(
         transport.uploaded_bundles.lock().unwrap().len(),
-        2,
-        "the queued report and the recovered crash"
+        1,
+        "the queued report only: the old crash is removed, not reported"
     );
     assert!(bugsee_core::queue::list_pending(&legacy).is_empty());
-    assert!(
-        !legacy.join("sessions").join("1.alive").exists(),
-        "the recovered session's marker must be gone"
-    );
-    assert!(!legacy.join("parts").join("1").exists());
+    assert_old_layout_gone(&legacy);
 
     // Nothing is delivered a second time, however long we wait.
     assert!(recorder.flush(Duration::from_secs(10)));
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(transport.uploaded_bundles.lock().unwrap().len(), 2);
+    assert_eq!(transport.uploaded_bundles.lock().unwrap().len(), 1);
+}
+
+/// The primary data directory and a trusted recovery directory are cleared too.
+#[test]
+fn old_crash_entries_are_removed_from_the_data_and_the_extra_directories_unreported() {
+    let dir = TempDir::new();
+    let data = dir.path.join("data");
+    let extra = dir.path.join("extra");
+    seed_old_build_leftovers(&data);
+    seed_old_build_leftovers(&extra);
+
+    let transport = Arc::new(MockTransport::default());
+    let mut config = RecorderConfig::new(&data, "T");
+    config.extra_data_dirs = vec![extra.clone()];
+    let recorder = Recorder::launch(config, transport.clone()).expect("launch");
+    assert!(recorder.flush(Duration::from_secs(10)));
+    assert_eq!(
+        transport.uploaded_bundles.lock().unwrap().len(),
+        2,
+        "each directory's queued report, and no crash"
+    );
+    assert_old_layout_gone(&data);
+    assert_old_layout_gone(&extra);
+    // This run's own tree is intact.
+    assert!(layout::generations_dir(&data).is_dir());
+    drop(recorder);
 }
 
 /// Blocks every delivery until released, so the backlog cannot drain.
@@ -497,15 +552,13 @@ fn seed_leftovers(dir: &Path) {
     .unwrap();
     bugsee_core::queue::enqueue(dir, &queued).unwrap();
 
-    let part = dir.join("parts").join("1").join("0");
+    common::seed_marker(dir, 1, "0");
+    let part = common::part_dir(dir, 1, 0);
     std::fs::create_dir_all(&part).unwrap();
     let mut bytes = Vec::new();
     let payload = br#"{"timestamp":100,"level":1,"source":2,"message":"earlier crash"}"#;
     record::frame(100, payload, &mut bytes);
     std::fs::write(part.join("log.bgsfile"), &bytes).unwrap();
-    std::fs::create_dir_all(dir.join("sessions")).unwrap();
-    std::fs::write(dir.join("sessions").join("1.alive"), "0").unwrap();
-    std::fs::write(dir.join("gen"), "1").unwrap();
 }
 
 #[cfg(unix)]
@@ -534,7 +587,11 @@ fn leftovers_in_a_directory_that_cannot_take_new_files_are_still_delivered() {
         let data = dir.path.join("data");
         std::fs::create_dir_all(&data).unwrap();
         seed_leftovers(&data);
-        for d in [data.join("queue"), data.join("sessions"), data.clone()] {
+        for d in [
+            data.join("queue"),
+            layout::generations_dir(&data),
+            data.clone(),
+        ] {
             std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o555)).unwrap();
         }
         // root ignores permission bits, which would make this test vacuous.
@@ -561,7 +618,7 @@ fn leftovers_in_a_directory_that_cannot_take_new_files_are_still_delivered() {
         drop(recorder);
         restore_permissions(&data);
         restore_permissions(&data.join("queue"));
-        restore_permissions(&data.join("sessions"));
+        restore_permissions(&layout::generations_dir(&data));
     }
 }
 
@@ -679,14 +736,8 @@ fn a_directory_wiped_and_recreated_mid_run_gets_its_liveness_marker_back() {
     // The rotation tick recreates the tree (`create_dir_all`) but the marker
     // only comes back if the SDK rewrites it.
     let start = std::time::Instant::now();
-    let alive = || {
-        std::fs::read_dir(data.join("sessions"))
-            .map(|rd| {
-                rd.flatten()
-                    .any(|e| e.file_name().to_string_lossy().ends_with(".alive"))
-            })
-            .unwrap_or(false)
-    };
+    let crash = layout::crash_dir(&common::generation_of(&recorder.crash_info_path()));
+    let alive = || crash.join(layout::ALIVE_NAME).exists();
     while !alive() && start.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -694,10 +745,7 @@ fn a_directory_wiped_and_recreated_mid_run_gets_its_liveness_marker_back() {
     // The lock file went with the tree, so peers (maybe in another pid namespace)
     // can only tell this session is live by its heartbeat.
     assert!(
-        std::fs::read_dir(data.join("sessions"))
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().ends_with(".beat")),
+        crash.join(layout::ALIVE_BEAT_NAME).exists(),
         "the heartbeat file must come back with the marker"
     );
     assert!(recorder.is_degraded(), "the lost window is a degradation");

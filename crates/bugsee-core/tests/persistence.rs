@@ -42,7 +42,7 @@ fn log_payload(msg: &str) -> Vec<u8> {
 #[test]
 fn snapshot_export_filters_by_timestamp() {
     let dir = TempDir::new("snap");
-    let mut store = PartStore::new(&dir.path, 0, WindowCaps::default()).unwrap();
+    let mut store = PartStore::new(&dir.path, WindowCaps::default()).unwrap();
 
     // Three log entries at ts 100/200/300, one network entry at 250.
     store.append("log", 100, &log_payload("a")).unwrap();
@@ -83,7 +83,7 @@ fn snapshot_export_filters_by_timestamp() {
 #[test]
 fn export_preserves_order_across_parts() {
     let dir = TempDir::new("order");
-    let mut store = PartStore::new(&dir.path, 0, WindowCaps::default()).unwrap();
+    let mut store = PartStore::new(&dir.path, WindowCaps::default()).unwrap();
     for (i, ts) in [10i64, 20, 30, 40].into_iter().enumerate() {
         store
             .append("log", ts, &log_payload(&format!("m{i}")))
@@ -115,7 +115,7 @@ fn byte_cap_evicts_oldest_parts() {
         max_bytes: 200,
         max_events: u64::MAX,
     };
-    let mut store = PartStore::new(&dir.path, 0, caps).unwrap();
+    let mut store = PartStore::new(&dir.path, caps).unwrap();
     // Each ~50-byte payload in its own part; after enough rotations the oldest
     // parts must be unlinked to stay under 200 bytes.
     let big = "x".repeat(50);
@@ -123,7 +123,7 @@ fn byte_cap_evicts_oldest_parts() {
         store.append("log", ts, big.as_bytes()).unwrap();
         store.rotate().unwrap();
     }
-    let parts_root = dir.path.join("parts").join("0");
+    let parts_root = bugsee_core::layout::parts_dir(&dir.path);
     let remaining = std::fs::read_dir(&parts_root).unwrap().count();
     assert!(
         remaining < 10,
@@ -142,7 +142,7 @@ fn time_cap_evicts_parts_beyond_the_window() {
         max_bytes: u64::MAX, // isolate the time cap
         max_events: u64::MAX,
     };
-    let mut store = PartStore::new(&dir.path, 0, caps).unwrap();
+    let mut store = PartStore::new(&dir.path, caps).unwrap();
     // One entry per part, timestamps 0,50,100,...,500 — span 500 ms >> 100 ms.
     for i in 0..=10 {
         store
@@ -156,7 +156,7 @@ fn time_cap_evicts_parts_beyond_the_window() {
         "retained span {} ms should be near the 100 ms cap, not 500 ms",
         end - start
     );
-    let parts_root = dir.path.join("parts").join("0");
+    let parts_root = bugsee_core::layout::parts_dir(&dir.path);
     let remaining = std::fs::read_dir(&parts_root).unwrap().count();
     assert!(
         remaining < 11,
@@ -172,7 +172,7 @@ fn hard_link_snapshot_survives_eviction() {
         max_bytes: 60,
         max_events: u64::MAX,
     };
-    let mut store = PartStore::new(&dir.path, 0, caps).unwrap();
+    let mut store = PartStore::new(&dir.path, caps).unwrap();
     store.append("log", 10, &log_payload("keep-me")).unwrap();
 
     // Snapshot the first part before it is evicted.

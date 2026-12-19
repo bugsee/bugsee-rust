@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod common;
+
 use bugsee_core::capture::record::RecordIter;
 use bugsee_core::crash_flush::{flush_in_flight, CrashFlush};
 use bugsee_core::model::entry::{CaptureEntry, EventEntry};
@@ -55,7 +57,7 @@ fn event(i: usize) -> CaptureEntry {
 /// Count the records the part files hold RIGHT NOW (no flush of ours involved).
 fn records_on_disk(data: &Path) -> usize {
     let mut n = 0;
-    let mut stack = vec![data.join("parts")];
+    let mut stack = vec![bugsee_core::layout::generations_dir(data)];
     while let Some(dir) = stack.pop() {
         let Ok(read) = std::fs::read_dir(&dir) else {
             continue;
@@ -330,15 +332,13 @@ fn a_crash_flush_raises_the_dying_flag_and_blocks_new_claims() {
 fn a_dying_process_recovers_nothing_and_leaves_the_session_pending() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new();
-    std::fs::write(dir.0.join("gen"), "1").unwrap();
-    let part = dir.0.join("parts/1/0");
+    common::seed_marker(&dir.0, 1, "0");
+    let part = common::part_dir(&dir.0, 1, 0);
     std::fs::create_dir_all(&part).unwrap();
     let payload = br#"{"timestamp":100,"level":1,"source":2,"message":"x"}"#;
     let mut bytes = Vec::new();
     bugsee_core::capture::record::frame(100, payload, &mut bytes);
     std::fs::write(part.join("log.bgsfile"), &bytes).unwrap();
-    std::fs::create_dir_all(dir.0.join("sessions")).unwrap();
-    std::fs::write(dir.0.join("sessions/1.alive"), "0").unwrap();
 
     bugsee_core::crash_flush::flush_for_crash(Duration::from_millis(10));
     assert!(bugsee_core::crash_flush::is_dying());
@@ -347,7 +347,7 @@ fn a_dying_process_recovers_nothing_and_leaves_the_session_pending() {
     r1.recover_on_launch_path();
     assert!(r1.flush(Duration::from_secs(5)));
     assert!(transport.uploaded_bundles.lock().unwrap().is_empty());
-    assert!(dir.0.join("sessions/1.alive").exists(), "still pending");
+    assert!(common::marker(&dir.0, 1).exists(), "still pending");
     drop(r1);
 
     // The worker reached its loop at once (no scan/GC ahead of it), so a flush

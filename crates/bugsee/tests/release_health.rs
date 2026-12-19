@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bugsee::core::health::{SessionRecord, SessionStatus};
+use bugsee::core::layout::GenerationId;
 use bugsee::core::MockTransport;
 use bugsee::{Bugsee, LaunchOptions};
 
@@ -255,6 +256,19 @@ fn relaunch(dir: &Path) -> Vec<SessionRecord> {
     all
 }
 
+/// The id of the only generation under `dir`: the child's, before any relaunch.
+fn only_generation(dir: &Path) -> Result<GenerationId, String> {
+    let ids: Vec<GenerationId> = std::fs::read_dir(bugsee::core::layout::generations_dir(dir))
+        .map_err(|e| format!("no generations: {e}"))?
+        .flatten()
+        .filter_map(|e| GenerationId::parse(&e.file_name().to_string_lossy()))
+        .collect();
+    match ids.as_slice() {
+        [one] => Ok(*one),
+        other => Err(format!("want exactly one generation, got {other:?}")),
+    }
+}
+
 fn spawn_child(kind: &str, dir: &Path) -> std::process::Output {
     std::process::Command::new(std::env::current_exe().unwrap())
         .env(KIND_ENV, kind)
@@ -288,9 +302,10 @@ fn run_case(case: &Case) -> Result<(), String> {
                 return Err(format!("child not ended by SIGTERM: {:?}", out.status));
             }
         }
-        // Whatever happened, the child was generation 1.
+        // Whatever happened, the child was the one generation on disk.
+        let child = only_generation(&dir)?;
         let first = relaunch(&dir);
-        let mine: Vec<_> = first.iter().filter(|r| r.generation == 1).collect();
+        let mine: Vec<_> = first.iter().filter(|r| r.generation == child).collect();
         if mine.len() != 1 {
             return Err(format!("want one record for the child, got {first:?}"));
         }
@@ -316,12 +331,12 @@ fn run_case(case: &Case) -> Result<(), String> {
 
         // A later launch must not count the dead session again, nor change it.
         let second = relaunch(&dir);
-        let again: Vec<_> = second.iter().filter(|x| x.generation == 1).collect();
+        let again: Vec<_> = second.iter().filter(|x| x.generation == child).collect();
         if again.len() != 1 || *again[0] != *r {
             return Err(format!("session counted or changed twice: {second:?}"));
         }
         // The relaunches themselves ended cleanly.
-        let others = second.iter().filter(|x| x.generation != 1);
+        let others = second.iter().filter(|x| x.generation != child);
         for o in others {
             if o.status != SessionStatus::Ok {
                 return Err(format!("a clean relaunch is not ok: {o:?}"));
@@ -349,8 +364,9 @@ fn run_off() -> Result<(), String> {
         if dir.join("health").exists() {
             return Err("release health off still wrote records".into());
         }
+        let child = only_generation(&dir)?;
         let all = relaunch(&dir);
-        if all.iter().any(|r| r.generation == 1) {
+        if all.iter().any(|r| r.generation == child) {
             return Err(format!("a record appeared for the untracked run: {all:?}"));
         }
         Ok(())
