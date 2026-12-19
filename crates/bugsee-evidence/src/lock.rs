@@ -583,7 +583,9 @@ enum Key {
 /// The registry entries one open or claim of a lock file owns.
 #[derive(Debug)]
 struct Reserved {
-    path: Key,
+    /// `None` once released: a second release must not remove the key of a
+    /// reservation that has taken the name since.
+    path: Option<Key>,
     /// The file's id as `stat` gave it before the open, and as `fstat` gave it
     /// after (two entries only where a filesystem reports a different device for
     /// a path than for its handle).
@@ -608,7 +610,7 @@ impl Reserved {
             files.push(k);
         }
         Some(Reserved {
-            path: path_key,
+            path: Some(path_key),
             files,
         })
     }
@@ -677,7 +679,9 @@ impl Reserved {
         for k in self.files.drain(..) {
             registry().remove(&k);
         }
-        registry().remove(&self.path);
+        if let Some(k) = self.path.take() {
+            registry().remove(&k);
+        }
     }
 }
 
@@ -1438,6 +1442,46 @@ mod tests {
         assert!(registry().insert(&Key::File(dev, old_ino)));
         registry().remove(&Key::File(dev, old_ino));
         drop(reserved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Releasing twice (an explicit release, then the drop) must not remove the
+    /// key of whoever reserved the name in between, nor of a claim made through a
+    /// retry.
+    #[test]
+    fn a_reservation_released_twice_leaves_the_next_holders_key() {
+        let dir = tmp();
+        let path = dir.join("twice.bgslock");
+        let mut first = Reserved::new(&path).expect("first");
+        first.release();
+        let second = Reserved::new(&path).expect("second");
+        first.release();
+        drop(first);
+        assert!(
+            Reserved::new(&path).is_none(),
+            "second still holds the name"
+        );
+        drop(second);
+        assert!(Reserved::new(&path).is_some());
+
+        // A claim that succeeds through the unlinked-once retry keeps its name.
+        #[cfg(any(unix, windows))]
+        {
+            let target = path.clone();
+            let fired = std::sync::Arc::new(AtomicBool::new(false));
+            let f2 = fired.clone();
+            AFTER_ACQUIRE_OPEN.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    if !f2.swap(true, Ordering::SeqCst) {
+                        std::fs::remove_file(&target).unwrap();
+                    }
+                }));
+            });
+            let claim = try_claim(&path).expect("claimed on the retry");
+            AFTER_ACQUIRE_OPEN.with(|h| *h.borrow_mut() = None);
+            assert!(!registry().insert(&Key::Path(key_of(&path))));
+            drop(claim);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
