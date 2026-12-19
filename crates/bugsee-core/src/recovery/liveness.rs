@@ -416,7 +416,14 @@ fn sweep(data_dir: &Path, id: GenerationId) {
 fn finish_sweep(data_dir: &Path, id: GenerationId) {
     let gc = layout::gc_dir(data_dir, id);
     if has_session_marker(&gc) {
-        // Renamed away from under a session that did not take its lock.
+        // Renamed away from under a session that did not take its lock. A free
+        // lock file in it may be the interrupted sweep's own, and would read as
+        // "that session died" beside the live marker: take it away (a lock that
+        // is held is the session's, and `remove_if_free` leaves it).
+        let lock = layout::crash_dir(&gc).join(layout::ALIVE_LOCK_NAME);
+        if lock.exists() {
+            crate::claim::remove_if_free(&lock);
+        }
         let _ = std::fs::rename(&gc, layout::generation_dir(data_dir, id));
     } else {
         let _ = std::fs::remove_dir_all(&gc);

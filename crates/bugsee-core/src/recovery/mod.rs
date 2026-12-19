@@ -855,9 +855,14 @@ mod tests {
         let gc = layout::gc_dir(&dir, gid(1));
         std::fs::rename(gen_dir(&dir, gid(1)), &gc).unwrap();
         std::fs::write(layout::crash_dir(&gc).join(layout::ALIVE_NAME), "4242").unwrap();
+        std::fs::write(layout::crash_dir(&gc).join(layout::ALIVE_LOCK_NAME), "").unwrap();
         sweep_all(&dir, None);
         assert!(exists(&dir, gid(1)), "renamed back, session untouched");
         assert!(!gc.exists());
+        assert!(
+            !Session::lock_path(&dir, gid(1)).exists(),
+            "a free lock file is not left beside the live marker"
+        );
         assert_eq!(
             std::fs::read_to_string(Session::marker_path(&dir, gid(1))).unwrap(),
             "4242"
