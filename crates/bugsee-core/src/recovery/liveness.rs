@@ -404,7 +404,9 @@ fn sweep(data_dir: &Path, id: GenerationId) {
     if std::fs::rename(&dir, &gc).is_err() {
         // The directory stays where it was (a leftover `.gc` in the way, say). A
         // marker may still appear in it, so the lock file we made goes.
-        if !lock_preexisted {
+        // Not once a marker exists: a creator that has made its marker may have the
+        // lock file open already, and unlinking it would leave that session unlocked.
+        if !lock_preexisted && !layout::crash_dir(&dir).join(layout::ALIVE_NAME).exists() {
             remove_lock_if_ours(&lock_path, ident);
         }
         return;
@@ -420,7 +422,12 @@ fn sweep(data_dir: &Path, id: GenerationId) {
     if has_session_marker(&gc) {
         let lock_in = |d: &Path| layout::crash_dir(d).join(layout::ALIVE_LOCK_NAME);
         if !lock_preexisted {
+            // Unix: our claim is still held, so the file is ours. Windows: the claim
+            // was dropped before the rename, so only a free file goes.
+            #[cfg(not(windows))]
             let _ = std::fs::remove_file(lock_in(&gc));
+            #[cfg(windows)]
+            crate::claim::remove_if_free(&lock_in(&gc));
         }
         let _ = std::fs::rename(&gc, &dir);
         // Another sweep may have restored the directory first (`finish_sweep` leaves
@@ -484,7 +491,12 @@ fn finish_sweep(data_dir: &Path, id: GenerationId) {
         if lock.exists() {
             crate::claim::remove_if_free(&lock);
         }
-        let _ = std::fs::rename(&gc, layout::generation_dir(data_dir, id));
+        let original = layout::generation_dir(data_dir, id);
+        if std::fs::rename(&gc, &original).is_err() && original.exists() {
+            // The name is taken again (a session of that id began since): this
+            // leftover is an earlier incarnation's and can never be restored.
+            let _ = std::fs::remove_dir_all(&gc);
+        }
     } else {
         let _ = std::fs::remove_dir_all(&gc);
     }
@@ -767,4 +779,19 @@ pub(super) fn panic_is_recent(evidence: &ResolvedEvidence, info: &PanicInfo) -> 
         Some(last) => info.timestamp == 0 || last - info.timestamp <= PANIC_TAIL_MS,
         None => true,
     }
+}
+
+#[cfg(test)]
+pub(super) fn gc_orphans_sweep_for_test(data_dir: &Path, id: GenerationId) {
+    sweep(data_dir, id);
+}
+
+#[cfg(test)]
+pub(super) fn lock_identity_for_test(path: &Path) -> Option<(u64, u64)> {
+    lock_identity(path)
+}
+
+#[cfg(test)]
+pub(super) fn remove_lock_if_ours_for_test(path: &Path, ident: Option<(u64, u64)>) {
+    remove_lock_if_ours(path, ident);
 }

@@ -66,7 +66,12 @@ pub fn remove_legacy(data_dir: &Path) {
             if keep.is_kept(n) {
                 continue;
             }
-            remove_entry(&entry.path());
+            if name.ends_with(".lock") {
+                // A lock file goes only if nobody holds it, as the old sweep did.
+                crate::claim::remove_if_free(&entry.path());
+            } else {
+                remove_entry(&entry.path());
+            }
         }
     }
     if let Ok(read) = std::fs::read_dir(&parts) {

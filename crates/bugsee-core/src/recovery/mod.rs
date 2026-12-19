@@ -905,6 +905,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_sweep_blocked_by_a_leftover_gc_directory_leaves_no_free_lock_and_keeps_the_directory() {
+        let dir = tmp();
+        seed(&dir, gid(1));
+        age(&dir, gid(1));
+        // A non-empty `.gc` already in the way: the rename fails.
+        let gc = layout::gc_dir(&dir, gid(1));
+        std::fs::create_dir_all(gc.join("keep")).unwrap();
+        std::fs::write(gc.join("keep/x"), "x").unwrap();
+        // finish_sweep (earlier in the same pass) would remove it; call sweep alone.
+        super::liveness::gc_orphans_sweep_for_test(&dir, gid(1));
+        assert!(exists(&dir, gid(1)), "the directory stays");
+        assert!(
+            !Session::lock_path(&dir, gid(1)).exists(),
+            "the lock file the sweep made is gone"
+        );
+    }
+
+    #[test]
+    fn cleanup_removes_a_lock_file_only_if_it_is_still_the_one_that_was_held() {
+        let dir = tmp();
+        let ours = dir.join("ours.bgslock");
+        let replacement = dir.join("replacement.bgslock");
+        std::fs::write(&ours, "").unwrap();
+        std::fs::write(&replacement, "").unwrap();
+        let ident = liveness::lock_identity_for_test(&ours);
+        // A different file under the cleaned-up name keeps it (unix; Windows has
+        // no identity and removes only a free file, which this one is).
+        #[cfg(unix)]
+        {
+            liveness::remove_lock_if_ours_for_test(&replacement, ident);
+            assert!(replacement.exists(), "someone else's file is kept");
+        }
+        liveness::remove_lock_if_ours_for_test(&ours, ident);
+        assert!(!ours.exists(), "the file that was held is removed");
+    }
+
+    #[test]
+    fn a_leftover_gc_whose_original_name_is_taken_again_is_removed() {
+        let dir = tmp();
+        seed(&dir, gid(1));
+        let gc = layout::gc_dir(&dir, gid(1));
+        std::fs::rename(gen_dir(&dir, gid(1)), &gc).unwrap();
+        std::fs::write(layout::crash_dir(&gc).join(layout::ALIVE_NAME), "4242").unwrap();
+        seed(&dir, gid(1)); // a new incarnation took the name
+        sweep_all(&dir, None);
+        assert!(!gc.exists(), "not left to fail on every launch");
+        assert!(exists(&dir, gid(1)));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_directory_another_sweep_restored_first_does_not_keep_the_sweeps_free_lock() {
