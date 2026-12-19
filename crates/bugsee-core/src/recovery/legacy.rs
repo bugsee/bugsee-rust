@@ -129,18 +129,22 @@ impl Keep<'_> {
     /// the rest of its entries. A number without a marker is not judged for good
     /// (an older build may create one later in the removal).
     fn is_kept(&mut self, n: u64) -> bool {
-        if let Some(kept) = self.judged.get(&n) {
-            return *kept;
+        if self.judged.get(&n) == Some(&true) {
+            return true;
         }
         let marker = self.sessions.join(format!("{n}.alive"));
         // An older build that is rebuilding this session's report holds its recovery
-        // lock: not ours to take the session from.
+        // lock: not ours to take the session from. Probed on every call, even after
+        // a "crashed" verdict, because that build may have started since.
         let recovering = self.sessions.join(format!("{n}.recover.lock"));
         if recovering.exists()
             && matches!(crate::claim::probe(&recovering), crate::claim::Probe::Held)
         {
             self.judged.insert(n, true);
             return true;
+        }
+        if let Some(kept) = self.judged.get(&n) {
+            return *kept;
         }
         if !marker.exists() {
             return false;
@@ -483,5 +487,20 @@ mod tests {
         remove_legacy(&data);
         assert!(!data.join("sessions/1.alive").exists());
         assert!(!data.join("parts/1").exists());
+    }
+
+    #[test]
+    fn a_recovery_that_starts_after_a_dead_verdict_still_keeps_the_session() {
+        let data = tmp();
+        old_session(&data, 1, "0");
+        let sessions = data.join("sessions");
+        let mut keep = Keep {
+            sessions: &sessions,
+            self_pid: std::process::id(),
+            judged: Default::default(),
+        };
+        assert!(!keep.is_kept(1), "judged crashed");
+        let _held = try_claim(&sessions.join("1.recover.lock")).unwrap();
+        assert!(keep.is_kept(1), "an older build began recovering it since");
     }
 }
