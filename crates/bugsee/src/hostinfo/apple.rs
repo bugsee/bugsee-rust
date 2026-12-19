@@ -661,6 +661,34 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn displays_are_read_once_coregraphics_is_loaded() {
+        // A plain test binary has no CoreGraphics, so nothing is read and
+        // nothing is loaded on the SDK's account.
+        let cg = c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
+        // SAFETY: loading a system framework by path, as AppKit would.
+        let handle = unsafe { libc::dlopen(cg.as_ptr(), libc::RTLD_LAZY) };
+        assert!(!handle.is_null(), "CoreGraphics must load on macOS");
+        let (main, all) = screens();
+        // A headless runner may have no display; what is reported must be sane.
+        for s in &all {
+            let scale = s.scale.unwrap();
+            assert!(scale >= 1.0, "{s:?}");
+            assert_eq!(
+                s.width_px as f64,
+                (s.width.unwrap() as f64 * scale).round(),
+                "{s:?}"
+            );
+        }
+        if !all.is_empty() {
+            assert!(
+                main.is_some_and(|m| all.contains(&m)),
+                "main is one of them"
+            );
+        }
+    }
+
     #[test]
     fn preferred_languages_are_the_systems_tags() {
         // A CI image may have none configured; when present they are tags.
