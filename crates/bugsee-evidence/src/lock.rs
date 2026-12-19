@@ -221,24 +221,27 @@ pub fn probe(path: &Path) -> Probe {
         }
     });
     let result = match OpenOptions::new().read(true).open(path) {
-        // The name now leads to a file this process holds under another name.
-        // Closing our descriptor would drop that claim, so keep it open.
-        Ok(file) if !reserved.adopt(&file) => {
-            std::mem::forget(file);
-            Probe::Held
-        }
-        Ok(file) => {
-            let r = match test_is_locked(&file) {
-                Ok(Peek::Free) => Probe::Free,
-                Ok(Peek::Held) => Probe::Held,
-                // Cannot tell (no lock support, or the call failed): let the
-                // caller use another liveness signal rather than assume a live
-                // holder and hide a crash forever.
-                Ok(Peek::Unsupported) | Err(_) => Probe::Unknown,
-            };
-            drop(file); // close before leaving the registry
-            r
-        }
+        Ok(file) => match reserved.adopt(&file) {
+            // The name now leads to a file this process holds under another
+            // name. Closing our descriptor would drop that claim, so park it
+            // until the holder lets go.
+            Err(holder) => {
+                registry().park(&holder, file);
+                Probe::Held
+            }
+            Ok(()) => {
+                let r = match test_is_locked(&file) {
+                    Ok(Peek::Free) => Probe::Free,
+                    Ok(Peek::Held) => Probe::Held,
+                    // Cannot tell (no lock support, or the call failed): let the
+                    // caller use another liveness signal rather than assume a live
+                    // holder and hide a crash forever.
+                    Ok(Peek::Unsupported) | Err(_) => Probe::Unknown,
+                };
+                drop(file); // close before leaving the registry
+                r
+            }
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Probe::Vanished,
         Err(_) => Probe::Unknown,
     };
@@ -504,13 +507,12 @@ fn acquire_n(path: &Path, retries: u32) -> Acquire {
             return Acquire::Unavailable(Unavailable::from_error(&e, path));
         }
     };
-    if !reserved.adopt(&file) {
-        // The name now leads to a file this process holds under another name
-        // (a link made between our check and our open). Closing our descriptor
-        // would drop that claim, so keep it open: a leak in a corner no caller
-        // reaches (or a filesystem that reports a different device for a path
-        // than for its handle), rather than a released claim.
-        std::mem::forget(file);
+    if let Err(holder) = reserved.adopt(&file) {
+        // The name now leads to a file this process holds under another name (a
+        // link made between our check and our open). Closing our descriptor would
+        // drop that claim, so park it with the holder: it is closed when the
+        // holder lets go, so the leak is bounded by the claim's lifetime.
+        registry().park(&holder, file);
         reserved.release();
         return Acquire::Held;
     }
@@ -581,7 +583,10 @@ enum Key {
 #[derive(Debug)]
 struct Reserved {
     path: Key,
-    file: Option<Key>,
+    /// The file's id as `stat` gave it before the open, and as `fstat` gave it
+    /// after (two entries only where a filesystem reports a different device for
+    /// a path than for its handle).
+    files: Vec<Key>,
 }
 
 impl Reserved {
@@ -592,54 +597,54 @@ impl Reserved {
         if !registry().insert(&path_key) {
             return None;
         }
-        let file = file_id_of_path(path).map(|(d, i)| Key::File(d, i));
-        if let Some(k) = &file {
-            if !registry().insert(k) {
+        let mut files = Vec::new();
+        if let Some((d, i)) = file_id_of_path(path) {
+            let k = Key::File(d, i);
+            if !registry().insert(&k) {
                 registry().remove(&path_key);
                 return None;
             }
+            files.push(k);
         }
         Some(Reserved {
             path: path_key,
-            file,
+            files,
         })
     }
 
     /// Reserve the file `file` really is, once it is open (it may have been
-    /// created just now, or replaced since [`Reserved::new`]). `false` if a thread
-    /// of this process holds it under another name.
-    fn adopt(&mut self, file: &File) -> bool {
+    /// created just now, or replaced since [`Reserved::new`]). `Err` names the key
+    /// a thread of this process holds it under, by another name.
+    fn adopt(&mut self, file: &File) -> Result<(), Key> {
         #[cfg(not(unix))]
         {
             let _ = file;
-            true
+            Ok(())
         }
         #[cfg(unix)]
         self.adopt_unix(file)
     }
 
     #[cfg(unix)]
-    fn adopt_unix(&mut self, file: &File) -> bool {
+    fn adopt_unix(&mut self, file: &File) -> Result<(), Key> {
         let Ok((d, i)) = os::file_id(file) else {
-            return true;
+            return Ok(());
         };
         let now = Key::File(d, i);
-        if self.file.as_ref() == Some(&now) {
-            return true;
+        if self.files.contains(&now) {
+            return Ok(());
         }
-        if let Some(old) = self.file.take() {
-            registry().remove(&old);
-        }
+        // Keep what `stat` said as well: it is what an alias will be looked up by.
         if registry().insert(&now) {
-            self.file = Some(now);
-            true
+            self.files.push(now);
+            Ok(())
         } else {
-            false
+            Err(now)
         }
     }
 
     fn release(&mut self) {
-        if let Some(k) = self.file.take() {
+        for k in self.files.drain(..) {
             registry().remove(&k);
         }
         registry().remove(&self.path);
@@ -768,8 +773,14 @@ fn test_is_locked(file: &File) -> std::io::Result<Peek> {
 /// child that finds it held by a different pid breaks it.
 struct Registry {
     owner: AtomicU32,
-    held: UnsafeCell<Vec<(u32, Key)>>,
+    held: UnsafeCell<Vec<Entry>>,
 }
+
+/// One held key of one process, and the descriptors parked on it: opened by a
+/// caller that found, after the open, that the file is held under this key.
+/// They stay open until the holder lets go, because closing one earlier would
+/// drop the holder's POSIX lock.
+type Entry = (u32, Key, Vec<File>);
 
 // SAFETY: `held` is only touched while `owner` is held (see `with`).
 unsafe impl Sync for Registry {}
@@ -784,7 +795,7 @@ fn registry() -> &'static Registry {
 }
 
 impl Registry {
-    fn with<R>(&self, f: impl FnOnce(&mut Vec<(u32, Key)>) -> R) -> R {
+    fn with<R>(&self, f: impl FnOnce(&mut Vec<Entry>) -> R) -> R {
         let pid = std::process::id();
         loop {
             match self
@@ -821,19 +832,54 @@ impl Registry {
     fn insert(&self, key: &Key) -> bool {
         let pid = std::process::id();
         self.with(|held| {
-            if held.iter().any(|(p, q)| *p == pid && q == key) {
+            if held.iter().any(|(p, q, _)| *p == pid && q == key) {
                 return false;
             }
             // Entries of a different pid are a forked-from parent's; drop them.
-            held.retain(|(p, _)| *p == pid);
-            held.push((pid, key.clone()));
+            held.retain(|(p, _, _)| *p == pid);
+            held.push((pid, key.clone(), Vec::new()));
             true
         })
     }
 
     fn remove(&self, key: &Key) {
         let pid = std::process::id();
-        self.with(|held| held.retain(|(p, q)| !(*p == pid && q == key)));
+        let mut freed = Vec::new();
+        self.with(|held| {
+            held.retain_mut(|(p, q, parked)| {
+                let gone = *p == pid && q == key;
+                if gone {
+                    freed.append(parked);
+                }
+                !gone
+            })
+        });
+        // Closed outside the registry's lock, and after the holder's own
+        // descriptor (a claim closes it before it leaves the registry).
+        drop(freed);
+    }
+
+    /// Park `file` on `key`'s holder, to be closed when the holder is released.
+    /// If the holder is already gone, nothing can be dropped by closing it.
+    fn park(&self, key: &Key, file: File) {
+        let pid = std::process::id();
+        let rejected =
+            self.with(
+                |held| match held.iter_mut().find(|(p, q, _)| *p == pid && q == key) {
+                    Some((_, _, parked)) => {
+                        parked.push(file);
+                        None
+                    }
+                    None => Some(file),
+                },
+            );
+        drop(rejected);
+    }
+
+    /// How many descriptors are parked (tests).
+    #[cfg(test)]
+    fn parked(&self) -> usize {
+        self.with(|held| held.iter().map(|(_, _, f)| f.len()).sum())
     }
 
     /// Discard everything, including a lock word left held by a thread that does
@@ -1299,6 +1345,35 @@ mod tests {
         assert_eq!(probe(&path), Probe::Held);
         assert!(held_by_another_process(&path));
         drop(claim);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A link to a claimed file made between the registry check and the open:
+    /// the probe cannot close its descriptor (that would drop the claim), so it
+    /// parks it with the holder, and the holder's release closes it.
+    #[cfg(unix)]
+    #[test]
+    fn an_alias_made_between_check_and_open_is_parked_not_leaked() {
+        let dir = tmp();
+        let path = dir.join("real.bgslock");
+        let claim = try_claim(&path).expect("claim");
+        let before = registry().parked();
+        for n in 0..5 {
+            let alias = dir.join(format!("late-{n}.bgslock"));
+            let (src, dst) = (path.clone(), alias.clone());
+            BEFORE_PROBE_OPEN.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    std::fs::hard_link(&src, &dst).unwrap();
+                }));
+            });
+            assert_eq!(probe(&alias), Probe::Held);
+            BEFORE_PROBE_OPEN.with(|h| *h.borrow_mut() = None);
+            assert!(held_by_another_process(&path), "claim survives probe {n}");
+        }
+        assert_eq!(registry().parked(), before + 5);
+        drop(claim);
+        assert_eq!(registry().parked(), before, "closed with the holder");
+        assert!(!held_by_another_process(&path));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
