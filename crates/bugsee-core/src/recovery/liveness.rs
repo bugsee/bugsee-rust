@@ -459,10 +459,16 @@ fn lock_identity(path: &Path) -> Option<(u64, u64)> {
 /// Remove the lock file at `path` only if it is still the file identified by
 /// `ident` (taken while we held it): a replacement session that reused the name
 /// keeps its own. Where there is no identity (Windows, where the sweep has let go
-/// of its claim before the rename) nothing is removed.
+/// of its claim before the rename) the file goes only if it is free.
 fn remove_lock_if_ours(path: &Path, ident: Option<(u64, u64)>) {
-    if ident.is_some() && lock_identity(path) == ident {
-        let _ = std::fs::remove_file(path);
+    if ident.is_some() {
+        if lock_identity(path) == ident {
+            let _ = std::fs::remove_file(path);
+        }
+    } else {
+        // No identity (Windows, where the claim is already dropped): take the file
+        // away only if nobody holds it, so a replacement session's lock stays.
+        crate::claim::remove_if_free(path);
     }
 }
 

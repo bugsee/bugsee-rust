@@ -21,8 +21,10 @@ fn tmp() -> PathBuf {
     p
 }
 
-/// What Windows does with a lock file that is held (open): reported for each
-/// operation the sweep and the recovery `Delete` use.
+/// What Windows does with a lock file that is held (open): the rename of the
+/// directory is refused (asserted); the other operations are reported, because
+/// they depend on the Windows version and the filesystem (Windows 11 NTFS lets
+/// a held file be unlinked, older versions and SMB shares do not).
 #[test]
 fn what_windows_allows_on_a_held_lock_file() {
     let data = tmp();
@@ -36,6 +38,9 @@ fn what_windows_allows_on_a_held_lock_file() {
 
     let rename = std::fs::rename(&dir, &gc);
     eprintln!("rename dir while held: {:?}", rename.as_ref().err());
+    // The one fact the sweep order depends on: a directory holding a held lock
+    // file cannot be renamed, so the sweep lets go of its claim first.
+    assert!(rename.is_err(), "rename of a directory with a held file");
     let at = if rename.is_ok() {
         gc.clone()
     } else {
