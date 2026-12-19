@@ -351,6 +351,10 @@ fn sweep(data_dir: &Path, id: GenerationId) {
     if touched_recently(&dir) || touched_recently(&crash) {
         return;
     }
+    // A leftover `.gc` of this id is `finish_sweep`'s to settle first.
+    if layout::gc_dir(data_dir, id).exists() {
+        return;
+    }
     // A generation with no `crash/` takes the same path as any other: the sweeper
     // makes the directory and locks there, so a creator resuming later either finds
     // it and fails its lock as `Held`, or loses its parent to the rename.
@@ -506,6 +510,9 @@ fn finish_sweep(data_dir: &Path, id: GenerationId) {
             // any session, or stays if none is free.
             if layout::crash_dir(&original).is_dir() {
                 let _ = std::fs::remove_dir_all(&gc);
+            } else if touched_recently(&original) {
+                // A bare directory made moments ago is most likely the live session
+                // rebuilding: leave the leftover for a later pass to settle.
             } else {
                 for k in 1..=16u64 {
                     let Some(ms) = id.ms.checked_add(k) else {

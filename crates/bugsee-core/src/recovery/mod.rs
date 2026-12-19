@@ -990,6 +990,7 @@ mod tests {
         std::fs::rename(gen_dir(&dir, gid(1)), &gc).unwrap();
         std::fs::write(layout::crash_dir(&gc).join(layout::ALIVE_NAME), "4242").unwrap();
         std::fs::create_dir_all(layout::parts_dir(&gen_dir(&dir, gid(1)))).unwrap(); // taken again, no crash/
+        set_mtime(&gen_dir(&dir, gid(1)), Duration::from_secs(3600));
         sweep_all(&dir, None);
         assert!(!gc.exists(), "not left to fail on every launch");
         let moved = layout::GenerationId {
@@ -1002,6 +1003,23 @@ mod tests {
                 .exists(),
             "the marked evidence is kept, under the next free id"
         );
+    }
+
+    #[test]
+    fn a_marked_leftover_beside_a_fresh_bare_original_is_left_and_the_original_is_not_swept() {
+        let dir = tmp();
+        seed(&dir, gid(1));
+        let gc = layout::gc_dir(&dir, gid(1));
+        std::fs::rename(gen_dir(&dir, gid(1)), &gc).unwrap();
+        std::fs::write(layout::crash_dir(&gc).join(layout::ALIVE_NAME), "4242").unwrap();
+        std::fs::create_dir_all(layout::parts_dir(&gen_dir(&dir, gid(1)))).unwrap();
+        sweep_all(&dir, None);
+        assert!(gc.exists(), "left for a later pass");
+        assert!(!layout::crash_dir(&gen_dir(&dir, gid(1))).exists());
+        // Aged, with the leftover still in the way: the sweep leaves it to finish_sweep.
+        set_mtime(&gen_dir(&dir, gid(1)), Duration::from_secs(3600));
+        sweep_all(&dir, None);
+        assert!(!gc.exists(), "moved by finish_sweep");
     }
 
     #[test]
