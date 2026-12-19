@@ -10,6 +10,8 @@
 //! The exception is [`modules::line`], which is class N (install time) and
 //! writes to any [`core::fmt::Write`]; it still uses `core` only.
 
+#![forbid(unsafe_code)]
+
 /// Capacity of a [`ByteWriter`]. The crash-info header (signal, code, address,
 /// time and one frame) is well under this; sized as the handler's stack budget
 /// requires, so it must not grow.

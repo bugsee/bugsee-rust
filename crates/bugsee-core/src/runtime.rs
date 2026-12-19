@@ -594,6 +594,27 @@ enum UploadMsg {
     Stop(Sender<()>),
 }
 
+/// The fork epoch ([`crate::fork::fork_epoch`]) whose lock registry has been reset
+/// (0: the original process, whose registry is its own).
+static REGISTRY_RESET_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Reset the process-wide claim registry for fork epoch `epoch`, unless it was
+/// already reset for it. Returns whether it reset. Epoch 0 is the original
+/// process, whose registry is its own, so it never resets.
+///
+/// # Safety
+///
+/// As [`crate::claim::reset_after_fork`], for the first call with a new epoch.
+#[doc(hidden)]
+pub unsafe fn reset_claim_registry_once_per_epoch(epoch: u64) -> bool {
+    if REGISTRY_RESET_EPOCH.swap(epoch, Ordering::SeqCst) == epoch {
+        return false;
+    }
+    // SAFETY: forwarded to the caller.
+    unsafe { crate::claim::reset_after_fork() };
+    true
+}
+
 /// The running capture pipeline.
 pub struct Recorder {
     tx: Sender<Msg>,
@@ -823,12 +844,27 @@ impl Recorder {
     /// mid-enqueue).
     ///
     /// `sampler` replaces the telemetry sampler, which died with the worker.
+    ///
+    /// **Contract** (not enforced by the type): call it only in a fork child, never
+    /// concurrently with another revival, and before any thread of the child uses
+    /// the claim registry. It resets that registry once per fork epoch.
     pub fn revive_after_fork(
         &mut self,
         sampler: Option<Box<dyn TelemetrySampler>>,
     ) -> std::io::Result<()> {
         // The registry of held claims is the parent's, and may be mid-update.
-        crate::claim::reset_after_fork();
+        // Once per fork epoch for the whole process (not per recorder): a retry
+        // after a failed attempt, or a second recorder, may already have threads
+        // taking claims. The original process is epoch 0 and never resets.
+        //
+        // SAFETY: the threads that use the registry (the worker, uploader and
+        // crash-flush helper of every recorder, and the recovery pass) were the
+        // parent's and do not exist in the child, and the first revival of an
+        // epoch resets before it starts any thread of its own (every later one
+        // skips). The caller (the `bugsee` facade) serialises revivals and starts
+        // no claim on a host thread before the first one has finished; see the
+        // contract on this method.
+        unsafe { reset_claim_registry_once_per_epoch(crate::fork::fork_epoch()) };
 
         // The parent's threads are not ours to join; drop their handles without
         // running anything.

@@ -7,6 +7,8 @@
 //! The names are what every writer and the reader share, so none of them may be
 //! spelled anywhere else. Path helpers are added by the steps that need them.
 
+#![forbid(unsafe_code)]
+
 /// Extension of SDK-owned data files.
 pub const FILE_EXT: &str = "bgsfile";
 /// Extension of SDK-owned markers and bookkeeping files.

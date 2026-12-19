@@ -1,6 +1,8 @@
 //! Readers of the crash evidence files, tolerant of unknown keys and of the
 //! older module-map shapes.
 
+#![forbid(unsafe_code)]
+
 use std::path::Path;
 
 /// A module from the install-time map.

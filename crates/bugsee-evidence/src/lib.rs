@@ -8,13 +8,18 @@
 //! - [`parse`]: the readers of `crash_info.bgsfile` and `crash_modules.bgsfile`;
 //! - [`format`]: their renderers, `core`-only and allocation-free so the crash
 //!   handler can use them;
-//! - [`signal`]: the signal vocabulary, including the Windows exception mapping.
+//! - [`signal`]: the signal vocabulary, including the Windows exception mapping;
+//! - [`lock`]: the cross-process claim primitive (OS byte-range locks).
 //!
-//! The crate depends on no other `bugsee-*` crate and contains no `unsafe` code.
+//! The crate depends on no other `bugsee-*` crate and contains `unsafe` only in [`lock`].
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod format;
 pub mod layout;
+// The one `unsafe` module: OS lock FFI and the fork-safe registry. Every `unsafe`
+// block in it carries a `// SAFETY:` comment.
+#[allow(unsafe_code)]
+pub mod lock;
 pub mod parse;
 pub mod signal;
