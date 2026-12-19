@@ -27,7 +27,7 @@ pub(crate) use bugsee_evidence::lock::{network_filesystem, probe_exclusion, Excl
 pub(crate) use bugsee_evidence::lock::{probe, warn_if_locks_do_not_exclude, Probe};
 #[cfg(test)]
 pub(crate) use bugsee_evidence::lock::{
-    BEFORE_PROBE_OPEN, FORCE_NONEXCLUSIVE, FORCE_UNAVAILABLE, FORCE_UNSUPPORTED,
+    AFTER_ACQUIRE_OPEN, BEFORE_PROBE_OPEN, FORCE_NONEXCLUSIVE, FORCE_UNAVAILABLE, FORCE_UNSUPPORTED,
 };
 
 /// Try to claim `path` (created if absent). `None` if another process, or another

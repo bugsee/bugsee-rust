@@ -426,8 +426,11 @@ fn is_the_file_at(file: &std::fs::File, path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        // Not `dev`: some layered filesystems report a different device for a
+        // handle and for its path. A handle with no links left was unlinked; one
+        // whose inode differs from the path's was replaced.
         match (file.metadata(), std::fs::metadata(path)) {
-            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            (Ok(a), Ok(b)) => a.nlink() > 0 && a.ino() == b.ino(),
             _ => false,
         }
     }

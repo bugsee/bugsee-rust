@@ -80,7 +80,7 @@ pub fn remove_legacy(data_dir: &Path) {
             let Some(n) = parse_number(&name) else {
                 continue;
             };
-            if keep.is_kept(n) {
+            if keep.is_kept(n) || !looks_like_old_parts(&entry.path()) {
                 continue;
             }
             remove_entry(&entry.path());
@@ -166,6 +166,22 @@ fn parse_number(s: &str) -> Option<u64> {
         return None;
     }
     s.parse().ok()
+}
+
+/// Whether `parts/<n>` holds what the old layout put there: numbered part folders
+/// and the evidence, scope, context and panic files. A host's own directory that
+/// happens to be named by digits has other things in it and is left alone.
+fn looks_like_old_parts(dir: &Path) -> bool {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    read.flatten().all(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        parse_number(&name).is_some()
+            || ["crash", "panic", "scope", "context", "minidump", "monitor"]
+                .iter()
+                .any(|p| name.starts_with(p))
+    })
 }
 
 fn remove_entry(path: &Path) {
@@ -388,6 +404,8 @@ mod tests {
         std::fs::create_dir_all(data.join("sessions/web")).unwrap();
         std::fs::write(data.join("sessions/web/s1"), "x").unwrap();
         std::fs::write(data.join("sessions/notes.txt"), "x").unwrap();
+        std::fs::create_dir_all(data.join("parts/2024/reports")).unwrap();
+        std::fs::write(data.join("parts/2024/reports/q1.pdf"), "x").unwrap();
         std::fs::create_dir_all(data.join("parts/uploads")).unwrap();
         std::fs::write(data.join("parts/uploads/a"), "x").unwrap();
         std::fs::write(data.join("parts/12ab"), "x").unwrap();
@@ -405,6 +423,7 @@ mod tests {
             "sessions/web/s1",
             "sessions/notes.txt",
             "parts/uploads/a",
+            "parts/2024/reports/q1.pdf",
             "parts/12ab",
             "health/readme",
             "sessions/2026.notes",
@@ -413,5 +432,20 @@ mod tests {
         ] {
             assert!(data.join(kept).exists(), "{kept} is not the old layout's");
         }
+    }
+
+    #[test]
+    fn a_session_an_older_build_is_recovering_is_left_alone() {
+        let data = tmp();
+        old_session(&data, 1, "0");
+        let _held = try_claim(&data.join("sessions/1.recover.lock")).unwrap();
+        remove_legacy(&data);
+        assert!(data.join("sessions/1.alive").exists());
+        assert!(data.join("parts/1").exists());
+        assert!(data.join("health/1.live").exists());
+        drop(_held);
+        remove_legacy(&data);
+        assert!(!data.join("sessions/1.alive").exists());
+        assert!(!data.join("parts/1").exists());
     }
 }

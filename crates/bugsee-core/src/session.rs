@@ -300,6 +300,7 @@ mod tests {
         fn drop(&mut self) {
             AFTER_MKDIR.with(|h| *h.borrow_mut() = None);
             AFTER_MARKER.with(|h| *h.borrow_mut() = None);
+            crate::claim::AFTER_ACQUIRE_OPEN.with(|h| *h.borrow_mut() = None);
             crate::claim::FORCE_UNAVAILABLE.with(|f| f.set(None));
             crate::claim::FORCE_UNSUPPORTED.with(|f| f.set(false));
         }
@@ -480,6 +481,34 @@ mod tests {
             *h.borrow_mut() = Some(Box::new(|gen| std::fs::remove_dir_all(gen).unwrap()));
         });
         assert!(Session::begin(&dir).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_that_keeps_vanishing_under_the_claim_keeps_the_heartbeat_path() {
+        let _hooks = Hooks;
+        let dir = tmp();
+        // Every open of a lock file is followed by its unlink: the claim runs out of
+        // retries and is unavailable, which is not a sweeper's `Held`.
+        let root = layout::generations_dir(&dir);
+        crate::claim::AFTER_ACQUIRE_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+                    let _ = std::fs::remove_file(
+                        layout::crash_dir(&e.path()).join(layout::ALIVE_LOCK_NAME),
+                    );
+                }
+            }));
+        });
+        let session = Session::begin(&dir).unwrap();
+        assert!(session._lock.is_none());
+        let crash = layout::crash_dir(&session.generation_dir());
+        assert!(!crash.join(layout::ALIVE_LOCK_NAME).exists());
+        assert!(
+            crash.join(layout::ALIVE_BEAT_NAME).exists(),
+            "heartbeat path"
+        );
+        assert!(crash.join(layout::ALIVE_NAME).exists());
     }
 
     #[test]
