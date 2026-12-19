@@ -72,7 +72,13 @@
 //! rather than failing the build, which is what lets the iOS C ABI link at all.
 //! Native crash capture for iOS needs its own backend; it is not provided here.
 
-#[cfg(any(windows, test))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "windows",
+    test
+))]
 mod sinks;
 #[cfg(windows)]
 mod windows_hooks;
@@ -102,6 +108,8 @@ mod imp {
     use bugsee_native_api::CrashSignals;
     use std::path::PathBuf;
 
+    #[cfg(unix)]
+    use self::posix::WRITER;
     #[cfg(any(unix, windows))]
     use crate::budget::Watchdog;
     #[cfg(windows)]
@@ -110,12 +118,14 @@ mod imp {
     pub use crate::budget::{wedge_handler_for_test, WATCHDOG_EXIT_CODE};
     #[cfg(windows)]
     use crate::policy::{accepts_code, exception_to_signal};
-    #[cfg(windows)]
+    #[cfg(any(unix, windows))]
     use crate::sinks::SinkSet;
     #[cfg(windows)]
     use crate::windows_hooks::{self, CrashContext};
-    #[cfg(windows)]
+    #[cfg(any(unix, windows))]
     use bugsee_native_api::{CrashEvent, EvidenceSink, FrameDemand, Outcome, Ticket};
+    #[cfg(unix)]
+    use bugsee_native_api::{EventKind, Origin, SetTicket};
 
     /// Max crashing-thread frames captured for the dedup signature.
     // Gated to the platforms whose handler actually captures frames. Widening
@@ -252,7 +262,8 @@ mod imp {
 
         #[cfg(unix)]
         {
-            posix::install(signals.bits())?;
+            let sinks: &'static SinkSet = Box::leak(Box::new(build_sink_set()));
+            posix::install(signals.bits(), sinks)?;
             Ok(InProcessGuard { _private: () })
         }
         #[cfg(windows)]
@@ -489,7 +500,7 @@ mod imp {
     /// observed before the sink set is published through `with_sink` (which
     /// arrives later). The sinks are taken when a handler is installed; the flush
     /// tap is read at every flush.
-    #[cfg(windows)]
+    #[cfg(any(unix, windows))]
     mod test_seams {
         use super::*;
         use std::sync::{Arc, Mutex};
@@ -543,7 +554,7 @@ mod imp {
 
     /// Add a secondary sink to the set the next [`install`](crate::install) builds
     /// (at most two; the rest are ignored). Tests only.
-    #[cfg(windows)]
+    #[cfg(any(unix, windows))]
     #[doc(hidden)]
     pub fn add_secondary_sink_for_test(sink: std::sync::Arc<dyn EvidenceSink + Send + Sync>) {
         if let Ok(mut v) = test_seams::SECONDARIES.lock() {
@@ -553,7 +564,7 @@ mod imp {
 
     /// Mirror every call the next installed set makes on its primary sink to
     /// `sink`, which observes and decides nothing. Tests only.
-    #[cfg(windows)]
+    #[cfg(any(unix, windows))]
     #[doc(hidden)]
     pub fn tap_primary_sink_for_test(sink: std::sync::Arc<dyn EvidenceSink + Send + Sync>) {
         if let Ok(mut tap) = test_seams::PRIMARY_TAP.lock() {
@@ -562,7 +573,7 @@ mod imp {
     }
 
     /// Call `f` where the in-flight flush runs (just before it). Tests only.
-    #[cfg(windows)]
+    #[cfg(any(unix, windows))]
     #[doc(hidden)]
     pub fn tap_flush_for_test(f: fn()) {
         test_seams::FLUSH_TAP.store(f as usize, core::sync::atomic::Ordering::SeqCst);
@@ -570,7 +581,7 @@ mod imp {
 
     /// The set a handler is installed with: the in-process writer and, only when
     /// a test asked for them, a tap on it and secondary sinks.
-    #[cfg(windows)]
+    #[cfg(any(unix, windows))]
     fn build_sink_set() -> SinkSet {
         let primary: &'static dyn EvidenceSink = match test_seams::PRIMARY_TAP
             .lock()
@@ -621,13 +632,10 @@ mod imp {
     #[cfg(any(unix, windows))]
     #[inline(never)]
     fn flush_inflight_events() {
-        #[cfg(windows)]
-        {
-            let tap = test_seams::FLUSH_TAP.load(core::sync::atomic::Ordering::SeqCst);
-            if tap != 0 {
-                // SAFETY: only ever stored from a `fn()` by `tap_flush_for_test`.
-                unsafe { core::mem::transmute::<usize, fn()>(tap)() };
-            }
+        let tap = test_seams::FLUSH_TAP.load(core::sync::atomic::Ordering::SeqCst);
+        if tap != 0 {
+            // SAFETY: only ever stored from a `fn()` by `tap_flush_for_test`.
+            unsafe { core::mem::transmute::<usize, fn()>(tap)() };
         }
         let ms = INFLIGHT_FLUSH_BUDGET_MS.load(core::sync::atomic::Ordering::Relaxed);
         let _ = bugsee_core::crash_flush::flush_for_crash(std::time::Duration::from_millis(ms));
@@ -715,14 +723,6 @@ mod imp {
             let (pc, fp, _sp) = unsafe { context_regs(uc as *const DarwinUcontext) };
             Regs { pc, fp }
         }
-    }
-
-    /// Persist the GUARANTEED marker header (signal/code/addr/time): cheap and
-    /// async-signal-safe, so it can be written before the host handler runs.
-    #[cfg(unix)]
-    fn on_crash_header(path_cbytes: &[PathChar], signo: i32, code: i32, addr: usize, pc: usize) {
-        // SAFETY: async-signal-safe writes to a path that outlives the process.
-        unsafe { write_marker(path_cbytes, signo, code, addr, pc) }
     }
 
     /// Run the unwind on a stack of the SDK's own when the signal stack is too
@@ -2173,7 +2173,9 @@ mod imp {
         use super::*;
         use core::cell::UnsafeCell;
         use core::mem::MaybeUninit;
-        use core::sync::atomic::{AtomicI32, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+        use core::sync::atomic::{
+            AtomicI32, AtomicPtr, AtomicU16, AtomicU64, AtomicUsize, Ordering,
+        };
 
         const SIGNALS: [libc::c_int; 6] = [
             libc::SIGABRT,
@@ -2234,6 +2236,12 @@ mod imp {
         static STATE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
         /// Mirror of the above for the handler (which must not lock).
         static ARMED: AtomicUsize = AtomicUsize::new(0);
+        /// The sink set the handler drives, published by `install`.
+        static SINKS: AtomicPtr<SinkSet> = AtomicPtr::new(core::ptr::null_mut());
+        /// The marker path the header now in `crash_info.bgsfile` was written to,
+        /// stored (under `WRITING`) just before `OWNER`: whoever finds `OWNER` equal
+        /// to its generation, under the latch, extends or deletes that file.
+        static HEADER_PATH: AtomicPtr<Vec<PathChar>> = AtomicPtr::new(core::ptr::null_mut());
         /// Thread currently writing (or deleting) the marker (0 = none).
         static WRITING: AtomicI32 = AtomicI32::new(0);
         /// Bumped by every marker header written, under `WRITING`: whoever deletes
@@ -2451,8 +2459,12 @@ mod imp {
         /// A second install while one is live (a relaunch installs the new handler
         /// before the old guard drops) makes `mask` the active set: signals newly
         /// selected are armed, ones no longer selected are given back.
-        pub(super) fn install(mask: u16) -> std::io::Result<()> {
+        pub(super) fn install(mask: u16, sinks: &'static SinkSet) -> std::io::Result<()> {
             let mut count = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            // Published before any signal can be armed, and replaced by a later
+            // install (the old set is leaked, as a handler on another thread may
+            // still be reading it).
+            SINKS.store(sinks as *const SinkSet as *mut SinkSet, Ordering::Release);
             if *count > 0 {
                 // SAFETY: `STATE` is held, the only writer of `PREVIOUS` and the mask.
                 unsafe { rearm(mask) }?;
@@ -2674,14 +2686,17 @@ mod imp {
 
         /// Append the unwound frames to the marker THIS handler wrote (generation
         /// `generation`) — unless something else owns `crash_info.bgsfile` by now.
-        unsafe fn complete_report(tid: i32, path: &[PathChar], regs: Regs, generation: u64) {
+        unsafe fn complete_report(tid: i32, regs: Regs, generation: u64) {
             lock_writing(tid);
             if OWNER.load(Ordering::Acquire) == generation
                 && FRAMED.load(Ordering::Acquire) != generation
             {
                 FRAMED.store(generation, Ordering::Release);
                 let watchdog = Watchdog::arm();
-                on_crash_frames(path, regs);
+                // SAFETY: stored (a leaked box) before `OWNER` took this generation.
+                if let Some(path) = unsafe { HEADER_PATH.load(Ordering::Acquire).as_ref() } {
+                    on_crash_frames(path, regs);
+                }
                 watchdog.disarm();
             }
             WRITING.store(0, Ordering::Release);
@@ -2700,23 +2715,9 @@ mod imp {
             sig
         }
 
-        /// The marker header for `sig`.
-        unsafe fn write_header(
-            path: &[PathChar],
-            sig: libc::c_int,
-            info: *const libc::siginfo_t,
-            pc: usize,
-        ) {
-            // SAFETY: `info` is the kernel's siginfo for a fault signal.
-            unsafe {
-                let addr = fault_address(info, sig);
-                on_crash_header(path, recorded_signal(sig), (*info).si_code, addr, pc);
-            }
-        }
-
         /// Register this fault as in flight and, if it is the only one, write its
-        /// marker header. Returns `(first, generation)`; generation 0 means no
-        /// header was written.
+        /// marker header. Returns the header's generation; 0 means no header was
+        /// written.
         ///
         /// Only the FIRST in-flight fault writes up front. A second one would
         /// overwrite the first's header, and if the second is the one the host
@@ -2726,26 +2727,21 @@ mod imp {
         /// Kept out of line, like the other phases below, so the stack it needs is
         /// released before unwinding starts.
         #[inline(never)]
-        unsafe fn record_header(
-            tid: i32,
-            path: *mut Vec<PathChar>,
-            sig: libc::c_int,
-            info: *mut libc::siginfo_t,
-            pc: usize,
-        ) -> (bool, u64) {
+        unsafe fn record_header(tid: i32, path: *mut Vec<PathChar>, ev: &CrashEvent) -> u64 {
             lock_writing(tid);
             let first = IN_FLIGHT.fetch_add(1, Ordering::AcqRel) == 0;
             let mut generation = 0;
             if first && !path.is_null() {
                 let watchdog = Watchdog::arm();
                 // SAFETY: the path is a leaked box.
-                unsafe { write_header(&*path, sig, info, pc) };
+                unsafe { write_marker(&*path, ev.signo, ev.code, ev.address, ev.pc) };
                 watchdog.disarm();
                 generation = GEN.fetch_add(1, Ordering::AcqRel) + 1;
+                HEADER_PATH.store(path, Ordering::Release);
                 OWNER.store(generation, Ordering::Release);
             }
             WRITING.store(0, Ordering::Release);
-            (first, generation)
+            generation
         }
 
         /// Record whether the host did nothing about this fault; `true` once the same
@@ -2805,58 +2801,210 @@ mod imp {
                 && EARLY.load(Ordering::Acquire) != owner
         }
 
-        /// A fault that did not write its header up front and has turned out fatal:
-        /// write the whole report now.
+        /// A fault that has no header of its own on disk and is now known fatal:
+        /// write its report now (the header alone for a sent `SIGABRT`, which asks
+        /// for nothing more: the unwind is not async-signal-safe and that one runs
+        /// nested inside a host handler, possibly on a small alternate stack where a
+        /// re-fault would end the process of `SIGSEGV` instead). Nothing is written
+        /// when `crash_info.bgsfile` already holds a complete report.
         #[inline(never)]
-        unsafe fn report_unrecorded(
-            tid: i32,
-            path: &[PathChar],
-            sig: libc::c_int,
-            info: *const libc::siginfo_t,
-            regs: Regs,
-        ) {
-            lock_writing(tid);
+        unsafe fn report_unrecorded(ev: &CrashEvent) {
+            let path = MARKER_PATH.load(Ordering::Acquire);
+            if path.is_null() {
+                return;
+            }
+            lock_writing(ev.tid as i32);
             if report_is_complete() {
                 WRITING.store(0, Ordering::Release);
                 return;
             }
             let watchdog = Watchdog::arm();
-            // SAFETY: `info` is the kernel's siginfo for this fault.
-            unsafe { write_header(path, sig, info, regs.pc) };
+            // SAFETY: the path is a leaked box.
+            unsafe { write_marker(&*path, ev.signo, ev.code, ev.address, ev.pc) };
             let generation = GEN.fetch_add(1, Ordering::AcqRel) + 1;
+            HEADER_PATH.store(path, Ordering::Release);
             OWNER.store(generation, Ordering::Release);
             FRAMED.store(generation, Ordering::Release);
-            on_crash_frames(path, regs);
+            if ev.frames == FrameDemand::Full {
+                // SAFETY: as above.
+                on_crash_frames(
+                    unsafe { &*path },
+                    Regs {
+                        pc: ev.pc,
+                        fp: ev.fp,
+                    },
+                );
+            }
             watchdog.disarm();
             WRITING.store(0, Ordering::Release);
         }
 
-        /// The process is going to die of this fault: make sure `crash_info.bgsfile` has a
-        /// complete report of it.
-        #[inline(never)]
-        unsafe fn finish_fatal(
-            tid: i32,
-            path: *mut Vec<PathChar>,
-            sig: libc::c_int,
-            info: *const libc::siginfo_t,
-            regs: Regs,
-            generation: u64,
-        ) {
-            if path.is_null() {
-                return;
+        /// The in-process writer behind [`EvidenceSink`]: the marker state machine
+        /// of this module (`WRITING`, `OWNER`, `FRAMED`, `EARLY`, `GEN`,
+        /// `IN_FLIGHT`), unchanged, called through the sink set. A ticket is the
+        /// generation of the header `begin` wrote (0, `NONE`, when this fault was
+        /// not the first in flight or had no marker path).
+        ///
+        /// The front-end still owns the chain slots, the host call and the
+        /// `end_flight` decrement.
+        pub(crate) struct InProcessWriter;
+
+        pub(crate) static WRITER: InProcessWriter = InProcessWriter;
+
+        // SAFETY: class S. Every method is the signal-safe code it replaced (raw
+        // `open`, `write`, `unlink` on fixed buffers, atomics and the marker latch);
+        // `unwind`, and a `commit` under `Ticket::NONE`, walk the stack, best effort.
+        unsafe impl EvidenceSink for InProcessWriter {
+            #[inline(never)]
+            fn begin(&self, ev: &CrashEvent) -> Ticket {
+                let path = MARKER_PATH.load(Ordering::Acquire);
+                // SAFETY: the path is a leaked box or null.
+                Ticket::from_raw(unsafe { record_header(ev.tid as i32, path, ev) })
             }
-            // SAFETY: the path is a leaked box.
-            unsafe {
-                if generation != 0 {
-                    let _ =
-                        EARLY.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire);
-                    complete_report(tid, &*path, regs, generation);
-                } else {
-                    report_unrecorded(tid, &*path, sig, info, regs);
+
+            #[inline(never)]
+            fn unwind(&self, ev: &CrashEvent, t: Ticket) {
+                // `NONE`: there is no header of this event to extend.
+                if !t.is_none() {
+                    let regs = Regs {
+                        pc: ev.pc,
+                        fp: ev.fp,
+                    };
+                    // SAFETY: `t` is a generation `begin` returned.
+                    unsafe { complete_report(ev.tid as i32, regs, t.raw()) };
                 }
             }
-            // Only now, with the marker complete and the latch released.
-            flush_inflight_events();
+
+            #[inline(never)]
+            fn commit(&self, ev: &CrashEvent, t: Ticket) -> Outcome {
+                // Under a ticket the header is on disk and `unwind` completed it.
+                // With none, the whole report is written here.
+                if t.is_none() {
+                    // SAFETY: `ev` is a fault's own event.
+                    unsafe { report_unrecorded(ev) };
+                }
+                Outcome::Done
+            }
+
+            #[inline(never)]
+            fn fatal_decided(&self, t: Ticket) {
+                if !t.is_none() {
+                    // The process is dying of this very fault now: it is no longer
+                    // "possibly recovered", so a later report may not replace it.
+                    let generation = t.raw();
+                    let _ =
+                        EARLY.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire);
+                }
+            }
+
+            #[inline(never)]
+            fn retract(&self, t: Ticket) {
+                if !t.is_none() {
+                    // SAFETY: `t` is a generation `begin` returned.
+                    unsafe { drop_marker(gettid(), t.raw()) };
+                }
+            }
+        }
+
+        /// The recorded event of a fault signal, built from what the handler has.
+        /// A fixed-size value on the caller's frame; nothing here allocates.
+        ///
+        /// `time_ms` is 0 (the writer stamps the header itself, as it always did)
+        /// and `fault_seq` is 0 (no sink needs a request identity yet).
+        ///
+        /// # Safety
+        /// `info` is the kernel's siginfo for `sig`.
+        #[inline(always)]
+        unsafe fn fault_event(
+            tid: i32,
+            sig: libc::c_int,
+            info: *const libc::siginfo_t,
+            uc: *const libc::c_void,
+            regs: Regs,
+            frames: FrameDemand,
+            may_recover: bool,
+        ) -> CrashEvent {
+            // SAFETY: per the contract.
+            let (code, address) = unsafe { ((*info).si_code, fault_address(info, sig)) };
+            CrashEvent {
+                kind: EventKind::Signal,
+                origin: if is_sent(code) {
+                    Origin::SentSignal
+                } else {
+                    Origin::Fault
+                },
+                may_recover,
+                frames,
+                signo: recorded_signal(sig),
+                code,
+                native_code: 0,
+                address,
+                pc: regs.pc,
+                fp: regs.fp,
+                sp: 0,
+                tid: tid as u32,
+                fault_seq: 0,
+                time_ms: 0,
+                saved: core::ptr::null(),
+                ctx: uc,
+            }
+        }
+
+        /// `begin` on the sink set: the header, if this is the first fault in
+        /// flight. The event is built here, not in `handler`, so its frame is gone
+        /// before the host handler is called.
+        #[inline(never)]
+        unsafe fn begin_phase(
+            sinks: &SinkSet,
+            tid: i32,
+            sig: libc::c_int,
+            info: *const libc::siginfo_t,
+            uc: *const libc::c_void,
+            regs: Regs,
+        ) -> SetTicket {
+            // SAFETY: kernel-provided siginfo.
+            let ev = unsafe { fault_event(tid, sig, info, uc, regs, FrameDemand::Full, true) };
+            sinks.begin(&ev)
+        }
+
+        /// The primary's `unwind`, ahead of the host handler (small alternate
+        /// stack).
+        #[inline(never)]
+        unsafe fn unwind_phase(
+            sinks: &SinkSet,
+            t: &SetTicket,
+            tid: i32,
+            sig: libc::c_int,
+            info: *const libc::siginfo_t,
+            uc: *const libc::c_void,
+            regs: Regs,
+        ) {
+            // SAFETY: kernel-provided siginfo.
+            let ev = unsafe { fault_event(tid, sig, info, uc, regs, FrameDemand::Full, true) };
+            sinks.unwind(&ev, t);
+        }
+
+        /// The process is going to die of this fault: make sure `crash_info.bgsfile`
+        /// has a complete report of it, then run the in-flight flush. Only called
+        /// when there is a marker path or a header already written. `unwound` says
+        /// the frames were already written ahead of the host handler.
+        // One argument over clippy's limit: the fault's own identity (tid, signal,
+        // siginfo, context, registers), the ticket and the early-unwind flag.
+        #[allow(clippy::too_many_arguments)]
+        #[inline(never)]
+        unsafe fn finish_fatal(
+            sinks: &SinkSet,
+            tid: i32,
+            sig: libc::c_int,
+            info: *const libc::siginfo_t,
+            uc: *const libc::c_void,
+            regs: Regs,
+            t: &SetTicket,
+            unwound: bool,
+        ) {
+            // SAFETY: kernel-provided siginfo.
+            let ev = unsafe { fault_event(tid, sig, info, uc, regs, FrameDemand::Full, false) };
+            sinks.fatal(&ev, t, unwound, true);
         }
 
         /// The interrupted registers, to tell whether a host changed anything.
@@ -3124,11 +3272,17 @@ mod imp {
 
         /// The host recovered: drop the marker — if it is still the one we wrote.
         #[inline(never)]
-        unsafe fn drop_marker(tid: i32, path: *mut Vec<PathChar>, generation: u64) {
+        unsafe fn drop_marker(tid: i32, generation: u64) {
             lock_writing(tid);
             if OWNER.load(Ordering::Acquire) == generation {
-                // SAFETY: unlink of the leaked, NUL-terminated path.
-                unsafe { libc::unlink((*path).as_ptr() as *const libc::c_char) };
+                // SAFETY: unlink of the leaked, NUL-terminated path the header
+                // went to (stored before `OWNER` took this generation).
+                unsafe {
+                    let path = HEADER_PATH.load(Ordering::Acquire);
+                    if !path.is_null() {
+                        libc::unlink((*path).as_ptr() as *const libc::c_char);
+                    }
+                }
                 OWNER.store(0, Ordering::Release);
             }
             WRITING.store(0, Ordering::Release);
@@ -3138,49 +3292,39 @@ mod imp {
         /// handler that aborts): the process is dying of the ORIGINAL fault, whose
         /// report is still missing its frames.
         #[inline(never)]
-        unsafe fn finish_original_report(tid: i32, path: *mut Vec<PathChar>) {
+        unsafe fn finish_original_report(sinks: &SinkSet, tid: i32, path: *mut Vec<PathChar>) {
             let Some(slot) = find_chain(tid) else {
                 return;
             };
-            if path.is_null() {
+            let generation = slot.generation.load(Ordering::Acquire);
+            if path.is_null() && generation == 0 {
                 return;
             }
-            let regs = Regs {
+            // Built from what the chain slot keeps: no saved registers, and no
+            // ticket of any sink but the primary's (the generation of the header
+            // the original fault wrote, 0 when it was not first in flight, in which
+            // case the report is written whole under `NONE`).
+            let ev = CrashEvent {
+                kind: EventKind::Signal,
+                origin: Origin::NestedAbort,
+                may_recover: false,
+                frames: FrameDemand::Full,
+                signo: slot.sig.load(Ordering::Acquire),
+                code: slot.code.load(Ordering::Acquire),
+                native_code: 0,
+                address: slot.addr.load(Ordering::Acquire),
                 pc: slot.pc.load(Ordering::Acquire),
                 fp: slot.fp.load(Ordering::Acquire),
+                sp: 0,
+                tid: tid as u32,
+                fault_seq: 0,
+                time_ms: 0,
+                saved: core::ptr::null(),
+                ctx: core::ptr::null(),
             };
-            let generation = slot.generation.load(Ordering::Acquire);
-            // SAFETY: the path is a leaked box.
-            unsafe {
-                if generation != 0 {
-                    // The process is dying of this very fault now.
-                    let _ =
-                        EARLY.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire);
-                    complete_report(tid, &*path, regs, generation);
-                    flush_inflight_events();
-                    return;
-                }
-                // The original fault was not the first in flight, so it wrote no
-                // header: write its whole report from what was saved.
-                lock_writing(tid);
-                if !report_is_complete() {
-                    let watchdog = Watchdog::arm();
-                    on_crash_header(
-                        &*path,
-                        slot.sig.load(Ordering::Acquire),
-                        slot.code.load(Ordering::Acquire),
-                        slot.addr.load(Ordering::Acquire),
-                        regs.pc,
-                    );
-                    let generation = GEN.fetch_add(1, Ordering::AcqRel) + 1;
-                    OWNER.store(generation, Ordering::Release);
-                    FRAMED.store(generation, Ordering::Release);
-                    on_crash_frames(&*path, regs);
-                    watchdog.disarm();
-                }
-                WRITING.store(0, Ordering::Release);
-                flush_inflight_events();
-            }
+            let mut t = SetTicket::NONE;
+            t.set(0, Ticket::from_raw(generation));
+            sinks.fatal(&ev, &t, false, true);
         }
 
         /// Was this signal sent with `kill` (`SI_USER`)? Only Linux says so reliably:
@@ -3200,32 +3344,25 @@ mod imp {
         }
 
         /// A SIGABRT that was sent (not the host's `abort()`) is ending the process:
-        /// report it as itself. Header only — the unwind is not async-signal-safe
-        /// and this runs nested inside a host handler, possibly on a small alternate
-        /// stack, where a re-fault would end the process of SIGSEGV instead.
+        /// report it as itself. Header only (see [`report_unrecorded`]). No `begin`
+        /// ran for it, so it is committed under `NONE`.
         #[inline(never)]
         unsafe fn report_sent_abort(
+            sinks: &SinkSet,
             tid: i32,
             path: *mut Vec<PathChar>,
             sig: libc::c_int,
             info: *const libc::siginfo_t,
-            pc: usize,
+            uc: *const libc::c_void,
+            regs: Regs,
         ) {
             if path.is_null() {
                 return;
             }
-            lock_writing(tid);
-            if !report_is_complete() {
-                let watchdog = Watchdog::arm();
-                // SAFETY: the path is a leaked box; `info` is the kernel's siginfo.
-                unsafe { write_header(&*path, sig, info, pc) };
-                let generation = GEN.fetch_add(1, Ordering::AcqRel) + 1;
-                OWNER.store(generation, Ordering::Release);
-                FRAMED.store(generation, Ordering::Release);
-                watchdog.disarm();
-            }
-            WRITING.store(0, Ordering::Release);
-            flush_inflight_events();
+            // SAFETY: kernel-provided siginfo.
+            let ev =
+                unsafe { fault_event(tid, sig, info, uc, regs, FrameDemand::HeaderOnly, false) };
+            sinks.fatal(&ev, &SetTicket::NONE, false, true);
         }
 
         /// Is this `SIGABRT` raised from inside the host handler we called?
@@ -3327,6 +3464,17 @@ mod imp {
                 unsafe { die_of(sig, info) };
                 return;
             }
+            // Published by `install` before the first signal was armed, so never
+            // null here; there is nothing to record with if it somehow were.
+            let Some(sinks) = (unsafe { SINKS.load(Ordering::Acquire).as_ref() }) else {
+                unsafe { die_of(sig, info) };
+                return;
+            };
+            // Whether a marker path was published when the fault arrived. The
+            // sinks read the path themselves (the same box unless a relaunch or a
+            // fork child's install swaps it mid-fault, in which case a report is
+            // written to the file its own header went to, or to the newest one
+            // when it has none).
             let path = MARKER_PATH.load(Ordering::Acquire);
             if aborting_inside_host(tid, sig) {
                 // A SIGABRT inside the host handler we called is, nearly always,
@@ -3342,19 +3490,21 @@ mod imp {
                 // here, as `abort()` would a moment later, so nothing is swallowed.
                 if unsafe { sent_by_kill(info) } {
                     let regs = unsafe { regs_of(uc) };
-                    unsafe { report_sent_abort(tid, path, sig, info, regs.pc) };
+                    unsafe { report_sent_abort(sinks, tid, path, sig, info, uc, regs) };
                 } else {
-                    unsafe { finish_original_report(tid, path) };
+                    unsafe { finish_original_report(sinks, tid, path) };
                 }
                 unsafe { die_of(sig, info) };
                 return;
             }
 
             let regs = unsafe { regs_of(uc) };
-            let (_first, generation) = unsafe { record_header(tid, path, sig, info, regs.pc) };
-            if generation != 0 && must_complete_before_host(sig, info) {
+            let t = unsafe { begin_phase(sinks, tid, sig, info, uc, regs) };
+            let generation = t.get(0).raw();
+            let early = generation != 0 && must_complete_before_host(sig, info);
+            if early {
                 EARLY.store(generation, Ordering::Release);
-                unsafe { complete_report(tid, &*path, regs, generation) };
+                unsafe { unwind_phase(sinks, &t, tid, sig, info, uc, regs) };
             }
 
             // `PREVIOUS[idx]` is initialised before its handler can run.
@@ -3367,7 +3517,9 @@ mod imp {
             let h = prev.sa_sigaction;
             if h == libc::SIG_DFL || (h == libc::SIG_IGN && !is_sent(unsafe { (*info).si_code })) {
                 // Nobody else handles it: the process dies of this fault.
-                unsafe { finish_fatal(tid, path, sig, info, regs, generation) };
+                if !path.is_null() || generation != 0 {
+                    unsafe { finish_fatal(sinks, tid, sig, info, uc, regs, &t, early) };
+                }
                 end_flight();
                 unsafe { die_of(sig, info) };
                 return;
@@ -3398,16 +3550,19 @@ mod imp {
                 };
             if fatal {
                 // The process is about to die of this fault: finish the report.
-                unsafe { finish_fatal(tid, path, sig, info, regs, generation) };
+                if !path.is_null() || generation != 0 {
+                    unsafe { finish_fatal(sinks, tid, sig, info, uc, regs, &t, early) };
+                }
                 end_flight();
                 if did_nothing {
                     // The retry would fault the same way forever: let it die.
                     unsafe { die_of(sig, info) };
                 }
             } else {
-                if generation != 0 {
-                    unsafe { drop_marker(tid, path, generation) };
-                }
+                // Every sink that has a ticket of its own gets its `retract`; the
+                // primary's is `NONE` for a fault that was not first in flight,
+                // which its `retract` ignores.
+                sinks.retract(&t);
                 end_flight();
             }
         }

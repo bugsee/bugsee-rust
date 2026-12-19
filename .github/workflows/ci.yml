@@ -70,7 +70,7 @@ jobs:
       # as much. Run the signal-handler suite in release too.
       - name: Test native handler (release)
         if: matrix.os != 'windows-latest'
-        run: cargo test -p bugsee-native --release --test crash_coexist
+        run: cargo test -p bugsee-native --release --test crash_coexist --test crash_sink_unix
 
       # The optimised Windows handler is what ships, and which of its frames the
       # walk keeps for a CRT-reported event depends on how it is inlined.
