@@ -461,6 +461,12 @@ fn acquire_n(path: &Path, retries: u32) -> Acquire {
             return Acquire::Unavailable(Unavailable::from_error(&e, path));
         }
     };
+    #[cfg(any(test, feature = "test-hooks"))]
+    AFTER_ACQUIRE_OPEN.with(|h| {
+        if let Some(hook) = h.borrow().as_ref() {
+            hook();
+        }
+    });
     match test_try_lock(&file) {
         Ok(Lock::Got) if retries > 0 && !is_the_file_at(&file, path) => {
             // The file was unlinked (or replaced) between our open and our lock.
@@ -565,6 +571,11 @@ thread_local! {
     /// the lock file vanishing between a caller's existence check and the probe.
     #[doc(hidden)]
     pub static BEFORE_PROBE_OPEN: std::cell::RefCell<Option<Hook>> =
+        const { std::cell::RefCell::new(None) };
+    /// Test hook: runs between a claim's open and its lock, so a test can unlink
+    /// the file at exactly that point.
+    #[doc(hidden)]
+    pub static AFTER_ACQUIRE_OPEN: std::cell::RefCell<Option<Hook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -944,5 +955,32 @@ mod tests {
         FORCE_UNSUPPORTED.with(|f| f.set(true));
         assert!(matches!(probe(&path), Probe::Unknown));
         FORCE_UNSUPPORTED.with(|f| f.set(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_unlinked_between_open_and_lock_is_not_the_one_a_claim_holds() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("bugsee-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unlinked.bgslock");
+        let target = path.clone();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f2 = fired.clone();
+        AFTER_ACQUIRE_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                if !f2.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    std::fs::remove_file(&target).unwrap();
+                }
+            }));
+        });
+        let claim = try_claim(&path).expect("claimed");
+        AFTER_ACQUIRE_OPEN.with(|h| *h.borrow_mut() = None);
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+        let named = std::fs::metadata(&path).expect("the retry made the file again");
+        let held = claim.file.as_ref().unwrap().metadata().unwrap();
+        assert_eq!((named.dev(), named.ino()), (held.dev(), held.ino()));
+        drop(claim);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
