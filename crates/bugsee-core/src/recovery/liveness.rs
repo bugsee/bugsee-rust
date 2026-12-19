@@ -325,8 +325,8 @@ pub fn gc_orphans(data_dir: &Path, own: Option<GenerationId>) {
     crate::health::gc(data_dir, own, alive);
 }
 
-/// The marker inside `dir` is a session's: non-empty. An empty one is the leftover
-/// of a creator that restarts.
+/// The marker inside `dir` is a session's: non-empty (or unreadable, which is kept
+/// as evidence). An empty one is the leftover of a creator that restarts.
 fn has_session_marker(dir: &Path) -> bool {
     // Only a missing or empty marker means "none": a read that failed for another
     // reason (`EMFILE`, `EACCES`, `EIO`) is not known to be empty, and the caller
