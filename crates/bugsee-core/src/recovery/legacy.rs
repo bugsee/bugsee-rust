@@ -27,6 +27,18 @@ const SESSIONS_DIR: &str = "sessions";
 const PARTS_DIR: &str = "parts";
 const GEN_FILE: &str = "gen";
 const HEALTH_DIR: &str = "health";
+/// What followed a generation number in `sessions/` (`<n>.alive`, ...).
+const SESSION_SUFFIXES: &[&str] = &[
+    "alive",
+    "lock",
+    "beat",
+    "attempts",
+    "recover.lock",
+    "claim",
+    "claim.takeover",
+];
+/// What followed a generation number in `health/`.
+const HEALTH_SUFFIXES: &[&str] = &["live", "json", "acked", "live.tmp", "json.tmp"];
 
 /// Best-effort removal of the legacy entries of `data_dir`. Failures are ignored.
 pub fn remove_legacy(data_dir: &Path) {
@@ -41,13 +53,14 @@ pub fn remove_legacy(data_dir: &Path) {
     // Each number is judged when it is first met, in every pass: an older build
     // that starts during the removal (a rolling upgrade) has its marker, lock and
     // parts appear after an earlier pass, and must be left alone as well.
-    // Only what the old layout wrote is removed: `sessions/<n>` and `sessions/<n>.*`,
-    // and `parts/<n>` (all digits). The directories are named generically and may
-    // be a host's own (`data_dir` accepts any path), so anything else stays.
+    // Only what the old layout wrote is removed: `sessions/<n>.<known suffix>`,
+    // `parts/<n>` (all digits) and `health/<n>.<known suffix>`. The directories are
+    // named generically and may be a host's own (`data_dir` accepts any path), so
+    // anything else stays.
     if let Ok(read) = std::fs::read_dir(&sessions) {
         for entry in read.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(n) = name.split('.').next().and_then(parse_number) else {
+            let Some(n) = numbered(&name, SESSION_SUFFIXES) else {
                 continue;
             };
             if keep.is_kept(n) {
@@ -73,10 +86,7 @@ pub fn remove_legacy(data_dir: &Path) {
     if let Ok(read) = std::fs::read_dir(data_dir.join(HEALTH_DIR)) {
         for entry in read.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some((stem, _)) = name.split_once('.') else {
-                continue;
-            };
-            let Some(n) = parse_number(stem) else {
+            let Some(n) = numbered(&name, HEALTH_SUFFIXES) else {
                 continue;
             };
             if !keep.is_kept(n) {
@@ -109,18 +119,31 @@ struct Keep<'a> {
 impl Keep<'_> {
     /// Whether session `n` is not ours to disturb: it has a marker and today's
     /// rules (the old `session_is_crashed`) do not call it crashed. The verdict is
-    /// made when the number is first met and then kept, because removing a dead
-    /// session's lock file changes what the rules would answer for the rest of its
-    /// entries.
+    /// made when the number is first met WITH a marker and then kept, because
+    /// removing a dead session's lock file changes what the rules would answer for
+    /// the rest of its entries. A number without a marker is not judged for good
+    /// (an older build may create one later in the removal).
     fn is_kept(&mut self, n: u64) -> bool {
         if let Some(kept) = self.judged.get(&n) {
             return *kept;
         }
         let marker = self.sessions.join(format!("{n}.alive"));
-        let kept = marker.exists() && !legacy_session_is_crashed(self.sessions, n, self.self_pid);
+        if !marker.exists() {
+            return false;
+        }
+        let kept = !legacy_session_is_crashed(self.sessions, n, self.self_pid);
         self.judged.insert(n, kept);
         kept
     }
+}
+
+/// The generation number of `<n>.<suffix>` where the suffix is one of `suffixes`.
+fn numbered(name: &str, suffixes: &[&str]) -> Option<u64> {
+    let (stem, suffix) = name.split_once('.')?;
+    if !suffixes.contains(&suffix) {
+        return None;
+    }
+    parse_number(stem)
 }
 
 /// A generation number as the old layout wrote it: decimal digits only.
@@ -355,6 +378,9 @@ mod tests {
         std::fs::write(data.join("parts/uploads/a"), "x").unwrap();
         std::fs::write(data.join("parts/12ab"), "x").unwrap();
         std::fs::write(data.join("health/readme"), "x").unwrap();
+        // Numeric prefixes with names the old layout never used.
+        std::fs::write(data.join("sessions/2026.notes"), "x").unwrap();
+        std::fs::write(data.join("health/2026.csv"), "x").unwrap();
         std::fs::write(data.join("gen"), "not a counter").unwrap();
 
         remove_legacy(&data);
@@ -367,6 +393,8 @@ mod tests {
             "parts/uploads/a",
             "parts/12ab",
             "health/readme",
+            "sessions/2026.notes",
+            "health/2026.csv",
             "gen",
         ] {
             assert!(data.join(kept).exists(), "{kept} is not the old layout's");

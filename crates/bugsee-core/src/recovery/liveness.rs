@@ -365,7 +365,12 @@ fn sweep(data_dir: &Path, id: GenerationId) {
         }
         return;
     }
-    let claim = match crate::claim::try_claim_cause(&crash.join(layout::ALIVE_LOCK_NAME)) {
+    let lock_path = crash.join(layout::ALIVE_LOCK_NAME);
+    // Whether the sweep's own claim creates the lock file: if it then finds a
+    // session in the directory it hands back, that file must not stay behind, free,
+    // for peers to read as "that session died".
+    let lock_preexisted = lock_path.exists();
+    let claim = match crate::claim::try_claim_cause(&lock_path) {
         ClaimOutcome::Got(claim) => claim,
         // A live peer.
         ClaimOutcome::Held => return,
@@ -396,6 +401,9 @@ fn sweep(data_dir: &Path, id: GenerationId) {
     // The marker, re-checked inside the renamed directory, where no creator can
     // add one any more.
     if has_session_marker(&gc) {
+        if !lock_preexisted {
+            let _ = std::fs::remove_file(layout::crash_dir(&gc).join(layout::ALIVE_LOCK_NAME));
+        }
         let _ = std::fs::rename(&gc, &dir);
         return;
     }

@@ -894,6 +894,10 @@ mod tests {
             std::fs::read_to_string(Session::marker_path(&dir, gid(1))).unwrap(),
             "4242"
         );
+        assert!(
+            !Session::lock_path(&dir, gid(1)).exists(),
+            "the lock file the sweep made is not left free beside the session's marker"
+        );
     }
 
     #[test]

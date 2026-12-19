@@ -1540,7 +1540,7 @@ fn spawn_pipeline(
                     if fresh_launch {
                         wait_for_launch_pass(&worker_shared);
                     }
-                    if fresh_launch {
+                    if fresh_launch && !crate::crash_flush::is_dying() {
                         // Earlier layouts are removed, not migrated (nothing
                         // shipped with them).
                         recovery::remove_legacy(dir);
