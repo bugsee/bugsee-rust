@@ -455,14 +455,23 @@ fn is_the_file_at(file: &std::fs::File, path: &Path) -> bool {
         // file. Compare the handle's file index with what the name leads to now.
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_ALL: u32 = 7;
-        let Ok(named) = OpenOptions::new()
+        let named = match OpenOptions::new()
             .access_mode(0)
             .share_mode(FILE_SHARE_ALL)
             .open(path)
-        else {
-            return false; // gone, or delete-pending
+        {
+            Ok(f) => f,
+            // The name is gone: unlinked, and not yet recreated.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            // Cannot tell (a delete-pending file, or a volume that refuses
+            // the query): no one can have created the name over it, so keep
+            // the claim rather than turn every claim there into a failure.
+            Err(_) => return true,
         };
-        matches!((os::file_id(file), os::file_id(&named)), (Ok(a), Ok(b)) if a == b)
+        match (os::file_id(file), os::file_id(&named)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => true,
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -497,7 +506,9 @@ fn acquire_n(path: &Path, retries: u32) -> Acquire {
         // The name now leads to a file this process holds under another name
         // (a link made between our check and our open). Closing our descriptor
         // would drop that claim, so keep it open: a leak in a corner no caller
-        // reaches, rather than a released claim.
+        // reaches (a link made between our check and our open, or a filesystem
+        // that reports a different device for a path than for its handle),
+        // rather than a released claim.
         std::mem::forget(file);
         reserved.release();
         return Acquire::Held;
@@ -1215,6 +1226,7 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[allow(clippy::unnecessary_cast)]
     fn held_by_another_process(path: &Path) -> bool {
         use std::os::unix::ffi::OsStrExt;
         let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
