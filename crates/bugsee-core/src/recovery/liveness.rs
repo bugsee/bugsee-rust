@@ -404,9 +404,12 @@ fn sweep(data_dir: &Path, id: GenerationId) {
     if std::fs::rename(&dir, &gc).is_err() {
         // The directory stays where it was (a leftover `.gc` in the way, say). A
         // marker may still appear in it, so the lock file we made goes.
-        // Not once a marker exists: a creator that has made its marker may have the
-        // lock file open already, and unlinking it would leave that session unlocked.
-        if !lock_preexisted && !layout::crash_dir(&dir).join(layout::ALIVE_NAME).exists() {
+        // A free lock beside a marker reads as "that session died", so it goes even
+        // when a marker has appeared. On Unix the identity check and the creator's
+        // own re-check after locking make that safe; Windows has neither, so there a
+        // lock file is not unlinked once a marker exists (a creator may have it open).
+        let marker_seen = layout::crash_dir(&dir).join(layout::ALIVE_NAME).exists();
+        if !lock_preexisted && (cfg!(unix) || !marker_seen) {
             remove_lock_if_ours(&lock_path, ident);
         }
         return;
@@ -496,9 +499,19 @@ fn finish_sweep(data_dir: &Path, id: GenerationId) {
         }
         let original = layout::generation_dir(data_dir, id);
         if std::fs::rename(&gc, &original).is_err() && original.exists() {
-            // The name is taken again (a session of that id began since): this
-            // leftover is an earlier incarnation's and can never be restored.
-            let _ = std::fs::remove_dir_all(&gc);
+            // The name is taken again. A marked leftover is evidence, so it is never
+            // deleted: it moves to the next free id of the same process, where
+            // recovery finds it like any session, or stays if none is free.
+            for k in 1..=16 {
+                let next = layout::GenerationId {
+                    ms: id.ms + k,
+                    pid: id.pid,
+                };
+                let target = layout::generation_dir(data_dir, next);
+                if !target.exists() && std::fs::rename(&gc, &target).is_ok() {
+                    break;
+                }
+            }
         }
     } else {
         let _ = std::fs::remove_dir_all(&gc);

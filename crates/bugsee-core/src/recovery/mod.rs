@@ -877,6 +877,32 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_rename_with_a_late_marker_still_removes_the_sweeps_free_lock() {
+        let dir = tmp();
+        seed(&dir, gid(1));
+        age(&dir, gid(1));
+        let _clear = ClearHook;
+        let data = dir.clone();
+        liveness::AFTER_CLAIM.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |generation: &Path| {
+                std::fs::write(
+                    layout::crash_dir(generation).join(layout::ALIVE_NAME),
+                    "4242",
+                )
+                .unwrap();
+                // A non-empty directory on the target name makes the rename fail.
+                let gc = layout::gc_dir(&data, gid(1));
+                std::fs::create_dir_all(gc.join("x")).unwrap();
+            }));
+        });
+        sweep_all(&dir, None);
+        let lock = layout::crash_dir(&gen_dir(&dir, gid(1))).join(layout::ALIVE_LOCK_NAME);
+        assert!(!lock.exists(), "no free lock beside the live marker");
+        assert!(Session::marker_path(&dir, gid(1)).exists());
+    }
+
     #[test]
     fn a_marker_a_late_creator_wrote_under_the_sweepers_lock_is_renamed_back_by_the_sweep_itself() {
         let dir = tmp();
@@ -957,7 +983,7 @@ mod tests {
     }
 
     #[test]
-    fn a_leftover_gc_whose_original_name_is_taken_again_is_removed() {
+    fn a_marked_leftover_whose_original_name_is_taken_again_moves_to_a_free_id() {
         let dir = tmp();
         seed(&dir, gid(1));
         let gc = layout::gc_dir(&dir, gid(1));
@@ -966,6 +992,28 @@ mod tests {
         seed(&dir, gid(1)); // a new incarnation took the name
         sweep_all(&dir, None);
         assert!(!gc.exists(), "not left to fail on every launch");
+        assert!(exists(&dir, gid(1)));
+        let moved = layout::GenerationId {
+            ms: gid(1).ms + 1,
+            pid: gid(1).pid,
+        };
+        assert!(
+            layout::crash_dir(&layout::generation_dir(&dir, moved))
+                .join(layout::ALIVE_NAME)
+                .exists(),
+            "the marked evidence is kept, under the next free id"
+        );
+    }
+
+    #[test]
+    fn an_unmarked_leftover_whose_original_name_is_taken_again_is_removed() {
+        let dir = tmp();
+        seed(&dir, gid(1));
+        let gc = layout::gc_dir(&dir, gid(1));
+        std::fs::rename(gen_dir(&dir, gid(1)), &gc).unwrap();
+        seed(&dir, gid(1));
+        sweep_all(&dir, None);
+        assert!(!gc.exists());
         assert!(exists(&dir, gid(1)));
     }
 
