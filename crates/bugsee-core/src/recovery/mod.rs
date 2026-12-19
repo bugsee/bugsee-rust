@@ -1005,6 +1005,25 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_that_cannot_be_read_counts_as_evidence_not_as_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp();
+        seed(&dir, gid(1));
+        let gc = layout::gc_dir(&dir, gid(1));
+        std::fs::rename(gen_dir(&dir, gid(1)), &gc).unwrap();
+        let m = layout::crash_dir(&gc).join(layout::ALIVE_NAME);
+        std::fs::write(&m, "4242").unwrap();
+        std::fs::set_permissions(&m, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&m).is_ok() {
+            return; // running with rights that ignore the mode (root)
+        }
+        sweep_all(&dir, None);
+        assert!(!gc.exists());
+        assert!(exists(&dir, gid(1)), "handed back, not deleted");
+    }
+
     #[test]
     fn a_marked_leftover_beside_a_fresh_bare_original_is_left_and_the_original_is_not_swept() {
         let dir = tmp();

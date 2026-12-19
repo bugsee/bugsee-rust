@@ -328,7 +328,13 @@ pub fn gc_orphans(data_dir: &Path, own: Option<GenerationId>) {
 /// The marker inside `dir` is a session's: non-empty. An empty one is the leftover
 /// of a creator that restarts.
 fn has_session_marker(dir: &Path) -> bool {
-    std::fs::read(layout::crash_dir(dir).join(layout::ALIVE_NAME)).is_ok_and(|b| !b.is_empty())
+    // Only a missing or empty marker means "none": a read that failed for another
+    // reason (`EMFILE`, `EACCES`, `EIO`) is not known to be empty, and the caller
+    // then keeps the evidence rather than deleting it.
+    match std::fs::read(layout::crash_dir(dir).join(layout::ALIVE_NAME)) {
+        Ok(b) => !b.is_empty(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 #[cfg(test)]
