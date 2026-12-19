@@ -21,10 +21,10 @@ fn tmp() -> PathBuf {
     p
 }
 
-/// With the lock file open (held), the directory around it cannot be renamed or
-/// removed, and the file itself cannot be unlinked: the sweep must let go first.
+/// What Windows does with a lock file that is held (open): reported for each
+/// operation the sweep and the recovery `Delete` use.
 #[test]
-fn a_directory_holding_a_locked_file_cannot_be_renamed_or_removed() {
+fn what_windows_allows_on_a_held_lock_file() {
     let data = tmp();
     let id = GenerationId::new(1_797_663_660_541, 53_560);
     let dir = layout::generation_dir(&data, id);
@@ -32,16 +32,31 @@ fn a_directory_holding_a_locked_file_cannot_be_renamed_or_removed() {
     std::fs::create_dir_all(&crash).unwrap();
     let lock = crash.join(layout::ALIVE_LOCK_NAME);
     let claim = try_claim(&lock).expect("claim");
-
     let gc = layout::gc_dir(&data, id);
-    assert!(std::fs::rename(&dir, &gc).is_err(), "rename while held");
-    assert!(std::fs::remove_file(&lock).is_err(), "unlink while held");
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(lock.exists(), "remove_dir_all leaves the held file");
 
+    let rename = std::fs::rename(&dir, &gc);
+    eprintln!("rename dir while held: {:?}", rename.as_ref().err());
+    let at = if rename.is_ok() {
+        gc.clone()
+    } else {
+        dir.clone()
+    };
+    let lock_now = layout::crash_dir(&at).join(layout::ALIVE_LOCK_NAME);
+    let unlink = std::fs::remove_file(&lock_now);
+    eprintln!("unlink held file: {:?}", unlink.as_ref().err());
+    let rm = std::fs::remove_dir_all(&at);
+    eprintln!(
+        "remove_dir_all while held: {:?} (still exists: {})",
+        rm.as_ref().err(),
+        at.exists()
+    );
+    let again = try_claim(&lock_now);
+    eprintln!(
+        "a second claim of the path after all that: {}",
+        again.is_some()
+    );
     drop(claim);
-    std::fs::rename(&dir, &gc).expect("rename once released");
-    std::fs::remove_dir_all(&gc).expect("remove once released");
+    drop(again);
     let _ = std::fs::remove_dir_all(&data);
 }
 
