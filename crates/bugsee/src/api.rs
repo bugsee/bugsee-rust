@@ -168,6 +168,8 @@ impl Bugsee {
             }
         };
 
+        // Before the callbacks are moved out of `options` below.
+        let sdk_options = options.effective_options(source);
         let mut config = RecorderConfig::new(data_dir, options.app_token.clone());
         config.memory_only = memory_only;
         config.legacy_data_dir = legacy_dir;
@@ -186,7 +188,9 @@ impl Bugsee {
             package_id: options.app_package_id.clone(),
             version: options.app_version.clone(),
             build: options.app_build.clone(),
+            debug: options.app_debug,
         };
+        config.sdk_options = sdk_options;
 
         // Environment facts are gathered regardless of `system_telemetry`: that
         // flag governs periodic SAMPLING (traces.system), whereas these are
@@ -195,6 +199,20 @@ impl Bugsee {
         #[cfg(feature = "telemetry")]
         {
             config.host_facts = crate::telemetry::host_facts(&config.data_dir);
+            config.host_facts.device_id = crate::telemetry::installation_id(
+                config
+                    .memory_only
+                    .is_none()
+                    .then_some(config.data_dir.as_path()),
+            );
+            // Free memory, battery, locale and the like are re-read for every
+            // report, as the mobile SDKs do; the values above are the launch's.
+            config.volatile_facts = Some(std::sync::Arc::new(
+                crate::telemetry::HostVolatileFacts::new(
+                    config.data_dir.clone(),
+                    config.host_facts.volatile.clone(),
+                ),
+            ));
         }
 
         #[cfg(feature = "telemetry")]

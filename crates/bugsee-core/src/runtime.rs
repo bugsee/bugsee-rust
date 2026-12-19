@@ -170,6 +170,12 @@ pub struct RecorderConfig {
     /// Application identity (package id / version / build). Core cannot infer a
     /// host's version, so it must be supplied; unset fields are omitted.
     pub app_identity: crate::model::environment::AppIdentity,
+    /// Re-samples the run-time environment facts (free memory, battery,
+    /// locale, …) for each report, as the mobile SDKs do. `None` keeps the
+    /// launch-time values of `host_facts.volatile` on every report.
+    pub volatile_facts: Option<Arc<dyn crate::model::environment::VolatileFactsSource>>,
+    /// `environment.sdk.options`: the host's effective configuration.
+    pub sdk_options: serde_json::Map<String, Value>,
     /// Base delay for upload retry backoff (doubles per attempt, capped at 300 s).
     pub upload_backoff_base: Duration,
     /// Optional callback to mutate or drop reports before delivery.
@@ -226,6 +232,8 @@ impl RecorderConfig {
             sampler: None,
             host_facts: Default::default(),
             app_identity: Default::default(),
+            volatile_facts: None,
+            sdk_options: serde_json::Map::new(),
             upload_backoff_base: Duration::from_secs(30),
             before_send: None,
             on_report_dropped: None,
@@ -285,6 +293,8 @@ struct Shared {
     /// call. A scope that changed is always written.
     scope_retry_at: AtomicI64,
     env: Environment,
+    /// Refreshes `env`'s run-time facts for each report ([`report_env`]).
+    volatile_facts: Option<Arc<dyn crate::model::environment::VolatileFactsSource>>,
     environment_json: Vec<u8>,
     app_token: String,
     session: ForkLock<Option<String>>,
@@ -655,11 +665,12 @@ impl Recorder {
     /// calls after installing its crash handlers (see there). Whatever it does not
     /// cover is recovered by the worker thread.
     pub fn launch(config: RecorderConfig, transport: Arc<dyn Transport>) -> std::io::Result<Self> {
-        let env = Environment::detect_with(
+        let mut env = Environment::detect_with(
             &config.sdk_version,
             &config.host_facts,
             &config.app_identity,
         );
+        env.sdk.options = config.sdk_options.clone();
         let scrubber = config
             .scrub
             .enabled
@@ -682,6 +693,7 @@ impl Recorder {
             scope_lagging: AtomicBool::new(false),
             scope_retry_at: AtomicI64::new(0),
             env,
+            volatile_facts: config.volatile_facts.clone(),
             environment_json,
             app_token: config.app_token.clone(),
             session: ForkLock::new(None),
@@ -1818,18 +1830,20 @@ fn recover_one(
     let window = TimeWindow { start, end };
     // An abnormal exit reports the release that died, which after an update is
     // not the one now running.
-    let session_env = built.session_app.take().map(|app| {
-        let mut env = shared.env.clone();
-        env.app = app;
-        env
-    });
+    let mut env = report_env(shared);
+    match built.session_app.take() {
+        Some(app) => env.app = app,
+        // This process's uptime says nothing about the session that died; the
+        // Android SDK drops it the same way when the dead one's is unknown.
+        None => env.app.uptime_s = None,
+    }
     // Scrubbed here, once: the recovered crash's capture channels, crash.json and
     // metadata all pass through `assemble_docs`, whichever way it is delivered.
     let assembled = reporting::assemble_scrubbed(
         &pending.parts_dir(),
         window,
         &built.meta,
-        session_env.as_ref().unwrap_or(&shared.env),
+        &env,
         Some(built.crash_json),
         &built.extra_files,
         &shared.app_token,
@@ -2247,7 +2261,7 @@ fn deliver_snapshot(
         &handle.dir,
         handle.window,
         &meta,
-        &shared.env,
+        &report_env(shared),
         None,
         &[],
         &shared.app_token,
@@ -2284,6 +2298,17 @@ fn persist_or_hold(shared: &Shared, data_dir: Option<&Path>, assembled: Assemble
     true
 }
 
+/// The environment for a report assembled now: the launch-time one with its
+/// run-time facts (free memory, battery, locale, …) re-sampled, as the mobile
+/// SDKs build a fresh environment for every report.
+fn report_env(shared: &Shared) -> Environment {
+    let mut env = shared.env.clone();
+    if let Some(source) = &shared.volatile_facts {
+        env.apply_volatile(&source.sample());
+    }
+    env
+}
+
 /// Assemble a bundle with no capture context and no file system access.
 fn assemble_in_memory(
     shared: &Shared,
@@ -2295,7 +2320,7 @@ fn assemble_in_memory(
         Vec::new(),
         window,
         meta,
-        &shared.env,
+        &report_env(shared),
         crash_json,
         &[],
         &shared.app_token,
@@ -2531,7 +2556,7 @@ fn assemble_from_disk(
         &handle.dir,
         window,
         meta,
-        &shared.env,
+        &report_env(shared),
         crash_json,
         &[],
         &shared.app_token,
