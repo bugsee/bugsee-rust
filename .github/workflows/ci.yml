@@ -72,6 +72,12 @@ jobs:
         if: matrix.os != 'windows-latest'
         run: cargo test -p bugsee-native --release --test crash_coexist
 
+      # The optimised Windows handler is what ships, and which of its frames the
+      # walk keeps for a CRT-reported event depends on how it is inlined.
+      - name: Test Windows handler frames (release)
+        if: matrix.os == 'windows-latest'
+        run: cargo test -p bugsee-native --release --test crash_frames_windows
+
       # Clippy DOES run everywhere, unlike fmt: lints only see the code the
       # active `cfg` selects, so a warning in the Apple or Windows branches is
       # invisible from Linux.

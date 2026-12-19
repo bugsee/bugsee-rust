@@ -26,13 +26,19 @@
 //! then continues exactly as it would without the SDK - the previous filter, the
 //! previous CRT handler, the previous `SIGABRT` function, or the default action.
 //!
-//! The file is self-contained (the marker writing lives in `lib.rs` and is passed
-//! in as plain function pointers) and uses only `core`, `std::io` for the error
-//! type, and the Win32/CRT symbols declared below.
+//! The file keeps the dispatch (owner lock, `FATAL_REPORTED`, `ABORT_PENDING`,
+//! `RecoveredIph`) and owns no evidence writing: the marker writing lives behind
+//! the [`SinkSet`] it is given at [`install`]. Besides that it uses the contract
+//! types of `bugsee-native-api`, `core`, `std::io` for the error type, and the
+//! Win32/CRT symbols declared below.
 #![allow(non_snake_case, non_camel_case_types)]
 
+use crate::sinks::SinkSet;
+use bugsee_native_api::{EventKind, Origin, SetTicket, Ticket};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 /// `EXCEPTION_RECORD`. The layout is identical on every Windows architecture.
 #[repr(C)]
@@ -64,6 +70,12 @@ pub(crate) struct CrashContext {
     /// what only a dying process may - the in-flight flush marks the runtime as
     /// dying for good.
     pub may_recover: bool,
+    /// What the hook that reported it detected.
+    pub kind: EventKind,
+    /// How it reached the hook.
+    pub origin: Origin,
+    /// The event's sequence number (see `EVENT_SEQ`).
+    pub seq: u32,
 }
 
 /// Which events the hooks take, chosen at install time.
@@ -78,11 +90,12 @@ pub(crate) struct Selection {
     pub bits: u16,
 }
 
-/// Called for every event, on the faulting thread, one event at a time.
-pub(crate) type OnEvent = fn(&CrashContext);
-/// Called when the host's own handler returned from an invalid-parameter event,
-/// i.e. the process is going on: the report written by [`OnEvent`] is moot.
-pub(crate) type OnRecovered = fn();
+/// Called for every admitted event, on the faulting thread, one event at a time:
+/// runs the event through the sink set and records the event's whole ticket with
+/// [`record_ticket`], which the settle point hands back to the sinks if the host
+/// recovers. (Recorded by the callback, not returned, so the dispatching frame
+/// holds no ticket across the deep call.)
+pub(crate) type OnEvent = fn(&'static SinkSet, &CrashContext);
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 const STATUS_HEAP_CORRUPTION: i32 = 0xC000_0374_u32 as i32;
@@ -139,7 +152,32 @@ unsafe extern "C" {
 /// degrades to a plain pass-through.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static ON_EVENT: AtomicUsize = AtomicUsize::new(0);
-static ON_RECOVERED: AtomicUsize = AtomicUsize::new(0);
+/// The installed sink set (null = none installed). Leaked by the caller of
+/// [`install`], never freed: a hook still reachable after [`uninstall`] may be
+/// reading it.
+static SINKS: AtomicPtr<SinkSet> = AtomicPtr::new(core::ptr::null_mut());
+/// The whole ticket of the last admitted event, one atomic per sink, for the
+/// settle point of a recovered invalid-parameter event. Written under the owner
+/// lock after the event's callback (and reset by [`install`], before any event
+/// can be admitted), read under the lock by [`RecoveredIph`].
+static LAST_TICKET: [AtomicU64; SetTicket::LEN] =
+    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Record the whole ticket of the event being handled. Called by the callback, on
+/// the thread that holds the owner lock.
+pub(crate) fn record_ticket(t: &SetTicket) {
+    for (i, slot) in LAST_TICKET.iter().enumerate() {
+        slot.store(t.get(i).raw(), Ordering::Release);
+    }
+}
+
+fn load_last_ticket() -> SetTicket {
+    let mut t = SetTicket::NONE;
+    for (i, slot) in LAST_TICKET.iter().enumerate() {
+        t.set(i, Ticket::from_raw(slot.load(Ordering::Acquire)));
+    }
+    t
+}
 /// The installed `Selection::accepts` (0 = none installed: accept nothing).
 static ACCEPTS: AtomicUsize = AtomicUsize::new(0);
 /// The installed `Selection::bits`.
@@ -225,8 +263,8 @@ impl Drop for RecoveredIph {
             // Another host handler is still running; its event may yet be fatal.
             return;
         }
-        let cb = ON_RECOVERED.load(Ordering::Acquire);
-        if cb == 0 || !ENABLED.load(Ordering::Acquire) {
+        let sinks = SINKS.load(Ordering::Acquire);
+        if sinks.is_null() || !ENABLED.load(Ordering::Acquire) {
             return;
         }
         // Hold the lock across the check and the removal, so no other event can
@@ -241,8 +279,8 @@ impl Drop for RecoveredIph {
                 && !FATAL_REPORTED.load(Ordering::Acquire)
                 && EVENT_SEQ.load(Ordering::Acquire) == IPH_LAST_SEQ.load(Ordering::Acquire)
             {
-                // SAFETY: only ever stored from an `OnRecovered`.
-                unsafe { core::mem::transmute::<usize, OnRecovered>(cb)() };
+                // SAFETY: only ever a leaked set, never freed (see `SINKS`).
+                unsafe { &*sinks }.retract(&load_last_ticket());
             }
             OWNER.store(0, Ordering::Release);
         }
@@ -290,12 +328,22 @@ impl Drop for OwnerRelease {
 /// Run the callback for one event. Returns the event's sequence number, or `None`
 /// if it was not reported (hooks disabled, or this thread is already inside the
 /// callback).
-fn dispatch(ptrs: *const ExceptionPointers, code: i32, may_recover: bool) -> Option<u32> {
+fn dispatch(
+    ptrs: *const ExceptionPointers,
+    code: i32,
+    may_recover: bool,
+    kind: EventKind,
+    origin: Origin,
+) -> Option<u32> {
     if !ENABLED.load(Ordering::Acquire) {
         return None;
     }
     let cb = ON_EVENT.load(Ordering::Acquire);
     if cb == 0 {
+        return None;
+    }
+    let sinks = SINKS.load(Ordering::Acquire);
+    if sinks.is_null() {
         return None;
     }
     let accepts = ACCEPTS.load(Ordering::Acquire);
@@ -321,12 +369,16 @@ fn dispatch(ptrs: *const ExceptionPointers, code: i32, may_recover: bool) -> Opt
         exception_pointers: ptrs,
         exception_code: code,
         may_recover,
+        kind,
+        origin,
+        seq,
     };
     // SAFETY: only ever stored from an `OnEvent` in `install`.
     let cb: OnEvent = unsafe { core::mem::transmute::<usize, OnEvent>(cb) };
     // Released however the callback ends (it may unwind through a `C-unwind` hook).
     let _release = OwnerRelease;
-    cb(&cc);
+    // SAFETY: only ever a leaked set, never freed (see `SINKS`).
+    cb(unsafe { &*sinks }, &cc);
     if !may_recover || code == STATUS_FATAL_APP_EXIT {
         FATAL_REPORTED.store(true, Ordering::Release);
     }
@@ -342,7 +394,22 @@ fn dispatch_synthetic(code: i32, may_recover: bool) -> Option<u32> {
         ExceptionRecord: &mut record,
         ContextRecord: core::ptr::null_mut(),
     };
-    dispatch(&ptrs, code, may_recover)
+    let kind = match code {
+        STATUS_FATAL_APP_EXIT => EventKind::CrtAbort,
+        STATUS_INVALID_PARAMETER => EventKind::InvalidParameter,
+        STATUS_PURECALL => EventKind::PureCall,
+        _ => EventKind::Exception,
+    };
+    dispatch(&ptrs, code, may_recover, kind, Origin::CrtSynthetic)
+}
+
+/// The kind of an event that arrived with a real exception record.
+fn exception_kind(code: i32) -> EventKind {
+    if code == STATUS_HEAP_CORRUPTION {
+        EventKind::HeapCorruption
+    } else {
+        EventKind::Exception
+    }
 }
 
 fn code_of(info: *const ExceptionPointers) -> i32 {
@@ -372,7 +439,13 @@ unsafe extern "system" fn unhandled_filter(info: *const ExceptionPointers) -> i3
     let seen_by_veh =
         code_of(info) == STATUS_HEAP_CORRUPTION && VEH_HANDLE.load(Ordering::Acquire) != 0;
     if !seen_by_veh {
-        dispatch(info, code_of(info), false);
+        dispatch(
+            info,
+            code_of(info),
+            false,
+            exception_kind(code_of(info)),
+            Origin::Fault,
+        );
     }
     // Reaching this filter means nobody handled the exception: whatever ends the
     // process from here on (a host filter further down that aborts) is the same
@@ -394,7 +467,13 @@ unsafe extern "system" fn unhandled_filter(info: *const ExceptionPointers) -> i3
 
 unsafe extern "system" fn vectored_filter(info: *const ExceptionPointers) -> i32 {
     if code_of(info) == STATUS_HEAP_CORRUPTION {
-        dispatch(info, STATUS_HEAP_CORRUPTION, false);
+        dispatch(
+            info,
+            STATUS_HEAP_CORRUPTION,
+            false,
+            EventKind::HeapCorruption,
+            Origin::Fault,
+        );
     }
     EXCEPTION_CONTINUE_SEARCH
 }
@@ -608,8 +687,8 @@ fn settle(slot: &AtomicUsize, left: &AtomicUsize, current: usize, ours: usize) -
 
 /// Install every hook. Fails if hooks are already installed (one set per process).
 pub(crate) fn install(
+    sinks: &'static SinkSet,
     on_event: OnEvent,
-    on_recovered: OnRecovered,
     selection: Selection,
 ) -> std::io::Result<()> {
     if INSTALLED
@@ -625,7 +704,8 @@ pub(crate) fn install(
     FATAL_REPORTED.store(false, Ordering::Release);
     FATAL_EXC_THREAD.store(0, Ordering::Release);
     ON_EVENT.store(on_event as usize, Ordering::Release);
-    ON_RECOVERED.store(on_recovered as usize, Ordering::Release);
+    SINKS.store(sinks as *const SinkSet as *mut SinkSet, Ordering::Release);
+    record_ticket(&SetTicket::NONE);
     SELECTED_BITS.store(selection.bits, Ordering::Release);
     ACCEPTS.store(selection.accepts as usize, Ordering::Release);
     CRT_INSTALLED.store(selection.crt_hooks, Ordering::Release);
