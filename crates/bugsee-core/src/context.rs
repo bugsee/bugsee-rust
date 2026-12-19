@@ -21,7 +21,7 @@
 //! out. Never on the crash path. It is temp-file-and-rename (not fsynced), so a
 //! reader sees a whole file or the previous one, and after power loss possibly
 //! an unreadable one, which counts as none. Best-effort: when it cannot be written the abnormal-exit report is just
-//! thinner. The part directory is discarded with the session, and so is this.
+//! thinner. The generation directory is discarded with the session, and so is this.
 
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::environment::{App, Environment};
 
-/// The context file's name under a session's part directory.
+/// The context file's name in the generation directory.
 pub const CONTEXT_FILE: &str = bugsee_evidence::layout::CONTEXT_NAME;
 /// Handled errors kept (the newest).
 pub const MAX_ERRORS: usize = 5;

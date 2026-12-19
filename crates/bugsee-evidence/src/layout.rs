@@ -34,22 +34,22 @@ pub const LOCK_EXT: &str = "bgslock";
 /// Suffix (with its dot) of a capture part file, `<channel>` + this.
 pub const PART_SUFFIX: &str = ".bgsfile";
 
-/// The native minidump file name written by the crash handler under a part dir.
+/// The native minidump file name written by the crash handler into the generation's `crash/` directory.
 pub const MINIDUMP_NAME: &str = "minidump.bgsfile";
 /// The async-signal-safe crash-info marker written by the native handler.
 pub const CRASH_INFO_NAME: &str = "crash_info.bgsfile";
 /// The install-time module map (`base→name`) written by the native handler.
 pub const MODULES_NAME: &str = "crash_modules.bgsfile";
-/// File name of the persisted panic snapshot under a session's part dir.
+/// File name of the persisted panic snapshot in the generation's `crash/` directory.
 pub const PANIC_INFO_NAME: &str = "panic_info.bgsfile";
-/// Written beside the capture parts when the recorder is dropped while its
+/// Written into the generation's `crash/` directory when the recorder is dropped while its
 /// thread is unwinding from a panic: the process is dying of that panic, which
 /// settles a panic snapshot's staleness without any clock.
 pub const PANIC_UNWINDING_NAME: &str = "panic_unwinding.bgsmeta";
 
-/// File name of the persisted scope inside a session's parts directory.
+/// File name of the persisted scope in the generation directory.
 pub const SCOPE_NAME: &str = "scope.bgsfile";
-/// File name of the persisted context inside a session's parts directory.
+/// File name of the persisted context in the generation directory.
 pub const CONTEXT_NAME: &str = "context.bgsfile";
 
 /// Directory under the data directory that holds every generation.

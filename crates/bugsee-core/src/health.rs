@@ -47,7 +47,7 @@
 //! tombstone, left by [`acknowledge`]) only removes the `.live` file, so a retry
 //! after a crash between the two steps cannot flip a status or count a session
 //! twice. An id is not reused while a record names it: creating a session checks
-//! this directory ([`has_record`]) and takes the next millisecond on a hit, so
+//! this directory (`has_record`) and takes the next millisecond on a hit, so
 //! even a wiped marker tree and a clock that stepped back cannot hand out an id
 //! that has a record.
 //!

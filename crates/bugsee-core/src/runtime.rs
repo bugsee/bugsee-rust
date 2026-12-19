@@ -1774,7 +1774,7 @@ fn recover_one(
     let (start, end) = span.unwrap_or((now, now));
     let mut built = recovery::build_report(pending, end);
     // A crash can land between the scope temp-file write and its rename; take the
-    // freshest complete scope (the parts directory is discarded once queued).
+    // freshest complete scope (the generation directory is discarded once queued).
     if let Some(scope) =
         Scope::load_recovering(&pending.generation_dir.join(crate::model::scope::SCOPE_FILE))
     {

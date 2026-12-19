@@ -81,7 +81,7 @@ impl Staged {
     }
 }
 
-/// File name of the persisted scope inside a session's parts directory.
+/// File name of the persisted scope in the generation directory.
 pub const SCOPE_FILE: &str = bugsee_evidence::layout::SCOPE_NAME;
 /// Largest persisted scope that recovery will read.
 const MAX_PERSISTED_BYTES: u64 = 1 << 20;

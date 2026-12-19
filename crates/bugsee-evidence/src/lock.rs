@@ -468,11 +468,16 @@ fn acquire_n(path: &Path, retries: u32) -> Acquire {
         }
     });
     match test_try_lock(&file) {
-        Ok(Lock::Got) if retries > 0 && !is_the_file_at(&file, path) => {
+        Ok(Lock::Got) if !is_the_file_at(&file, path) => {
             // The file was unlinked (or replaced) between our open and our lock.
             drop(file);
             registry().remove(&key);
-            acquire_n(path, retries - 1)
+            if retries > 0 {
+                return acquire_n(path, retries - 1);
+            }
+            // Out of retries: say so rather than hand out a lock nobody can see.
+            let e = std::io::Error::other("lock file replaced while it was being locked");
+            Acquire::Unavailable(Unavailable::from_error(&e, path))
         }
         Ok(Lock::Got) => Acquire::Got(Claim {
             key,
@@ -981,6 +986,27 @@ mod tests {
         let held = claim.file.as_ref().unwrap().metadata().unwrap();
         assert_eq!((named.dev(), named.ino()), (held.dev(), held.ino()));
         drop(claim);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_unlinked_on_every_try_is_reported_unavailable() {
+        let dir = std::env::temp_dir().join(format!("bugsee-lock2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("always.bgslock");
+        let target = path.clone();
+        AFTER_ACQUIRE_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let _ = std::fs::remove_file(&target);
+            }));
+        });
+        let out = try_claim_cause(&path);
+        AFTER_ACQUIRE_OPEN.with(|h| *h.borrow_mut() = None);
+        assert!(
+            matches!(out, ClaimOutcome::Unavailable(_)),
+            "not a phantom lock"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
