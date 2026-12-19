@@ -401,10 +401,16 @@ fn sweep(data_dir: &Path, id: GenerationId) {
     // The marker, re-checked inside the renamed directory, where no creator can
     // add one any more.
     if has_session_marker(&gc) {
+        let lock_in = |d: &Path| layout::crash_dir(d).join(layout::ALIVE_LOCK_NAME);
         if !lock_preexisted {
-            let _ = std::fs::remove_file(layout::crash_dir(&gc).join(layout::ALIVE_LOCK_NAME));
+            let _ = std::fs::remove_file(lock_in(&gc));
         }
         let _ = std::fs::rename(&gc, &dir);
+        // Another sweep may have restored the directory first (`finish_sweep` leaves
+        // a lock that is held, ours): the file is then under the original name.
+        if !lock_preexisted {
+            let _ = std::fs::remove_file(lock_in(&dir));
+        }
         return;
     }
     let _ = std::fs::remove_dir_all(&gc);
