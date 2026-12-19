@@ -15,13 +15,13 @@
 //! when it started, which application version and build it was, and the last
 //! handled errors it reported.
 //!
-//! One small JSON file, `parts/<gen>/context.bgsfile`, with a single writer at a
+//! One small JSON file, `<generation>/context.bgsfile`, with a single writer at a
 //! time: the thread that starts the session's pipeline writes it once, then the
 //! capture worker owns it and rewrites it each time a handled error is going
 //! out. Never on the crash path. It is temp-file-and-rename (not fsynced), so a
 //! reader sees a whole file or the previous one, and after power loss possibly
 //! an unreadable one, which counts as none. Best-effort: when it cannot be written the abnormal-exit report is just
-//! thinner. The part directory is discarded with the session, and so is this.
+//! thinner. The generation directory is discarded with the session, and so is this.
 
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::environment::{App, Environment};
 
-/// The context file's name under a session's part directory.
+/// The context file's name in the generation directory.
 pub const CONTEXT_FILE: &str = bugsee_evidence::layout::CONTEXT_NAME;
 /// Handled errors kept (the newest).
 pub const MAX_ERRORS: usize = 5;
@@ -84,19 +84,19 @@ impl SessionContext {
         self.errors.drain(..excess);
     }
 
-    /// Persist into `parts_dir` (which must exist). Temp file, then rename.
-    pub fn write(&self, parts_dir: &Path) -> std::io::Result<()> {
+    /// Persist into `generation_dir` (which must exist). Temp file, then rename.
+    pub fn write(&self, generation_dir: &Path) -> std::io::Result<()> {
         let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
-        let tmp = parts_dir.join(format!("{CONTEXT_FILE}.tmp"));
+        let tmp = generation_dir.join(format!("{CONTEXT_FILE}.tmp"));
         std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, parts_dir.join(CONTEXT_FILE)).inspect_err(|_| {
+        std::fs::rename(&tmp, generation_dir.join(CONTEXT_FILE)).inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
         })
     }
 
-    /// The context a session left in `parts_dir`, if there is a readable one.
-    pub fn read(parts_dir: &Path) -> Option<Self> {
-        let path: PathBuf = parts_dir.join(CONTEXT_FILE);
+    /// The context a session left in `generation_dir`, if there is a readable one.
+    pub fn read(generation_dir: &Path) -> Option<Self> {
+        let path: PathBuf = generation_dir.join(CONTEXT_FILE);
         if std::fs::metadata(&path).ok()?.len() > MAX_FILE_BYTES {
             return None;
         }

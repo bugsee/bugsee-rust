@@ -219,8 +219,10 @@ fn build_abnormal_exit(evidence: &ResolvedEvidence, timestamp: i64) -> Recovered
             cause: None,
         },
     };
-    let context = crate::context::SessionContext::read(&evidence.parts_dir);
-    let counts = crate::capture::export::channel_counts(&evidence.parts_dir);
+    // The context lives in the generation directory; the capture readers take
+    // `parts/`, never the generation directory (they would find no part folders).
+    let context = crate::context::SessionContext::read(&evidence.generation_dir);
+    let counts = crate::capture::export::channel_counts(&evidence.parts_dir());
     let mut meta = crash_meta(vec![signature], TriggerType::Crash);
     // Scalars only: nothing nested, so no consumer has to guess at the shape.
     let mut put = |key: String, value: serde_json::Value| {
@@ -451,8 +453,8 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let pending = PendingSession {
-            generation: 1,
-            parts_dir: dir.clone(),
+            generation: bugsee_evidence::layout::GenerationId::new(1, 1),
+            generation_dir: dir.clone(),
             minidump: None,
             crash_info: None,
             panic_info: None,

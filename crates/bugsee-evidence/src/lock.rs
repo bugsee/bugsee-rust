@@ -97,7 +97,67 @@ impl Drop for Claim {
 pub fn try_claim(path: &Path) -> Option<Claim> {
     match acquire(path) {
         Acquire::Got(claim) => Some(claim),
-        Acquire::Held | Acquire::Unavailable => None,
+        Acquire::Held | Acquire::Unavailable(_) => None,
+    }
+}
+
+/// Why a claim could not be made at all (see [`ClaimOutcome::Unavailable`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unavailable {
+    /// The error that stopped it.
+    pub kind: std::io::ErrorKind,
+    /// The OS error number, where the error came from the OS.
+    pub raw_os_error: Option<i32>,
+    /// Whether the lock file existed when the attempt failed. A creation that
+    /// failed leaves it `false`.
+    pub existed: bool,
+}
+
+impl Unavailable {
+    /// The disk is full or the quota is used up (`ENOSPC`, `EDQUOT`, or the
+    /// Windows equivalents).
+    pub fn is_out_of_space(&self) -> bool {
+        matches!(
+            self.kind,
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+        )
+    }
+
+    /// The lock file's directory does not exist (`ENOENT`): whoever owned it was
+    /// removed.
+    pub fn is_missing_parent(&self) -> bool {
+        !self.existed && self.kind == std::io::ErrorKind::NotFound
+    }
+
+    fn from_error(e: &std::io::Error, path: &Path) -> Self {
+        Unavailable {
+            kind: e.kind(),
+            raw_os_error: e.raw_os_error(),
+            existed: path.exists(),
+        }
+    }
+}
+
+/// What [`try_claim_cause`] found.
+#[derive(Debug)]
+pub enum ClaimOutcome {
+    /// The claim is made (possibly thread-only: see [`Claim::is_os_locked`]).
+    Got(Claim),
+    /// Another process, or another thread of this one, holds it.
+    Held,
+    /// The lock file could not be opened or locked, and why.
+    Unavailable(Unavailable),
+}
+
+/// [`try_claim`] and [`try_claim_lenient`] with the reason an unavailable claim
+/// failed, so a caller can tell a missing directory or a full disk, where the
+/// work may still be worth doing, from a permission failure, where a live holder
+/// may exist.
+pub fn try_claim_cause(path: &Path) -> ClaimOutcome {
+    match acquire(path) {
+        Acquire::Got(claim) => ClaimOutcome::Got(claim),
+        Acquire::Held => ClaimOutcome::Held,
+        Acquire::Unavailable(cause) => ClaimOutcome::Unavailable(cause),
     }
 }
 
@@ -110,7 +170,7 @@ pub fn try_claim(path: &Path) -> Option<Claim> {
 pub fn try_claim_lenient(path: &Path) -> Option<Option<Claim>> {
     match acquire(path) {
         Acquire::Got(claim) => Some(Some(claim)),
-        Acquire::Unavailable => Some(None),
+        Acquire::Unavailable(_) => Some(None),
         Acquire::Held => None,
     }
 }
@@ -352,13 +412,44 @@ pub unsafe fn reset_after_fork() {
 enum Acquire {
     Got(Claim),
     Held,
-    Unavailable,
+    Unavailable(Unavailable),
 }
 
 fn acquire(path: &Path) -> Acquire {
+    acquire_n(path, 3)
+}
+
+/// Whether `file` (an open handle) is still the file `path` names. A cleanup that
+/// unlinks a lock file while someone has it open leaves that someone holding a
+/// lock on a deleted file, which no peer can see.
+fn is_the_file_at(file: &std::fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Not `dev`: some layered filesystems report a different device for a
+        // handle and for its path. A handle with no links left was unlinked; one
+        // whose inode differs from the path's was replaced.
+        match (file.metadata(), std::fs::metadata(path)) {
+            (Ok(a), Ok(b)) => a.nlink() > 0 && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
+        true
+    }
+}
+
+fn acquire_n(path: &Path, retries: u32) -> Acquire {
     let key = key_of(path);
     if !registry().insert(&key) {
         return Acquire::Held; // another thread of this process
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(kind) = FORCE_UNAVAILABLE.with(|f| f.get()) {
+        registry().remove(&key);
+        return Acquire::Unavailable(Unavailable::from_error(&std::io::Error::from(kind), path));
     }
     let file = match OpenOptions::new()
         .read(true)
@@ -368,12 +459,29 @@ fn acquire(path: &Path) -> Acquire {
         .open(path)
     {
         Ok(f) => f,
-        Err(_) => {
+        Err(e) => {
             registry().remove(&key);
-            return Acquire::Unavailable;
+            return Acquire::Unavailable(Unavailable::from_error(&e, path));
         }
     };
+    #[cfg(any(test, feature = "test-hooks"))]
+    AFTER_ACQUIRE_OPEN.with(|h| {
+        if let Some(hook) = h.borrow().as_ref() {
+            hook();
+        }
+    });
     match test_try_lock(&file) {
+        Ok(Lock::Got) if !is_the_file_at(&file, path) => {
+            // The file was unlinked (or replaced) between our open and our lock.
+            drop(file);
+            registry().remove(&key);
+            if retries > 0 {
+                return acquire_n(path, retries - 1);
+            }
+            // Out of retries: say so rather than hand out a lock nobody can see.
+            let e = std::io::Error::other("lock file replaced while it was being locked");
+            Acquire::Unavailable(Unavailable::from_error(&e, path))
+        }
         Ok(Lock::Got) => Acquire::Got(Claim {
             key,
             file: Some(file),
@@ -397,10 +505,10 @@ fn acquire(path: &Path) -> Acquire {
                 os_locked: false,
             })
         }
-        Err(_) => {
+        Err(e) => {
             drop(file);
             registry().remove(&key);
-            Acquire::Unavailable
+            Acquire::Unavailable(Unavailable::from_error(&e, path))
         }
     }
 }
@@ -454,6 +562,15 @@ thread_local! {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    /// Test hook: make this thread's claims fail to open their file with an error
+    /// of this kind (`StorageFull` and `QuotaExceeded` for a full disk).
+    #[doc(hidden)]
+    pub static FORCE_UNAVAILABLE: std::cell::Cell<Option<std::io::ErrorKind>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
 type Hook = Box<dyn Fn()>;
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -462,6 +579,11 @@ thread_local! {
     /// the lock file vanishing between a caller's existence check and the probe.
     #[doc(hidden)]
     pub static BEFORE_PROBE_OPEN: std::cell::RefCell<Option<Hook>> =
+        const { std::cell::RefCell::new(None) };
+    /// Test hook: runs between a claim's open and its lock, so a test can unlink
+    /// the file at exactly that point.
+    #[doc(hidden)]
+    pub static AFTER_ACQUIRE_OPEN: std::cell::RefCell<Option<Hook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -781,6 +903,53 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_reports_why_it_is_unavailable() {
+        let dir = tmp();
+        // A held lock is held, not unavailable.
+        let path = dir.join("x.bgslock");
+        let held = try_claim(&path).unwrap();
+        assert!(matches!(try_claim_cause(&path), ClaimOutcome::Held));
+        drop(held);
+        assert!(matches!(try_claim_cause(&path), ClaimOutcome::Got(_)));
+
+        // A directory that is gone: the lock file cannot be created.
+        let gone = dir.join("gone").join("x.bgslock");
+        match try_claim_cause(&gone) {
+            ClaimOutcome::Unavailable(cause) => {
+                assert!(cause.is_missing_parent(), "{cause:?}");
+                assert!(!cause.existed && !cause.is_out_of_space());
+            }
+            other => panic!("expected unavailable, got {other:?}"),
+        }
+        assert!(!dir.join("gone").exists(), "nothing was created");
+
+        // A full disk and an exhausted quota are told apart from a refusal.
+        for (kind, space) in [
+            (std::io::ErrorKind::StorageFull, true),
+            (std::io::ErrorKind::QuotaExceeded, true),
+            (std::io::ErrorKind::PermissionDenied, false),
+            (std::io::ErrorKind::Other, false),
+        ] {
+            FORCE_UNAVAILABLE.with(|f| f.set(Some(kind)));
+            let got = try_claim_cause(&dir.join("new.bgslock"));
+            FORCE_UNAVAILABLE.with(|f| f.set(None));
+            match got {
+                ClaimOutcome::Unavailable(cause) => {
+                    assert_eq!(cause.is_out_of_space(), space, "{kind:?}");
+                    assert!(!cause.is_missing_parent(), "{kind:?}");
+                    assert!(!cause.existed);
+                }
+                other => panic!("expected unavailable, got {other:?}"),
+            }
+        }
+        // And the older entry points still read it as "no claim".
+        FORCE_UNAVAILABLE.with(|f| f.set(Some(std::io::ErrorKind::StorageFull)));
+        assert!(try_claim(&path).is_none());
+        assert!(matches!(try_claim_lenient(&path), Some(None)));
+        FORCE_UNAVAILABLE.with(|f| f.set(None));
+    }
+
+    #[test]
     fn probe_reports_held_free_vanished_and_unknown() {
         let dir = tmp();
         let path = dir.join("x.lock");
@@ -794,5 +963,53 @@ mod tests {
         FORCE_UNSUPPORTED.with(|f| f.set(true));
         assert!(matches!(probe(&path), Probe::Unknown));
         FORCE_UNSUPPORTED.with(|f| f.set(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_unlinked_between_open_and_lock_is_not_the_one_a_claim_holds() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("bugsee-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unlinked.bgslock");
+        let target = path.clone();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f2 = fired.clone();
+        AFTER_ACQUIRE_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                if !f2.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    std::fs::remove_file(&target).unwrap();
+                }
+            }));
+        });
+        let claim = try_claim(&path).expect("claimed");
+        AFTER_ACQUIRE_OPEN.with(|h| *h.borrow_mut() = None);
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+        let named = std::fs::metadata(&path).expect("the retry made the file again");
+        let held = claim.file.as_ref().unwrap().metadata().unwrap();
+        assert_eq!((named.dev(), named.ino()), (held.dev(), held.ino()));
+        drop(claim);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_unlinked_on_every_try_is_reported_unavailable() {
+        let dir = std::env::temp_dir().join(format!("bugsee-lock2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("always.bgslock");
+        let target = path.clone();
+        AFTER_ACQUIRE_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let _ = std::fs::remove_file(&target);
+            }));
+        });
+        let out = try_claim_cause(&path);
+        AFTER_ACQUIRE_OPEN.with(|h| *h.borrow_mut() = None);
+        assert!(
+            matches!(out, ClaimOutcome::Unavailable(_)),
+            "not a phantom lock"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

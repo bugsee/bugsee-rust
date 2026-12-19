@@ -344,7 +344,7 @@ impl Bugsee {
     }
 
     #[doc(hidden)]
-    pub fn __acknowledge_session(generation: u64) {
+    pub fn __acknowledge_session(generation: bugsee_core::layout::GenerationId) {
         if let Some(h) = Self::handle() {
             h.acknowledge_session(generation);
         }

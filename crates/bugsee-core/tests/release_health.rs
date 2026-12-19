@@ -170,7 +170,9 @@ fn memory_mode_tracks_nothing_and_lists_nothing() {
     let rec = Recorder::launch(cfg, Arc::new(MockTransport::default())).unwrap();
     assert!(rec.session_health().is_none());
     assert!(rec.finished_sessions().is_empty());
-    rec.handle().acknowledge_session(1);
+    // The finished record of the earlier run: a memory-mode run must not touch it.
+    rec.handle()
+        .acknowledge_session(health::finished(&d)[0].generation);
     drop(rec);
     assert_eq!(
         health::finished(&d).len(),
@@ -182,7 +184,12 @@ fn memory_mode_tracks_nothing_and_lists_nothing() {
 #[test]
 fn an_empty_data_dir_is_rejected() {
     let env = bugsee_core::Environment::detect_with("0", &Default::default(), &Default::default());
-    assert!(health::HealthTracker::start(std::path::Path::new(""), 1, &env).is_none());
+    assert!(health::HealthTracker::start(
+        std::path::Path::new(""),
+        bugsee_core::layout::GenerationId::new(1, 1),
+        &env
+    )
+    .is_none());
     assert!(health::finished(std::path::Path::new("")).is_empty());
 }
 

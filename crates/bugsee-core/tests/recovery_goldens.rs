@@ -51,14 +51,15 @@ use std::path::{Path, PathBuf};
 
 use bugsee_core::capture::record;
 use bugsee_core::context::SessionContext;
+use bugsee_core::layout::{self, GenerationId};
 use bugsee_core::model::crash::{Frame, FrameData};
 use bugsee_core::model::environment::{source_arch, source_platform, App};
 use bugsee_core::panic_info::PanicInfo;
 use bugsee_core::recovery::{build_report, find_pending};
 
-/// The generation the fixtures crash in; recovery runs as generation 2.
-const CRASHED: u64 = 1;
-const CURRENT: u64 = 2;
+/// The generation the fixtures crash in; recovery runs as the generation after it.
+const CRASHED: GenerationId = GenerationId::new(1_699_999_000_000, 4242);
+const CURRENT: GenerationId = GenerationId::new(1_700_000_000_000, 4343);
 /// The `timestamp` handed to `build_report`.
 const NOW: i64 = 1_700_000_000_000;
 /// The crash time of the signal fixtures, and of the panic snapshots, so that
@@ -70,7 +71,9 @@ const CRASH_TIME: i64 = 1_699_999_999_000;
 struct Layout {
     /// The liveness marker of the crashed session.
     marker: PathBuf,
-    /// The directory holding the crash evidence and the session files.
+    /// The generation directory: capture parts, `crash/`, scope and context.
+    generation: PathBuf,
+    /// The directory holding the crash evidence (`crash/`).
     evidence: PathBuf,
 }
 
@@ -92,19 +95,20 @@ impl Layout {
     }
     /// A numbered capture part folder.
     fn part(&self, n: u32) -> PathBuf {
-        self.evidence.join(n.to_string())
+        layout::part_dir(&self.generation, u64::from(n))
     }
-    /// Where `SessionContext` is written (it takes the same directory as the
-    /// evidence today).
+    /// Where `SessionContext` is written: the generation directory.
     fn context_dir(&self) -> &Path {
-        &self.evidence
+        &self.generation
     }
 }
 
-fn layout(data: &Path, generation: u64) -> Layout {
+fn layout(data: &Path, generation: GenerationId) -> Layout {
+    let dir = layout::generation_dir(data, generation);
     Layout {
-        marker: data.join("sessions").join(format!("{generation}.alive")),
-        evidence: data.join("parts").join(generation.to_string()),
+        marker: layout::crash_dir(&dir).join(layout::ALIVE_NAME),
+        evidence: layout::crash_dir(&dir),
+        generation: dir,
     }
 }
 
@@ -235,7 +239,7 @@ fn panic_snapshot() -> PanicInfo {
 /// Recover the one crashed session under `data` and render everything the
 /// report holds.
 fn render(data: &Path) -> String {
-    let pending = find_pending(data, CURRENT);
+    let pending = find_pending(data, Some(CURRENT));
     assert_eq!(pending.len(), 1, "exactly one crashed session is found");
     let r = build_report(&pending[0], NOW);
 

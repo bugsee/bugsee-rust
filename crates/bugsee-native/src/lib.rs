@@ -3712,9 +3712,12 @@ mod backend_plumbing_tests {
     }
 
     #[test]
-    fn the_session_dir_is_the_markers_parent() {
-        let c = BackendConfig::new("/data/gen-3/crash_info.bgsfile");
-        assert_eq!(c.session_dir(), Some(std::path::Path::new("/data/gen-3")));
+    fn the_crash_dir_is_the_markers_parent() {
+        let c = BackendConfig::new("/data/gen-3/crash/crash_info.bgsfile");
+        assert_eq!(
+            c.crash_dir(),
+            Some(std::path::Path::new("/data/gen-3/crash"))
+        );
     }
 
     #[test]

@@ -17,8 +17,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bugsee_core::layout::{self, GenerationId};
 use bugsee_core::transport::{Transport, TransportError};
 use bugsee_core::{queue, recovery, AssembledReport, Recorder, RecorderConfig};
+
+mod common;
 
 const ROLE: &str = "BUGSEE_MP_ROLE";
 const DIR: &str = "BUGSEE_MP_DIR";
@@ -86,7 +89,7 @@ fn child_entry() {
             for q in queue::list_pending(&dir) {
                 held.push(queue::try_claim(&q).expect("claim queue item"));
             }
-            for p in recovery::find_pending(&dir, u64::MAX) {
+            for p in recovery::find_pending(&dir, None) {
                 held.push(
                     recovery::claim_pending(&dir, &p)
                         .expect("claim session")
@@ -106,8 +109,10 @@ fn child_entry() {
             std::thread::sleep(Duration::from_secs(120));
         }
         "lockholder" => {
-            // Hold `sessions/1.lock`, as a peer's probe or launch would for a moment.
-            let claim = bugsee_core::claim::try_claim(&dir.join("sessions").join("1.lock"));
+            // Hold generation 1's `alive.bgslock`, as a launching peer does.
+            let claim = bugsee_core::claim::try_claim(
+                &common::crash_dir(&dir, 1).join(layout::ALIVE_LOCK_NAME),
+            );
             std::fs::write(dir.join("READY.tmp"), claim.is_some().to_string()).unwrap();
             std::fs::rename(dir.join("READY.tmp"), dir.join("READY")).unwrap();
             std::thread::sleep(Duration::from_secs(120));
@@ -156,16 +161,12 @@ fn seed(dir: &Path, queued: usize, crashed: u64) {
         )
         .unwrap();
     }
-    let sessions = dir.join("sessions");
-    std::fs::create_dir_all(&sessions).unwrap();
     for g in 1..=crashed {
         // "0" is the portable "owner gone" sentinel.
-        std::fs::write(sessions.join(format!("{g}.alive")), "0").unwrap();
+        common::seed_marker(dir, g, "0");
         // The lock file a crashed session leaves behind: present, held by no one.
-        std::fs::write(sessions.join(format!("{g}.lock")), "").unwrap();
-        std::fs::create_dir_all(dir.join("parts").join(g.to_string())).unwrap();
+        std::fs::write(common::crash_dir(dir, g).join(layout::ALIVE_LOCK_NAME), "").unwrap();
     }
-    std::fs::write(dir.join("gen"), crashed.to_string()).unwrap();
 }
 
 fn delivered(log: &Path) -> Vec<String> {
@@ -281,12 +282,12 @@ fn a_live_peers_session_is_not_mistaken_for_a_crash_whatever_pid_its_marker_name
         assert!(Instant::now() < deadline, "peer never started");
         std::thread::sleep(Duration::from_millis(10));
     }
-    let generation: u64 = std::fs::read_to_string(&ready).unwrap().parse().unwrap();
+    let generation = GenerationId::parse(&std::fs::read_to_string(&ready).unwrap()).unwrap();
 
     // Make the marker name a pid that is alive in THIS namespace and is not the
     // peer: the parent's own, then init's. Neither may make the peer look dead,
     // nor make it look alive once it is gone.
-    let marker = dir.join("sessions").join(format!("{generation}.alive"));
+    let marker = bugsee_core::session::Session::marker_path(&dir, generation);
     // A reaped child's pid: gone from this namespace, as a peer's own pid is.
     let mut reaped = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "no_such_test"])
@@ -316,15 +317,60 @@ fn a_live_peers_session_is_not_mistaken_for_a_crash_whatever_pid_its_marker_name
     assert_eq!(delivered(&log), vec!["recovered-crash".to_string()]);
 }
 
-/// A launch that finds `<gen>.lock` momentarily held by someone else must not leave
-/// an unheld lock file behind: every peer would read it as "that session died" and
-/// recover (and delete) the live session.
+/// A launch beside a live peer: both get their own generation, and neither is
+/// taken for a crash by the other's workers. (A launch that finds its own new
+/// generation's lock held by a sweeper restarts with a fresh id; that is covered
+/// in `session.rs`, where the sweeper can be played at the exact step.)
 #[test]
-fn a_launch_that_loses_the_lock_race_is_not_recovered_as_a_crash() {
+fn a_launch_beside_a_live_peer_gets_its_own_generation_and_is_not_recovered_as_a_crash() {
     let tmp = TempDir::new();
     let dir = tmp.0.join("data");
-    std::fs::create_dir_all(dir.join("sessions")).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
     let log = tmp.0.join("delivered.log");
+
+    let mut peer = spawn("session", &dir, &log);
+    let ready = dir.join("READY");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ready.exists() {
+        assert!(Instant::now() < deadline, "peer never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let peers = GenerationId::parse(&std::fs::read_to_string(&ready).unwrap()).unwrap();
+    std::fs::remove_file(&ready).unwrap();
+
+    let session = bugsee_core::session::Session::begin(&dir).unwrap();
+    assert_ne!(session.generation(), peers);
+    assert_ne!(session.generation().pid, peers.pid);
+
+    // Both are live: this process's lock is held, so peers must not read the
+    // generation as dead; nor the other's.
+    run_workers(&dir, &log, 3);
+    assert!(
+        delivered(&log).is_empty(),
+        "a live session reported as a crash"
+    );
+    assert!(bugsee_core::session::Session::marker_path(&dir, session.generation()).exists());
+    assert!(bugsee_core::session::Session::marker_path(&dir, peers).exists());
+    peer.kill().unwrap();
+    let _ = peer.wait();
+    drop(session);
+}
+
+/// The cleanup sweep and a peer's lock, across real processes (the in-process
+/// tests of the sweep share one lock registry): a generation whose
+/// `alive.bgslock` another process holds is left alone however old and
+/// marker-less it looks, and is collected once that process is gone.
+#[test]
+fn the_sweep_leaves_a_generation_whose_lock_another_process_holds_until_it_dies() {
+    let tmp = TempDir::new();
+    let dir = tmp.0.join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = tmp.0.join("delivered.log");
+    // No marker, an old directory: only the lock says it is a peer's.
+    common::seed_marker(&dir, 1, "0");
+    std::fs::write(common::crash_dir(&dir, 1).join(layout::ALIVE_LOCK_NAME), "").unwrap();
+    std::fs::remove_file(common::marker(&dir, 1)).unwrap();
+    common::age_generation(&dir, 1);
 
     let mut holder = spawn("lockholder", &dir, &log);
     let ready = dir.join("READY");
@@ -334,20 +380,18 @@ fn a_launch_that_loses_the_lock_race_is_not_recovered_as_a_crash() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(std::fs::read_to_string(&ready).unwrap(), "true");
-    std::fs::remove_file(&ready).unwrap();
 
-    // Generation 1 is ours, but its lock file is held by the other process.
-    let session = bugsee_core::session::Session::begin(&dir).unwrap();
-    assert_eq!(session.generation(), 1);
+    recovery::gc_orphans(&dir, None);
+    assert!(
+        common::gen_dir(&dir, 1).exists(),
+        "a held lock is a live peer's generation"
+    );
+
     holder.kill().unwrap();
     let _ = holder.wait();
-
-    // Peers now look at a live session (this process) with no usable lock file.
-    run_workers(&dir, &log, 3);
+    recovery::gc_orphans(&dir, None);
     assert!(
-        delivered(&log).is_empty(),
-        "live session reported as a crash"
+        !common::gen_dir(&dir, 1).exists(),
+        "collected once the holder is gone"
     );
-    assert!(dir.join("sessions").join("1.alive").exists());
-    drop(session);
 }

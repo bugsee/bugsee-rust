@@ -55,7 +55,7 @@
 
 ### 2.4 The `CrashBackend` abstraction (PR #23, unmerged)
 
-`bugsee-native-api` is a dependency-free crate: `BackendConfig` (`#[non_exhaustive]`, holding `crash_info_path`, with `session_dir()`), `BackendGuard: Send` (drop uninstalls), and `CrashBackend { name(), install(&BackendConfig) -> io::Result<Box<dyn BackendGuard>> }` **[V]**. `bugsee-native` implements it for the in-process handler, adds `default_backend()` and `install_with()`, and keeps `bugsee_native::install(path)` as the compatibility entry. I read the code and diff stat (7 files, +247/-24); I did not rerun its tests.
+`bugsee-native-api` is a dependency-free crate: `BackendConfig` (`#[non_exhaustive]`, holding `crash_info_path`, with `crash_dir()`), `BackendGuard: Send` (drop uninstalls), and `CrashBackend { name(), install(&BackendConfig) -> io::Result<Box<dyn BackendGuard>> }` **[V]**. `bugsee-native` implements it for the in-process handler, adds `default_backend()` and `install_with()`, and keeps `bugsee_native::install(path)` as the compatibility entry. I read the code and diff stat (7 files, +247/-24); I did not rerun its tests.
 
 What mobile needs that the contract does not yet carry:
 - The **host-coexistence policy** (D4), expressed through the existing `LaunchOptions::native_crash_capture` rather than a second knob.

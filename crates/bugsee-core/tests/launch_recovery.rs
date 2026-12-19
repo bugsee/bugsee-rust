@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod common;
+
 use bugsee_core::capture::record;
 use bugsee_core::transport::{Transport, TransportError};
 use bugsee_core::{queue, MockTransport, Recorder, RecorderConfig};
@@ -80,14 +82,10 @@ impl Drop for TempDir {
 }
 
 fn seed_crashed(dir: &Path, generations: std::ops::RangeInclusive<u64>) {
-    let sessions = dir.join("sessions");
-    std::fs::create_dir_all(&sessions).unwrap();
-    for g in generations.clone() {
+    for g in generations {
         // "0" is the portable "owner gone" sentinel.
-        std::fs::write(sessions.join(format!("{g}.alive")), "0").unwrap();
-        std::fs::create_dir_all(dir.join("parts").join(g.to_string())).unwrap();
+        common::seed_marker(dir, g, "0");
     }
-    std::fs::write(dir.join("gen"), generations.end().to_string()).unwrap();
 }
 
 /// A `before_send` that records the name of the thread it runs on and sleeps.
@@ -218,7 +216,7 @@ fn a_full_queue_defers_a_unique_crash_to_the_worker_instead_of_discarding_it() {
             Instant::now() < deadline,
             "the worker never recovered it: {} queued, session marker present: {}",
             queue::list_pending(&dir).len(),
-            dir.join("sessions").join("1.alive").exists()
+            common::marker(&dir, 1).exists()
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -235,7 +233,7 @@ fn a_full_queue_a_slow_hook_and_an_unusable_session_do_not_stall_or_lose_the_cra
     let dir = tmp.0.join("data");
     seed_crashed(&dir, 1..=2);
     // Generation 2 is the newest, so the pass meets the unusable one first.
-    let parts2 = dir.join("parts").join("2");
+    let parts2 = common::parts_dir(&dir, 2);
     std::fs::remove_dir_all(&parts2).unwrap();
     std::fs::write(&parts2, "not a directory").unwrap();
     for i in 0..queue::MAX_QUEUED_REPORTS {
@@ -266,7 +264,7 @@ fn a_full_queue_a_slow_hook_and_an_unusable_session_do_not_stall_or_lose_the_cra
     // bind) queues it. The unusable session's own fate is not asserted here.
     let deadline = Instant::now() + Duration::from_secs(60);
     while queue::list_pending(&dir).len() < queue::MAX_QUEUED_REPORTS + 1
-        || dir.join("parts").join("1").exists()
+        || common::gen_dir(&dir, 1).exists()
     {
         assert!(
             Instant::now() < deadline,
@@ -402,7 +400,7 @@ fn measure_launch_latency() {
     fn seed_with_window(dir: &Path, generations: std::ops::RangeInclusive<u64>, bytes: usize) {
         seed_crashed(dir, generations.clone());
         for g in generations {
-            let part = dir.join("parts").join(g.to_string()).join("0");
+            let part = common::part_dir(dir, g, 0);
             std::fs::create_dir_all(&part).unwrap();
             let mut buf = Vec::new();
             let mut ts = 1_000i64;

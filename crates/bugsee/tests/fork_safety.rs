@@ -24,6 +24,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bugsee::core::layout;
+#[cfg(feature = "native")]
+use bugsee::core::layout::GenerationId;
 use bugsee::core::transport::{Transport, TransportError};
 use bugsee::core::MockTransport;
 use bugsee::{Bugsee, LaunchOptions, LogLevel};
@@ -67,6 +70,18 @@ impl Transport for FileTransport {
         std::fs::write(self.dir.join(name), zip)
             .map_err(|e| TransportError::Transient(e.to_string()))
     }
+}
+
+/// Every `name` file under any generation's `crash/` directory of `data` (or of
+/// `generations`, when the tree has been moved), by the generation it is in.
+fn evidence_files(generations: &Path, name: &str) -> Vec<PathBuf> {
+    std::fs::read_dir(generations)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|d| layout::crash_dir(&d.path()).join(name))
+        .filter(|p| p.exists())
+        .collect()
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -275,6 +290,92 @@ fn bundles_via_relaunch(data: &Path) -> Vec<Value> {
     bundles.iter().map(|b| crash_json(b)).collect()
 }
 
+/// A forked child has a new pid, so it gets a new id and its own generation
+/// directory: the parent's directory is untouched, and the crash evidence the
+/// child's native handler writes lies in the CHILD's `crash/` directory.
+#[cfg(feature = "native")]
+#[test]
+fn a_forked_child_gets_its_own_generation_and_writes_its_evidence_into_its_own_crash_dir() {
+    let _serial = serial();
+    let data = scratch("data");
+    let out = scratch("out");
+    let guard = Bugsee::launch_with(
+        LaunchOptions::new("APP_TOKEN")
+            .data_dir(&data)
+            .crash_signals(bugsee::CrashSignals::DEFAULT)
+            .with_transport(FileTransport::new(&out)),
+    )
+    .expect("launch");
+    std::thread::sleep(Duration::from_millis(300));
+    let generations = layout::generations_dir(&data);
+    let ids = || -> Vec<GenerationId> {
+        let mut ids: Vec<_> = std::fs::read_dir(&generations)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| GenerationId::parse(&e.file_name().to_string_lossy()))
+            .collect();
+        ids.sort();
+        ids
+    };
+    let before = ids();
+    assert_eq!(before.len(), 1, "the parent's generation: {before:?}");
+    assert_eq!(
+        before[0].pid,
+        std::process::id(),
+        "named by the parent's pid"
+    );
+    let parent_dir = layout::generation_dir(&data, before[0]);
+    let parent_listing = |dir: &Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(layout::crash_dir(dir))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let parent_crash_before = parent_listing(&parent_dir);
+
+    let child = fork_child(|| {
+        Bugsee::capture_message(LogLevel::Warning, "child-starting"); // revives
+        std::thread::sleep(Duration::from_millis(300));
+        unsafe { std::ptr::write_volatile(std::hint::black_box(std::ptr::null_mut::<u8>()), 1) };
+        0
+    });
+    let status = wait_with_deadline(child, Duration::from_secs(30));
+    assert!(libc::WIFSIGNALED(status));
+
+    let after = ids();
+    assert_eq!(
+        after.len(),
+        2,
+        "the child began a generation of its own: {after:?}"
+    );
+    let child_id = *after
+        .iter()
+        .find(|id| id.pid == child as u32)
+        .expect("named by the child's pid");
+    assert_ne!(child_id.pid, before[0].pid);
+    let child_dir = layout::generation_dir(&data, child_id);
+    assert!(
+        layout::crash_dir(&child_dir)
+            .join(layout::CRASH_INFO_NAME)
+            .exists(),
+        "the child's crash evidence lies in the child's crash/"
+    );
+    assert!(!layout::crash_dir(&parent_dir)
+        .join(layout::CRASH_INFO_NAME)
+        .exists());
+    assert_eq!(
+        parent_listing(&parent_dir),
+        parent_crash_before,
+        "the parent's crash directory is untouched"
+    );
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
 #[cfg(feature = "native")]
 #[test]
 fn a_crash_in_the_child_is_recovered_as_the_childs_not_the_parents() {
@@ -355,13 +456,7 @@ fn a_child_that_crashes_before_touching_the_sdk_does_not_blame_its_parent() {
     // parent's own session did not crash, and the child had no session of its own
     // yet, so there is nowhere a correct marker could have gone. (A clean parent
     // shutdown would hide a misplaced marker from the recovery check below.)
-    let stray: Vec<_> = std::fs::read_dir(data.join("parts"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|d| d.path().join("crash_info.bgsfile"))
-        .filter(|p| p.exists())
-        .collect();
+    let stray = evidence_files(&layout::generations_dir(&data), "crash_info.bgsfile");
     assert!(
         stray.is_empty(),
         "the child wrote its crash into its parent's session: {stray:?}"
@@ -456,8 +551,8 @@ fn forking_while_another_thread_is_capturing_never_deadlocks_the_child() {
 
 /// The prefork layout this whole feature exists for: a long-lived master, one
 /// worker that crashes, and the NEXT worker forked from the master. The master
-/// recovered at its own launch and never rescans, and its generation is the
-/// lowest, so the replacement worker is the only thing that can pick the crash up.
+/// recovered at its own launch and never rescans, so the replacement worker is
+/// the only thing that can pick the crash up.
 #[cfg(feature = "native")]
 #[test]
 fn a_worker_that_crashed_is_recovered_by_the_next_worker_while_the_master_lives() {
@@ -535,13 +630,7 @@ fn a_panic_in_the_child_before_touching_the_sdk_does_not_write_into_the_parents_
         0
     ));
 
-    let stray: Vec<_> = std::fs::read_dir(data.join("parts"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|d| d.path().join("panic_info.bgsfile"))
-        .filter(|p| p.exists())
-        .collect();
+    let stray = evidence_files(&layout::generations_dir(&data), "panic_info.bgsfile");
     assert!(
         stray.is_empty(),
         "the child's panic was written into its parent's session: {stray:?}"
@@ -568,11 +657,11 @@ fn a_child_that_falls_back_to_memory_does_not_write_into_the_parents_session() {
     std::thread::sleep(Duration::from_millis(300));
 
     // Make a NEW session impossible (the child's `Session::begin` needs
-    // `sessions/` to be a directory) while the parent's parts stay writable.
-    let sessions = data.join("sessions");
-    let parked = data.join("sessions.parked");
-    std::fs::rename(&sessions, &parked).unwrap();
-    std::fs::write(&sessions, b"not a directory").unwrap();
+    // `capture/generations/` to be a directory): park the parent's tree.
+    let generations = layout::generations_dir(&data);
+    let parked = data.join("generations.parked");
+    std::fs::rename(&generations, &parked).unwrap();
+    std::fs::write(&generations, b"not a directory").unwrap();
 
     let child = fork_child(|| {
         Bugsee::capture_message(LogLevel::Warning, "child-starting"); // revives
@@ -590,13 +679,7 @@ fn a_child_that_falls_back_to_memory_does_not_write_into_the_parents_session() {
         0
     ));
 
-    let stray: Vec<_> = std::fs::read_dir(data.join("parts"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|d| d.path().join("panic_info.bgsfile"))
-        .filter(|p| p.exists())
-        .collect();
+    let stray = evidence_files(&parked, "panic_info.bgsfile");
     assert!(
         stray.is_empty(),
         "the child wrote its panic into its parent's session: {stray:?}"
@@ -605,8 +688,8 @@ fn a_child_that_falls_back_to_memory_does_not_write_into_the_parents_session() {
     let parent = Bugsee::storage_status().expect("status");
     assert_eq!(parent.mode, bugsee::StorageMode::Disk);
 
-    let _ = std::fs::remove_file(&sessions);
-    let _ = std::fs::rename(&parked, &sessions);
+    let _ = std::fs::remove_file(&generations);
+    let _ = std::fs::rename(&parked, &generations);
     drop(guard);
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&out);

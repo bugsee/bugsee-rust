@@ -42,6 +42,9 @@ pub mod util;
 #[cfg(windows)]
 mod win32;
 
+/// The on-disk names and path helpers of the crash evidence, defined once in
+/// `bugsee-evidence` (`GenerationId` is the type of a generation's id).
+pub use bugsee_evidence::layout;
 pub use model::{
     entry::{
         Breadcrumb, CaptureEntry, EventEntry, LogEntry, NetworkEntry, SystemEvent, TraceEntry,
