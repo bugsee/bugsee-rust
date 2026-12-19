@@ -635,7 +635,18 @@ impl Reserved {
         if self.files.contains(&now) {
             return Ok(());
         }
-        // Keep what `stat` said as well: it is what an alias will be looked up by.
+        // What `stat` said before the open is kept only if it names this inode
+        // (a filesystem that reports another device for a path than for its
+        // handle: an alias is looked up by it). A different inode means the path
+        // was replaced since, and that key would read as held for as long as the
+        // claim lives, to whatever file reuses the number.
+        self.files.retain(|k| match k {
+            Key::File(_, ino) if *ino != i => {
+                registry().remove(k);
+                false
+            }
+            _ => true,
+        });
         if registry().insert(&now) {
             self.files.push(now);
             Ok(())
@@ -650,17 +661,29 @@ impl Reserved {
     fn note_path(&mut self, path: &Path) {
         if let Some((d, i)) = file_id_of_path(path) {
             let k = Key::File(d, i);
-            if !self.files.contains(&k) && registry().insert(&k) {
+            let same_inode = self
+                .files
+                .iter()
+                .any(|f| matches!(f, Key::File(_, n) if *n == i));
+            if same_inode && !self.files.contains(&k) && registry().insert(&k) {
                 self.files.push(k);
             }
         }
     }
 
     fn release(&mut self) {
+        // Idempotent, and also run on drop, so a panic between reserving and
+        // releasing cannot leave a key that reads as held for good.
         for k in self.files.drain(..) {
             registry().remove(&k);
         }
         registry().remove(&self.path);
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -1377,6 +1400,44 @@ mod tests {
         drop(claim);
         assert_eq!(registry().parked(), before, "closed with the holder");
         assert!(!held_by_another_process(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A path replaced between the pre-open `stat` and the open: the dead
+    /// inode's key must not stay on the claim.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_replaced_before_the_open_drops_the_stale_file_key() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tmp();
+        let path = dir.join("replaced.bgslock");
+        std::fs::write(&path, "").unwrap();
+        let old = File::open(&path).unwrap(); // keeps the old inode from being reused
+        let old_ino = old.metadata().unwrap().ino();
+        let mut reserved = Reserved::new(&path).expect("reserved");
+        std::fs::remove_file(&path).unwrap();
+        let new = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        assert_ne!(new.metadata().unwrap().ino(), old_ino);
+        assert!(reserved.adopt(&new).is_ok());
+        assert!(
+            reserved
+                .files
+                .iter()
+                .all(|k| matches!(k, Key::File(_, n) if *n != old_ino)),
+            "{:?}",
+            reserved.files
+        );
+        // The old inode's key is free for another file.
+        let dev = old.metadata().unwrap().dev();
+        assert!(registry().insert(&Key::File(dev, old_ino)));
+        registry().remove(&Key::File(dev, old_ino));
+        drop(reserved);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
