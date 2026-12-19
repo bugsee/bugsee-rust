@@ -110,6 +110,7 @@ struct Counter {
     unwind: AtomicUsize,
     commit: AtomicUsize,
     retract: AtomicUsize,
+    end: AtomicUsize,
 }
 
 static COUNTER: Counter = Counter {
@@ -117,6 +118,7 @@ static COUNTER: Counter = Counter {
     unwind: AtomicUsize::new(0),
     commit: AtomicUsize::new(0),
     retract: AtomicUsize::new(0),
+    end: AtomicUsize::new(0),
 };
 
 // SAFETY: atomics only.
@@ -135,12 +137,55 @@ unsafe impl EvidenceSink for &'static Counter {
     fn retract(&self, _: Ticket) {
         self.retract.fetch_add(1, Ordering::SeqCst);
     }
+    fn end(&self) {
+        self.end.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Counts the primary's calls under concurrent faults, and says on stdout whether
+/// the fatal fault that ends the run was given a header ticket (which it is only
+/// when no earlier fault is still counted as in flight).
+struct StressTap;
+
+static BEGINS: AtomicUsize = AtomicUsize::new(0);
+static ENDS: AtomicUsize = AtomicUsize::new(0);
+static TICKETED_RETRACTS: AtomicUsize = AtomicUsize::new(0);
+static UNTICKETED_RETRACTS: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: atomics and one `write(2)`.
+unsafe impl EvidenceSink for StressTap {
+    fn begin(&self, _: &CrashEvent) -> Ticket {
+        BEGINS.fetch_add(1, Ordering::SeqCst);
+        Ticket::NONE
+    }
+    fn fatal_decided(&self, t: Ticket) {
+        let msg: &[u8] = if t.is_none() {
+            b"FATAL_TICKET none\n"
+        } else {
+            b"FATAL_TICKET ticket\n"
+        };
+        // SAFETY: write(2) of a live buffer.
+        unsafe { libc::write(1, msg.as_ptr().cast(), msg.len()) };
+    }
+    fn end(&self) {
+        ENDS.fetch_add(1, Ordering::SeqCst);
+    }
+    fn retract(&self, t: Ticket) {
+        if t.is_none() {
+            &UNTICKETED_RETRACTS
+        } else {
+            &TICKETED_RETRACTS
+        }
+        .fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 const KIND_ENV: &str = "BUGSEE_SINK_KIND";
 const PATH_ENV: &str = "BUGSEE_SINK_MARKER";
 const LOG_ENV: &str = "BUGSEE_SINK_LOG";
 const SURVIVED: i32 = 7;
+/// Faults per thread in the first phase of the concurrent test.
+const STRESS_ROUNDS: usize = 150;
 /// The ticket the recording secondary hands out, to tell it from the primary's.
 const SECONDARY_TICKET: u64 = 77;
 
@@ -215,6 +260,9 @@ unsafe impl EvidenceSink for Recorder {
     }
     fn fatal_decided(&self, t: Ticket) {
         log_line(&format!("{}:fatal_decided({})", self.name, self.show(t)));
+    }
+    fn end(&self) {
+        log_line(&format!("{}:end", self.name));
     }
     fn retract(&self, t: Ticket) {
         log_line(&format!("{}:retract({})", self.name, self.show(t)));
@@ -294,6 +342,30 @@ extern "C" fn host_recover_silent(
     _: *mut libc::c_void,
 ) {
     make_writable(info);
+}
+
+/// What [`host_stress`] does: 0 recovers once the other thread's fault is in its
+/// host too (both faults are in flight together), 1 recovers at once, 2 declines.
+static STRESS_MODE: AtomicUsize = AtomicUsize::new(0);
+/// Faults that have entered [`host_stress`] in mode 0; the threads fault in pairs,
+/// so an odd count means one of a pair is waiting for the other.
+static IN_HOST: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn host_stress(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    match STRESS_MODE.load(Ordering::SeqCst) {
+        0 => {
+            IN_HOST.fetch_add(1, Ordering::SeqCst);
+            let start = std::time::Instant::now();
+            while IN_HOST.load(Ordering::SeqCst) & 1 == 1
+                && start.elapsed() < std::time::Duration::from_secs(10)
+            {
+                std::thread::yield_now();
+            }
+            make_writable(info);
+        }
+        1 => make_writable(info),
+        _ => put_default_back(),
+    }
 }
 
 /// A host that gives up: the default action is back when it returns.
@@ -655,6 +727,47 @@ fn run_as_child_if_requested() {
                 0
             });
         }
+        "concurrent_recovered" => {
+            install_host(host_stress, libc::SIGSEGV);
+            bugsee_native::tap_primary_sink_for_test(Arc::new(StressTap));
+            let marker = PathBuf::from(std::env::var(PATH_ENV).expect("marker path"));
+            let _handler = bugsee_native::install(marker.clone()).expect("install handler");
+            for (phase, mode, rounds) in [(1, 0, STRESS_ROUNDS), (2, 1, STRESS_ROUNDS * 2)] {
+                STRESS_MODE.store(mode, Ordering::SeqCst);
+                let barrier = Arc::new(std::sync::Barrier::new(2));
+                let threads: Vec<_> = (0..2)
+                    .map(|_| {
+                        let barrier = barrier.clone();
+                        std::thread::spawn(move || {
+                            use_big_alt_stack();
+                            let page = guarded_page();
+                            for _ in 0..rounds {
+                                // Both threads fault at once, on a page each.
+                                barrier.wait();
+                                // SAFETY: re-protects this thread's own page.
+                                unsafe { libc::mprotect(page.cast(), 4096, libc::PROT_NONE) };
+                                // SAFETY: deliberate fault the host recovers from.
+                                unsafe { std::ptr::write_volatile(page, 1) };
+                            }
+                        })
+                    })
+                    .collect();
+                for t in threads {
+                    t.join().unwrap();
+                }
+                println!(
+                    "PHASE{phase} begins={} ends={} ticketed_retracts={} unticketed_retracts={}",
+                    BEGINS.load(Ordering::SeqCst),
+                    ENDS.load(Ordering::SeqCst),
+                    TICKETED_RETRACTS.load(Ordering::SeqCst),
+                    UNTICKETED_RETRACTS.load(Ordering::SeqCst)
+                );
+                println!("MARKER_LEFT {}", marker.exists());
+            }
+            // Nothing is in flight any more, so a fatal fault is the first.
+            STRESS_MODE.store(2, Ordering::SeqCst);
+            fault_on_null();
+        }
         "recovered_no_alloc" => {
             install_host(host_recover_silent, libc::SIGSEGV);
             let marker = PathBuf::from(std::env::var(PATH_ENV).expect("marker path"));
@@ -668,11 +781,12 @@ fn run_as_child_if_requested() {
             COUNTING.with(|c| c.set(false));
             println!("ALLOCS {}", ALLOCS.load(Ordering::SeqCst));
             println!(
-                "CALLS begin={} unwind={} commit={} retract={}",
+                "CALLS begin={} unwind={} commit={} retract={} end={}",
                 COUNTER.begin.load(Ordering::SeqCst),
                 COUNTER.unwind.load(Ordering::SeqCst),
                 COUNTER.commit.load(Ordering::SeqCst),
-                COUNTER.retract.load(Ordering::SeqCst)
+                COUNTER.retract.load(Ordering::SeqCst),
+                COUNTER.end.load(Ordering::SeqCst)
             );
             std::process::exit(SURVIVED);
         }
@@ -693,7 +807,11 @@ fn run_as_child_if_requested() {
 
 struct Run {
     status: std::process::ExitStatus,
+    /// Every call but `end`, in order.
     log: Vec<String>,
+    /// The `end` calls: always the last calls of the run (the fault is decided,
+    /// whatever the outcome), so they are kept apart from the sequence table.
+    ends: Vec<String>,
     /// The event the primary was begun with or committed, one line per call.
     events: Vec<String>,
     stdout: String,
@@ -739,9 +857,18 @@ fn run_child(kind: &str) -> Run {
             .map(str::to_owned)
             .collect()
     };
+    let (ends, calls): (Vec<String>, Vec<String>) = lines(log.clone())
+        .into_iter()
+        .partition(|l| l.ends_with(":end"));
+    let all = lines(log.clone());
+    assert!(
+        all[all.len() - ends.len()..].iter().eq(ends.iter()),
+        "{kind}: `end` is not the last call: {all:?}"
+    );
     let run = Run {
         status: output.status,
-        log: lines(log.clone()),
+        log: calls,
+        ends,
         events: lines(dir.join("calls.log.ev")),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         marker: std::fs::read_to_string(dir.join("crash_info.bgsfile")).unwrap_or_default(),
@@ -810,6 +937,7 @@ fn unix_sink_sequences() {
     // A fatal fault: the secondary's commit precedes the primary's unwind, and the
     // flush comes after the last sink. The header and the frames are on disk.
     let run = run_child("fatal_unhosted");
+    assert_eq!(run.ends, ["P:end", "S:end"], "fatal_unhosted");
     assert!(run.died_of_fault(), "{:?}", run.status);
     assert_eq!(run.log, FATAL);
     assert_eq!(
@@ -822,17 +950,21 @@ fn unix_sink_sequences() {
 
     // With no handler before ours at all (the default action), the same.
     let run = run_child("fatal_no_host");
+    assert_eq!(run.ends, ["P:end", "S:end"], "fatal_no_host");
     assert!(run.died_of_fault(), "{:?}", run.status);
     assert_eq!(run.log, FATAL);
     assert!(run.frame_lines() > 1, "{:?}", run.marker);
 
     // A secondary that failed or gave up is the same sequence as one that sent.
     for kind in ["fatal_unhosted_failed", "fatal_unhosted_timed_out"] {
-        assert_eq!(run_child(kind).log, FATAL, "{kind}");
+        let run = run_child(kind);
+        assert_eq!(run.log, FATAL, "{kind}");
+        assert_eq!(run.ends, ["P:end", "S:end"], "{kind}");
     }
 
     // Primary only: begin, then fatal_decided, unwind, commit; the flush last.
     let run = run_child("fatal_primary_only");
+    assert_eq!(run.ends, ["P:end"], "fatal_primary_only");
     assert_eq!(
         run.log,
         [
@@ -848,6 +980,7 @@ fn unix_sink_sequences() {
     // that gives each sink its own ticket. No unwind, no commit and no flush, and
     // no marker left.
     let run = run_child("recovered_host");
+    assert_eq!(run.ends, ["P:end", "S:end"], "recovered_host");
     assert_eq!(run.status.code(), Some(SURVIVED), "{:?}", run.status);
     assert_eq!(
         run.log,
@@ -862,11 +995,13 @@ fn unix_sink_sequences() {
     assert_eq!(run.events, [format!("begin {EVENT}")]);
     assert_eq!(run.marker, "");
     let run = run_child("recovered_host_primary_only");
+    assert_eq!(run.ends, ["P:end"], "recovered_host_primary_only");
     assert_eq!(run.status.code(), Some(SURVIVED), "{:?}", run.status);
     assert_eq!(run.log, ["P:begin", "host(header)", "P:retract(ticket)"]);
 
     // A host that declined: the fatal sequence follows the host.
     let run = run_child("declining_host");
+    assert_eq!(run.ends, ["P:end", "S:end"], "declining_host");
     assert!(run.died_of_fault(), "{:?}", run.status);
     assert_eq!(
         run.log,
@@ -889,6 +1024,7 @@ fn unix_sink_sequences() {
     // from the chain slot, which keeps the primary's ticket only, so the
     // secondary commits under none.
     let run = run_child("nested_abort");
+    assert_eq!(run.ends, [] as [&str; 0], "nested_abort");
     assert_eq!(run.status.signal(), Some(libc::SIGABRT), "{:?}", run.status);
     let nested = [
         "P:begin",
@@ -911,7 +1047,9 @@ fn unix_sink_sequences() {
     assert!(run.marker.contains("signal=11"), "{:?}", run.marker);
     assert!(run.frame_lines() > 1, "{:?}", run.marker);
     run.assert_walk_starts_at_the_fault();
-    assert_eq!(run_child("nested_abort_failed").log, nested);
+    let failed = run_child("nested_abort_failed");
+    assert_eq!(failed.log, nested);
+    assert!(failed.ends.is_empty(), "{:?}", failed.ends);
 
     // The SDK relaunched into another session while the host handled the fault,
     // and the host then aborted: the original fault's frames go to the file its
@@ -920,6 +1058,7 @@ fn unix_sink_sequences() {
     // `commit`: the sink sets are not yet tracked per fault, which the later
     // relaunch work does.)
     let run = run_child("relaunch_in_host");
+    assert_eq!(run.ends, [] as [&str; 0], "relaunch_in_host");
     assert_eq!(run.status.signal(), Some(libc::SIGABRT), "{:?}", run.status);
     assert!(run.marker.contains("signal=11"), "{:?}", run.marker);
     assert!(run.frame_lines() > 1, "{:?}", run.marker);
@@ -935,6 +1074,7 @@ fn unix_sink_sequences() {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let run = run_child("sent_abort");
+        assert_eq!(run.ends, [] as [&str; 0], "sent_abort");
         assert_eq!(run.status.signal(), Some(libc::SIGABRT), "{:?}", run.status);
         assert_eq!(
             run.log,
@@ -962,6 +1102,7 @@ fn unix_sink_sequences() {
     // A small alternate stack: the frames are written BEFORE the host runs (so
     // `unwind` follows `begin`), and a recovered fault only retracts.
     let run = run_child("small_alt_stack_recovered");
+    assert_eq!(run.ends, ["P:end", "S:end"], "small_alt_stack_recovered");
     assert_eq!(run.status.code(), Some(SURVIVED), "{:?}", run.status);
     assert_eq!(
         run.log,
@@ -977,6 +1118,7 @@ fn unix_sink_sequences() {
     assert_eq!(run.marker, "");
     // ... and a declined one does not unwind again: the frames are on disk.
     let run = run_child("small_alt_stack_declined");
+    assert_eq!(run.ends, ["P:end", "S:end"], "small_alt_stack_declined");
     assert!(run.died_of_fault(), "{:?}", run.status);
     assert_eq!(
         run.log,
@@ -1009,6 +1151,7 @@ fn unix_sink_sequences() {
     // primary (the secondary's own is unaffected), and as it is fatal the primary
     // writes the whole report first, then the secondary sends.
     let run = run_child("second_fault_in_flight");
+    assert_eq!(run.ends, ["P:end", "S:end"], "second_fault_in_flight");
     assert!(run.died_of_fault(), "{:?}", run.status);
     assert_eq!(
         run.log,
@@ -1033,6 +1176,7 @@ fn unix_sink_sequences() {
     // A second fault in flight that the host recovers: the primary has no ticket
     // to retract, and the secondary, which has one, still gets its `retract`.
     let run = run_child("second_fault_recovered");
+    assert_eq!(run.ends, ["P:end", "S:end"], "second_fault_recovered");
     assert_eq!(run.status.code(), Some(SURVIVED), "{:?}", run.status);
     assert_eq!(
         run.log,
@@ -1051,6 +1195,7 @@ fn unix_sink_sequences() {
     // No marker path (a fork child): `begin` is still called and nothing after it
     // is, and so no flush either.
     let run = run_child("no_marker_path");
+    assert_eq!(run.ends, ["P:end", "S:end"], "no_marker_path");
     let code = run.status.code();
     assert!(
         code == Some(100 + libc::SIGSEGV) || code == Some(100 + libc::SIGBUS),
@@ -1075,7 +1220,7 @@ fn unix_recovered_path_does_not_allocate() {
     assert!(
         run.stdout
             .lines()
-            .any(|l| l == "CALLS begin=1 unwind=0 commit=0 retract=1"),
+            .any(|l| l == "CALLS begin=1 unwind=0 commit=0 retract=1 end=1"),
         "{}",
         run.stdout
     );
@@ -1102,4 +1247,64 @@ fn unix_fatal_path_does_not_allocate() {
     );
     // The real writer did write: the header, so the measured path was the real one.
     assert!(run.marker.contains("signal=11"), "{:?}", run.marker);
+}
+
+/// The numbers of the `name` line the child printed, in order of its `key=value`
+/// words.
+fn stats(stdout: &str, name: &str) -> Vec<usize> {
+    let line = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix(name))
+        .unwrap_or_else(|| panic!("no {name} line in {stdout:?}"));
+    line.split_whitespace()
+        .map(|kv| kv.split_once('=').unwrap().1.parse().unwrap())
+        .collect()
+}
+
+/// Two threads fault together, over and over, on a host that recovers them: the
+/// marker latches and the in-flight count are what keep one fault's header from
+/// being overwritten by the other's, and one's deletion from taking the other's.
+#[test]
+fn unix_concurrent_faults_with_a_recovering_host() {
+    let run = run_child("concurrent_recovered");
+    assert!(run.died_of_fault(), "{:?} {}", run.status, run.stdout);
+    let rounds = STRESS_ROUNDS;
+
+    // Phase 1: every pair is in flight together (each host waits for the other),
+    // so exactly one fault of a pair writes a header and the other has no ticket;
+    // both are ended, and the header is dropped by the thread that wrote it.
+    assert_eq!(
+        stats(&run.stdout, "PHASE1"),
+        [2 * rounds, 2 * rounds, rounds, rounds],
+        "{}",
+        run.stdout
+    );
+    // Phase 2: free running. Pairs may or may not overlap, so a header per fault
+    // at most, one per pair at least; every fault is begun, ended and retracted.
+    let p2 = stats(&run.stdout, "PHASE2");
+    let faults = 2 * rounds + 4 * rounds;
+    assert_eq!((p2[0], p2[1]), (faults, faults), "{}", run.stdout);
+    assert_eq!(p2[2] + p2[3], faults, "{}", run.stdout);
+    assert!(p2[2] >= 3 * rounds, "{}", run.stdout);
+    // No marker was left behind by either phase.
+    assert_eq!(
+        run.stdout
+            .lines()
+            .filter(|l| *l == "MARKER_LEFT false")
+            .count(),
+        2,
+        "{}",
+        run.stdout
+    );
+    // The count came back to zero: the fault that ended the run was the first.
+    assert!(
+        run.stdout.lines().any(|l| l == "FATAL_TICKET ticket"),
+        "{}",
+        run.stdout
+    );
+    // ... and its report is whole, with one header.
+    assert_eq!(run.marker.matches("signal=").count(), 1, "{:?}", run.marker);
+    assert!(run.marker.contains("signal=11"), "{:?}", run.marker);
+    assert!(run.frame_lines() > 1, "{:?}", run.marker);
+    run.assert_walk_starts_at_the_fault();
 }
