@@ -943,6 +943,20 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_without_an_identity_leaves_a_held_lock_alone() {
+        let dir = tmp();
+        let path = dir.join("alive.bgslock");
+        let held = try_claim(&path).unwrap();
+        liveness::remove_lock_if_ours_for_test(&path, None);
+        assert!(path.exists(), "a held lock file is a replacement's: kept");
+        drop(held);
+        liveness::remove_lock_if_ours_for_test(&path, None);
+        assert!(!path.exists(), "a free one is removed");
+        liveness::remove_lock_if_ours_for_test(&path, None);
+        assert!(!path.exists(), "and none is made to be removed");
+    }
+
+    #[test]
     fn a_leftover_gc_whose_original_name_is_taken_again_is_removed() {
         let dir = tmp();
         seed(&dir, gid(1));

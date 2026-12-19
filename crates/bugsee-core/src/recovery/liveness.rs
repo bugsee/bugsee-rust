@@ -421,20 +421,20 @@ fn sweep(data_dir: &Path, id: GenerationId) {
     // add one any more.
     if has_session_marker(&gc) {
         let lock_in = |d: &Path| layout::crash_dir(d).join(layout::ALIVE_LOCK_NAME);
-        if !lock_preexisted {
-            // Unix: our claim is still held, so the file is ours. Windows: the claim
-            // was dropped before the rename, so only a free file goes.
-            #[cfg(not(windows))]
-            let _ = std::fs::remove_file(lock_in(&gc));
-            #[cfg(windows)]
+        // A free lock file beside a live marker reads as "that session died",
+        // whether or not the sweep made it. Unix: our claim is still held, so the
+        // file is the one we hold. Windows: the claim was dropped before the
+        // rename, so only a free file goes.
+        #[cfg(not(windows))]
+        let _ = std::fs::remove_file(lock_in(&gc));
+        #[cfg(windows)]
+        if lock_in(&gc).exists() {
             crate::claim::remove_if_free(&lock_in(&gc));
         }
         let _ = std::fs::rename(&gc, &dir);
         // Another sweep may have restored the directory first (`finish_sweep` leaves
         // a lock that is held, ours): the file is then under the original name.
-        if !lock_preexisted {
-            remove_lock_if_ours(&lock_in(&dir), ident);
-        }
+        remove_lock_if_ours(&lock_in(&dir), ident);
         return;
     }
     let _ = std::fs::remove_dir_all(&gc);
@@ -442,9 +442,9 @@ fn sweep(data_dir: &Path, id: GenerationId) {
     // were between the rename and this check (its `finish_sweep` cannot take a
     // lock this sweep still holds): the file we made is then under the original
     // name, and must go before we let go of it.
-    if !lock_preexisted {
-        remove_lock_if_ours(&lock_path, ident);
-    }
+    // (After a removal with no marker the lock is in the removed tree already, or
+    // the directory was restored by another sweep: the check is by identity.)
+    remove_lock_if_ours(&lock_path, ident);
     #[cfg(not(windows))]
     drop(claim);
 }
@@ -474,8 +474,11 @@ fn remove_lock_if_ours(path: &Path, ident: Option<(u64, u64)>) {
         }
     } else {
         // No identity (Windows, where the claim is already dropped): take the file
-        // away only if nobody holds it, so a replacement session's lock stays.
-        crate::claim::remove_if_free(path);
+        // away only if it is there and nobody holds it, so a replacement session's
+        // lock stays and no file is made just to be removed.
+        if path.exists() {
+            crate::claim::remove_if_free(path);
+        }
     }
 }
 

@@ -416,6 +416,29 @@ enum Acquire {
 }
 
 fn acquire(path: &Path) -> Acquire {
+    acquire_n(path, 3)
+}
+
+/// Whether `file` (an open handle) is still the file `path` names. A cleanup that
+/// unlinks a lock file while someone has it open leaves that someone holding a
+/// lock on a deleted file, which no peer can see.
+fn is_the_file_at(file: &std::fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (file.metadata(), std::fs::metadata(path)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
+        true
+    }
+}
+
+fn acquire_n(path: &Path, retries: u32) -> Acquire {
     let key = key_of(path);
     if !registry().insert(&key) {
         return Acquire::Held; // another thread of this process
@@ -439,6 +462,12 @@ fn acquire(path: &Path) -> Acquire {
         }
     };
     match test_try_lock(&file) {
+        Ok(Lock::Got) if retries > 0 && !is_the_file_at(&file, path) => {
+            // The file was unlinked (or replaced) between our open and our lock.
+            drop(file);
+            registry().remove(&key);
+            acquire_n(path, retries - 1)
+        }
         Ok(Lock::Got) => Acquire::Got(Claim {
             key,
             file: Some(file),

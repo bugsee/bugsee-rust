@@ -133,6 +133,15 @@ impl Keep<'_> {
             return *kept;
         }
         let marker = self.sessions.join(format!("{n}.alive"));
+        // An older build that is rebuilding this session's report holds its recovery
+        // lock: not ours to take the session from.
+        let recovering = self.sessions.join(format!("{n}.recover.lock"));
+        if recovering.exists()
+            && matches!(crate::claim::probe(&recovering), crate::claim::Probe::Held)
+        {
+            self.judged.insert(n, true);
+            return true;
+        }
         if !marker.exists() {
             return false;
         }
