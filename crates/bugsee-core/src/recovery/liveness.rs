@@ -339,6 +339,9 @@ thread_local! {
     /// Test hook: runs once the sweep holds the lock and before it renames, with
     /// the generation directory, so a test can play a creator that gets in late.
     pub(super) static AFTER_CLAIM: Hook = const { std::cell::RefCell::new(None) };
+    /// Test hook: runs after the rename to `.gc`, with the generation's own path,
+    /// so a test can play a second sweep that restores the directory first.
+    pub(super) static AFTER_RENAME: Hook = const { std::cell::RefCell::new(None) };
 }
 
 /// Remove generation `id`, if nobody can be using it.
@@ -398,6 +401,12 @@ fn sweep(data_dir: &Path, id: GenerationId) {
     if std::fs::rename(&dir, &gc).is_err() {
         return;
     }
+    #[cfg(test)]
+    AFTER_RENAME.with(|h| {
+        if let Some(hook) = h.borrow().as_ref() {
+            hook(&dir);
+        }
+    });
     // The marker, re-checked inside the renamed directory, where no creator can
     // add one any more.
     if has_session_marker(&gc) {
@@ -414,6 +423,13 @@ fn sweep(data_dir: &Path, id: GenerationId) {
         return;
     }
     let _ = std::fs::remove_dir_all(&gc);
+    // Another sweep may have restored the directory under its own name while we
+    // were between the rename and this check (its `finish_sweep` cannot take a
+    // lock this sweep still holds): the file we made is then under the original
+    // name, and must go before we let go of it.
+    if !lock_preexisted && dir.exists() {
+        let _ = std::fs::remove_file(layout::crash_dir(&dir).join(layout::ALIVE_LOCK_NAME));
+    }
     #[cfg(not(windows))]
     drop(claim);
 }

@@ -905,6 +905,32 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_another_sweep_restored_first_does_not_keep_the_sweeps_free_lock() {
+        let dir = tmp();
+        seed(&dir, gid(1));
+        age(&dir, gid(1));
+        let _clear = ClearHook;
+        // After our rename, a second sweep finds the late marker and moves the
+        // directory back (it cannot take the lock we still hold).
+        let data = dir.clone();
+        liveness::AFTER_RENAME.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |generation: &Path| {
+                let gc = layout::gc_dir(&data, gid(1));
+                std::fs::write(layout::crash_dir(&gc).join(layout::ALIVE_NAME), "4242").unwrap();
+                std::fs::rename(&gc, generation).unwrap();
+            }));
+        });
+        sweep_all(&dir, None);
+        liveness::AFTER_RENAME.with(|h| *h.borrow_mut() = None);
+        assert!(exists(&dir, gid(1)));
+        assert!(
+            !Session::lock_path(&dir, gid(1)).exists(),
+            "no free lock file beside the live marker"
+        );
+    }
+
     #[test]
     fn an_empty_marker_a_creator_left_under_the_sweepers_lock_is_removed_with_the_directory() {
         let dir = tmp();
