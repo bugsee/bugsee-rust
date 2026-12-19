@@ -989,10 +989,9 @@ mod tests {
         let gc = layout::gc_dir(&dir, gid(1));
         std::fs::rename(gen_dir(&dir, gid(1)), &gc).unwrap();
         std::fs::write(layout::crash_dir(&gc).join(layout::ALIVE_NAME), "4242").unwrap();
-        seed(&dir, gid(1)); // a new incarnation took the name
+        std::fs::create_dir_all(layout::parts_dir(&gen_dir(&dir, gid(1)))).unwrap(); // taken again, no crash/
         sweep_all(&dir, None);
         assert!(!gc.exists(), "not left to fail on every launch");
-        assert!(exists(&dir, gid(1)));
         let moved = layout::GenerationId {
             ms: gid(1).ms + 1,
             pid: gid(1).pid,
@@ -1013,7 +1012,6 @@ mod tests {
         std::fs::rename(gen_dir(&dir, gid(1)), &gc).unwrap();
         std::fs::write(layout::crash_dir(&gc).join(layout::ALIVE_NAME), "4242").unwrap();
         seed(&dir, gid(1));
-        std::fs::write(Session::marker_path(&dir, gid(1)), "4242").unwrap();
         sweep_all(&dir, None);
         assert!(!gc.exists());
         let moved = layout::GenerationId {

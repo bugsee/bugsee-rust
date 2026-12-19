@@ -499,14 +499,12 @@ fn finish_sweep(data_dir: &Path, id: GenerationId) {
         }
         let original = layout::generation_dir(data_dir, id);
         if std::fs::rename(&gc, &original).is_err() && original.exists() {
-            // The name is taken again. If the new directory's marker names the same
-            // process, it is the same session rebuilding its own tree (its marker
-            // was written through a handle into the renamed directory): the leftover
-            // is that session's first moments and goes. Otherwise it is another
-            // incarnation's evidence: it moves to the next free id of the process,
-            // where recovery finds it like any session, or stays if none is free.
-            let marker = |d: &Path| std::fs::read(layout::crash_dir(d).join(layout::ALIVE_NAME));
-            if marker(&gc).ok() == marker(&original).ok() {
+            // The name is taken again. A directory with a `crash/` was rebuilt by the
+            // session itself (`ensure_marker` makes it): the leftover is that session's
+            // first moments and goes. Otherwise it is another incarnation's evidence:
+            // it moves to the next free id of the process, where recovery finds it like
+            // any session, or stays if none is free.
+            if layout::crash_dir(&original).is_dir() {
                 let _ = std::fs::remove_dir_all(&gc);
             } else {
                 for k in 1..=16u64 {
@@ -516,6 +514,7 @@ fn finish_sweep(data_dir: &Path, id: GenerationId) {
                     let next = layout::GenerationId { ms, pid: id.pid };
                     let target = layout::generation_dir(data_dir, next);
                     if !target.exists()
+                        && !layout::gc_dir(data_dir, next).exists()
                         && !crate::health::has_record(data_dir, next)
                         && std::fs::rename(&gc, &target).is_ok()
                     {
