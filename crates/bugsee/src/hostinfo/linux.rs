@@ -24,6 +24,7 @@ pub(crate) fn boot_time_ms() -> Option<i64> {
     if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
         return None;
     }
+    #[allow(clippy::unnecessary_cast)] // `time_t` is 32-bit on 32-bit Android.
     let up_ms = ts.tv_sec as i64 * 1000 + ts.tv_nsec as i64 / 1_000_000;
     Some(bugsee_core::util::epoch_ms() - up_ms)
 }
