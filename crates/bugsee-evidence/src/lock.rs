@@ -34,7 +34,16 @@
 //!   for that file. So a lock file is never opened twice by one process: every
 //!   open (claim or probe) registers the path first, and a claim closes its
 //!   descriptor *before* leaving the registry. Registry keys are canonicalised
-//!   (`/tmp` and `/private/tmp`, relative and absolute, are one file).
+//!   (`/tmp` and `/private/tmp`, relative and absolute, are one file), and on
+//!   unix the file's `(dev, ino)` is registered too, checked *before* the open,
+//!   so a hard link or symlink to a claimed file is reported held without ever
+//!   opening (and so closing) a descriptor of it.
+//!
+//! A lock file may be unlinked while a peer has it open (a cleanup, or a session
+//! that ends). A claim therefore checks, once locked, that its handle is still the
+//! file the name leads to, and retries (then reports unavailable) if not: on
+//! unix by inode and link count, on Windows by file index, since NTFS lets an open
+//! file be unlinked and its name reused at once.
 //!
 //! **Unsupported locks.** Some filesystems reject byte-range locks outright (NFS
 //! without lockd: `ENOLCK`; FUSE/9p: `EOPNOTSUPP`/`ENOSYS`/`EINVAL`). The base
@@ -70,7 +79,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 /// Holds a claim; dropping it releases the claim.
 #[derive(Debug)]
 pub struct Claim {
-    key: PathBuf,
+    reserved: Reserved,
     file: Option<File>,
     os_locked: bool,
 }
@@ -88,7 +97,7 @@ impl Drop for Claim {
         // Close (releasing the OS lock) strictly before leaving the registry, so
         // a thread that acquires next never has its lock dropped by our close.
         drop(self.file.take());
-        registry().remove(&self.key);
+        self.reserved.release();
     }
 }
 
@@ -198,10 +207,9 @@ pub enum Probe {
 /// On unix this asks (`F_GETLK`) without taking the lock, so a probe can never
 /// steal the lock from a creator that has made the file but not yet locked it.
 pub fn probe(path: &Path) -> Probe {
-    let key = key_of(path);
-    if !registry().insert(&key) {
+    let Some(mut reserved) = Reserved::new(path) else {
         return Probe::Held; // held by a thread of this process, or being probed
-    }
+    };
     // Read-only: a querying lock call needs no write access, and a leftover lock
     // file on a read-only volume (or with 0444 mode) must still be probeable.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -211,6 +219,12 @@ pub fn probe(path: &Path) -> Probe {
         }
     });
     let result = match OpenOptions::new().read(true).open(path) {
+        // The name now leads to a file this process holds under another name.
+        // Closing our descriptor would drop that claim, so keep it open.
+        Ok(file) if !reserved.adopt(&file) => {
+            std::mem::forget(file);
+            Probe::Held
+        }
         Ok(file) => {
             let r = match test_is_locked(&file) {
                 Ok(Peek::Free) => Probe::Free,
@@ -226,7 +240,7 @@ pub fn probe(path: &Path) -> Probe {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Probe::Vanished,
         Err(_) => Probe::Unknown,
     };
-    registry().remove(&key);
+    reserved.release();
     result
 }
 
@@ -434,7 +448,23 @@ fn is_the_file_at(file: &std::fs::File, path: &Path) -> bool {
             _ => false,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Windows 10 and later (NTFS) let a file be unlinked while it is open and
+        // locked: the name goes at once, and the next creator of it gets a new
+        // file. Compare the handle's file index with what the name leads to now.
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_ALL: u32 = 7;
+        let Ok(named) = OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_ALL)
+            .open(path)
+        else {
+            return false; // gone, or delete-pending
+        };
+        matches!((os::file_id(file), os::file_id(&named)), (Ok(a), Ok(b)) if a == b)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (file, path);
         true
@@ -442,13 +472,12 @@ fn is_the_file_at(file: &std::fs::File, path: &Path) -> bool {
 }
 
 fn acquire_n(path: &Path, retries: u32) -> Acquire {
-    let key = key_of(path);
-    if !registry().insert(&key) {
+    let Some(mut reserved) = Reserved::new(path) else {
         return Acquire::Held; // another thread of this process
-    }
+    };
     #[cfg(any(test, feature = "test-hooks"))]
     if let Some(kind) = FORCE_UNAVAILABLE.with(|f| f.get()) {
-        registry().remove(&key);
+        reserved.release();
         return Acquire::Unavailable(Unavailable::from_error(&std::io::Error::from(kind), path));
     }
     let file = match OpenOptions::new()
@@ -460,10 +489,19 @@ fn acquire_n(path: &Path, retries: u32) -> Acquire {
     {
         Ok(f) => f,
         Err(e) => {
-            registry().remove(&key);
+            reserved.release();
             return Acquire::Unavailable(Unavailable::from_error(&e, path));
         }
     };
+    if !reserved.adopt(&file) {
+        // The name now leads to a file this process holds under another name
+        // (a link made between our check and our open). Closing our descriptor
+        // would drop that claim, so keep it open: a leak in a corner no caller
+        // reaches, rather than a released claim.
+        std::mem::forget(file);
+        reserved.release();
+        return Acquire::Held;
+    }
     #[cfg(any(test, feature = "test-hooks"))]
     AFTER_ACQUIRE_OPEN.with(|h| {
         if let Some(hook) = h.borrow().as_ref() {
@@ -474,7 +512,7 @@ fn acquire_n(path: &Path, retries: u32) -> Acquire {
         Ok(Lock::Got) if !is_the_file_at(&file, path) => {
             // The file was unlinked (or replaced) between our open and our lock.
             drop(file);
-            registry().remove(&key);
+            reserved.release();
             if retries > 0 {
                 return acquire_n(path, retries - 1);
             }
@@ -483,13 +521,13 @@ fn acquire_n(path: &Path, retries: u32) -> Acquire {
             Acquire::Unavailable(Unavailable::from_error(&e, path))
         }
         Ok(Lock::Got) => Acquire::Got(Claim {
-            key,
+            reserved,
             file: Some(file),
             os_locked: true,
         }),
         Ok(Lock::Contended) => {
             drop(file);
-            registry().remove(&key);
+            reserved.release();
             Acquire::Held
         }
         Ok(Lock::Unsupported) => {
@@ -500,16 +538,113 @@ fn acquire_n(path: &Path, retries: u32) -> Acquire {
                  directory cannot be kept from delivering the same report twice",
             );
             Acquire::Got(Claim {
-                key,
+                reserved,
                 file: Some(file),
                 os_locked: false,
             })
         }
         Err(e) => {
             drop(file);
-            registry().remove(&key);
+            reserved.release();
             Acquire::Unavailable(Unavailable::from_error(&e, path))
         }
+    }
+}
+
+/// What a registry entry names: a path spelling, or (Unix) the file itself.
+///
+/// POSIX drops a process's locks on a file when it closes any descriptor for it,
+/// whatever name the descriptor was opened by. So a hard link or symlink to a
+/// claimed file must hit the same entry as the claimed name, and it must be found
+/// *before* the file is opened. The path key serialises creators of a name that
+/// does not exist yet; the id key covers every name of an existing file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Key {
+    Path(PathBuf),
+    /// `(st_dev, st_ino)`.
+    File(u64, u64),
+}
+
+/// The registry entries one open or claim of a lock file owns.
+#[derive(Debug)]
+struct Reserved {
+    path: Key,
+    file: Option<Key>,
+}
+
+impl Reserved {
+    /// Reserve `path`, and the file it currently names. `None` if either is held
+    /// by a thread of this process (or being probed).
+    fn new(path: &Path) -> Option<Reserved> {
+        let path_key = Key::Path(key_of(path));
+        if !registry().insert(&path_key) {
+            return None;
+        }
+        let file = file_id_of_path(path).map(|(d, i)| Key::File(d, i));
+        if let Some(k) = &file {
+            if !registry().insert(k) {
+                registry().remove(&path_key);
+                return None;
+            }
+        }
+        Some(Reserved {
+            path: path_key,
+            file,
+        })
+    }
+
+    /// Reserve the file `file` really is, once it is open (it may have been
+    /// created just now, or replaced since [`Reserved::new`]). `false` if a thread
+    /// of this process holds it under another name.
+    fn adopt(&mut self, file: &File) -> bool {
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            true
+        }
+        #[cfg(unix)]
+        self.adopt_unix(file)
+    }
+
+    #[cfg(unix)]
+    fn adopt_unix(&mut self, file: &File) -> bool {
+        let Ok((d, i)) = os::file_id(file) else {
+            return true;
+        };
+        let now = Key::File(d, i);
+        if self.file.as_ref() == Some(&now) {
+            return true;
+        }
+        if let Some(old) = self.file.take() {
+            registry().remove(&old);
+        }
+        if registry().insert(&now) {
+            self.file = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release(&mut self) {
+        if let Some(k) = self.file.take() {
+            registry().remove(&k);
+        }
+        registry().remove(&self.path);
+    }
+}
+
+/// `(dev, ino)` of what `path` names (following symlinks), on Unix.
+fn file_id_of_path(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -621,7 +756,7 @@ fn test_is_locked(file: &File) -> std::io::Result<Peek> {
 /// child that finds it held by a different pid breaks it.
 struct Registry {
     owner: AtomicU32,
-    held: UnsafeCell<Vec<(u32, PathBuf)>>,
+    held: UnsafeCell<Vec<(u32, Key)>>,
 }
 
 // SAFETY: `held` is only touched while `owner` is held (see `with`).
@@ -637,7 +772,7 @@ fn registry() -> &'static Registry {
 }
 
 impl Registry {
-    fn with<R>(&self, f: impl FnOnce(&mut Vec<(u32, PathBuf)>) -> R) -> R {
+    fn with<R>(&self, f: impl FnOnce(&mut Vec<(u32, Key)>) -> R) -> R {
         let pid = std::process::id();
         loop {
             match self
@@ -670,23 +805,23 @@ impl Registry {
         out
     }
 
-    /// Record `path` as held by this process; `false` if it already is.
-    fn insert(&self, path: &Path) -> bool {
+    /// Record `key` as held by this process; `false` if it already is.
+    fn insert(&self, key: &Key) -> bool {
         let pid = std::process::id();
         self.with(|held| {
-            if held.iter().any(|(p, q)| *p == pid && q == path) {
+            if held.iter().any(|(p, q)| *p == pid && q == key) {
                 return false;
             }
             // Entries of a different pid are a forked-from parent's; drop them.
             held.retain(|(p, _)| *p == pid);
-            held.push((pid, path.to_path_buf()));
+            held.push((pid, key.clone()));
             true
         })
     }
 
-    fn remove(&self, path: &Path) {
+    fn remove(&self, key: &Key) {
         let pid = std::process::id();
-        self.with(|held| held.retain(|(p, q)| !(*p == pid && q == path)));
+        self.with(|held| held.retain(|(p, q)| !(*p == pid && q == key)));
     }
 
     /// Discard everything, including a lock word left held by a thread that does
@@ -726,6 +861,13 @@ mod os {
             || errno == libc::EINVAL
             || errno == libc::EOPNOTSUPP
             || errno == libc::ENOTSUP
+    }
+
+    /// `(st_dev, st_ino)` of an open file.
+    pub fn file_id(file: &File) -> io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        Ok((m.dev(), m.ino()))
     }
 
     /// Take a non-blocking exclusive lock on byte 0.
@@ -817,7 +959,22 @@ mod os {
         event: *mut c_void,
     }
 
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        attributes: u32,
+        times: [u32; 6],
+        volume_serial: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
     extern "system" {
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
+            -> i32;
         fn LockFileEx(
             file: *mut c_void,
             flags: u32,
@@ -826,6 +983,19 @@ mod os {
             len_high: u32,
             overlapped: *mut Overlapped,
         ) -> i32;
+    }
+
+    /// `(volume serial, file index)` of an open file.
+    pub fn file_id(file: &File) -> io::Result<(u64, u64)> {
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: the handle is valid for the call and `info` is a valid out-pointer.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((
+            u64::from(info.volume_serial),
+            (u64::from(info.index_high) << 32) | u64::from(info.index_low),
+        ))
     }
 
     /// Take a non-blocking exclusive lock on byte 0.
@@ -965,38 +1135,39 @@ mod tests {
         FORCE_UNSUPPORTED.with(|f| f.set(false));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn a_lock_file_unlinked_between_open_and_lock_is_not_the_one_a_claim_holds() {
-        use std::os::unix::fs::MetadataExt;
-        let dir = std::env::temp_dir().join(format!("bugsee-lock-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tmp();
         let path = dir.join("unlinked.bgslock");
         let target = path.clone();
-        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired = std::sync::Arc::new(AtomicBool::new(false));
         let f2 = fired.clone();
         AFTER_ACQUIRE_OPEN.with(|h| {
             *h.borrow_mut() = Some(Box::new(move || {
-                if !f2.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                if !f2.swap(true, Ordering::SeqCst) {
                     std::fs::remove_file(&target).unwrap();
                 }
             }));
         });
         let claim = try_claim(&path).expect("claimed");
         AFTER_ACQUIRE_OPEN.with(|h| *h.borrow_mut() = None);
-        assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
-        let named = std::fs::metadata(&path).expect("the retry made the file again");
-        let held = claim.file.as_ref().unwrap().metadata().unwrap();
-        assert_eq!((named.dev(), named.ino()), (held.dev(), held.ino()));
+        assert!(fired.load(Ordering::SeqCst));
+        let named = File::open(&path).expect("the retry made the file again");
+        let held = claim.file.as_ref().unwrap();
+        assert_eq!(
+            os::file_id(&named).unwrap(),
+            os::file_id(held).unwrap(),
+            "the claim holds the file the name leads to"
+        );
         drop(claim);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn a_lock_file_unlinked_on_every_try_is_reported_unavailable() {
-        let dir = std::env::temp_dir().join(format!("bugsee-lock2-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tmp();
         let path = dir.join("always.bgslock");
         let target = path.clone();
         AFTER_ACQUIRE_OPEN.with(|h| {
@@ -1010,6 +1181,111 @@ mod tests {
             matches!(out, ClaimOutcome::Unavailable(_)),
             "not a phantom lock"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The scenario of the report: a peer has the file open, the holder unlinks
+    /// it and lets go, a third party recreates the name. The peer, which locks
+    /// the unlinked file, must not be handed a claim next to the third party's.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_peer_that_locks_an_unlinked_file_does_not_claim_beside_a_new_one() {
+        let dir = tmp();
+        let path = dir.join("peer.bgslock");
+        let holder = try_claim(&path).expect("holder");
+        // The peer opened the file before the unlink, without registering it
+        // (another process), and locks it once the holder lets go.
+        let peer_handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        drop(holder);
+        let newcomer = try_claim(&path).expect("the name is free again");
+        // What a peer's `acquire` does with its handle.
+        assert!(matches!(test_try_lock(&peer_handle), Ok(Lock::Got)));
+        assert!(
+            !is_the_file_at(&peer_handle, &path),
+            "the peer's lock is on a file no one can see"
+        );
+        assert!(try_claim(&path).is_none(), "the newcomer's claim excludes");
+        drop(newcomer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn held_by_another_process(path: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the child calls only async-signal-safe functions and `_exit`.
+        match unsafe { libc::fork() } {
+            -1 => panic!("fork failed"),
+            0 => unsafe {
+                let fd = libc::open(c.as_ptr(), libc::O_RDONLY);
+                let mut fl: libc::flock = std::mem::zeroed();
+                fl.l_type = libc::F_WRLCK as _;
+                fl.l_whence = libc::SEEK_SET as _;
+                fl.l_len = 1;
+                let ok = fd >= 0 && libc::fcntl(fd, libc::F_GETLK, &mut fl) == 0;
+                libc::_exit(if ok && i32::from(fl.l_type) != libc::F_UNLCK as i32 {
+                    7
+                } else {
+                    0
+                })
+            },
+            pid => {
+                let mut status = 0;
+                // SAFETY: `pid` is our child.
+                unsafe { libc::waitpid(pid, &mut status, 0) };
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 7
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probing_or_claiming_an_alias_of_a_claimed_file_leaves_the_claim_held() {
+        let dir = tmp();
+        let path = dir.join("real.bgslock");
+        let hard = dir.join("hard.bgslock");
+        let sym = dir.join("sym.bgslock");
+        let claim = try_claim(&path).expect("claim");
+        std::fs::hard_link(&path, &hard).unwrap();
+        std::os::unix::fs::symlink(&path, &sym).unwrap();
+        assert!(held_by_another_process(&path), "sanity: the lock is real");
+        for alias in [&hard, &sym] {
+            assert_eq!(probe(alias), Probe::Held, "{alias:?}");
+            assert!(try_claim(alias).is_none(), "{alias:?}");
+            assert!(matches!(try_claim_cause(alias), ClaimOutcome::Held));
+            // Opening and closing a descriptor of the alias would have dropped
+            // the process's lock on the file.
+            assert!(
+                held_by_another_process(&path),
+                "the claim survived {alias:?}"
+            );
+            assert!(try_claim(&path).is_none());
+        }
+        drop(claim);
+        assert!(!held_by_another_process(&path));
+        // And the registry let go of the file with the claim.
+        assert!(try_claim(&hard).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_claim_through_an_alias_excludes_the_other_names() {
+        let dir = tmp();
+        let path = dir.join("real.bgslock");
+        let hard = dir.join("hard.bgslock");
+        std::fs::write(&path, "").unwrap();
+        std::fs::hard_link(&path, &hard).unwrap();
+        let claim = try_claim(&hard).expect("claim by the alias");
+        assert!(try_claim(&path).is_none());
+        assert_eq!(probe(&path), Probe::Held);
+        assert!(held_by_another_process(&path));
+        drop(claim);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
