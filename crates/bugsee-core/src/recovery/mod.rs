@@ -542,8 +542,8 @@ mod tests {
         // Not ids, whatever else they hold.
         for junk in ["12", "1-02", "x-1", "1-2.gc", "9-9-9", ".DS_Store"] {
             let p = layout::generations_dir(&dir).join(junk);
-            std::fs::create_dir_all(p.join("crash")).unwrap();
-            std::fs::write(p.join("crash").join(layout::ALIVE_NAME), "0").unwrap();
+            std::fs::create_dir_all(p.join(layout::CRASH_DIR)).unwrap();
+            std::fs::write(p.join(layout::CRASH_DIR).join(layout::ALIVE_NAME), "0").unwrap();
         }
         // Newer generations that ended cleanly (no marker): plenty, so that if
         // they spent the scan's slots (limit 1 allows 16) the crash would be lost.
@@ -827,7 +827,7 @@ mod tests {
     #[test]
     fn a_generation_with_no_crash_directory_is_swept_through_a_lock_it_creates() {
         let dir = tmp();
-        std::fs::create_dir_all(gen_dir(&dir, gid(1)).join("parts")).unwrap();
+        std::fs::create_dir_all(gen_dir(&dir, gid(1)).join(layout::PARTS_DIR)).unwrap();
         set_mtime(&gen_dir(&dir, gid(1)), Duration::from_secs(3600));
         sweep_all(&dir, None);
         assert!(!exists(&dir, gid(1)));
@@ -835,7 +835,7 @@ mod tests {
         // holds the lock a sweeper must first take, so it cannot be here without
         // one. A creator resuming after the sweeper made `crash/` fails its lock
         // as `Held`, or loses its parent to the rename.
-        std::fs::create_dir_all(gen_dir(&dir, gid(2)).join("parts")).unwrap();
+        std::fs::create_dir_all(gen_dir(&dir, gid(2)).join(layout::PARTS_DIR)).unwrap();
         std::fs::create_dir_all(crash_dir(&dir, gid(2))).unwrap();
         let _creator = try_claim(&Session::lock_path(&dir, gid(2))).unwrap();
         age(&dir, gid(2));

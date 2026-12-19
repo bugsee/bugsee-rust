@@ -168,8 +168,28 @@ fn parse_number(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
-/// Whether `parts/<n>` holds what the old layout put there: numbered part folders
-/// and the evidence, scope, context and panic files. A host's own directory that
+/// Files the old layouts wrote directly in `parts/<n>` (before and after the file
+/// extension rename): the evidence, the panic files, the scope and the context.
+const OLD_SESSION_FILES: &[&str] = &[
+    "crash.info",
+    "crash.modules",
+    "crash.minidump",
+    "panic.info",
+    "panic.unwinding",
+    "crash_info.bgsfile",
+    "crash_modules.bgsfile",
+    "minidump.bgsfile",
+    "panic_info.bgsfile",
+    "panic_unwinding.bgsmeta",
+    "scope.json",
+    "scope.bgsfile",
+    "context.json",
+    "context.bgsfile",
+];
+
+/// Whether `parts/<n>` holds exactly what the old layout put there: numbered part
+/// folders that hold only capture-part files, and the files of
+/// [`OLD_SESSION_FILES`] (or their temp forms). A host's own directory that
 /// happens to be named by digits has other things in it and is left alone.
 fn looks_like_old_parts(dir: &Path) -> bool {
     let Ok(read) = std::fs::read_dir(dir) else {
@@ -177,10 +197,19 @@ fn looks_like_old_parts(dir: &Path) -> bool {
     };
     read.flatten().all(|e| {
         let name = e.file_name().to_string_lossy().into_owned();
-        parse_number(&name).is_some()
-            || ["crash", "panic", "scope", "context", "minidump", "monitor"]
-                .iter()
-                .any(|p| name.starts_with(p))
+        if parse_number(&name).is_some() {
+            return std::fs::read_dir(e.path()).is_ok_and(|inner| {
+                inner.flatten().all(|f| {
+                    let n = f.file_name().to_string_lossy().into_owned();
+                    n.ends_with(".part") || n.ends_with(".bgsfile")
+                })
+            });
+        }
+        OLD_SESSION_FILES.contains(&name.as_str())
+            || OLD_SESSION_FILES.iter().any(|f| {
+                name.strip_prefix(f)
+                    .is_some_and(|rest| rest.starts_with('.') && rest.ends_with(".tmp"))
+            })
     })
 }
 
@@ -406,6 +435,11 @@ mod tests {
         std::fs::write(data.join("sessions/notes.txt"), "x").unwrap();
         std::fs::create_dir_all(data.join("parts/2024/reports")).unwrap();
         std::fs::write(data.join("parts/2024/reports/q1.pdf"), "x").unwrap();
+        // Digit-named host trees, and names that merely start like ours.
+        std::fs::create_dir_all(data.join("parts/2025/01")).unwrap();
+        std::fs::write(data.join("parts/2025/01/invoice.pdf"), "x").unwrap();
+        std::fs::create_dir_all(data.join("parts/2026")).unwrap();
+        std::fs::write(data.join("parts/2026/scope.pdf"), "x").unwrap();
         std::fs::create_dir_all(data.join("parts/uploads")).unwrap();
         std::fs::write(data.join("parts/uploads/a"), "x").unwrap();
         std::fs::write(data.join("parts/12ab"), "x").unwrap();
@@ -424,6 +458,8 @@ mod tests {
             "sessions/notes.txt",
             "parts/uploads/a",
             "parts/2024/reports/q1.pdf",
+            "parts/2025/01/invoice.pdf",
+            "parts/2026/scope.pdf",
             "parts/12ab",
             "health/readme",
             "sessions/2026.notes",
