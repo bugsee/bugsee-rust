@@ -3380,7 +3380,7 @@ mod imp {
         }
 
         /// A SIGABRT that was sent (not the host's `abort()`) is ending the process:
-        /// report it as itself. Header only (see a `commit` under `NONE`). No `begin`
+        /// report it as itself. Header only (see `commit` under `NONE`). No `begin`
         /// ran for it, so it is committed under `NONE`.
         #[inline(never)]
         unsafe fn report_sent_abort(

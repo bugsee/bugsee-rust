@@ -125,8 +125,9 @@ impl SinkSet {
     /// fatal and reported, or recovered): `end` on the primary, then on each
     /// secondary. Takes no ticket, so it runs for an event that had none too.
     /// Called by the front-end after the fatal sequence or the `retract`, never on
-    /// the nested-abort, sent-abort or early-exit paths, which began nothing that
-    /// counts as in flight.
+    /// the nested-abort, sent-abort or early-exit paths: the count is not
+    /// decremented there, or another thread's `begin` would count as the first in
+    /// flight and could replace a report that is already complete.
     #[inline(never)]
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn end(&self) {

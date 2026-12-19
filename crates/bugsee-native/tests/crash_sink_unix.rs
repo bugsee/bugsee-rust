@@ -692,6 +692,22 @@ fn run_as_child_if_requested() {
             fault_on_null();
             let _ = first.join();
         }
+        "second_fault_after_early_unwind" => {
+            install_host(host_stuck_then_decline, libc::SIGSEGV);
+            let _handler = install(Some(Outcome::Done));
+            // The first fault's frames are written ahead of its host (small
+            // alternate stack), and the host never returns.
+            let first = std::thread::spawn(|| {
+                use_small_alt_stack();
+                fault_on_guarded_page();
+            });
+            while !ENTERED.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            fault_on_null();
+            let _ = first.join();
+        }
         "second_fault_recovered" => {
             install_host(host_stuck_then_recover, libc::SIGSEGV);
             let _handler = install(Some(Outcome::Done));
@@ -1172,6 +1188,36 @@ fn unix_sink_sequences() {
     assert!(run.marker.contains("address=0x0\n"), "{:?}", run.marker);
     assert!(run.frame_lines() > 1, "{:?}", run.marker);
     run.assert_walk_starts_at_the_fault();
+
+    // A second fault that is fatal while the first, completed early on a small
+    // alternate stack, is still in its host: the first's report is only possibly
+    // fatal, so the second's replaces it (the marker is the null write's, whole).
+    let run = run_child("second_fault_after_early_unwind");
+    assert_eq!(
+        run.ends,
+        ["P:end", "S:end"],
+        "second_fault_after_early_unwind"
+    );
+    assert!(run.died_of_fault(), "{:?}", run.status);
+    assert_eq!(
+        run.log,
+        [
+            "P:begin",
+            "S:begin",
+            "P:unwind(ticket)",
+            "host-first",
+            "P:begin",
+            "S:begin",
+            "host-second",
+            "P:fatal_decided(none)",
+            "P:commit(none)",
+            "S:commit(77)",
+            "flush"
+        ]
+    );
+    assert!(run.marker.contains("address=0x0\n"), "{:?}", run.marker);
+    assert_eq!(run.marker.matches("signal=").count(), 1, "{:?}", run.marker);
+    assert!(run.frame_lines() > 1, "{:?}", run.marker);
 
     // A second fault in flight that the host recovers: the primary has no ticket
     // to retract, and the secondary, which has one, still gets its `retract`.
