@@ -516,6 +516,7 @@ fn acquire_n(path: &Path, retries: u32) -> Acquire {
         reserved.release();
         return Acquire::Held;
     }
+    reserved.note_path(path);
     #[cfg(any(test, feature = "test-hooks"))]
     AFTER_ACQUIRE_OPEN.with(|h| {
         if let Some(hook) = h.borrow().as_ref() {
@@ -640,6 +641,18 @@ impl Reserved {
             Ok(())
         } else {
             Err(now)
+        }
+    }
+
+    /// Also register what `stat` says the name is now, once the file is open and
+    /// adopted, for a filesystem where that differs from the handle's id: an alias
+    /// is looked up by `stat` before its open. Best effort.
+    fn note_path(&mut self, path: &Path) {
+        if let Some((d, i)) = file_id_of_path(path) {
+            let k = Key::File(d, i);
+            if !self.files.contains(&k) && registry().insert(&k) {
+                self.files.push(k);
+            }
         }
     }
 
@@ -844,40 +857,30 @@ impl Registry {
 
     fn remove(&self, key: &Key) {
         let pid = std::process::id();
-        let mut freed = Vec::new();
-        self.with(|held| {
-            held.retain_mut(|(p, q, parked)| {
-                let gone = *p == pid && q == key;
-                if gone {
-                    freed.append(parked);
-                }
-                !gone
-            })
-        });
-        // Closed outside the registry's lock, and after the holder's own
-        // descriptor (a claim closes it before it leaves the registry).
-        drop(freed);
+        // Dropping an entry closes the descriptors parked on it. That happens
+        // here, under the lock and while the key is still taken: a thread that
+        // claims the file next (through another name) cannot have its lock
+        // dropped by the close. A holder closes its own descriptor first.
+        // `close` takes no registry lock, so this cannot deadlock.
+        self.with(|held| held.retain(|(p, q, _)| !(*p == pid && q == key)));
     }
 
     /// Park `file` on `key`'s holder, to be closed when the holder is released.
-    /// If the holder is already gone, nothing can be dropped by closing it.
+    /// If the holder is already gone, nothing can be dropped by closing it, and
+    /// it is closed at once (under the lock, so no new holder can intervene).
     fn park(&self, key: &Key, file: File) {
         let pid = std::process::id();
-        let rejected =
-            self.with(
-                |held| match held.iter_mut().find(|(p, q, _)| *p == pid && q == key) {
-                    Some((_, _, parked)) => {
-                        parked.push(file);
-                        None
-                    }
-                    None => Some(file),
-                },
-            );
-        drop(rejected);
+        self.with(|held| {
+            if let Some((_, _, parked)) = held.iter_mut().find(|(p, q, _)| *p == pid && q == key) {
+                parked.push(file);
+            } else {
+                drop(file);
+            }
+        });
     }
 
     /// How many descriptors are parked (tests).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn parked(&self) -> usize {
         self.with(|held| held.iter().map(|(_, _, f)| f.len()).sum())
     }
