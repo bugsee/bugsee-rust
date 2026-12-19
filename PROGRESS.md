@@ -39,6 +39,38 @@ in [`DESIGN.md`](./DESIGN.md); the wire contract is `bugsee/specs` (`sdk/reporti
 | 5 — Hardening | ✅ (core) | Durable retry queue (backoff, retry cap, blacklist), `before_send`/`before_breadcrumb`, event sampling. **New:** `on_report_dropped` — delivery failure is observable at last; `flush()` alone never could distinguish delivered from discarded. **New:** general PII scrubber (`bugsee_core::scrub`, on by default, `disable_scrubbing()`) and token-bucket rate limiting (`bugsee_core::ratelimit`, on by default, `disable_rate_limiting()`, `DropReason::RateLimited`). |
 | 6 — Mobile/FFI | ✅ (core) | `bugsee-ffi` C ABI (`include/bugsee.h`). Open: actual iOS/Android target builds + Swift/Kotlin wrappers. |
 
+## Environment parity with the iOS and Android SDKs
+
+`environment` now carries every key the appserver stores (its `EnvironmentSchema`
+drops undeclared keys) that a Rust process can read. What fills where:
+
+| key | macOS | iOS family¹ | Windows | Linux | Android |
+|---|:-:|:-:|:-:|:-:|:-:|
+| `platform.version` / `release_name` / `build` | ✓ | ✓ | ✓ | ✓ (os-release) | ✓ (API level / `RELEASE` / `Build.DISPLAY`) |
+| `platform.locale` / `locale_extended_info` | ✓ | ✓ | ✓ | ✓ (`LANG`, `LANGUAGE`, `LC_*`) | locale only (`persist.sys.locale`) |
+| `platform.supported_abis` | – | – | – | – | ✓ |
+| `platform.jailbreak` (probe) | `false` | ✓ (iOS SDK's paths) | `false` | `false` | ✓ (`su`, Magisk, test-keys) |
+| `hardware.chipset` | ✓ | – | ✓ | ✓ (`/proc/cpuinfo`) | ✓ (API 31+) |
+| `hardware.boot_time` / `device_id` | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `hardware.battery` / `charging` | ✓ (IOKit) | – | ✓ | ✓ (sysfs) | when sysfs is readable |
+| `hardware.low_power_mode` | ✓² | ✓ | ✓ (battery saver) | – | – |
+| `hardware.screen` / `screens` | ✓² | – | ✓ | pixels only (DRM) | – |
+| `app.uptime_s` / `debugger_attached` | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `app` identity from the platform | bundle | bundle | version resource | – | package name |
+| `app.extension` / `DTXcode` / `DTSDKName` | ✓ | ✓ | – | – | – |
+| `app.debug` | host (`LaunchOptions::app_debug`) | | | | |
+| `sdk.options` | effective launch configuration, everywhere | | | | |
+
+¹ iOS, iPadOS, tvOS, visionOS, watchOS. `UIDevice`/`UIScreen` are main-thread-only, so
+battery and display metrics are left to the host's Swift layer, as are Android's
+(Java-only services). ² Only when the host already loaded Foundation / CoreGraphics
+(any GUI app); the SDK never loads them itself.
+
+Free memory and disk, locale, UTC offset, battery, displays and the debugger flag are
+re-sampled for every report, as both mobile SDKs build a fresh environment per report.
+`hardware.device_id` is a random UUID kept in the data directory (`installation_id`),
+never derived from a hardware or OS identifier.
+
 ## Behaviour change: PII scrubbing and rate limiting are ON by default (issue #11)
 
 There is no CHANGELOG file in this repo, so this is the migration note. Upgrading

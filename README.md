@@ -17,7 +17,9 @@ use std::time::Duration;
 
 fn main() {
     let _guard = Bugsee::launch_with(
-        LaunchOptions::new("<your_app_token>").app_version(bugsee::app_version!()),
+        LaunchOptions::new("<your_app_token>")
+            .app_version(bugsee::app_version!())
+            .app_debug(cfg!(debug_assertions)),
     )
     .expect("bugsee launch");
 
