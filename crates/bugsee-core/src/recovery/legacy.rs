@@ -199,21 +199,26 @@ fn looks_like_old_parts(dir: &Path) -> bool {
     let Ok(read) = std::fs::read_dir(dir) else {
         return false;
     };
+    // Entry types matter: a directory named like one of our files is a host's.
+    let is_file = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+    let is_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
     read.flatten().all(|e| {
         let name = e.file_name().to_string_lossy().into_owned();
         if parse_number(&name).is_some() {
-            return std::fs::read_dir(e.path()).is_ok_and(|inner| {
-                inner.flatten().all(|f| {
-                    let n = f.file_name().to_string_lossy().into_owned();
-                    n.ends_with(".part") || n.ends_with(".bgsfile")
-                })
-            });
+            return is_dir(&e.path())
+                && std::fs::read_dir(e.path()).is_ok_and(|inner| {
+                    inner.flatten().all(|f| {
+                        let n = f.file_name().to_string_lossy().into_owned();
+                        (n.ends_with(".part") || n.ends_with(".bgsfile")) && is_file(&f.path())
+                    })
+                });
         }
-        OLD_SESSION_FILES.contains(&name.as_str())
+        (OLD_SESSION_FILES.contains(&name.as_str())
             || OLD_SESSION_FILES.iter().any(|f| {
                 name.strip_prefix(f)
                     .is_some_and(|rest| rest.starts_with('.') && rest.ends_with(".tmp"))
-            })
+            }))
+            && is_file(&e.path())
     })
 }
 
@@ -443,6 +448,8 @@ mod tests {
         std::fs::create_dir_all(data.join("parts/2025/01")).unwrap();
         std::fs::write(data.join("parts/2025/01/invoice.pdf"), "x").unwrap();
         std::fs::create_dir_all(data.join("parts/2026")).unwrap();
+        std::fs::create_dir_all(data.join("parts/2027/scope.json")).unwrap();
+        std::fs::write(data.join("parts/2027/scope.json/notes.txt"), "x").unwrap();
         std::fs::write(data.join("parts/2026/scope.pdf"), "x").unwrap();
         std::fs::create_dir_all(data.join("parts/uploads")).unwrap();
         std::fs::write(data.join("parts/uploads/a"), "x").unwrap();
@@ -464,6 +471,7 @@ mod tests {
             "parts/2024/reports/q1.pdf",
             "parts/2025/01/invoice.pdf",
             "parts/2026/scope.pdf",
+            "parts/2027/scope.json/notes.txt",
             "parts/12ab",
             "health/readme",
             "sessions/2026.notes",
