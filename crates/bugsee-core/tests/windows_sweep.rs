@@ -49,12 +49,13 @@ fn a_directory_holding_a_locked_file_cannot_be_renamed_or_removed() {
 /// `MAX_PATH` (260): reported, and required to be usable by std.
 #[test]
 fn the_deepest_layout_path_length_is_measured() {
-    let data = PathBuf::from(r"C:\Users\someuser.DOMAIN\AppData\Local\Bugsee\0123456789abcdef0123456789abcdef");
+    let data = PathBuf::from(
+        r"C:\Users\someuser.DOMAIN\AppData\Local\Bugsee\0123456789abcdef0123456789abcdef",
+    );
     let id = GenerationId::new(1_797_663_660_541, 4_294_967_295);
     let dir = layout::generation_dir(&data, id);
-    let deepest = layout::crash_dir(&dir)
-        .join(layout::dump_dir("claimantname"))
-        .join(layout::MINIDUMP_NAME);
+    let deepest =
+        layout::dump_tmp(&layout::crash_dir(&dir), "claimantname").join(layout::MINIDUMP_NAME);
     let part = layout::part_dir(&dir, 99_999_999_999_999).join("events.system.bgsfile");
     eprintln!("data dir: {}", data.as_os_str().len());
     eprintln!("deepest crash path: {}", deepest.as_os_str().len());
