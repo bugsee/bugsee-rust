@@ -173,11 +173,8 @@ fn release_held() {
 struct Entered(Option<&'static SinkSet>);
 
 impl Entered {
-    fn keep(mut self) -> &'static SinkSet {
-        match self.0.take() {
-            Some(set) => set,
-            None => unreachable!("kept twice"),
-        }
+    fn keep(mut self) -> Option<&'static SinkSet> {
+        self.0.take()
     }
 }
 
@@ -418,11 +415,12 @@ fn dispatch(
     if may_recover {
         // The host may recover, and the settle point then retracts through this
         // very set: keep it counted until then.
-        let held = entered.keep();
-        let prev = HELD.swap(held as *const SinkSet as *mut SinkSet, Ordering::SeqCst);
-        // SAFETY: only ever a leaked set, never freed (see `HELD`).
-        if let Some(prev) = unsafe { prev.as_ref() } {
-            prev.leave();
+        if let Some(held) = entered.keep() {
+            let prev = HELD.swap(held as *const SinkSet as *mut SinkSet, Ordering::SeqCst);
+            // SAFETY: only ever a leaked set, never freed (see `HELD`).
+            if let Some(prev) = unsafe { prev.as_ref() } {
+                prev.leave();
+            }
         }
         // Uninstalled while the callback ran: nothing will settle this event.
         if !ENABLED.load(Ordering::SeqCst) {

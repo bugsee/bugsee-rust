@@ -309,14 +309,15 @@ pub(crate) fn publish(set: &'static SinkSet) {
 /// Swap the published pointer. The outgoing set goes on the retired list BEFORE it
 /// stops being published, so a fork in between still finds it in one of the two
 /// (see [`fork_child`]); the list never releases a set that is still published.
+///
+/// Callers of [`publish`], [`unpublish`] and [`reap`] must be serialized by the
+/// caller (the Unix install state lock; on Windows the hooks' install flag): two
+/// concurrent replacements could list the same set twice.
 fn replace(new: *mut SinkSet) {
     let current = PUBLISHED.load(Ordering::SeqCst);
     retire(current);
     let old = PUBLISHED.swap(new, Ordering::SeqCst);
-    if old != current {
-        // Another thread replaced it in between.
-        retire(old);
-    }
+    debug_assert_eq!(old, current, "publication must be serialized");
     reap();
 }
 
