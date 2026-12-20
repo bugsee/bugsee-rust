@@ -292,7 +292,7 @@ static PUBLISHED: AtomicPtr<SinkSet> = AtomicPtr::new(core::ptr::null_mut());
 const RETIRED_SLOTS: usize = 8;
 static RETIRED: [AtomicPtr<SinkSet>; RETIRED_SLOTS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; RETIRED_SLOTS];
-/// Which slot a full list gives up next (round robin, so the oldest).
+/// Which slot a full list gives up next (round robin).
 static RETIRE_CURSOR: AtomicUsize = AtomicUsize::new(0);
 
 /// How often [`enter`] retries when the published set keeps being replaced under
@@ -790,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_retired_list_forgets_the_oldest_pinned_entry() {
+    fn a_full_retired_list_gives_up_a_pinned_entry() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         clean();
         take();
@@ -801,8 +801,9 @@ mod tests {
             publish(shared_set(name));
             held.push(enter().expect("published"));
         }
-        // Nine are retired, the list holds eight: the oldest was given up while
-        // pinned, so its sinks are never closed (and nothing else was released).
+        // Nine are retired, the list holds eight: one (S0, in the first slot the
+        // cursor reaches) was given up while pinned, so its sinks are never closed
+        // (and nothing else was released).
         assert!(take().is_empty());
         for set in held {
             set.leave();

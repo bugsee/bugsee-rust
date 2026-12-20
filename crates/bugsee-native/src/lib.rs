@@ -2290,6 +2290,8 @@ mod imp {
                     .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
+                    // A slot's old state must not read as live (see `call_host`).
+                    slot.sp.store(0, Ordering::Release);
                     return Some(slot);
                 }
             }
@@ -2319,9 +2321,9 @@ mod imp {
                 self.fp.store(regs.fp, Ordering::Release);
                 self.set
                     .store(sinks as *const SinkSet as *mut SinkSet, Ordering::Release);
-                self.tickets[0].store(t.get(0).raw(), Ordering::Release);
-                self.tickets[1].store(t.get(1).raw(), Ordering::Release);
-                self.tickets[2].store(t.get(2).raw(), Ordering::Release);
+                for (i, cell) in self.tickets.iter().enumerate() {
+                    cell.store(t.get(i).raw(), Ordering::Release);
+                }
                 self.sp.store(sp, Ordering::Release);
             }
 
@@ -2329,9 +2331,9 @@ mod imp {
             #[inline(never)]
             fn ticket(&self) -> SetTicket {
                 let mut t = SetTicket::NONE;
-                t.set(0, Ticket::from_raw(self.tickets[0].load(Ordering::Acquire)));
-                t.set(1, Ticket::from_raw(self.tickets[1].load(Ordering::Acquire)));
-                t.set(2, Ticket::from_raw(self.tickets[2].load(Ordering::Acquire)));
+                for (i, cell) in self.tickets.iter().enumerate() {
+                    t.set(i, Ticket::from_raw(cell.load(Ordering::Acquire)));
+                }
                 t
             }
         }
@@ -3339,6 +3341,10 @@ mod imp {
                 }
                 libc::pthread_sigmask(libc::SIG_SETMASK, &saved, core::ptr::null_mut());
                 if let Some(slot) = slot {
+                    // Cleared before the slot is given up: a stale set pointer must
+                    // never be read by a later nested abort on this thread.
+                    slot.sp.store(0, Ordering::Release);
+                    slot.set.store(core::ptr::null_mut(), Ordering::Release);
                     slot.tid.store(0, Ordering::Release);
                 }
                 // A signal that was only sent is swallowed by doing nothing, and a
@@ -3685,7 +3691,9 @@ mod imp {
                 sinks.end();
             }
             // Returning means the process lives, or dies of the retried fault (or of
-            // `die_of`, which does not come back): the set is no longer in use.
+            // `die_of`, whose signal is delivered when this handler returns): the
+            // set is no longer in use. The exits that call `die_of` and return
+            // early do not leave it: the process is ending.
             sinks.leave();
         }
     }

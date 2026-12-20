@@ -307,8 +307,7 @@ impl Drop for RecoveredIph {
                 && !FATAL_REPORTED.load(Ordering::Acquire)
                 && EVENT_SEQ.load(Ordering::Acquire) == IPH_LAST_SEQ.load(Ordering::Acquire)
             {
-                // The set the event began with, which a relaunch may have replaced
-                // since.
+                // The set the event began with.
                 let held = HELD.swap(core::ptr::null_mut(), Ordering::AcqRel);
                 // SAFETY: only ever a leaked set, never freed (see `HELD`).
                 if let Some(set) = unsafe { held.as_ref() } {
@@ -421,6 +420,10 @@ fn dispatch(
         // SAFETY: only ever a leaked set, never freed (see `HELD`).
         if let Some(prev) = unsafe { prev.as_ref() } {
             prev.leave();
+        }
+        // Uninstalled while the callback ran: nothing will settle this event.
+        if !ENABLED.load(Ordering::Acquire) {
+            release_held();
         }
     }
     Some(seq)
@@ -745,6 +748,7 @@ pub(crate) fn install(
     FATAL_REPORTED.store(false, Ordering::Release);
     FATAL_EXC_THREAD.store(0, Ordering::Release);
     ON_EVENT.store(on_event as usize, Ordering::Release);
+    release_held();
     crate::sinks::publish(sinks);
     record_ticket(&SetTicket::NONE);
     SELECTED_BITS.store(selection.bits, Ordering::Release);
