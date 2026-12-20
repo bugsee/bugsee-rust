@@ -301,11 +301,15 @@ fn observe_unknown(crash: &Path, now: &Stamp) -> (u64, bool) {
 }
 
 /// Forget the first-`Unknown` stamp (a probe read every lock this time).
-fn clear_unknown(crash: &Path, now: &Stamp) {
-    let path = crash.join(layout::recover_unknown_name(now.kind.as_str()));
-    let _ = std::fs::remove_file(&path);
-    if let Some(map) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        map.remove(&path);
+fn clear_unknown(crash: &Path, _now: &Stamp) {
+    // Every clock kind: readers of different kinds may share the directory, and a
+    // cleared stamp of another kind only restarts its grace (the safe direction).
+    for kind in ["boot", "tick", "wall"] {
+        let path = crash.join(layout::recover_unknown_name(kind));
+        let _ = std::fs::remove_file(&path);
+        if let Some(map) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            map.remove(&path);
+        }
     }
 }
 
