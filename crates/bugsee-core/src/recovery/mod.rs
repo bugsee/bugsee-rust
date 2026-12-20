@@ -14,6 +14,7 @@ mod build;
 mod legacy;
 mod liveness;
 mod resolve;
+mod writers;
 
 use std::path::PathBuf;
 
@@ -25,13 +26,15 @@ pub use build::{build_report, build_report_with, BuildOptions, EXIT_ATTR_PREFIX}
 pub use legacy::remove_legacy;
 pub use liveness::{
     bump_attempts, claim_pending, collect_remainder, discard, discard_with, find_pending,
-    find_pending_bounded, gc_orphans, undo_attempt, DiscardMode,
+    find_pending_bounded, gc_orphans, settle, undo_attempt, DiscardMode,
 };
-pub use resolve::{resolve, ResolvedEvidence};
+pub use resolve::{resolve, DumpSource, ResolvedEvidence};
+pub use writers::{discard_mode, writer_state, writer_state_at, WriterState};
 
 // The evidence file names are defined once, in `bugsee_evidence::layout`.
+pub use bugsee_evidence::format::DumpLevel;
 pub use bugsee_evidence::layout::{CRASH_INFO_NAME, MINIDUMP_NAME, MODULES_NAME};
-pub use bugsee_evidence::parse::ModuleEntry;
+pub use bugsee_evidence::parse::{ExitClass, ModuleEntry};
 
 pub(crate) use liveness::heartbeat_path;
 
@@ -265,6 +268,36 @@ mod tests {
                 (gid(2), SessionStatus::Abnormal)
             ]
         );
+    }
+
+    /// A dump that exists only in a complete `dump-<claimant>/` directory settles
+    /// the health record as a crash, as a root-level one does; a staging directory
+    /// does not count.
+    #[test]
+    fn a_directory_only_dump_counts_as_a_crash_for_the_health_record() {
+        use crate::health::SessionStatus;
+        let dir = tmp();
+        let id = gid(1);
+        marker(&dir, id, "0");
+        let crash = crash_dir(&dir, id);
+        let tmp = layout::dump_tmp(&crash, "monitor");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join(layout::MINIDUMP_NAME), "x").unwrap();
+        let pending = find_pending(&dir, None).pop().expect("pending");
+        assert_eq!(dead_status(&pending), SessionStatus::Abnormal);
+        let done = layout::dump_dir(&crash, "monitor");
+        std::fs::rename(&tmp, &done).unwrap();
+        assert_eq!(
+            dead_status(&pending),
+            SessionStatus::Abnormal,
+            "no crash_done.bgsmeta yet: not complete"
+        );
+        std::fs::write(
+            done.join(layout::CRASH_DONE_NAME),
+            "claimant=monitor\nlevel=off\n",
+        )
+        .unwrap();
+        assert_eq!(dead_status(&pending), SessionStatus::Crashed);
     }
 
     /// A dead session with a marker, heartbeat, attempt counter, a live health

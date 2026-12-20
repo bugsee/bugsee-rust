@@ -212,6 +212,11 @@ pub struct RecorderConfig {
     /// Record how this session ends (issue #12, see [`crate::health`]). Off by
     /// default: nothing consumes it server-side yet.
     pub release_health: bool,
+    /// This process's dump level, as far as recovery is concerned: a dump an
+    /// out-of-process writer left is bundled with a recovered crash only if the
+    /// writer recorded [`recovery::DumpLevel::Stacks`] **and** this is still
+    /// `Stacks`. The default, [`recovery::DumpLevel::Minimal`], bundles none.
+    pub dump_level: recovery::DumpLevel,
 }
 
 impl RecorderConfig {
@@ -240,6 +245,7 @@ impl RecorderConfig {
             launch_recovery_max_sessions: DEFAULT_LAUNCH_RECOVERY_SESSIONS,
             extra_data_dirs: Vec::new(),
             release_health: false,
+            dump_level: recovery::DumpLevel::default(),
         }
     }
 }
@@ -336,6 +342,12 @@ struct Shared {
     /// worker that already did its one pass runs another.
     launch_deferred: AtomicBool,
     launch_wait_ms: AtomicU64,
+    /// Set when a pass deferred a session because a writer other than the dead
+    /// process was still at work in it (the worker re-scans, throttled, rather
+    /// than waiting). Not `launch_deferred`, which has no throttle.
+    writers_deferred: AtomicBool,
+    /// How recovery builds reports: the dump level it bundles at.
+    build_options: recovery::BuildOptions,
     /// This session's health record (issue #12); `None` unless release health is
     /// on and the session is on disk (memory mode has no recovery, so a crash
     /// would never be seen and every session would read as healthy).
@@ -709,6 +721,8 @@ impl Recorder {
             launch_done: AtomicBool::new(false),
             launch_deferred: AtomicBool::new(false),
             launch_wait_ms: AtomicU64::new(0),
+            writers_deferred: AtomicBool::new(false),
+            build_options: recovery::BuildOptions::default().with_dump_level(config.dump_level),
             health: ForkLock::new(None),
             health_errors: AtomicU64::new(0),
             eager_session: AtomicBool::new(false),
@@ -1648,7 +1662,8 @@ fn run_recovery(
         if skip_launch_pass && shared.launch_attempted.lock().contains(&pending.generation) {
             continue;
         }
-        recover_claimed(shared, data_dir, &pending, false);
+        // The worker never waits on a writer: it defers and is re-run.
+        recover_claimed(shared, data_dir, &pending, false, None);
     }
     // Reap generations left by cleanly-exited or already-recovered sessions.
     if !crate::crash_flush::is_dying() {
@@ -1658,12 +1673,16 @@ fn run_recovery(
 
 /// Claim one pending session and recover it. Returns whether this process won the
 /// claim: a session another process holds is skipped. `launch_pass` applies the
-/// launch path's dedup and queue cap to the recovered report.
+/// launch path's dedup and queue cap to the recovered report. `wait_until` is how
+/// long the pass may wait for a writer other than the dead process (a monitor
+/// still finishing its dump): the launch pass waits inside its remaining budget,
+/// the worker's pass (`None`) never waits and defers instead.
 fn recover_claimed(
     shared: &Shared,
     data_dir: &Path,
     pending: &recovery::PendingSession,
     launch_pass: bool,
+    wait_until: Option<Instant>,
 ) -> bool {
     // Several processes share this directory (a prefork master and its
     // workers, above all): exactly one recovers a given session.
@@ -1678,11 +1697,19 @@ fn recover_claimed(
     // re-run on every launch. After the cap, abandon it.
     let attempts = recovery::bump_attempts(data_dir, pending);
     if attempts > MAX_RECOVERY_ATTEMPTS {
-        recovery::discard(data_dir, pending);
+        // Before any resolve step, so it makes its own cheap writer probe: a live
+        // writer keeps its evidence (the session is released, not deleted).
+        recovery::settle(data_dir, pending);
         // The claim's own file cannot be removed while it is held (Windows): the
         // caller lets go first, then takes what is left.
         drop(claim);
         recovery::collect_remainder(pending);
+        return true;
+    }
+    // A writer other than the dead process may still be producing evidence: wait
+    // for it inside the budget, or leave the session for a later pass.
+    if wait_for_writers(shared, data_dir, pending, wait_until) == WriterWait::Deferred {
+        drop(claim);
         return true;
     }
     // Isolate each pending so one corrupt session cannot block recovering the
@@ -1693,6 +1720,65 @@ fn recover_claimed(
     drop(claim);
     recovery::collect_remainder(pending);
     true
+}
+
+/// How often a pass that is waiting on a writer looks again.
+const WRITER_POLL: Duration = Duration::from_millis(25);
+/// The least time between the worker's re-scans for sessions a writer held up.
+const WRITER_RESCAN_EVERY: Duration = Duration::from_secs(2);
+
+#[derive(Debug, PartialEq, Eq)]
+enum WriterWait {
+    /// Nothing more to wait for: the evidence is as final as it will get (no
+    /// writer, or one a stall cap has given up on).
+    Proceed,
+    /// A writer is still at work and the pass may not wait longer: the session was
+    /// left for a later pass.
+    Deferred,
+}
+
+/// The step between claiming a session and resolving its evidence: wait for any
+/// writer still at work in its `crash/` directory.
+///
+/// The launch pass polls until `wait_until`; the worker's pass has none and
+/// defers at once. A deferral undoes the counted attempt (it says nothing about
+/// the evidence), takes the generation out of `launch_attempted` (or the worker's
+/// re-scan would skip it), leaves everything on disk, including the live health
+/// record, and sets the throttled re-scan flag. The stall caps live on disk, so a
+/// wedged writer is given up on after at most 30 s from the first sighting, in this
+/// process or another.
+fn wait_for_writers(
+    shared: &Shared,
+    data_dir: &Path,
+    pending: &recovery::PendingSession,
+    wait_until: Option<Instant>,
+) -> WriterWait {
+    // Started only if the pass actually waits.
+    let mut keepalive = None;
+    loop {
+        if crate::crash_flush::is_dying() {
+            break;
+        }
+        match recovery::writer_state(pending) {
+            recovery::WriterState::Gone
+            | recovery::WriterState::Stalled
+            | recovery::WriterState::Unknown => return WriterWait::Proceed,
+            recovery::WriterState::Active => {}
+        }
+        match wait_until {
+            Some(until) if Instant::now() < until => {
+                keepalive.get_or_insert_with(HeartbeatKeepalive::start);
+                std::thread::sleep(
+                    WRITER_POLL.min(until.saturating_duration_since(Instant::now())),
+                );
+            }
+            _ => break,
+        }
+    }
+    recovery::discard_with(data_dir, pending, recovery::DiscardMode::Defer);
+    shared.launch_attempted.lock().remove(&pending.generation);
+    shared.writers_deferred.store(true, Ordering::SeqCst);
+    WriterWait::Deferred
 }
 
 /// How long the worker holds its recovery back for the launch-path pass beyond
@@ -1753,7 +1839,13 @@ fn run_launch_recovery(shared: &Shared, plan: &LaunchPlan) {
         if claimed > 0 && started.elapsed() >= plan.budget {
             break;
         }
-        if recover_claimed(shared, &plan.dir, &pending, true) {
+        if recover_claimed(
+            shared,
+            &plan.dir,
+            &pending,
+            true,
+            Some(started + plan.budget),
+        ) {
             claimed += 1;
         }
     }
@@ -1772,7 +1864,8 @@ fn recover_one(
     let span = export::report_span(&pending.parts_dir()).ok().flatten();
     let now = epoch_ms();
     let (start, end) = span.unwrap_or((now, now));
-    let mut built = recovery::build_report(pending, end);
+    let mut built =
+        recovery::build_report_with(&recovery::resolve(pending), end, &shared.build_options);
     // A crash can land between the scope temp-file write and its rename; take the
     // freshest complete scope (the generation directory is discarded once queued).
     if let Some(scope) =
@@ -1786,7 +1879,7 @@ fn recover_one(
         || mem_blacklisted(shared, &built.meta.signatures)
         || queue::any_blacklisted(data_dir, &built.meta.signatures)
     {
-        recovery::discard(data_dir, pending);
+        recovery::settle(data_dir, pending);
         return;
     }
     // A recovered crash carries the scope (email/labels/attributes) its OWN
@@ -1798,7 +1891,7 @@ fn recover_one(
             // A crash loop reports the same crash on every start: the first one
             // is already queued, and another copy adds nothing the server keeps.
             queue::Admission::Duplicate => {
-                recovery::discard(data_dir, pending);
+                recovery::settle(data_dir, pending);
                 return;
             }
             // A unique crash the queue has no room for on the launch path:
@@ -1861,7 +1954,7 @@ fn recover_one(
 
     // Only destroy the crash evidence once it is safely queued.
     if delivered {
-        recovery::discard(data_dir, pending);
+        recovery::settle(data_dir, pending);
     }
 }
 
@@ -1913,6 +2006,7 @@ fn worker_loop(
     // deadline and run the tick whenever that deadline passes, message or not.
     let mut next_rotate = Instant::now() + rotate_interval;
     let mut next_heartbeat = Instant::now() + HEARTBEAT_EVERY;
+    let mut next_writer_rescan = Instant::now();
     loop {
         let timeout = next_rotate
             .saturating_duration_since(Instant::now())
@@ -2010,6 +2104,18 @@ fn worker_loop(
             if shared.launch_done.load(Ordering::SeqCst)
                 && shared.launch_deferred.swap(false, Ordering::SeqCst)
             {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_recovery(&shared, dir, generation, marker.as_deref(), true);
+                }));
+                let _ = upload_tx.send(UploadMsg::Wake);
+            }
+        }
+        // Sessions a writer held up: look again, at most every couple of seconds.
+        if let Some(dir) = &recover_dir {
+            if Instant::now() >= next_writer_rescan
+                && shared.writers_deferred.swap(false, Ordering::SeqCst)
+            {
+                next_writer_rescan = Instant::now() + WRITER_RESCAN_EVERY;
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_recovery(&shared, dir, generation, marker.as_deref(), true);
                 }));

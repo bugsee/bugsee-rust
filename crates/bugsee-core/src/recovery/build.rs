@@ -17,7 +17,10 @@ use crate::panic_info::PanicInfo;
 use crate::reporting::{ExtraFile, ReportMeta};
 use crate::signature::panic_signature;
 
-use bugsee_evidence::parse::{parse_crash_info, read_modules, ModuleEntry, SignalInfo};
+use bugsee_evidence::format::DumpLevel;
+use bugsee_evidence::parse::{
+    parse_crash_info, read_exit, read_modules, ExitClass, ModuleEntry, SignalInfo,
+};
 use bugsee_evidence::signal::signal_name;
 
 use super::liveness::panic_is_recent;
@@ -27,10 +30,27 @@ use super::{PendingSession, RecoveredReport};
 /// POSIX `SIGABRT` — the signal an aborting Rust panic raises.
 const SIGABRT: i32 = 6;
 
-/// Knobs for [`build_report_with`]. None yet; the type is the place for them.
+/// Knobs for [`build_report_with`].
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
-pub struct BuildOptions {}
+pub struct BuildOptions {
+    /// The recovering process's own dump level. A dump from a `dump-<claimant>/`
+    /// directory is bundled only if its writer recorded [`DumpLevel::Stacks`]
+    /// **and** this is still `Stacks`: the narrower of the two applies, so a
+    /// process that has since turned the level down never uploads stack memory an
+    /// earlier launch allowed. A root-level `minidump.bgsfile` is not subject to
+    /// the gate. The default is [`DumpLevel::Minimal`] (nothing from memory is
+    /// uploaded).
+    pub dump_level: DumpLevel,
+}
+
+impl BuildOptions {
+    /// Options for a recovering process at `dump_level`.
+    pub fn with_dump_level(mut self, dump_level: DumpLevel) -> Self {
+        self.dump_level = dump_level;
+        self
+    }
+}
 
 /// Build the crash report for a pending session. Precedence: a *fresh* aborting
 /// panic (`SIGABRT` + a recent panic snapshot) correlates into one managed event;
@@ -45,7 +65,7 @@ pub fn build_report(pending: &PendingSession, timestamp: i64) -> RecoveredReport
 pub fn build_report_with(
     evidence: &ResolvedEvidence,
     timestamp: i64,
-    _options: &BuildOptions,
+    options: &BuildOptions,
 ) -> RecoveredReport {
     let has_native = evidence.minidump.is_some() || evidence.crash_info.is_some();
     let signal = read_signal_info(evidence);
@@ -62,9 +82,9 @@ pub fn build_report_with(
             if signal.as_ref().map(|s| s.number) == Some(SIGABRT)
                 && signal.as_ref().map(|s| is_fresh(s, &info)).unwrap_or(false) =>
         {
-            build_correlated(evidence, info, timestamp)
+            build_correlated(evidence, options, info, timestamp)
         }
-        (true, _) => build_native(evidence, timestamp),
+        (true, _) => build_native(evidence, options, timestamp),
         // A lone panic snapshot with NO native signal is an uncaught UNWINDING
         // panic — the Rust default, and the case that previously went entirely
         // unreported. Two invariants make this unambiguous:
@@ -112,10 +132,11 @@ fn read_signal_info(evidence: &ResolvedEvidence) -> Option<SignalInfo> {
 /// so a managed variant must not emit it).
 fn build_correlated(
     evidence: &ResolvedEvidence,
+    options: &BuildOptions,
     info: PanicInfo,
     timestamp: i64,
 ) -> RecoveredReport {
-    build_managed_panic(info, timestamp, read_minidump(evidence))
+    build_managed_panic(info, timestamp, read_minidump(evidence, options))
 }
 
 /// The managed panic report both panic branches build: one crash event carrying
@@ -168,8 +189,21 @@ fn reason_with_location(info: &PanicInfo) -> String {
     }
 }
 
-fn read_minidump(evidence: &ResolvedEvidence) -> Vec<ExtraFile> {
+/// Whether the minidump in `evidence` may be bundled. A dump from a dump
+/// directory is gated by the level its writer recorded and the recovering
+/// process's own; a root-level one is not.
+fn dump_allowed(evidence: &ResolvedEvidence, options: &BuildOptions) -> bool {
+    match &evidence.dump {
+        Some(src) => src.level == DumpLevel::Stacks && options.dump_level == DumpLevel::Stacks,
+        None => true,
+    }
+}
+
+fn read_minidump(evidence: &ResolvedEvidence, options: &BuildOptions) -> Vec<ExtraFile> {
     let mut extra = Vec::new();
+    if !dump_allowed(evidence, options) {
+        return extra;
+    }
     if let Some(dump) = &evidence.minidump {
         if let Ok(data) = std::fs::read(dump) {
             extra.push(ExtraFile {
@@ -193,6 +227,15 @@ pub const EXIT_ATTR_PREFIX: &str = "bugsee.exit.";
 /// started, how long it ran, what its capture window held, its last handled
 /// errors, each as a scalar) and as the application identity of the release that died.
 fn build_abnormal_exit(evidence: &ResolvedEvidence, timestamp: i64) -> RecoveredReport {
+    // What an exit observer recorded enriches the report: its class is the
+    // domain, and the exit code and signal ride as attributes. The signature stays
+    // the same for every abnormal exit (they group together); grouping by class
+    // needs the backend's agreement and is not part of this.
+    let exit = evidence.exit.as_deref().and_then(read_exit);
+    let domain = exit
+        .as_ref()
+        .map(|e| e.class().domain())
+        .unwrap_or_else(|| ExitClass::Unknown.domain());
     let signature = panic_signature(
         "AppExit",
         "Application terminated abnormally",
@@ -214,7 +257,7 @@ fn build_abnormal_exit(evidence: &ResolvedEvidence, timestamp: i64) -> Recovered
         exception: ExceptionInfo {
             name: "AppExit".into(),
             reason: "Application terminated abnormally".into(),
-            domain: Some("AppExit::Unknown".into()),
+            domain: Some(domain),
             frames: Vec::new(),
             cause: None,
         },
@@ -259,6 +302,14 @@ fn build_abnormal_exit(evidence: &ResolvedEvidence, timestamp: i64) -> Recovered
             );
         }
     }
+    if let Some(exit) = &exit {
+        if let Some(code) = exit.exit_code {
+            put("code".into(), serde_json::Value::from(code));
+        }
+        if let Some(signal) = exit.signal {
+            put("signal".into(), serde_json::Value::from(signal));
+        }
+    }
     for (channel, n) in counts {
         put(format!("capture.{channel}"), serde_json::Value::from(n));
     }
@@ -273,7 +324,11 @@ fn build_abnormal_exit(evidence: &ResolvedEvidence, timestamp: i64) -> Recovered
     }
 }
 
-fn build_native(evidence: &ResolvedEvidence, timestamp: i64) -> RecoveredReport {
+fn build_native(
+    evidence: &ResolvedEvidence,
+    options: &BuildOptions,
+    timestamp: i64,
+) -> RecoveredReport {
     // Thin native variant: frames/threads are reconstructed server-side from the
     // minidump. When the crash handler captured the crashing thread's frames, we
     // ALSO compute a stable client-side dedup signature from module-relative
@@ -364,7 +419,7 @@ fn build_native(evidence: &ResolvedEvidence, timestamp: i64) -> RecoveredReport 
     RecoveredReport {
         meta: crash_meta(signature.into_iter().collect(), TriggerType::Crash),
         crash_json,
-        extra_files: read_minidump(evidence),
+        extra_files: read_minidump(evidence, options),
         session_app: None,
     }
 }

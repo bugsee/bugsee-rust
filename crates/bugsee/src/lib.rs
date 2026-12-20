@@ -70,7 +70,7 @@ macro_rules! app_package_id {
 }
 
 pub use api::{Bugsee, LaunchGuard, ResultExt};
-pub use bugsee_native_api::CrashSignals;
+pub use bugsee_native_api::{CrashSignals, DumpLevel};
 pub use options::{DataDirSource, LaunchOptions, StorageStatus, DATA_DIR_ENV};
 pub use perf::{Span, Transaction};
 pub use report::Report;
