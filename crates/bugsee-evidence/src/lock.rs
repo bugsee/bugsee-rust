@@ -193,6 +193,7 @@ fn read_at(_file: &File, _buf: &mut [u8], _offset: u64) -> std::io::Result<usize
 
 /// What [`read_record`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ReadRecord {
     /// The bytes at the offset (empty if the file is shorter).
     Bytes(Vec<u8>),

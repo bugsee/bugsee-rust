@@ -1692,24 +1692,30 @@ fn recover_claimed(
     if launch_pass {
         shared.launch_attempted.lock().insert(pending.generation);
     }
+    // A writer other than the dead process may still be producing evidence: wait
+    // for it inside the budget, or leave the session for a later pass. This comes
+    // *before* the attempt is counted, so that a host that is killed while it
+    // waits (a crash loop under a supervisor, with the launch budget as short as
+    // it is) does not spend the session's attempts on a wait and abandon it.
+    if wait_for_writers(pending, wait_until) == WriterWait::Deferred {
+        // Only now is the claim let go, and only then does the worker look again:
+        // a re-scan that began earlier would find the claim still held and skip.
+        drop(claim);
+        shared.launch_attempted.lock().remove(&pending.generation);
+        shared.writers_deferred.store(true, Ordering::SeqCst);
+        return true;
+    }
     // Count the attempt *before* processing: a corrupt session that panics or
     // faults in the build/assemble path is a poison pill that would otherwise
     // re-run on every launch. After the cap, abandon it.
     let attempts = recovery::bump_attempts(data_dir, pending);
     if attempts > MAX_RECOVERY_ATTEMPTS {
-        // Before any resolve step, so it makes its own cheap writer probe: a live
-        // writer keeps its evidence (the session is released, not deleted).
+        // A live writer keeps its evidence: the session is released, not deleted.
         recovery::settle(data_dir, pending);
         // The claim's own file cannot be removed while it is held (Windows): the
         // caller lets go first, then takes what is left.
         drop(claim);
         recovery::collect_remainder(pending);
-        return true;
-    }
-    // A writer other than the dead process may still be producing evidence: wait
-    // for it inside the budget, or leave the session for a later pass.
-    if wait_for_writers(shared, data_dir, pending, wait_until) == WriterWait::Deferred {
-        drop(claim);
         return true;
     }
     // Isolate each pending so one corrupt session cannot block recovering the
@@ -1741,18 +1747,14 @@ enum WriterWait {
 /// writer still at work in its `crash/` directory.
 ///
 /// The launch pass polls until `wait_until`; the worker's pass has none and
-/// defers at once. A deferral undoes the counted attempt (it says nothing about
-/// the evidence), takes the generation out of `launch_attempted` (or the worker's
-/// re-scan would skip it), leaves everything on disk, including the live health
-/// record, and sets the throttled re-scan flag. The stall caps live on disk, so a
-/// wedged writer is given up on after at most 30 s from the first sighting, in this
-/// process or another.
-fn wait_for_writers(
-    shared: &Shared,
-    data_dir: &Path,
-    pending: &recovery::PendingSession,
-    wait_until: Option<Instant>,
-) -> WriterWait {
+/// defers at once. A deferral writes nothing: the evidence, the marker and the
+/// live health record stay as they are, and no attempt has been counted yet (the
+/// caller counts one only after this returns, so the session's attempts are
+/// not spent by waiting; `DiscardMode::Defer` is for a caller that already
+/// counted). The caller then drops its claim and sets the throttled re-scan flag.
+/// The stall caps live on disk, so a wedged writer is given up on after at most
+/// 30 s from the first sighting, in this process or another.
+fn wait_for_writers(pending: &recovery::PendingSession, wait_until: Option<Instant>) -> WriterWait {
     // Started only if the pass actually waits.
     let mut keepalive = None;
     loop {
@@ -1775,9 +1777,6 @@ fn wait_for_writers(
             _ => break,
         }
     }
-    recovery::discard_with(data_dir, pending, recovery::DiscardMode::Defer);
-    shared.launch_attempted.lock().remove(&pending.generation);
-    shared.writers_deferred.store(true, Ordering::SeqCst);
     WriterWait::Deferred
 }
 

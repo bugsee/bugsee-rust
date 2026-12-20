@@ -33,8 +33,18 @@
 //!   writer a cap has given up on is handled as a release, never a delete.
 //!
 //! **A lock that cannot be read as held or free is never read as "no writer".**
-//! `Unknown` keeps the session; and nothing here reads a failure to open a lock
-//! file as permission to delete: the probes either see the lock or say `Unknown`.
+//! `Unknown` keeps the session (released, never deleted), and a claim that cannot
+//! be made at all is the writers' [`Skip::Unavailable`], never permission to write.
+//! What *is* read as "no lock" is a lock file that does not exist (`Vanished`):
+//! writers create theirs before they lock it and never remove it, so a missing file
+//! means no monitor ever ran in this generation, which is every session today. The
+//! one thing this does not defend against is a lock file unlinked from under a
+//! live writer (only a sweep of the whole generation does that, and it takes the
+//! generation's own lock first). The probe and the act that follows it (a discard,
+//! a sweep) are not atomic: a writer that begins in between is not one of a
+//! generation whose process has already died, which is the only kind scanned.
+//!
+//! [`Skip::Unavailable`]: bugsee_evidence::store::Skip::Unavailable
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -139,7 +149,7 @@ fn probe_writers(crash: &Path, now: &Stamp) -> Raw {
     let claim = crash.join(layout::DUMP_CLAIM_NAME);
     match probe(&claim) {
         Probe::Held => match parse::read_claimant(&claim) {
-            Claimant::Named(r) if r.claimant == "monitor" => {
+            Claimant::Named(r) if r.claimant == layout::MONITOR_CLAIMANT => {
                 raw.live.push(Live::ClaimHeldByMonitor)
             }
             _ => raw.live.push(Live::ClaimHeldOther),
@@ -328,7 +338,18 @@ pub(super) fn sweep_must_skip(crash: &Path, now: &Stamp) -> bool {
     if !raw.live.is_empty() {
         // Written if missing, so a later pass can see how long it has been held.
         if raw.live.iter().any(|l| *l != Live::MonitorStarting) {
-            observe(crash, now, counter(crash));
+            let obs = observe(crash, now, counter(crash));
+            // A fresh empty claim is only the gap between a helper's create and its
+            // lock: it lapses at the ceiling from the first sighting, here as in
+            // recovery (a modification time in the future, from a skewed server
+            // clock, would otherwise keep a creator that died there for ever).
+            let only_fresh = raw
+                .live
+                .iter()
+                .all(|l| matches!(l, Live::ClaimFresh | Live::MonitorStarting));
+            if only_fresh && (obs.reboot || obs.since_first_ms >= CEILING_MS) {
+                return false;
+            }
         }
         return true;
     }
@@ -526,6 +547,25 @@ mod tests {
         drop(f);
         let g2 = &g;
         assert_eq!(state_at(&g2.crash(), &wall(5_000_000)), WriterState::Gone);
+    }
+
+    #[test]
+    fn a_fresh_empty_claim_with_a_future_mtime_does_not_block_the_sweep_for_ever() {
+        let g = Gen::new();
+        let claim = g.crash().join(layout::DUMP_CLAIM_NAME);
+        std::fs::write(&claim, b"").unwrap();
+        let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(86_400);
+        let f = std::fs::File::options().write(true).open(&claim).unwrap();
+        f.set_modified(ahead).unwrap();
+        drop(f);
+        assert!(sweep_must_skip(&g.crash(), &wall(1_000_000)));
+        assert!(sweep_must_skip(&g.crash(), &wall(1_029_999)));
+        assert!(!sweep_must_skip(&g.crash(), &wall(1_030_000)));
+        // A held claim never lapses by age.
+        let g2 = Gen::new();
+        let _held = crate::claim::try_claim(&g2.crash().join(layout::DUMP_CLAIM_NAME)).unwrap();
+        assert!(sweep_must_skip(&g2.crash(), &wall(1_000_000)));
+        assert!(sweep_must_skip(&g2.crash(), &wall(9_000_000)));
     }
 
     #[test]

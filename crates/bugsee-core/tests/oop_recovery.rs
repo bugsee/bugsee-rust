@@ -24,6 +24,7 @@ mod common;
 use bugsee_core::capture::record;
 use bugsee_core::layout;
 use bugsee_core::recovery::{self, BuildOptions, DiscardMode, DumpLevel, WriterState};
+use bugsee_core::transport::{Transport, TransportError};
 use bugsee_core::{MockTransport, Recorder, RecorderConfig};
 use bugsee_evidence::bootclock::Stamp;
 use bugsee_evidence::format;
@@ -35,6 +36,7 @@ use zip::ZipArchive;
 const ROLE: &str = "BUGSEE_OOP_ROLE";
 const CRASH: &str = "BUGSEE_OOP_CRASH";
 const CLAIM: &str = "BUGSEE_OOP_CLAIM";
+const NO_MONITOR_LOCK: &str = "BUGSEE_OOP_NO_MONITOR_LOCK";
 
 /// Child entry point: hold the locks a live monitor holds, until stdin closes. A
 /// no-op in a normal test run.
@@ -45,8 +47,10 @@ fn child_entry() {
     };
     assert_eq!(role, "holder");
     let crash = PathBuf::from(std::env::var(CRASH).unwrap());
-    let _monitor = bugsee_core::claim::try_claim(&crash.join(layout::MONITOR_LOCK_NAME))
-        .expect("the monitor lock is free");
+    let _monitor = std::env::var(NO_MONITOR_LOCK).is_err().then(|| {
+        bugsee_core::claim::try_claim(&crash.join(layout::MONITOR_LOCK_NAME))
+            .expect("the monitor lock is free")
+    });
     let _dump = match std::env::var(CLAIM) {
         Ok(name) => match store::claim_dump(&crash, &name).unwrap() {
             ClaimResult::Won(c) => Some(c),
@@ -65,6 +69,12 @@ impl Holder {
     /// Start a process holding `monitor.bgslock`, and `dump_claim.bgsmeta` as
     /// `claimant` if given. Returns once the locks are held.
     fn start(crash: &Path, claimant: Option<&str>) -> Holder {
+        Self::start_with(crash, true, claimant)
+    }
+
+    /// Like [`Holder::start`], optionally without the monitor lock (a helper that
+    /// holds only its claim).
+    fn start_with(crash: &Path, monitor_lock: bool, claimant: Option<&str>) -> Holder {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", "child_entry", "--nocapture", "--test-threads=1"])
             .env(ROLE, "holder")
@@ -74,6 +84,9 @@ impl Holder {
             .stderr(Stdio::null());
         if let Some(c) = claimant {
             cmd.env(CLAIM, c);
+        }
+        if !monitor_lock {
+            cmd.env(NO_MONITOR_LOCK, "1");
         }
         let mut child = cmd.spawn().unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap());
@@ -453,9 +466,9 @@ fn a_helpers_claim_has_only_the_ceiling() {
     let dir = TempDir::new();
     seed_crashed(&dir.0, 1);
     let crash = common::crash_dir(&dir.0, 1);
-    // A helper holds the claim; the monitor lock is its own concern.
-    let holder = Holder::start(&crash, Some("wer"));
-    std::fs::remove_file(crash.join(layout::MONITOR_LOCK_NAME)).ok();
+    // A helper holds the dump claim and nothing else: no monitor lock, and no
+    // progress counter to watch.
+    let holder = Holder::start_with(&crash, false, Some("wer"));
     let p = pending(&dir.0, 1);
     let now = Stamp::now();
     let at = |ms: u64| Stamp {
@@ -463,14 +476,62 @@ fn a_helpers_claim_has_only_the_ceiling() {
         ..now.clone()
     };
     assert_eq!(recovery::writer_state_at(&p, &at(0)), WriterState::Active);
-    // The monitor's lock the child also holds is the one with the counter rule;
-    // the claim alone would be 30 s. (The child holds both, so the state follows
-    // the stricter writer.)
-    assert_ne!(
-        recovery::writer_state_at(&p, &at(31_000)),
+    // Well past the monitor's 10 s no-progress rule, still waited for.
+    assert_eq!(
+        recovery::writer_state_at(&p, &at(29_000)),
+        WriterState::Active
+    );
+    assert_eq!(
+        recovery::writer_state_at(&p, &at(30_000)),
+        WriterState::Stalled
+    );
+    holder.end();
+    assert_eq!(
+        recovery::writer_state_at(&p, &at(30_100)),
+        WriterState::Gone
+    );
+}
+
+#[test]
+fn a_long_lived_monitor_with_an_old_lock_file_and_no_stamp_yet_is_still_waited_for() {
+    let dir = TempDir::new();
+    seed_crashed(&dir.0, 1);
+    let crash = common::crash_dir(&dir.0, 1);
+    let holder = Holder::start(&crash, None);
+    // The lock file was created hours ago; no observation has been recorded.
+    common::set_mtime(
+        &crash.join(layout::MONITOR_LOCK_NAME),
+        Duration::from_secs(6 * 3600),
+    );
+    let stall = crash.join(layout::recover_stall_name(Stamp::now().kind.as_str()));
+    assert!(!stall.exists());
+    assert_eq!(
+        recovery::writer_state(&pending(&dir.0, 1)),
         WriterState::Active
     );
     holder.end();
+}
+
+#[test]
+fn the_sweep_skips_a_generation_a_helper_holds_the_claim_of() {
+    let dir = TempDir::new();
+    common::seed_marker(&dir.0, 1, "0");
+    std::fs::remove_file(common::marker(&dir.0, 1)).unwrap();
+    let crash = common::crash_dir(&dir.0, 1);
+    let holder = Holder::start_with(&crash, false, Some("wer"));
+    common::age_generation(&dir.0, 1);
+    recovery::gc_orphans(&dir.0, None);
+    assert!(
+        common::gen_dir(&dir.0, 1).exists(),
+        "a held claim is never swept"
+    );
+    holder.end();
+    common::age_generation(&dir.0, 1);
+    recovery::gc_orphans(&dir.0, None);
+    assert!(
+        !common::gen_dir(&dir.0, 1).exists(),
+        "once the helper is gone it is"
+    );
 }
 
 #[test]
@@ -780,11 +841,15 @@ fn the_launch_pass_defers_to_the_worker_when_its_budget_runs_out() {
     recorder.recover_on_launch_path();
     assert_eq!(uploads(&transport), 0);
     assert!(common::marker(&dir.0, 1).exists(), "left for a later pass");
-    // The worker looks again at once (the counted attempt of each look is given
-    // back), and keeps looking while the writer holds its lock.
+    // The worker keeps looking while the writer holds its lock, and none of the
+    // looks counts as an attempt (waiting spends none).
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(uploads(&transport), 0);
     assert!(common::gen_dir(&dir.0, 1).exists());
+    assert!(
+        !attempts_file(&dir.0, 1).exists(),
+        "waiting spends no attempt"
+    );
     holder.end();
     assert!(wait_for(Duration::from_secs(15), || uploads(&transport) == 1));
     drop(recorder);
@@ -812,4 +877,106 @@ fn settle_uses_delete_without_a_writer_and_release_with_one() {
     assert!(!common::marker(&dir.0, 2).exists());
     holder.end();
     let _ = format::DumpLevel::default();
+}
+
+/// A transport that holds every upload back until it is opened, so a queued report
+/// stays queued while a test looks.
+struct GatedTransport {
+    inner: MockTransport,
+    open: std::sync::atomic::AtomicBool,
+}
+
+impl Transport for GatedTransport {
+    fn register_session(&self, a: &str, e: &[u8]) -> Result<String, TransportError> {
+        self.inner.register_session(a, e)
+    }
+    fn create_issue(&self, a: &str, t: Option<&str>, r: &[u8]) -> Result<String, TransportError> {
+        while !self.open.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.inner.create_issue(a, t, r)
+    }
+    fn upload_bundle(&self, e: &str, z: &[u8]) -> Result<(), TransportError> {
+        self.inner.upload_bundle(e, z)
+    }
+}
+
+#[test]
+fn a_duplicate_of_a_queued_crash_is_released_not_deleted_under_a_stalled_writer() {
+    let dir = TempDir::new();
+    // The older session has a stalled writer; the newer one has none, and the launch
+    // pass takes the newer one first: its report is queued, so the older one (the
+    // same signature) is a duplicate.
+    seed_crashed(&dir.0, 1);
+    seed_crashed(&dir.0, 2);
+    let crash = common::crash_dir(&dir.0, 1);
+    let holder = Holder::start(&crash, None);
+    age_observation(&crash, 31_000);
+
+    let transport = Arc::new(GatedTransport {
+        inner: MockTransport::default(),
+        open: false.into(),
+    });
+    let mut config = RecorderConfig::new(&dir.0, "T");
+    config.launch_recovery_budget = Duration::from_secs(5);
+    let recorder = Recorder::launch(config, transport.clone()).unwrap();
+    recorder.recover_on_launch_path();
+    assert!(
+        !common::gen_dir(&dir.0, 2).exists(),
+        "the newer one was queued and deleted"
+    );
+    assert!(
+        !common::marker(&dir.0, 1).exists(),
+        "the duplicate is settled"
+    );
+    assert!(
+        common::gen_dir(&dir.0, 1).exists(),
+        "but its live writer keeps the directory"
+    );
+    transport
+        .open
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(wait_for(Duration::from_secs(10), || uploads(
+        &transport.inner
+    ) == 1));
+    drop(recorder);
+    holder.end();
+}
+
+#[test]
+fn a_stamp_an_hour_ahead_is_given_up_within_the_ceiling_of_fixture_time() {
+    let dir = TempDir::new();
+    seed_crashed(&dir.0, 1);
+    let crash = common::crash_dir(&dir.0, 1);
+    let holder = Holder::start(&crash, None);
+    let now = Stamp::now();
+    let mut ahead = now.clone();
+    ahead.ms += 3_600_000;
+    store::write_stall(
+        &crash,
+        &StallRecord {
+            first: ahead.clone(),
+            progress: None,
+            changed: ahead,
+        },
+    )
+    .unwrap();
+    let p = pending(&dir.0, 1);
+    let at = |ms: u64| Stamp {
+        ms: now.ms + ms,
+        ..now.clone()
+    };
+    if now.kind == bugsee_evidence::bootclock::ClockKind::Tick {
+        // A tick count cannot be in the future: a stored tick above the current one
+        // is a reboot, and the wait ends at once.
+        assert_eq!(recovery::writer_state_at(&p, &at(0)), WriterState::Stalled);
+    } else {
+        // The observation restarts from now, so the ceiling is one cap away, not an hour.
+        assert_eq!(recovery::writer_state_at(&p, &at(0)), WriterState::Active);
+        assert_eq!(
+            recovery::writer_state_at(&p, &at(30_000)),
+            WriterState::Stalled
+        );
+    }
+    holder.end();
 }

@@ -49,11 +49,14 @@ pub struct PendingSession {
     /// directory, holding its `parts/`, `crash/`, scope and context. It is **not**
     /// the directory to hand the capture readers: see [`Self::parts_dir`].
     pub generation_dir: PathBuf,
-    /// Path to a native minidump, if the crash handler wrote one.
+    /// Path to a native minidump, if one existed when the scan resolved the
+    /// session's evidence (a root-level one, or one of a complete dump directory).
+    /// The scan's view only: [`resolve`] re-reads the directory, and is what report
+    /// building and discarding use.
     pub minidump: Option<PathBuf>,
-    /// Path to the native crash-info marker, if present.
+    /// Path to the native crash-info marker, as the scan saw it.
     pub crash_info: Option<PathBuf>,
-    /// Path to a persisted panic snapshot, if the observer wrote one.
+    /// Path to a persisted panic snapshot, as the scan saw it.
     pub panic_info: Option<PathBuf>,
 }
 

@@ -128,9 +128,10 @@ fn pairs(text: &str) -> impl Iterator<Item = (&str, &str)> {
 }
 
 /// How a process exited: the classes of the report domain (#17-D14). The first
-/// five use the Android SDK's names where the meaning matches; the last four are
-/// the desktop additions.
+/// five are names the report domain already uses; the last four are the desktop
+/// additions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ExitClass {
     LowMemory,
     MemoryLimit,
@@ -225,21 +226,28 @@ impl ExitRecord {
     /// from the other keys, in this order (the table is OOP-3's to refine):
     ///
     /// 1. a `mem_hint` together with `signal=9` on Unix, or with no signal on
-    ///    Windows (a job-object kill has an exit code and no signal): `low` is
-    ///    `LowMemory`, `limit` is `MemoryLimit`; a hint beside any other signal is
-    ///    ignored;
+    ///    Windows (a job-object kill has an exit code and no signal; on Unix a
+    ///    record with no signal is a normal exit, so there the hint is ignored):
+    ///    `low` is `LowMemory`, `limit` is `MemoryLimit`; a hint beside any other
+    ///    signal is ignored;
     /// 2. a fast-fail or heap-corruption status: `FastFail`;
     /// 3. `signal=15` or `signal=2`: `Terminated`; any other signal: `Signaled`;
     ///    the status of an unserved console Ctrl+C: `Terminated`;
     /// 4. a non-zero exit code: `ExitCode`; else `Unknown`.
     pub fn class(&self) -> ExitClass {
+        self.class_for(cfg!(windows))
+    }
+
+    /// [`ExitRecord::class`] for a record written on Windows (`windows`) or on a
+    /// Unix.
+    pub fn class_for(&self, windows: bool) -> ExitClass {
         if let Some(class) = self.class {
             return class;
         }
         if let Some(hint) = self.mem_hint {
             let applies = match self.signal {
                 Some(sig) => sig == SIGKILL,
-                None => true,
+                None => windows,
             };
             if applies {
                 return match hint {
@@ -410,6 +418,7 @@ pub fn parse_claimant(bytes: &[u8]) -> Option<ClaimantRecord> {
 
 /// What reading the claimant record of `dump_claim.bgsmeta` found.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Claimant {
     /// The record.
     Named(ClaimantRecord),
@@ -645,7 +654,7 @@ mod tests {
     }
 
     fn exit(text: &str) -> ExitClass {
-        parse_exit(text).class()
+        parse_exit(text).class_for(true)
     }
 
     #[test]

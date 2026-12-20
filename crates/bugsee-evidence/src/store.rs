@@ -112,7 +112,9 @@ pub fn render_crash_info(info: &CrashInfo) -> Vec<u8> {
     out
 }
 
-/// Write `crash_info.bgsfile` into `dir`: a dump directory's, or `crash/` itself.
+/// Write `crash_info.bgsfile` into `dir`: a dump directory's (or a staging
+/// directory's). Only the in-process handler writes the one at the root of
+/// `crash/`; a fixture standing in for it may too.
 pub fn write_crash_info(dir: &Path, info: &CrashInfo) -> io::Result<()> {
     write_atomic(&dir.join(layout::CRASH_INFO_NAME), &render_crash_info(info))
 }
@@ -261,6 +263,7 @@ pub fn write_stall(crash: &Path, record: &StallRecord) -> io::Result<()> {
 
 /// Why [`claim_dump`] did not give the caller the claim.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Skip {
     /// A complete dump directory already exists (this claimant's own after a
     /// restart, or another writer's): there is nothing to claim.
@@ -276,6 +279,7 @@ pub enum Skip {
 
 /// What [`claim_dump`] decided.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ClaimResult {
     /// The caller is the dump writer for this generation.
     Won(DumpClaim),
@@ -291,6 +295,11 @@ pub struct DumpClaim {
     claimant: String,
 }
 
+/// How many times a claim held by someone else is tried before it counts as held.
+const CLAIM_TRIES: u32 = 20;
+/// The gap between those tries.
+const CLAIM_RETRY_GAP: std::time::Duration = std::time::Duration::from_millis(2);
+
 /// Claim the dump of the generation whose `crash/` directory is `crash`, as
 /// `claimant`.
 ///
@@ -305,10 +314,23 @@ pub fn claim_dump(crash: &Path, claimant: &str) -> io::Result<ClaimResult> {
     if !layout::is_claimant(claimant) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad claimant"));
     }
-    let claim = match lock::try_claim_cause(&crash.join(layout::DUMP_CLAIM_NAME)) {
-        ClaimOutcome::Got(c) => c,
-        ClaimOutcome::Held => return Ok(ClaimResult::Skipped(Skip::Held)),
-        ClaimOutcome::Unavailable(u) => return Ok(ClaimResult::Skipped(Skip::Unavailable(u))),
+    let claim_path = crash.join(layout::DUMP_CLAIM_NAME);
+    // The bounded retry of the session lock (20 tries, 2 ms apart): recovery's
+    // probe of this file takes the lock for a moment on Windows, and a writer must
+    // not give up its claim on that.
+    let mut tries = 0;
+    let claim = loop {
+        match lock::try_claim_cause(&claim_path) {
+            ClaimOutcome::Got(c) => break c,
+            ClaimOutcome::Held => {
+                tries += 1;
+                if tries >= CLAIM_TRIES {
+                    return Ok(ClaimResult::Skipped(Skip::Held));
+                }
+                std::thread::sleep(CLAIM_RETRY_GAP);
+            }
+            ClaimOutcome::Unavailable(u) => return Ok(ClaimResult::Skipped(Skip::Unavailable(u))),
+        }
     };
     // Every writer, the creator after a pause and a taker alike, looks for a
     // finished dump while it holds the claim.
@@ -379,6 +401,7 @@ impl DumpClaim {
 
 /// What [`DumpClaim::publish`] did.
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Published {
     /// The directory is now `dump-<claimant>/`.
     Done(PathBuf),
@@ -691,6 +714,7 @@ mod tests {
         assert!(!layout::dump_dir(&t.0, "wer").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn staging_needs_the_generation_to_exist() {
         let t = Tmp::new("gone");
@@ -703,6 +727,31 @@ mod tests {
         assert!(
             claim.stage().is_err(),
             "nothing is written into a gone session"
+        );
+    }
+
+    #[test]
+    fn a_probe_that_briefly_holds_the_lock_does_not_cost_the_claim() {
+        let t = Tmp::new("probe");
+        let claim_path = t.0.join(layout::DUMP_CLAIM_NAME);
+        std::fs::write(&claim_path, b"").unwrap();
+        // Recovery's probe, in a tight loop with gaps shorter than the claim's retry.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&stop);
+        let path = claim_path.clone();
+        let prober = std::thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                let _ = lock::probe(&path);
+                std::thread::sleep(std::time::Duration::from_micros(500));
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let r = claim_dump(&t.0, "wer").unwrap();
+        stop.store(true, Ordering::Relaxed);
+        prober.join().unwrap();
+        assert!(
+            matches!(r, ClaimResult::Won(_)),
+            "a claim must ride out a probe: {r:?}"
         );
     }
 

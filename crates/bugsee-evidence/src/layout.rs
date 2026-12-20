@@ -103,6 +103,8 @@ pub const DUMP_TMP_SUFFIX: &str = "-tmp";
 /// directory it is removing. Never a final name.
 pub const GC_SUFFIX: &str = ".gc";
 
+/// The claimant name of the out-of-process monitor.
+pub const MONITOR_CLAIMANT: &str = "monitor";
 /// The longest claimant name.
 pub const CLAIMANT_MAX_LEN: usize = 32;
 
