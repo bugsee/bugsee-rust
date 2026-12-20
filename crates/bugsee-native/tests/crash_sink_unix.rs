@@ -1158,7 +1158,8 @@ fn unix_sink_sequences() {
     {
         let run = run_child("sent_abort_after_relaunch");
         assert_eq!(run.status.signal(), Some(libc::SIGABRT), "{:?}", run.status);
-        assert_eq!(run.log, ["P:begin", "S:begin", "host"]);
+        // (the new set has no test sinks; it runs the flush)
+        assert_eq!(run.log, ["P:begin", "S:begin", "host", "flush"]);
         assert!(run.relaunched.contains("signal=6"), "{:?}", run.relaunched);
         assert!(!run.marker.contains("signal=6"), "{:?}", run.marker);
     }
