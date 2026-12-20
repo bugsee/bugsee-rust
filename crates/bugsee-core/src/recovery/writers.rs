@@ -184,8 +184,11 @@ const MEMORY_CAP: usize = 256;
 fn remember(path: &Path, rec: &StallRecord) {
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
-    if map.len() >= MEMORY_CAP {
-        map.clear();
+    if map.len() >= MEMORY_CAP && !map.contains_key(path) {
+        // One entry goes, not all of them: the others still stand for sessions.
+        if let Some(old) = map.keys().next().cloned() {
+            map.remove(&old);
+        }
     }
     map.insert(path.to_path_buf(), rec.clone());
 }
@@ -212,8 +215,10 @@ fn observe(crash: &Path, now: &Stamp, progress: Option<u64>) -> Observation {
         changed: now.clone(),
     };
     let save = |rec: &StallRecord| {
-        remember(&path, rec);
-        let _ = store::write_stall(crash, rec);
+        // Kept in memory only when the file could not be written.
+        if store::write_stall(crash, rec).is_err() {
+            remember(&path, rec);
+        }
     };
     let mut reboot = false;
     let stored = parse::read_stall(&path).or_else(|| remembered(&path));
@@ -330,16 +335,15 @@ fn writer_was_observed(crash: &Path) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|m| m.keys().any(|k| k.parent() == Some(crash)));
+    // A listing that fails says nothing, so the names are asked for one by one, and
+    // a failure counts as "seen" (the unreadable case is never a reason to delete).
     remembered_here
-        || std::fs::read_dir(crash)
-            .map(|rd| {
-                rd.flatten().any(|e| {
-                    e.file_name()
-                        .to_string_lossy()
-                        .starts_with(layout::RECOVER_STALL_PREFIX)
-                })
-            })
-            .unwrap_or(false)
+        || ["boot", "tick", "wall"].iter().any(|kind| {
+            crash
+                .join(layout::recover_stall_name(kind))
+                .try_exists()
+                .unwrap_or(true)
+        })
 }
 
 /// The mode a discard of `pending` must use: [`DiscardMode::Delete`] only when no
@@ -369,8 +373,13 @@ pub(super) fn sweep_must_skip(crash: &Path, now: &Stamp) -> bool {
             // recovery (a modification time in the future, from a skewed server
             // clock, would otherwise keep a creator that died there for ever).
             let only_fresh = raw.live.iter().all(|l| matches!(l, Live::ClaimFresh));
-            if only_fresh && !raw.unknown && (obs.reboot || obs.since_first_ms >= CEILING_MS) {
-                return false;
+            if only_fresh && (obs.reboot || obs.since_first_ms >= CEILING_MS) {
+                // Lapsed. With nothing else unreadable that ends the wait; with
+                // an unreadable lock beside it the grace for that lock applies.
+                if !raw.unknown {
+                    return false;
+                }
+                return !obs.reboot && obs.since_first_ms < UNKNOWN_GRACE_MS;
             }
         }
         return true;
@@ -790,6 +799,35 @@ mod tests {
         assert!(sweep_must_skip(
             &g.crash(),
             &wall(1_000_000 + CEILING_MS + 1)
+        ));
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_future_dated_fresh_claim_beside_an_unknown_lock_still_ends_at_the_unknown_grace() {
+        use std::os::unix::fs::PermissionsExt;
+        let g = Gen::new();
+        let lock = g.crash().join(layout::MONITOR_LOCK_NAME);
+        std::fs::write(&lock, b"").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&lock).is_ok() {
+            return;
+        }
+        let claim = g.crash().join(layout::DUMP_CLAIM_NAME);
+        std::fs::write(&claim, b"").unwrap();
+        let f = std::fs::File::options().write(true).open(&claim).unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(86_400))
+            .unwrap();
+        drop(f);
+        assert!(sweep_must_skip(&g.crash(), &wall(1_000_000)));
+        assert!(sweep_must_skip(
+            &g.crash(),
+            &wall(1_000_000 + UNKNOWN_GRACE_MS - 1)
+        ));
+        assert!(!sweep_must_skip(
+            &g.crash(),
+            &wall(1_000_000 + UNKNOWN_GRACE_MS)
         ));
         std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
