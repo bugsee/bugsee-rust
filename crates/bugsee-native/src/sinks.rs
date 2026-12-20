@@ -158,7 +158,7 @@ impl SinkSet {
 
     /// Fork child only: every sink and observer releases what it shares with the
     /// parent (see [`fork_child`]).
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     fn after_fork_child(&self) {
         self.primary.after_fork_child();
         for (_, s) in self.secondaries() {
@@ -336,7 +336,7 @@ pub(crate) fn enter() -> Option<&'static SinkSet> {
 }
 
 /// [`enter`], or `fallback` (counted the same way) when nothing is installed.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[inline(never)]
 pub(crate) fn enter_or(fallback: &'static SinkSet) -> &'static SinkSet {
     match enter() {
@@ -404,7 +404,7 @@ pub(crate) fn reap() {
 /// freed or dropped (no `Arc` is released), so no descriptor shared with the
 /// parent is closed here, and the child's handler records nothing through the
 /// inherited sinks. Async-signal-safe.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(crate) fn fork_child() {
     let p = PUBLISHED.swap(core::ptr::null_mut(), Ordering::SeqCst);
     // SAFETY: sets are never freed.
