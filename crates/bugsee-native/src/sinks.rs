@@ -366,7 +366,7 @@ fn retire(p: *mut SinkSet) {
     if try_place() {
         return;
     }
-    // Still full: every entry is in use. Give up the oldest. It is released if it
+    // Still full: every entry is in use. Give up the entry the cursor reaches. It is released if it
     // happens to be idle, and otherwise forgotten (its sinks stay open, which is
     // bounded by the handlers that never came back).
     let i = RETIRE_CURSOR.fetch_add(1, Ordering::Relaxed) % RETIRED_SLOTS;

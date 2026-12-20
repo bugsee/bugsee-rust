@@ -161,7 +161,7 @@ static HELD: AtomicPtr<SinkSet> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Stop holding the set kept in [`HELD`], if any.
 fn release_held() {
-    let held = HELD.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    let held = HELD.swap(core::ptr::null_mut(), Ordering::SeqCst);
     // SAFETY: only ever a leaked set, never freed.
     if let Some(set) = unsafe { held.as_ref() } {
         set.leave();
@@ -416,13 +416,13 @@ fn dispatch(
         // The host may recover, and the settle point then retracts through this
         // very set: keep it counted until then.
         let held = entered.keep();
-        let prev = HELD.swap(held as *const SinkSet as *mut SinkSet, Ordering::AcqRel);
+        let prev = HELD.swap(held as *const SinkSet as *mut SinkSet, Ordering::SeqCst);
         // SAFETY: only ever a leaked set, never freed (see `HELD`).
         if let Some(prev) = unsafe { prev.as_ref() } {
             prev.leave();
         }
         // Uninstalled while the callback ran: nothing will settle this event.
-        if !ENABLED.load(Ordering::Acquire) {
+        if !ENABLED.load(Ordering::SeqCst) {
             release_held();
         }
     }
@@ -799,7 +799,7 @@ pub(crate) fn uninstall() {
     if !INSTALLED.load(Ordering::Acquire) {
         return;
     }
-    ENABLED.store(false, Ordering::Release);
+    ENABLED.store(false, Ordering::SeqCst);
     // No event is waiting for a settle point any more, and no new event can enter
     // the set; it is released as soon as the events already running are done.
     release_held();
