@@ -71,7 +71,8 @@ pub const CEILING_MS: u64 = 30_000;
 /// between its create and its lock.
 pub const FRESH_CLAIM_MS: u64 = 30_000;
 /// How long a session whose writer lock probes `Unknown` is kept before the
-/// orphan sweep may delete it, from the first observation.
+/// orphan sweep may delete it, from the first time a lock read `Unknown` (a
+/// readable probe in between starts it over).
 pub const UNKNOWN_GRACE_MS: u64 = 600_000;
 
 /// What the writers of a generation are doing.
@@ -299,6 +300,15 @@ fn observe_unknown(crash: &Path, now: &Stamp) -> (u64, bool) {
     }
 }
 
+/// Forget the first-`Unknown` stamp (a probe read every lock this time).
+fn clear_unknown(crash: &Path, now: &Stamp) {
+    let path = crash.join(layout::recover_unknown_name(now.kind.as_str()));
+    let _ = std::fs::remove_file(&path);
+    if let Some(map) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.remove(&path);
+    }
+}
+
 fn counter(crash: &Path) -> Option<u64> {
     parse::read_progress(&crash.join(layout::MONITOR_PROGRESS_NAME))
 }
@@ -369,7 +379,15 @@ fn writer_was_observed(crash: &Path) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .is_some_and(|m| m.keys().any(|k| k.parent() == Some(crash)));
+        .is_some_and(|m| {
+            m.keys().any(|k| {
+                k.parent() == Some(crash)
+                    && k.file_name().is_some_and(|n| {
+                        n.to_string_lossy()
+                            .starts_with(layout::RECOVER_STALL_PREFIX)
+                    })
+            })
+        });
     // A listing that fails says nothing, so the names are asked for one by one, and
     // a failure counts as "seen" (the unreadable case is never a reason to delete).
     remembered_here
@@ -394,14 +412,22 @@ pub fn discard_mode(pending: &PendingSession) -> DiscardMode {
 
 /// Whether the orphan sweep must leave the generation with `crash/` directory
 /// `crash` alone for now: a live writer holds a lock or is starting, or a lock
-/// reads `Unknown` and the grace period (from the first observation) has not run
+/// reads `Unknown` and the grace period (from the first time it read so, in
+/// `recover_unknown_<kind>.bgsmeta`) has not run
 /// out. A lock that is `Held` is skipped whatever its age: the caps are recovery's,
 /// and the retention sweep's exception is a later step's.
 pub(super) fn sweep_must_skip(crash: &Path, now: &Stamp) -> bool {
     let raw = probe_writers(crash, now);
     // The first time a lock was unreadable is stamped whenever one is, even while
     // another writer is what keeps the sweep away.
-    let unknown = raw.unknown.then(|| observe_unknown(crash, now));
+    let unknown = if raw.unknown {
+        Some(observe_unknown(crash, now))
+    } else {
+        // Every lock reads now: an earlier unreadable stretch is over, and a later
+        // one starts its own grace.
+        clear_unknown(crash, now);
+        None
+    };
     if !raw.live.is_empty() {
         // Written if missing, so a later pass can see how long it has been held.
         if raw.live.iter().any(|l| *l != Live::MonitorStarting) {
@@ -900,6 +926,34 @@ mod tests {
         assert!(!sweep_must_skip(
             &g.crash(),
             &wall(1_000_000 + UNKNOWN_GRACE_MS)
+        ));
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_readable_probe_between_two_unknowns_starts_the_grace_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let g = Gen::new();
+        let lock = g.crash().join(layout::MONITOR_LOCK_NAME);
+        std::fs::write(&lock, b"").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&lock).is_ok() {
+            return;
+        }
+        // A transient Unknown at T0, then readable probes (a held lock), then
+        // another Unknown eleven minutes on: that one is a new stretch.
+        assert!(sweep_must_skip(&g.crash(), &wall(1_000_000)));
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let held = crate::claim::try_claim(&lock).unwrap();
+        let later = 1_000_000 + UNKNOWN_GRACE_MS + 60_000;
+        assert!(sweep_must_skip(&g.crash(), &wall(later - 1)));
+        drop(held);
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(sweep_must_skip(&g.crash(), &wall(later)));
+        assert!(!sweep_must_skip(
+            &g.crash(),
+            &wall(later + UNKNOWN_GRACE_MS)
         ));
         std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
