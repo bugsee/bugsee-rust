@@ -186,12 +186,11 @@ fn unix_clock_ms(clock: libc::clockid_t) -> Option<u64> {
     secs.checked_mul(1000)?.checked_add(nanos / 1_000_000)
 }
 
-/// The OS's id of this boot, cached: it cannot change while the process runs.
+/// The OS's id of this boot. Read on every call and not cached: a `OnceLock`
+/// could be left half-initialised in a forked child, and the read is cheap.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn boot_id() -> Option<String> {
-    use std::sync::OnceLock;
-    static ID: OnceLock<Option<String>> = OnceLock::new();
-    ID.get_or_init(read_boot_id).clone()
+    read_boot_id()
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

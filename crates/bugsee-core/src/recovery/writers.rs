@@ -47,9 +47,9 @@
 //!
 //! [`Skip::Unavailable`]: bugsee_evidence::store::Skip::Unavailable
 
+use crate::fork::ForkMutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use bugsee_evidence::bootclock::{since, Since, Stamp};
 use bugsee_evidence::layout;
@@ -177,15 +177,16 @@ struct Observation {
     reboot: bool,
 }
 
-/// Stall records that could not be written (a full or read-only volume), kept for
-/// the life of the process so a cap still fires. The file is authoritative when
-/// it exists.
-static MEMORY: Mutex<Option<HashMap<PathBuf, StallRecord>>> = Mutex::new(None);
+/// Records that could not be written (a full or read-only volume), kept for the
+/// life of the process so a cap still fires. A remembered record wins over the file
+/// (it is only kept while the file cannot be brought up to date), and is dropped
+/// as soon as a write succeeds. A [`ForkMutex`], so a forked child never inherits
+/// it locked.
+static MEMORY: ForkMutex<HashMap<PathBuf, StallRecord>> = ForkMutex::new(HashMap::new);
 const MEMORY_CAP: usize = 256;
 
 fn remember(path: &Path, rec: &StallRecord) {
-    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
+    let mut map = MEMORY.lock();
     if map.len() >= MEMORY_CAP && !map.contains_key(path) {
         // One entry goes, not all of them: the others still stand for sessions.
         if let Some(old) = map.keys().next().cloned() {
@@ -196,11 +197,23 @@ fn remember(path: &Path, rec: &StallRecord) {
 }
 
 fn remembered(path: &Path) -> Option<StallRecord> {
-    MEMORY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(path).cloned())
+    MEMORY.lock().get(path).cloned()
+}
+
+fn forget(path: &Path) {
+    MEMORY.lock().remove(path);
+}
+
+/// Whether a record that could not be written is remembered under `crash/` with a
+/// name that starts with one of `prefixes`.
+fn remembered_under(crash: &Path, prefixes: &[&str]) -> bool {
+    MEMORY.lock().keys().any(|k| {
+        k.parent() == Some(crash)
+            && k.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                prefixes.iter().any(|p| n.starts_with(p))
+            })
+    })
 }
 
 /// Record that a held writer lock is being watched, and say for how long.
@@ -217,13 +230,15 @@ fn observe(crash: &Path, now: &Stamp, progress: Option<u64>) -> Observation {
         changed: now.clone(),
     };
     let save = |rec: &StallRecord| {
-        // Kept in memory only when the file could not be written.
+        // Kept in memory only while the file cannot be written.
         if store::write_stall(crash, rec).is_err() {
             remember(&path, rec);
+        } else {
+            forget(&path);
         }
     };
     let mut reboot = false;
-    let stored = parse::read_stall(&path).or_else(|| remembered(&path));
+    let stored = remembered(&path).or_else(|| parse::read_stall(&path));
     let (rec, since_first) = match stored {
         None => {
             save(&fresh);
@@ -280,9 +295,11 @@ fn observe_unknown(crash: &Path, now: &Stamp) -> (u64, bool) {
     let save = |rec: &StallRecord| {
         if store::write_unknown_seen(crash, rec).is_err() {
             remember(&path, rec);
+        } else {
+            forget(&path);
         }
     };
-    match parse::read_stall(&path).or_else(|| remembered(&path)) {
+    match remembered(&path).or_else(|| parse::read_stall(&path)) {
         None => {
             save(&fresh);
             (0, false)
@@ -308,9 +325,7 @@ fn clear_unknown(crash: &Path, _now: &Stamp) {
     for kind in ["boot", "tick", "wall"] {
         let path = crash.join(layout::recover_unknown_name(kind));
         let _ = std::fs::remove_file(&path);
-        if let Some(map) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            map.remove(&path);
-        }
+        forget(&path);
     }
 }
 
@@ -324,6 +339,9 @@ pub(super) fn state_at(crash: &Path, now: &Stamp) -> WriterState {
     let raw = probe_writers(crash, now);
     if raw.live.is_empty() {
         return if raw.unknown {
+            // Recorded, so that the discard that follows (the lock may read `Free`
+            // by then, with a dump published meanwhile) is a release.
+            observe_unknown(crash, now);
             WriterState::Unknown
         } else {
             WriterState::Gone
@@ -373,35 +391,27 @@ pub(super) fn writer_may_exist(crash: &Path) -> bool {
     !raw.live.is_empty() || raw.unknown || writer_was_observed(crash)
 }
 
-/// Whether a pass of recovery ever saw a writer here (it leaves a stall record).
+/// Whether a pass of recovery ever saw a writer here, or a lock it could not read
+/// (it leaves a stall record, or a first-`Unknown` stamp).
 /// A writer that a cap gave up on, or that ended while recovery was building, may
 /// have published a dump nobody has read: such a session is released, never
 /// deleted, whatever the probe says now (the orphan sweep takes the directory
 /// once it is quiet).
 fn writer_was_observed(crash: &Path) -> bool {
     // A record that could not be written is still remembered in this process.
-    let remembered_here = MEMORY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|m| {
-            m.keys().any(|k| {
-                k.parent() == Some(crash)
-                    && k.file_name().is_some_and(|n| {
-                        n.to_string_lossy()
-                            .starts_with(layout::RECOVER_STALL_PREFIX)
-                    })
-            })
-        });
     // A listing that fails says nothing, so the names are asked for one by one, and
     // a failure counts as "seen" (the unreadable case is never a reason to delete).
-    remembered_here
-        || ["boot", "tick", "wall"].iter().any(|kind| {
-            crash
-                .join(layout::recover_stall_name(kind))
-                .try_exists()
-                .unwrap_or(true)
-        })
+    remembered_under(
+        crash,
+        &[layout::RECOVER_STALL_PREFIX, layout::RECOVER_UNKNOWN_PREFIX],
+    ) || ["boot", "tick", "wall"].iter().any(|kind| {
+        [
+            layout::recover_stall_name(kind),
+            layout::recover_unknown_name(kind),
+        ]
+        .iter()
+        .any(|name| crash.join(name).try_exists().unwrap_or(true))
+    })
 }
 
 /// The mode a discard of `pending` must use: [`DiscardMode::Delete`] only when no
@@ -961,5 +971,56 @@ mod tests {
             &wall(later + UNKNOWN_GRACE_MS)
         ));
         std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_that_read_unknown_during_the_wait_is_released_not_deleted_later() {
+        use std::os::unix::fs::PermissionsExt;
+        let g = Gen::new();
+        let lock = g.crash().join(layout::MONITOR_LOCK_NAME);
+        std::fs::write(&lock, b"").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&lock).is_ok() {
+            return;
+        }
+        assert_eq!(state_at(&g.crash(), &wall(1_000_000)), WriterState::Unknown);
+        // By the discard the lock reads Free (and a dump may have been published
+        // meanwhile): the earlier sighting still forces a release.
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(discard_mode(&pending(&g)), DiscardMode::Release);
+    }
+
+    #[test]
+    fn a_stale_stall_file_does_not_defeat_the_remembered_record() {
+        let g = Gen::new();
+        let claim = g.crash().join(layout::DUMP_CLAIM_NAME);
+        let _held = crate::claim::try_claim(&claim).unwrap();
+        // A stored record dated far in the future (a clock step back); the volume
+        // then refuses to replace it, so the fresh record is only remembered.
+        let now = wall(1_000_000);
+        let mut future = now.clone();
+        future.ms += 3_600_000;
+        store::write_stall(
+            &g.crash(),
+            &StallRecord {
+                first: future.clone(),
+                progress: None,
+                changed: future,
+            },
+        )
+        .unwrap();
+        let path = g.crash().join(layout::recover_stall_name("wall"));
+        remember(
+            &path,
+            &StallRecord {
+                first: now.clone(),
+                progress: None,
+                changed: now.clone(),
+            },
+        );
+        // The remembered record is the observation, so the ceiling is reached.
+        assert_eq!(state_at(&g.crash(), &wall(1_030_000)), WriterState::Stalled);
+        forget(&path);
     }
 }
