@@ -3694,6 +3694,9 @@ mod imp {
             // `die_of`, whose signal is delivered when this handler returns): the
             // set is no longer in use. The exits that call `die_of` and return
             // early do not leave it: the process is ending.
+            // A host that leaves its handler by `siglongjmp` never gets here: it
+            // pins the one set this fault entered (a bounded, documented limit; the
+            // design note allows at most one retained endpoint per such fault).
             sinks.leave();
         }
     }
