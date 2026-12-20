@@ -324,15 +324,22 @@ pub(super) fn writer_may_exist(crash: &Path) -> bool {
 /// deleted, whatever the probe says now (the orphan sweep takes the directory
 /// once it is quiet).
 fn writer_was_observed(crash: &Path) -> bool {
-    std::fs::read_dir(crash)
-        .map(|rd| {
-            rd.flatten().any(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with(layout::RECOVER_STALL_PREFIX)
+    // A record that could not be written is still remembered in this process.
+    let remembered_here = MEMORY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|m| m.keys().any(|k| k.parent() == Some(crash)));
+    remembered_here
+        || std::fs::read_dir(crash)
+            .map(|rd| {
+                rd.flatten().any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(layout::RECOVER_STALL_PREFIX)
+                })
             })
-        })
-        .unwrap_or(false)
+            .unwrap_or(false)
 }
 
 /// The mode a discard of `pending` must use: [`DiscardMode::Delete`] only when no
@@ -362,7 +369,7 @@ pub(super) fn sweep_must_skip(crash: &Path, now: &Stamp) -> bool {
             // recovery (a modification time in the future, from a skewed server
             // clock, would otherwise keep a creator that died there for ever).
             let only_fresh = raw.live.iter().all(|l| matches!(l, Live::ClaimFresh));
-            if only_fresh && (obs.reboot || obs.since_first_ms >= CEILING_MS) {
+            if only_fresh && !raw.unknown && (obs.reboot || obs.since_first_ms >= CEILING_MS) {
                 return false;
             }
         }
@@ -562,6 +569,44 @@ mod tests {
         drop(f);
         let g2 = &g;
         assert_eq!(state_at(&g2.crash(), &wall(5_000_000)), WriterState::Gone);
+    }
+
+    #[test]
+    fn a_stall_record_that_could_not_be_written_still_forces_release() {
+        let g = Gen::new();
+        // The record cannot be written: the directory has a directory of that name.
+        let name = layout::recover_stall_name(Stamp::now().kind.as_str());
+        std::fs::create_dir(g.crash().join(&name)).unwrap();
+        let claim = g.crash().join(layout::DUMP_CLAIM_NAME);
+        let _held = crate::claim::try_claim(&claim).unwrap();
+        let _ = writer_state(&pending(&g));
+        drop(_held);
+        std::fs::remove_dir(g.crash().join(&name)).unwrap();
+        assert_eq!(discard_mode(&pending(&g)), DiscardMode::Release);
+    }
+
+    #[test]
+    fn a_lapsed_fresh_claim_alone_no_longer_blocks_the_sweep() {
+        let g = Gen::new();
+        // An empty fresh claim whose first sighting is long past: the ceiling applies.
+        let claim = g.crash().join(layout::DUMP_CLAIM_NAME);
+        std::fs::write(&claim, b"").unwrap();
+        let now = Stamp::now();
+        let mut first = now.clone();
+        first.ms = first.ms.saturating_sub(60_000);
+        store::write_stall(
+            &g.crash(),
+            &StallRecord {
+                first: first.clone(),
+                progress: None,
+                changed: first,
+            },
+        )
+        .unwrap();
+        assert!(
+            !sweep_must_skip(&g.crash(), &now),
+            "fresh claim alone lapses"
+        );
     }
 
     #[test]

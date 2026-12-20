@@ -300,6 +300,34 @@ const CLAIM_TRIES: u32 = 20;
 /// The gap between those tries.
 const CLAIM_RETRY_GAP: std::time::Duration = std::time::Duration::from_millis(2);
 
+/// Take the lock on `path` with the bounded retry of the session lock (20 tries,
+/// 2 ms apart): recovery's probe of a lock file takes it for a moment on Windows,
+/// and a writer must not give up on that.
+fn claim_with_retry(path: &Path) -> Result<Claim, Skip> {
+    let mut tries = 0;
+    loop {
+        match lock::try_claim_cause(path) {
+            ClaimOutcome::Got(c) => return Ok(c),
+            ClaimOutcome::Held => {
+                tries += 1;
+                if tries >= CLAIM_TRIES {
+                    return Err(Skip::Held);
+                }
+                std::thread::sleep(CLAIM_RETRY_GAP);
+            }
+            ClaimOutcome::Unavailable(u) => return Err(Skip::Unavailable(u)),
+        }
+    }
+}
+
+/// Take `monitor.bgslock` of the generation whose `crash/` directory is `crash`
+/// (the monitor's lock, held for as long as it runs), with the same bounded retry
+/// as [`claim_dump`]: recovery polls this file while a reservation is young.
+/// [`Skip::Held`] means another live monitor has it.
+pub fn claim_monitor_lock(crash: &Path) -> Result<Claim, Skip> {
+    claim_with_retry(&crash.join(layout::MONITOR_LOCK_NAME))
+}
+
 /// Claim the dump of the generation whose `crash/` directory is `crash`, as
 /// `claimant`.
 ///
@@ -314,23 +342,9 @@ pub fn claim_dump(crash: &Path, claimant: &str) -> io::Result<ClaimResult> {
     if !layout::is_claimant(claimant) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad claimant"));
     }
-    let claim_path = crash.join(layout::DUMP_CLAIM_NAME);
-    // The bounded retry of the session lock (20 tries, 2 ms apart): recovery's
-    // probe of this file takes the lock for a moment on Windows, and a writer must
-    // not give up its claim on that.
-    let mut tries = 0;
-    let claim = loop {
-        match lock::try_claim_cause(&claim_path) {
-            ClaimOutcome::Got(c) => break c,
-            ClaimOutcome::Held => {
-                tries += 1;
-                if tries >= CLAIM_TRIES {
-                    return Ok(ClaimResult::Skipped(Skip::Held));
-                }
-                std::thread::sleep(CLAIM_RETRY_GAP);
-            }
-            ClaimOutcome::Unavailable(u) => return Ok(ClaimResult::Skipped(Skip::Unavailable(u))),
-        }
+    let claim = match claim_with_retry(&crash.join(layout::DUMP_CLAIM_NAME)) {
+        Ok(c) => c,
+        Err(skip) => return Ok(ClaimResult::Skipped(skip)),
     };
     // Every writer, the creator after a pause and a taker alike, looks for a
     // finished dump while it holds the claim.
@@ -728,6 +742,29 @@ mod tests {
             claim.stage().is_err(),
             "nothing is written into a gone session"
         );
+    }
+
+    #[test]
+    fn the_monitor_lock_is_exclusive_and_rides_out_a_probe() {
+        let t = Tmp::new("monlock");
+        let first = claim_monitor_lock(&t.0).expect("free");
+        assert!(matches!(claim_monitor_lock(&t.0), Err(Skip::Held)));
+        drop(first);
+        let path = t.0.join(layout::MONITOR_LOCK_NAME);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&stop);
+        let p = path.clone();
+        let prober = std::thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                let _ = lock::probe(&p);
+                std::thread::sleep(std::time::Duration::from_micros(500));
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let got = claim_monitor_lock(&t.0);
+        stop.store(true, Ordering::Relaxed);
+        prober.join().unwrap();
+        assert!(got.is_ok(), "a probe must not cost the monitor its lock");
     }
 
     #[test]

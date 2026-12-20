@@ -450,7 +450,7 @@ fn a_monitor_that_holds_both_locks_is_given_up_after_ten_quiet_seconds() {
         ms: now.ms + ms,
         ..now.clone()
     };
-    assert_eq!(recovery::writer_state(&p), WriterState::Active);
+    assert_eq!(recovery::writer_state_at(&p, &at(0)), WriterState::Active);
     // The claimant is read from past the locked byte while the lock is held.
     assert_eq!(
         recovery::writer_state_at(&p, &at(9_000)),
