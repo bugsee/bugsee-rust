@@ -210,6 +210,9 @@ fn bundle_types(bundle: &[u8]) -> Vec<String> {
 /// Make the stall observation of the reader's own clock look `ago_ms` old.
 fn age_observation(crash: &Path, ago_ms: u64) {
     let mut then = Stamp::now();
+    // A clock that has not run `ago_ms` yet (a fresh boot) cannot express the age:
+    // the observation is then as old as the clock allows, and the callers below
+    // read the time on the same clock.
     then.ms = then.ms.saturating_sub(ago_ms);
     store::write_stall(
         crash,
@@ -319,7 +322,13 @@ fn a_held_monitor_lock_is_waited_for_and_the_session_delivered_once_it_ends() {
     holder.end();
     assert!(wait_for(Duration::from_secs(15), || uploads(&transport) == 1));
     drop(recorder);
-    assert!(!common::gen_dir(&dir.0, 1).exists());
+    // A writer was seen: the session is released, and the sweep takes the directory.
+    assert!(!common::marker(&dir.0, 1).exists());
+    assert!(wait_for(Duration::from_secs(10), || {
+        common::age_generation(&dir.0, 1);
+        recovery::gc_orphans(&dir.0, None);
+        !common::gen_dir(&dir.0, 1).exists()
+    }));
 }
 
 #[test]
@@ -370,9 +379,11 @@ fn a_writer_a_cap_gave_up_on_is_released_never_deleted() {
     drop(recorder);
     // Once the writer is gone the sweep collects the directory.
     holder.end();
-    common::age_generation(&dir.0, 1);
-    recovery::gc_orphans(&dir.0, None);
-    assert!(!common::gen_dir(&dir.0, 1).exists());
+    assert!(wait_for(Duration::from_secs(10), || {
+        common::age_generation(&dir.0, 1);
+        recovery::gc_orphans(&dir.0, None);
+        !common::gen_dir(&dir.0, 1).exists()
+    }));
 }
 
 #[test]
@@ -433,13 +444,14 @@ fn a_monitor_that_holds_both_locks_is_given_up_after_ten_quiet_seconds() {
     let crash = common::crash_dir(&dir.0, 1);
     let holder = Holder::start(&crash, Some("monitor"));
     let p = pending(&dir.0, 1);
-    assert_eq!(recovery::writer_state(&p), WriterState::Active);
-    // The claimant is read from past the locked byte while the lock is held.
+    // Read before the first observation, so the offsets below are never short.
     let now = Stamp::now();
     let at = |ms: u64| Stamp {
         ms: now.ms + ms,
         ..now.clone()
     };
+    assert_eq!(recovery::writer_state(&p), WriterState::Active);
+    // The claimant is read from past the locked byte while the lock is held.
     assert_eq!(
         recovery::writer_state_at(&p, &at(9_000)),
         WriterState::Active
@@ -455,10 +467,10 @@ fn a_monitor_that_holds_both_locks_is_given_up_after_ten_quiet_seconds() {
         WriterState::Active
     );
     holder.end();
-    assert_eq!(
-        recovery::writer_state_at(&p, &at(11_100)),
-        WriterState::Gone
-    );
+    // A dead process's lock is released by the OS, on Windows not always at once.
+    assert!(wait_for(Duration::from_secs(10), || {
+        recovery::writer_state_at(&p, &at(11_100)) == WriterState::Gone
+    }));
 }
 
 #[test]
@@ -486,10 +498,9 @@ fn a_helpers_claim_has_only_the_ceiling() {
         WriterState::Stalled
     );
     holder.end();
-    assert_eq!(
-        recovery::writer_state_at(&p, &at(30_100)),
-        WriterState::Gone
-    );
+    assert!(wait_for(Duration::from_secs(10), || {
+        recovery::writer_state_at(&p, &at(30_100)) == WriterState::Gone
+    }));
 }
 
 #[test]
@@ -526,10 +537,12 @@ fn the_sweep_skips_a_generation_a_helper_holds_the_claim_of() {
         "a held claim is never swept"
     );
     holder.end();
-    common::age_generation(&dir.0, 1);
-    recovery::gc_orphans(&dir.0, None);
     assert!(
-        !common::gen_dir(&dir.0, 1).exists(),
+        wait_for(Duration::from_secs(10), || {
+            common::age_generation(&dir.0, 1);
+            recovery::gc_orphans(&dir.0, None);
+            !common::gen_dir(&dir.0, 1).exists()
+        }),
         "once the helper is gone it is"
     );
 }

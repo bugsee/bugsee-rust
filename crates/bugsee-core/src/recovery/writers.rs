@@ -76,6 +76,7 @@ pub const UNKNOWN_GRACE_MS: u64 = 600_000;
 
 /// What the writers of a generation are doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WriterState {
     /// No writer, and nothing to wait for: the evidence is final, and may be
     /// deleted once it is spent.
@@ -314,7 +315,24 @@ pub fn writer_state_at(pending: &PendingSession, now: &Stamp) -> WriterState {
 /// could pull evidence out from under a writer.
 pub(super) fn writer_may_exist(crash: &Path) -> bool {
     let raw = probe_writers(crash, &Stamp::now());
-    !raw.live.is_empty() || raw.unknown
+    !raw.live.is_empty() || raw.unknown || writer_was_observed(crash)
+}
+
+/// Whether a pass of recovery ever saw a writer here (it leaves a stall record).
+/// A writer that a cap gave up on, or that ended while recovery was building, may
+/// have published a dump nobody has read: such a session is released, never
+/// deleted, whatever the probe says now (the orphan sweep takes the directory
+/// once it is quiet).
+fn writer_was_observed(crash: &Path) -> bool {
+    std::fs::read_dir(crash)
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(layout::RECOVER_STALL_PREFIX)
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// The mode a discard of `pending` must use: [`DiscardMode::Delete`] only when no
@@ -343,10 +361,7 @@ pub(super) fn sweep_must_skip(crash: &Path, now: &Stamp) -> bool {
             // lock: it lapses at the ceiling from the first sighting, here as in
             // recovery (a modification time in the future, from a skewed server
             // clock, would otherwise keep a creator that died there for ever).
-            let only_fresh = raw
-                .live
-                .iter()
-                .all(|l| matches!(l, Live::ClaimFresh | Live::MonitorStarting));
+            let only_fresh = raw.live.iter().all(|l| matches!(l, Live::ClaimFresh));
             if only_fresh && (obs.reboot || obs.since_first_ms >= CEILING_MS) {
                 return false;
             }
@@ -547,6 +562,25 @@ mod tests {
         drop(f);
         let g2 = &g;
         assert_eq!(state_at(&g2.crash(), &wall(5_000_000)), WriterState::Gone);
+    }
+
+    #[test]
+    fn a_session_whose_writer_was_ever_observed_is_released_even_once_it_is_gone() {
+        let g = Gen::new();
+        assert_eq!(discard_mode(&pending(&g)), DiscardMode::Delete);
+        // A pass saw a writer (a cap gave up on it); it has since finished and
+        // published a dump nobody read.
+        let now = Stamp::now();
+        store::write_stall(
+            &g.crash(),
+            &StallRecord {
+                first: now.clone(),
+                progress: None,
+                changed: now,
+            },
+        )
+        .unwrap();
+        assert_eq!(discard_mode(&pending(&g)), DiscardMode::Release);
     }
 
     #[test]
