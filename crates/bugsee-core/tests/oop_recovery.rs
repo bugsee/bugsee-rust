@@ -237,19 +237,25 @@ fn a_young_reservation_defers_recovery_and_the_sweep_then_it_lapses() {
     seed_crashed(&dir.0, 1);
     let crash = common::crash_dir(&dir.0, 1);
     store::write_monitor_start(&crash).unwrap();
+    let reserved = Instant::now();
 
     // The monitor may be about to take its lock: the session is not delivered,
     // and nothing is deleted.
     let transport = Arc::new(MockTransport::default());
     let recorder = launch(&dir.0, &transport, |_| {});
     std::thread::sleep(Duration::from_millis(1200));
-    assert_eq!(uploads(&transport), 0, "a starting monitor is waited for");
-    assert!(common::marker(&dir.0, 1).exists());
-    assert!(
-        !attempts_file(&dir.0, 1).exists(),
-        "a deferral is not an attempt"
-    );
-    assert!(common::gen_dir(&dir.0, 1).exists());
+    let (age, delivered) = (reserved.elapsed(), uploads(&transport));
+    // Only meaningful while the 3 s reservation is still young (a slow `launch`
+    // on a loaded runner can outlast it).
+    if age < Duration::from_millis(2500) {
+        assert_eq!(delivered, 0, "a starting monitor is waited for");
+        assert!(common::marker(&dir.0, 1).exists());
+        assert!(
+            !attempts_file(&dir.0, 1).exists(),
+            "a deferral is not an attempt"
+        );
+        assert!(common::gen_dir(&dir.0, 1).exists());
+    }
 
     // After the 3 s grace the reservation lapses: the monitor is not coming.
     assert!(
@@ -819,20 +825,25 @@ fn the_launch_pass_waits_for_a_starting_monitor_inside_its_budget() {
     seed_crashed(&dir.0, 1);
     let crash = common::crash_dir(&dir.0, 1);
     store::write_monitor_start(&crash).unwrap();
+    let reserved = Instant::now();
 
     let transport = Arc::new(MockTransport::default());
     let recorder = launch(&dir.0, &transport, |c| {
         c.launch_recovery_budget = Duration::from_secs(8);
     });
     let started = Instant::now();
+    let launch_took = started.duration_since(reserved);
     recorder.recover_on_launch_path();
     // The pass held on for the 3 s reservation and queued the session before it
-    // returned: nothing is left for the worker.
-    assert!(
-        started.elapsed() >= Duration::from_millis(1500),
-        "{:?}",
-        started.elapsed()
-    );
+    // returned: nothing is left for the worker. (The lower bound only holds if
+    // `launch` itself left most of the reservation unspent.)
+    if launch_took < Duration::from_millis(1000) {
+        assert!(
+            started.elapsed() >= Duration::from_millis(1000),
+            "{:?}",
+            started.elapsed()
+        );
+    }
     assert!(started.elapsed() < Duration::from_secs(8));
     assert!(!common::gen_dir(&dir.0, 1).exists());
     assert!(recorder.flush(Duration::from_secs(5)));

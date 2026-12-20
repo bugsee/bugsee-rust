@@ -581,6 +581,9 @@ mod tests {
         let _held = crate::claim::try_claim(&claim).unwrap();
         let _ = writer_state(&pending(&g));
         drop(_held);
+        // The writer is gone and left nothing to probe: only the remembered
+        // observation stands between this session and a delete.
+        std::fs::remove_file(&claim).unwrap();
         std::fs::remove_dir(g.crash().join(&name)).unwrap();
         assert_eq!(discard_mode(&pending(&g)), DiscardMode::Release);
     }
@@ -764,6 +767,29 @@ mod tests {
         assert!(!sweep_must_skip(
             &g.crash(),
             &wall(1_000_000 + UNKNOWN_GRACE_MS)
+        ));
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lapsed_fresh_claim_does_not_cut_short_the_unknown_grace_of_another_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let g = Gen::new();
+        let lock = g.crash().join(layout::MONITOR_LOCK_NAME);
+        std::fs::write(&lock, b"").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&lock).is_ok() {
+            return;
+        }
+        std::fs::write(g.crash().join(layout::DUMP_CLAIM_NAME), b"").unwrap();
+        let now = wall(1_000_000);
+        assert!(sweep_must_skip(&g.crash(), &now));
+        // Past the 30 s ceiling of the fresh claim, but inside the Unknown grace.
+        // (The claim's modification time is real, so it is fresh for the sweep.)
+        assert!(sweep_must_skip(
+            &g.crash(),
+            &wall(1_000_000 + CEILING_MS + 1)
         ));
         std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
