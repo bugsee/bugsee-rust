@@ -303,16 +303,26 @@ const ENTER_ATTEMPTS: usize = 8;
 /// handler is using it, released now; otherwise at a later install or stop.
 /// Class N.
 pub(crate) fn publish(set: &'static SinkSet) {
-    let old = PUBLISHED.swap(set as *const SinkSet as *mut SinkSet, Ordering::SeqCst);
-    retire(old);
+    replace(set as *const SinkSet as *mut SinkSet);
+}
+
+/// Swap the published pointer. The outgoing set goes on the retired list BEFORE it
+/// stops being published, so a fork in between still finds it in one of the two
+/// (see [`fork_child`]); the list never releases a set that is still published.
+fn replace(new: *mut SinkSet) {
+    let current = PUBLISHED.load(Ordering::SeqCst);
+    retire(current);
+    let old = PUBLISHED.swap(new, Ordering::SeqCst);
+    if old != current {
+        // Another thread replaced it in between.
+        retire(old);
+    }
     reap();
 }
 
 /// Withdraw the installed set (the last guard went away). Class N.
 pub(crate) fn unpublish() {
-    let old = PUBLISHED.swap(core::ptr::null_mut(), Ordering::SeqCst);
-    retire(old);
-    reap();
+    replace(core::ptr::null_mut());
 }
 
 /// Start using the installed set: one load, a count, and a re-read that confirms
@@ -368,12 +378,15 @@ fn retire(p: *mut SinkSet) {
     }
     // Still full: every entry is in use. Give up the entry the cursor reaches. It is released if it
     // happens to be idle, and otherwise forgotten (its sinks stay open, which is
-    // bounded by the handlers that never came back).
+    // bounded by the handlers that were still in a set when its slot was reused).
     let i = RETIRE_CURSOR.fetch_add(1, Ordering::Relaxed) % RETIRED_SLOTS;
     let evicted = RETIRED[i].swap(p, Ordering::SeqCst);
     // SAFETY: sets are never freed.
     if let Some(set) = unsafe { evicted.as_ref() } {
-        if set.inflight.load(Ordering::SeqCst) == 0 {
+        if evicted != PUBLISHED.load(Ordering::SeqCst)
+            && evicted != p
+            && set.inflight.load(Ordering::SeqCst) == 0
+        {
             set.release_owned();
         }
     }
@@ -388,6 +401,10 @@ pub(crate) fn reap() {
         let Some(set) = (unsafe { p.as_ref() }) else {
             continue;
         };
+        // A set is on the list just before it is replaced: not yet idle.
+        if p == PUBLISHED.load(Ordering::SeqCst) {
+            continue;
+        }
         if set.inflight.load(Ordering::SeqCst) == 0
             && slot
                 .compare_exchange(p, core::ptr::null_mut(), Ordering::SeqCst, Ordering::SeqCst)
@@ -829,6 +846,67 @@ mod tests {
         let second = enter().expect("published");
         assert!(!core::ptr::eq(first, second));
         second.leave();
+        clean();
+        take();
+    }
+
+    /// A sink that notices being used after its release: `Drop` clears the magic
+    /// number before the memory goes back.
+    struct Magic(core::sync::atomic::AtomicU64);
+
+    // SAFETY: test sink.
+    unsafe impl EvidenceSink for Magic {
+        fn begin(&self, _: &CrashEvent) -> Ticket {
+            assert_eq!(self.0.load(Ordering::SeqCst), 0xB0B0, "used after release");
+            Ticket::NONE
+        }
+    }
+
+    impl Drop for Magic {
+        fn drop(&mut self) {
+            self.0.store(0, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_set_is_never_released_under_a_thread_that_entered_it() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        clean();
+        take();
+        let make = || {
+            let mut s = SinkSet::new(leak("P", 0, Outcome::Done), flush);
+            let sinks: Vec<SharedSink> =
+                vec![Arc::new(Magic(core::sync::atomic::AtomicU64::new(0xB0B0)))];
+            assert!(s.add_shared(sinks.iter(), [].iter()));
+            &*Box::leak(Box::new(s))
+        };
+        publish(make());
+        let stop = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let ev = event();
+                    let mut entered = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        if let Some(set) = enter() {
+                            let _ = set.begin(&ev);
+                            std::thread::yield_now();
+                            let _ = set.begin(&ev);
+                            set.leave();
+                            entered += 1;
+                        }
+                    }
+                    entered
+                })
+            })
+            .collect();
+        for _ in 0..3000 {
+            publish(make());
+        }
+        stop.store(true, Ordering::Relaxed);
+        let total: u64 = readers.into_iter().map(|r| r.join().unwrap()).sum();
+        assert!(total > 0);
         clean();
         take();
     }

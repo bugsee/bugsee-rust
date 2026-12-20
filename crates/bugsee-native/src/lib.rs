@@ -3512,8 +3512,12 @@ mod imp {
             let path = MARKER_PATH.load(Ordering::Acquire);
             // SAFETY (the calls below): kernel-provided `info`/`uc`.
             if unsafe { sent_by_kill(info) } {
+                // A crash of its own, not the recovering fault's: it goes through
+                // the set installed now, like the marker path it is written to (the
+                // process ends right after, so the count taken is never given back).
+                let current = crate::sinks::enter_or(&NO_SINKS);
                 let regs = unsafe { regs_of(uc) };
-                unsafe { report_sent_abort(set, tid, path, sig, info, uc, regs) };
+                unsafe { report_sent_abort(current, tid, path, sig, info, uc, regs) };
             } else {
                 unsafe { finish_original_report(set, slot, tid, path) };
             }

@@ -422,6 +422,21 @@ extern "C" fn host_kill_abort(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut l
     }
 }
 
+/// Relaunches into another session, then is sent a `SIGABRT` as `kill` delivers one.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+extern "C" fn host_relaunch_then_kill_abort(
+    sig: libc::c_int,
+    info: *mut libc::siginfo_t,
+    uc: *mut libc::c_void,
+) {
+    let next = format!(
+        "{}.relaunched",
+        std::env::var(PATH_ENV).expect("marker path")
+    );
+    std::mem::forget(bugsee_native::install(PathBuf::from(next)).expect("relaunch"));
+    host_kill_abort(sig, info, uc);
+}
+
 /// The host of the thread that faults first: it never leaves its handler, so the
 /// fault stays in flight, and the second thread's fault is the one that ends the
 /// process.
@@ -654,6 +669,12 @@ fn run_as_child_if_requested() {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         "sent_abort" => {
             install_host(host_kill_abort, libc::SIGSEGV);
+            let _handler = install(Some(Outcome::Done));
+            fault_on_null();
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "sent_abort_after_relaunch" => {
+            install_host(host_relaunch_then_kill_abort, libc::SIGSEGV);
             let _handler = install(Some(Outcome::Done));
             fault_on_null();
         }
@@ -1128,6 +1149,18 @@ fn unix_sink_sequences() {
         );
         assert!(run.marker.contains("signal=6"), "{:?}", run.marker);
         assert_eq!(run.frame_lines(), 1, "header only: {:?}", run.marker);
+    }
+
+    // A `SIGABRT` sent with `kill` after the SDK relaunched inside the host handler
+    // is a crash of its own: it goes through the new session's set and file, and
+    // the first session's sinks are not told.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let run = run_child("sent_abort_after_relaunch");
+        assert_eq!(run.status.signal(), Some(libc::SIGABRT), "{:?}", run.status);
+        assert_eq!(run.log, ["P:begin", "S:begin", "host"]);
+        assert!(run.relaunched.contains("signal=6"), "{:?}", run.relaunched);
+        assert!(!run.marker.contains("signal=6"), "{:?}", run.marker);
     }
 
     // A small alternate stack: the frames are written BEFORE the host runs (so

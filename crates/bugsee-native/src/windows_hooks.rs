@@ -174,7 +174,10 @@ struct Entered(Option<&'static SinkSet>);
 
 impl Entered {
     fn keep(mut self) -> &'static SinkSet {
-        self.0.take().expect("entered")
+        match self.0.take() {
+            Some(set) => set,
+            None => unreachable!("kept twice"),
+        }
     }
 }
 
