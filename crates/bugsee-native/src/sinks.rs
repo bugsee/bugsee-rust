@@ -121,6 +121,22 @@ impl SinkSet {
         }
     }
 
+    /// The fault's flight is over on this path, whatever its outcome (decided
+    /// fatal and reported, or recovered): `end` on the primary, then on each
+    /// secondary. Takes no ticket, so it runs for an event that had none too.
+    /// Called by the front-end after the fatal sequence or the `retract`, never on
+    /// the nested-abort, sent-abort or early-exit paths: the count is not
+    /// decremented there, or another thread's `begin` would count as the first in
+    /// flight and could replace a report that is already complete.
+    #[inline(never)]
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn end(&self) {
+        self.primary.end();
+        for s in self.secondary.iter().flatten() {
+            s.end();
+        }
+    }
+
     /// The host recovered: `retract` on the primary, then on each secondary, each
     /// with its own element of the event's ticket. Nothing is sent.
     #[inline(never)]
@@ -175,6 +191,9 @@ mod tests {
         }
         fn fatal_decided(&self, t: Ticket) {
             log(format!("{}:fatal_decided({})", self.name, t.raw()));
+        }
+        fn end(&self) {
+            log(format!("{}:end", self.name));
         }
         fn retract(&self, t: Ticket) {
             log(format!("{}:retract({})", self.name, t.raw()));
@@ -314,6 +333,15 @@ mod tests {
                 "S:retract(77)",
             ]
         );
+    }
+
+    #[test]
+    fn end_reaches_every_sink_primary_first_and_needs_no_ticket() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        take();
+        let s = set(0, Outcome::Done);
+        s.end();
+        assert_eq!(take(), ["P:end", "S:end"]);
     }
 
     #[test]
