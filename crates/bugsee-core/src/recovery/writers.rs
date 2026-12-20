@@ -21,7 +21,8 @@
 //! * An `Unknown` lock is not a live writer for the wait, but the session is
 //!   released, never deleted. A lock that is `Vanished` (no monitor ever ran,
 //!   which is every session today) with no young reservation and no live claim
-//!   means no writer: the session is deleted as before.
+//!   means no writer: the session is deleted as before, unless an earlier pass
+//!   left a stall record (a writer was seen), which makes it released.
 //! * Two caps keep a wedged writer from holding recovery up for ever, measured
 //!   from `recover_stall_<kind>.bgsmeta` on the reader's own clock
 //!   ([`bugsee_evidence::bootclock`]): a held monitor lock, and a held claim
