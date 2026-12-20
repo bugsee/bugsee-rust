@@ -227,16 +227,17 @@ fn install(secondary: Option<Outcome>) -> bugsee_native::NativeHandler {
         ticket: 0,
         outcome: Outcome::Done,
     }));
+    bugsee_native::tap_flush_for_test(flush_tap);
+    let marker = PathBuf::from(std::env::var(PATH_ENV).expect("marker path"));
+    let mut config = bugsee_native::BackendConfig::new(marker);
     if let Some(outcome) = secondary {
-        bugsee_native::add_secondary_sink_for_test(Arc::new(Recorder {
+        config = config.with_sink(Arc::new(Recorder {
             name: "S",
             ticket: SECONDARY_TICKET,
             outcome,
         }));
     }
-    bugsee_native::tap_flush_for_test(flush_tap);
-    let marker = PathBuf::from(std::env::var(PATH_ENV).expect("marker path"));
-    bugsee_native::install(marker).expect("install handler")
+    bugsee_native::install_with(&bugsee_native::InProcessBackend, config).expect("install handler")
 }
 
 unsafe extern "C" fn host_invalid_parameter(
@@ -304,8 +305,9 @@ fn run_as_child_if_requested() {
             // SAFETY: registers a handler with the documented signature.
             unsafe { _set_invalid_parameter_handler(Some(host_invalid_parameter_silent)) };
             let marker = PathBuf::from(std::env::var(PATH_ENV).expect("marker path"));
-            bugsee_native::add_secondary_sink_for_test(Arc::new(&COUNTER));
-            let _handler = bugsee_native::install(marker).expect("install handler");
+            let config = bugsee_native::BackendConfig::new(marker).with_sink(Arc::new(&COUNTER));
+            let _handler = bugsee_native::install_with(&bugsee_native::InProcessBackend, config)
+                .expect("install handler");
             COUNTING.with(|c| c.set(true));
             // SAFETY: deliberately invalid argument; the host handler returns. The
             // real writer runs `begin`, `unwind` and `retract` on this thread.

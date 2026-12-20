@@ -13,38 +13,159 @@
 //! The fatal sequence belongs to the set, not to any sink, and no sink's
 //! [`Outcome`] changes it: a failed or timed-out secondary does not stop the later
 //! steps (see [`SinkSet::fatal`]).
+//!
+//! # Publication and lifetime
+//!
+//! The installed set is published through one atomic pointer, like the marker
+//! path. A handler [`enter`]s it (one load, a count, a confirming re-read) and
+//! [`leave`](SinkSet::leave)s when it is done. The set itself is leaked and never
+//! freed, so a reader that loaded an old pointer can always look at it; what a
+//! replaced set gives up is the `Arc`s of its sinks and observers, which are
+//! released only once it is no longer published and its own in-flight count is
+//! zero (see [`publish`], [`unpublish`] and [`reap`]). A sink that owns an OS
+//! resource therefore never has it closed under a handler that is still using it.
 
-use bugsee_native_api::{CrashEvent, EvidenceSink, SetTicket};
+use bugsee_native_api::{CrashEvent, CrashObserver, EvidenceSink, SetTicket};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::Arc;
 
-/// The primary sink, up to two secondaries, and the in-flight flush.
+type SharedSink = Arc<dyn EvidenceSink + Send + Sync>;
+type SharedObserver = Arc<dyn CrashObserver + Send + Sync>;
+
+/// How many secondary sinks and how many observers a set holds.
+pub(crate) const MAX_SECONDARY: usize = SetTicket::LEN - 1;
+pub(crate) const MAX_OBSERVERS: usize = 2;
+
+/// The `Arc`s a set keeps alive for its raw pointers.
+struct Owned {
+    _sinks: Vec<SharedSink>,
+    _observers: Vec<SharedObserver>,
+}
+
+/// The primary sink, up to two secondaries, up to two observers, and the
+/// in-flight flush.
 pub(crate) struct SinkSet {
     /// Always the in-process writer.
     primary: &'static dyn EvidenceSink,
-    secondary: [Option<&'static dyn EvidenceSink>; SetTicket::LEN - 1],
+    /// Point into the `Arc`s in `owned` (or at `'static` test sinks). Valid for as
+    /// long as the set can be reached: until it is retired and its count is zero.
+    secondary: [Option<*const (dyn EvidenceSink + 'static)>; MAX_SECONDARY],
+    observers: [Option<*const (dyn CrashObserver + 'static)>; MAX_OBSERVERS],
     /// The in-flight flush: deliberately not inside any sink's `commit`, so it
     /// stays last whatever sinks exist.
     flush: fn(),
+    /// How many handlers (and settle points) are using this set right now.
+    inflight: AtomicUsize,
+    /// A leaked `Box<Owned>`, or null when there is none or it was released.
+    owned: AtomicPtr<Owned>,
 }
+
+// SAFETY: the raw pointers refer to `Send + Sync` sinks and observers that are kept
+// alive by `owned`, and are only read after a successful `enter` (or by a holder of
+// the count), which `release_owned` waits out.
+unsafe impl Send for SinkSet {}
+// SAFETY: as above; every other field is an atomic, a `fn` or a shared reference.
+unsafe impl Sync for SinkSet {}
 
 impl SinkSet {
     /// A set with only the primary sink.
-    pub(crate) fn new(primary: &'static dyn EvidenceSink, flush: fn()) -> Self {
+    pub(crate) const fn new(primary: &'static dyn EvidenceSink, flush: fn()) -> Self {
         Self {
             primary,
-            secondary: [None; SetTicket::LEN - 1],
+            secondary: [None; MAX_SECONDARY],
+            observers: [None; MAX_OBSERVERS],
             flush,
+            inflight: AtomicUsize::new(0),
+            owned: AtomicPtr::new(core::ptr::null_mut()),
         }
     }
 
-    /// Add a secondary sink. Returns `false` (and adds nothing) when both slots
-    /// are taken. Class N: called before the set is published.
+    /// Add a secondary sink that is never freed. Returns `false` (and adds
+    /// nothing) when both slots are taken. Class N: called before the set is
+    /// published.
+    #[cfg(test)]
     pub(crate) fn add_secondary(&mut self, sink: &'static dyn EvidenceSink) -> bool {
         match self.secondary.iter_mut().find(|slot| slot.is_none()) {
             Some(slot) => {
-                *slot = Some(sink);
+                *slot = Some(sink as *const dyn EvidenceSink);
                 true
             }
             None => false,
+        }
+    }
+
+    /// Build the sink and observer lists of a set from the configured `Arc`s,
+    /// which the set then keeps alive until it is released. Returns `false` (and
+    /// leaves the set unchanged) when there are more than the set holds. Class N,
+    /// before the set is published.
+    pub(crate) fn add_shared<'a>(
+        &mut self,
+        sinks: impl ExactSizeIterator<Item = &'a SharedSink>,
+        observers: impl ExactSizeIterator<Item = &'a SharedObserver>,
+    ) -> bool {
+        if sinks.len() > MAX_SECONDARY || observers.len() > MAX_OBSERVERS {
+            return false;
+        }
+        let sinks: Vec<SharedSink> = sinks.cloned().collect();
+        let observers: Vec<SharedObserver> = observers.cloned().collect();
+        for (slot, s) in self.secondary.iter_mut().zip(&sinks) {
+            *slot = Some(Arc::as_ptr(s) as *const (dyn EvidenceSink + 'static));
+        }
+        for (slot, o) in self.observers.iter_mut().zip(&observers) {
+            *slot = Some(Arc::as_ptr(o) as *const (dyn CrashObserver + 'static));
+        }
+        if !sinks.is_empty() || !observers.is_empty() {
+            let owned = Box::into_raw(Box::new(Owned {
+                _sinks: sinks,
+                _observers: observers,
+            }));
+            self.owned.store(owned, Ordering::Release);
+        }
+        true
+    }
+
+    /// The secondary sinks, in order, with their index in the set.
+    fn secondaries(&self) -> impl Iterator<Item = (usize, &dyn EvidenceSink)> {
+        self.secondary.iter().enumerate().filter_map(|(i, s)| {
+            // SAFETY: see the field's note.
+            s.map(|p| (i + 1, unsafe { &*p }))
+        })
+    }
+
+    fn observers(&self) -> impl Iterator<Item = &dyn CrashObserver> {
+        // SAFETY: see the field's note.
+        self.observers.iter().flatten().map(|&p| unsafe { &*p })
+    }
+
+    /// Drop the `Arc`s this set keeps (closing whatever a sink owns, through its
+    /// own `Drop`). Once only. Class N. The caller guarantees nothing can use the
+    /// set any more: it is not published and its count is zero, or it was never
+    /// published.
+    pub(crate) fn release_owned(&self) {
+        let owned = self.owned.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !owned.is_null() {
+            // SAFETY: made by `Box::into_raw` in `add_shared`, taken exactly once
+            // by the swap above.
+            drop(unsafe { Box::from_raw(owned) });
+        }
+    }
+
+    /// This handler is done with the set it entered.
+    #[inline(never)]
+    pub(crate) fn leave(&self) {
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Fork child only: every sink and observer releases what it shares with the
+    /// parent (see [`fork_child`]).
+    #[cfg(unix)]
+    fn after_fork_child(&self) {
+        self.primary.after_fork_child();
+        for (_, s) in self.secondaries() {
+            s.after_fork_child();
+        }
+        for o in self.observers() {
+            o.after_fork_child();
         }
     }
 
@@ -60,10 +181,8 @@ impl SinkSet {
     pub(crate) fn begin(&self, ev: &CrashEvent) -> SetTicket {
         let mut t = SetTicket::NONE;
         t.set(0, self.primary.begin(ev));
-        for (i, s) in self.secondary.iter().enumerate() {
-            if let Some(s) = s {
-                t.set(i + 1, s.begin(ev));
-            }
+        for (i, s) in self.secondaries() {
+            t.set(i, s.begin(ev));
         }
         t
     }
@@ -88,7 +207,8 @@ impl SinkSet {
     ///    (`unwound`), then the primary's `commit`;
     ///    an event under `Ticket::NONE` (no header of its own yet): the primary's
     ///    `commit` first, which writes the whole report, then the secondaries';
-    /// 2. the in-flight flush, once, after the last sink, when `run_flush` is set
+    /// 2. the observers' `on_commit`, after the last sink;
+    /// 3. the in-flight flush, once, after the last observer, when `run_flush` is set
     ///    (the caller knows whether it runs: not for a path with no marker, not
     ///    for an event the host may recover from).
     ///
@@ -107,6 +227,7 @@ impl SinkSet {
             }
             let _ = self.primary.commit(ev, t.get(0));
         }
+        self.notify_commit(ev);
         if run_flush {
             (self.flush)();
         }
@@ -114,10 +235,15 @@ impl SinkSet {
 
     #[inline(never)]
     fn commit_secondaries(&self, ev: &CrashEvent, t: &SetTicket) {
-        for (i, s) in self.secondary.iter().enumerate() {
-            if let Some(s) = s {
-                let _ = s.commit(ev, t.get(i + 1));
-            }
+        for (i, s) in self.secondaries() {
+            let _ = s.commit(ev, t.get(i));
+        }
+    }
+
+    #[inline(never)]
+    fn notify_commit(&self, ev: &CrashEvent) {
+        for o in self.observers() {
+            o.on_commit(ev);
         }
     }
 
@@ -132,20 +258,164 @@ impl SinkSet {
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn end(&self) {
         self.primary.end();
-        for s in self.secondary.iter().flatten() {
+        for (_, s) in self.secondaries() {
             s.end();
         }
     }
 
     /// The host recovered: `retract` on the primary, then on each secondary, each
-    /// with its own element of the event's ticket. Nothing is sent.
+    /// with its own element of the event's ticket, then `on_retract` on the
+    /// observers. Nothing is sent.
     #[inline(never)]
     pub(crate) fn retract(&self, t: &SetTicket) {
         self.primary.retract(t.get(0));
-        for (i, s) in self.secondary.iter().enumerate() {
-            if let Some(s) = s {
-                s.retract(t.get(i + 1));
-            }
+        for (i, s) in self.secondaries() {
+            s.retract(t.get(i));
+        }
+        for o in self.observers() {
+            o.on_retract();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Publication.
+// ---------------------------------------------------------------------------
+
+/// The installed set (null = none). Read by the handler with one atomic load, like
+/// the marker path; cleared in a fork child.
+static PUBLISHED: AtomicPtr<SinkSet> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Replaced sets whose sinks may still be in use, waiting for their count to reach
+/// zero. A fixed array of atomics, so nothing here ever blocks (a thread that
+/// vanished at `fork` cannot leave a lock held, and a fork child can read it).
+const RETIRED_SLOTS: usize = 8;
+static RETIRED: [AtomicPtr<SinkSet>; RETIRED_SLOTS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; RETIRED_SLOTS];
+/// Which slot a full list gives up next (round robin, so the oldest).
+static RETIRE_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+/// How often [`enter`] retries when the published set keeps being replaced under
+/// it (a relaunch loop), before it gives up and reports no set.
+const ENTER_ATTEMPTS: usize = 8;
+
+/// Make `set` the installed set. The previous one, if any, is retired and, if no
+/// handler is using it, released now; otherwise at a later install or stop.
+/// Class N.
+pub(crate) fn publish(set: &'static SinkSet) {
+    let old = PUBLISHED.swap(set as *const SinkSet as *mut SinkSet, Ordering::SeqCst);
+    retire(old);
+    reap();
+}
+
+/// Withdraw the installed set (the last guard went away). Class N.
+pub(crate) fn unpublish() {
+    let old = PUBLISHED.swap(core::ptr::null_mut(), Ordering::SeqCst);
+    retire(old);
+    reap();
+}
+
+/// Start using the installed set: one load, a count, and a re-read that confirms
+/// the set was still the installed one after the count went up (otherwise
+/// [`publish`] may already have decided it is idle). The caller calls
+/// [`SinkSet::leave`] on the result when done. `None` when nothing is installed.
+/// Async-signal-safe.
+#[inline(never)]
+pub(crate) fn enter() -> Option<&'static SinkSet> {
+    for _ in 0..ENTER_ATTEMPTS {
+        let p = PUBLISHED.load(Ordering::SeqCst);
+        // SAFETY: a published set is leaked and never freed.
+        let set = unsafe { p.as_ref() }?;
+        set.inflight.fetch_add(1, Ordering::SeqCst);
+        if PUBLISHED.load(Ordering::SeqCst) == p {
+            return Some(set);
+        }
+        set.inflight.fetch_sub(1, Ordering::SeqCst);
+    }
+    None
+}
+
+/// [`enter`], or `fallback` (counted the same way) when nothing is installed.
+#[cfg(unix)]
+#[inline(never)]
+pub(crate) fn enter_or(fallback: &'static SinkSet) -> &'static SinkSet {
+    match enter() {
+        Some(set) => set,
+        None => {
+            fallback.inflight.fetch_add(1, Ordering::SeqCst);
+            fallback
+        }
+    }
+}
+
+/// Park a replaced set until it is idle. Class N.
+fn retire(p: *mut SinkSet) {
+    if p.is_null() {
+        return;
+    }
+    let try_place = || {
+        RETIRED.iter().any(|slot| {
+            slot.compare_exchange(core::ptr::null_mut(), p, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        })
+    };
+    if try_place() {
+        return;
+    }
+    reap();
+    if try_place() {
+        return;
+    }
+    // Still full: every entry is in use. Give up the oldest. It is released if it
+    // happens to be idle, and otherwise forgotten (its sinks stay open, which is
+    // bounded by the handlers that never came back).
+    let i = RETIRE_CURSOR.fetch_add(1, Ordering::Relaxed) % RETIRED_SLOTS;
+    let evicted = RETIRED[i].swap(p, Ordering::SeqCst);
+    // SAFETY: sets are never freed.
+    if let Some(set) = unsafe { evicted.as_ref() } {
+        if set.inflight.load(Ordering::SeqCst) == 0 {
+            set.release_owned();
+        }
+    }
+}
+
+/// Release every retired set that no handler is using. Class N: runs at install
+/// and stop, never in a handler.
+pub(crate) fn reap() {
+    for slot in &RETIRED {
+        let p = slot.load(Ordering::SeqCst);
+        // SAFETY: sets are never freed.
+        let Some(set) = (unsafe { p.as_ref() }) else {
+            continue;
+        };
+        if set.inflight.load(Ordering::SeqCst) == 0
+            && slot
+                .compare_exchange(p, core::ptr::null_mut(), Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            set.release_owned();
+        }
+    }
+}
+
+/// In a `fork()` child, from the `pthread_atfork` hook (atomic operations only):
+/// every sink and observer of the installed set and of the retired ones releases
+/// what it shares with the parent, then the child forgets all of them. Nothing is
+/// freed or dropped (no `Arc` is released), so no descriptor shared with the
+/// parent is closed here, and the child's handler records nothing through the
+/// inherited sinks. Async-signal-safe.
+#[cfg(unix)]
+pub(crate) fn fork_child() {
+    let p = PUBLISHED.swap(core::ptr::null_mut(), Ordering::SeqCst);
+    // SAFETY: sets are never freed.
+    if let Some(set) = unsafe { p.as_ref() } {
+        set.after_fork_child();
+    }
+    for slot in &RETIRED {
+        let q = slot.swap(core::ptr::null_mut(), Ordering::SeqCst);
+        // SAFETY: sets are never freed.
+        if let Some(set) = unsafe { q.as_ref() } {
+            set.after_fork_child();
         }
     }
 }
@@ -380,5 +650,185 @@ mod tests {
         assert!(s.add_secondary(leak("A", 1, Outcome::Done)));
         assert!(s.add_secondary(leak("B", 1, Outcome::Done)));
         assert!(!s.add_secondary(leak("C", 1, Outcome::Done)));
+    }
+
+    // ---- Observers, ownership and publication ----
+
+    /// A sink or an observer owned through an `Arc`, which logs when it is dropped
+    /// and what an observer is told.
+    struct Owner {
+        name: &'static str,
+    }
+
+    // SAFETY: test sink; allocation is fine off the crash path.
+    unsafe impl EvidenceSink for Owner {}
+
+    // SAFETY: test observer.
+    unsafe impl CrashObserver for Owner {
+        fn on_commit(&self, _: &CrashEvent) {
+            log(format!("{}:on_commit", self.name));
+        }
+        fn on_retract(&self) {
+            log(format!("{}:on_retract", self.name));
+        }
+    }
+
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            log(format!("drop {}", self.name));
+        }
+    }
+
+    fn owner(name: &'static str) -> Arc<Owner> {
+        Arc::new(Owner { name })
+    }
+
+    fn shared_set(name: &'static str) -> &'static SinkSet {
+        let mut s = SinkSet::new(leak("P", 1, Outcome::Done), flush);
+        let sinks: Vec<SharedSink> = vec![owner(name)];
+        assert!(s.add_shared(sinks.iter(), [].iter()));
+        Box::leak(Box::new(s))
+    }
+
+    /// Withdraw whatever a test left published and release what is idle.
+    fn clean() {
+        unpublish();
+        reap();
+    }
+
+    #[test]
+    fn observers_follow_the_last_sink_and_precede_the_flush() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        take();
+        let mut s = SinkSet::new(leak("P", 1, Outcome::Done), flush);
+        let sinks: Vec<SharedSink> = vec![Arc::new(Rec {
+            name: "S",
+            ticket: 77,
+            outcome: Outcome::Done,
+        })];
+        let observers: Vec<SharedObserver> = vec![owner("O1"), owner("O2")];
+        assert!(s.add_shared(sinks.iter(), observers.iter()));
+        drop(observers);
+        let ev = event();
+        let t = s.begin(&ev);
+        s.fatal(&ev, &t, false, true);
+        s.retract(&t);
+        assert_eq!(
+            take(),
+            [
+                "P:begin",
+                "S:begin",
+                "P:fatal_decided(1)",
+                "S:commit(77)",
+                "P:unwind(1)",
+                "P:commit(1)",
+                "O1:on_commit",
+                "O2:on_commit",
+                "flush",
+                "P:retract(1)",
+                "S:retract(77)",
+                "O1:on_retract",
+                "O2:on_retract",
+            ]
+        );
+        s.release_owned();
+        assert_eq!(take(), ["drop O1", "drop O2"]);
+    }
+
+    #[test]
+    fn a_set_holds_at_most_two_sinks_and_two_observers() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        take();
+        let mut s = SinkSet::new(leak("P", 1, Outcome::Done), flush);
+        let three: Vec<SharedSink> = vec![owner("A"), owner("B"), owner("C")];
+        assert!(!s.add_shared(three.iter(), [].iter()));
+        let three_observers: Vec<SharedObserver> = vec![owner("D"), owner("E"), owner("F")];
+        assert!(!s.add_shared([].iter(), three_observers.iter()));
+        assert!(!s.has_secondary());
+        // Refusing took nothing: the caller's `Arc`s are the only owners.
+        assert!(take().is_empty());
+        drop(three);
+        drop(three_observers);
+        assert_eq!(take().len(), 6);
+    }
+
+    #[test]
+    fn a_replaced_set_keeps_its_sinks_until_no_handler_uses_it() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        clean();
+        take();
+        let (a, b) = (shared_set("A"), shared_set("B"));
+        publish(a);
+        let entered = enter().expect("published");
+        assert!(core::ptr::eq(entered, a));
+        publish(b);
+        // `a` is no longer published but a handler is still in it.
+        assert!(take().is_empty());
+        reap();
+        assert!(take().is_empty());
+        entered.leave();
+        // Released at the next install or stop, not by the handler.
+        assert!(take().is_empty());
+        reap();
+        assert_eq!(take(), ["drop A"]);
+        // The published one is released when it is withdrawn.
+        unpublish();
+        assert_eq!(take(), ["drop B"]);
+        assert!(enter().is_none());
+    }
+
+    #[test]
+    fn an_idle_replaced_set_is_released_by_the_publish_that_replaces_it() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        clean();
+        take();
+        publish(shared_set("A"));
+        publish(shared_set("B"));
+        assert_eq!(take(), ["drop A"]);
+        clean();
+        assert_eq!(take(), ["drop B"]);
+    }
+
+    #[test]
+    fn a_full_retired_list_forgets_the_oldest_pinned_entry() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        clean();
+        take();
+        // Ten sets, each still in use by a handler when the next replaces it.
+        let names = ["S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9"];
+        let mut held = Vec::new();
+        for name in names {
+            publish(shared_set(name));
+            held.push(enter().expect("published"));
+        }
+        // Nine are retired, the list holds eight: the oldest was given up while
+        // pinned, so its sinks are never closed (and nothing else was released).
+        assert!(take().is_empty());
+        for set in held {
+            set.leave();
+        }
+        clean();
+        let mut dropped = take();
+        dropped.sort();
+        let mut expected: Vec<String> = names[1..].iter().map(|n| format!("drop {n}")).collect();
+        expected.sort();
+        assert_eq!(dropped, expected);
+    }
+
+    #[test]
+    fn a_set_released_while_idle_is_never_handed_to_a_later_entry() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        clean();
+        take();
+        publish(shared_set("A"));
+        let first = enter().expect("published");
+        first.leave();
+        publish(shared_set("B"));
+        assert_eq!(take(), ["drop A"]);
+        let second = enter().expect("published");
+        assert!(!core::ptr::eq(first, second));
+        second.leave();
+        clean();
+        take();
     }
 }
