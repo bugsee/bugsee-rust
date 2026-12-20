@@ -94,6 +94,162 @@ impl Claim {
     }
 }
 
+impl Claim {
+    /// Write `bytes` at `offset` of the claimed file through the claim's own
+    /// descriptor, and cut the file off after them. For a file that is both
+    /// locked and a record (`dump_claim.bgsmeta`): the record goes **after** the
+    /// locked byte (so a reader can read it on Windows, where the lock is
+    /// mandatory), and through this descriptor (a second one, closed, would drop
+    /// a POSIX lock). `offset` must be at least 1, past the locked byte.
+    pub fn write_record(&self, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
+        if offset == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the record must lie past the locked byte",
+            ));
+        }
+        let file = self.file.as_ref().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "claim released")
+        })?;
+        write_all_at(file, bytes, offset)?;
+        file.set_len(offset + bytes.len() as u64)
+    }
+
+    /// Read up to `max` bytes at `offset` through the claim's own descriptor (the
+    /// way to read the record of a file this process holds: see [`read_record`]).
+    pub fn read_record(&self, offset: u64, max: usize) -> std::io::Result<Vec<u8>> {
+        let file = self.file.as_ref().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "claim released")
+        })?;
+        let mut buf = vec![0u8; max];
+        let mut filled = 0;
+        while filled < max {
+            match read_at(file, &mut buf[filled..], offset + filled as u64) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        buf.truncate(filled);
+        Ok(buf)
+    }
+
+    /// The length of the claimed file, through the claim's own descriptor.
+    pub fn len(&self) -> std::io::Result<u64> {
+        let file = self.file.as_ref().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "claim released")
+        })?;
+        file.metadata().map(|m| m.len())
+    }
+
+    /// Whether the claimed file is empty.
+    pub fn is_empty(&self) -> std::io::Result<bool> {
+        self.len().map(|n| n == 0)
+    }
+}
+
+#[cfg(unix)]
+fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(bytes, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !bytes.is_empty() {
+        let n = file.seek_write(bytes, offset)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn write_all_at(_file: &File, _bytes: &[u8], _offset: u64) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(unix)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_at(_file: &File, _buf: &mut [u8], _offset: u64) -> std::io::Result<usize> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// What [`read_record`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadRecord {
+    /// The bytes at the offset (empty if the file is shorter).
+    Bytes(Vec<u8>),
+    /// This process (another thread of it) holds the file. Not read: closing a
+    /// descriptor of it would drop the holder's POSIX lock.
+    HeldHere,
+    /// There is no such file.
+    Missing,
+    /// It could not be read.
+    Failed,
+}
+
+/// Read up to `max` bytes at `offset` of the file at `path`, never disturbing a
+/// claim this process holds on it (see [`ReadRecord::HeldHere`]). Meant for the
+/// record of a locked file, which lies past the locked byte, so a lock held by
+/// another process does not get in the way.
+pub fn read_record(path: &Path, offset: u64, max: usize) -> ReadRecord {
+    let Some(mut reserved) = Reserved::new(path) else {
+        return ReadRecord::HeldHere;
+    };
+    let result = match OpenOptions::new().read(true).open(path) {
+        Ok(file) => match reserved.adopt(&file) {
+            Err(holder) => {
+                registry().park(&holder, file);
+                ReadRecord::HeldHere
+            }
+            Ok(()) => {
+                let mut buf = vec![0u8; max];
+                let mut filled = 0;
+                let outcome = loop {
+                    if filled == max {
+                        break Ok(());
+                    }
+                    match read_at(&file, &mut buf[filled..], offset + filled as u64) {
+                        Ok(0) => break Ok(()),
+                        Ok(n) => filled += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => break Err(e),
+                    }
+                };
+                drop(file); // close before leaving the registry
+                match outcome {
+                    Ok(()) => {
+                        buf.truncate(filled);
+                        ReadRecord::Bytes(buf)
+                    }
+                    Err(_) => ReadRecord::Failed,
+                }
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ReadRecord::Missing,
+        Err(_) => ReadRecord::Failed,
+    };
+    reserved.release();
+    result
+}
+
 impl Drop for Claim {
     fn drop(&mut self) {
         // Close (releasing the OS lock) strictly before leaving the registry, so
