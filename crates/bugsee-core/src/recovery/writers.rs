@@ -264,6 +264,41 @@ fn observe(crash: &Path, now: &Stamp, progress: Option<u64>) -> Observation {
     }
 }
 
+/// The first time a lock of this generation read `Unknown`, on the clock of `now`:
+/// `(ms since then, a reboot was seen)`. Kept apart from the stall record, whose
+/// first observation may be of a writer that was merely `Held`: the grace for an
+/// unreadable lock runs from the first time it was unreadable.
+fn observe_unknown(crash: &Path, now: &Stamp) -> (u64, bool) {
+    let path = crash.join(layout::recover_unknown_name(now.kind.as_str()));
+    let fresh = StallRecord {
+        first: now.clone(),
+        progress: None,
+        changed: now.clone(),
+    };
+    let save = |rec: &StallRecord| {
+        if store::write_unknown_seen(crash, rec).is_err() {
+            remember(&path, rec);
+        }
+    };
+    match parse::read_stall(&path).or_else(|| remembered(&path)) {
+        None => {
+            save(&fresh);
+            (0, false)
+        }
+        Some(rec) => match since(now, &rec.first) {
+            Since::Elapsed(ms) => (ms, false),
+            Since::Reboot => {
+                save(&fresh);
+                (0, true)
+            }
+            Since::Foreign | Since::Future => {
+                save(&fresh);
+                (0, false)
+            }
+        },
+    }
+}
+
 fn counter(crash: &Path) -> Option<u64> {
     parse::read_progress(&crash.join(layout::MONITOR_PROGRESS_NAME))
 }
@@ -364,6 +399,9 @@ pub fn discard_mode(pending: &PendingSession) -> DiscardMode {
 /// and the retention sweep's exception is a later step's.
 pub(super) fn sweep_must_skip(crash: &Path, now: &Stamp) -> bool {
     let raw = probe_writers(crash, now);
+    // The first time a lock was unreadable is stamped whenever one is, even while
+    // another writer is what keeps the sweep away.
+    let unknown = raw.unknown.then(|| observe_unknown(crash, now));
     if !raw.live.is_empty() {
         // Written if missing, so a later pass can see how long it has been held.
         if raw.live.iter().any(|l| *l != Live::MonitorStarting) {
@@ -379,14 +417,16 @@ pub(super) fn sweep_must_skip(crash: &Path, now: &Stamp) -> bool {
                 if !raw.unknown {
                     return false;
                 }
-                return !obs.reboot && obs.since_first_ms < UNKNOWN_GRACE_MS;
+                if let Some((ms, reboot)) = unknown {
+                    return !reboot && ms < UNKNOWN_GRACE_MS;
+                }
+                return false;
             }
         }
         return true;
     }
-    if raw.unknown {
-        let obs = observe(crash, now, counter(crash));
-        return !obs.reboot && obs.since_first_ms < UNKNOWN_GRACE_MS;
+    if let Some((ms, reboot)) = unknown {
+        return !reboot && ms < UNKNOWN_GRACE_MS;
     }
     false
 }
@@ -799,6 +839,38 @@ mod tests {
         assert!(sweep_must_skip(
             &g.crash(),
             &wall(1_000_000 + CEILING_MS + 1)
+        ));
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_monitor_seen_held_long_ago_is_not_swept_after_one_unknown_probe() {
+        use std::os::unix::fs::PermissionsExt;
+        let g = Gen::new();
+        let lock = g.crash().join(layout::MONITOR_LOCK_NAME);
+        std::fs::write(&lock, b"").unwrap();
+        // The monitor was seen Held at T0: the stall record's first observation.
+        let held = crate::claim::try_claim(&lock).unwrap();
+        assert!(sweep_must_skip(&g.crash(), &wall(1_000_000)));
+        drop(held);
+        // Eleven minutes later one probe reads Unknown.
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&lock).is_ok() {
+            return;
+        }
+        let later = 1_000_000 + UNKNOWN_GRACE_MS + 60_000;
+        assert!(
+            sweep_must_skip(&g.crash(), &wall(later)),
+            "the grace runs from the first Unknown, not from the first Held"
+        );
+        assert!(sweep_must_skip(
+            &g.crash(),
+            &wall(later + UNKNOWN_GRACE_MS - 1)
+        ));
+        assert!(!sweep_must_skip(
+            &g.crash(),
+            &wall(later + UNKNOWN_GRACE_MS)
         ));
         std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
     }

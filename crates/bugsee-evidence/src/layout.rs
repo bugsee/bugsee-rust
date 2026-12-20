@@ -95,6 +95,8 @@ pub const CRASH_EXIT_NAME: &str = "crash_exit.bgsfile";
 pub const CRASH_DONE_NAME: &str = "crash_done.bgsmeta";
 /// Start of a stall stamp's name: `recover_stall_<kind>.bgsmeta`.
 pub const RECOVER_STALL_PREFIX: &str = "recover_stall_";
+/// Start of an unreadable-lock stamp's name: `recover_unknown_<kind>.bgsmeta`.
+pub const RECOVER_UNKNOWN_PREFIX: &str = "recover_unknown_";
 /// Start of a per-claimant dump directory's name: `dump-<claimant>`.
 pub const DUMP_PREFIX: &str = "dump-";
 /// End of a dump directory's staging name: `dump-<claimant>-tmp`.
@@ -231,6 +233,13 @@ pub fn dump_tmp(crash: &Path, claimant: &str) -> PathBuf {
 /// `recover_stall_<kind>.bgsmeta` for a clock kind (`boot`, `tick` or `wall`).
 pub fn recover_stall_name(kind: &str) -> String {
     format!("{RECOVER_STALL_PREFIX}{kind}.{META_EXT}")
+}
+
+/// `recover_unknown_<kind>.bgsmeta`: when a lock of the generation first read
+/// `Unknown` (the grace before the sweep may take it is measured from here, not
+/// from the stall record, which may date from a writer that was merely `Held`).
+pub fn recover_unknown_name(kind: &str) -> String {
+    format!("{RECOVER_UNKNOWN_PREFIX}{kind}.{META_EXT}")
 }
 
 /// Byte form of [`MINIDUMP_NAME`], for building C paths without allocating.

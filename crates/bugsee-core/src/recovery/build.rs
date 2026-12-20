@@ -228,7 +228,7 @@ pub const EXIT_ATTR_PREFIX: &str = "bugsee.exit.";
 /// errors, each as a scalar) and as the application identity of the release that died.
 fn build_abnormal_exit(evidence: &ResolvedEvidence, timestamp: i64) -> RecoveredReport {
     // What an exit observer recorded enriches the report: its class is the
-    // domain, and the exit code and signal ride as attributes. The signature stays
+    // domain (no attribute is added: their names wait for the backend). The signature stays
     // the same for every abnormal exit (they group together); grouping by class
     // needs the backend's agreement and is not part of this.
     let exit = evidence.exit.as_deref().and_then(read_exit);
@@ -300,14 +300,6 @@ fn build_abnormal_exit(evidence: &ResolvedEvidence, timestamp: i64) -> Recovered
                 format!("last_error.{n}.timestamp"),
                 serde_json::Value::from(e.ts),
             );
-        }
-    }
-    if let Some(exit) = &exit {
-        if let Some(code) = exit.exit_code {
-            put("code".into(), serde_json::Value::from(code));
-        }
-        if let Some(signal) = exit.signal {
-            put("signal".into(), serde_json::Value::from(signal));
         }
     }
     for (channel, n) in counts {

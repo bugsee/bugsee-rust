@@ -257,6 +257,15 @@ pub fn write_stall(crash: &Path, record: &StallRecord) -> io::Result<()> {
     )
 }
 
+/// Write the first-`Unknown` stamp of the clock kind of `record.first` (same format
+/// as the stall record, in `recover_unknown_<kind>.bgsmeta`).
+pub fn write_unknown_seen(crash: &Path, record: &StallRecord) -> io::Result<()> {
+    write_atomic(
+        &crash.join(layout::recover_unknown_name(record.first.kind.as_str())),
+        render_stall(record).as_bytes(),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // The dump claim and the staging directory.
 // ---------------------------------------------------------------------------

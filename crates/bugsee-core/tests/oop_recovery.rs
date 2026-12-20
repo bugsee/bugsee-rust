@@ -277,12 +277,17 @@ fn the_orphan_sweep_skips_a_young_reservation_and_cleans_an_old_one() {
     std::fs::remove_file(common::marker(&dir.0, 1)).unwrap();
     let crash = common::crash_dir(&dir.0, 1);
     store::write_monitor_start(&crash).unwrap();
+    let reserved = Instant::now();
     common::age_generation(&dir.0, 1);
     recovery::gc_orphans(&dir.0, None);
-    assert!(
-        common::gen_dir(&dir.0, 1).exists(),
-        "a young reservation is skipped"
-    );
+    // Only meaningful while the 3 s reservation is young (a stalled runner can
+    // outlast it).
+    if reserved.elapsed() < Duration::from_millis(2000) {
+        assert!(
+            common::gen_dir(&dir.0, 1).exists(),
+            "a young reservation is skipped"
+        );
+    }
 
     // The same reservation, long ago.
     let mut old = Stamp::now();
@@ -573,7 +578,9 @@ fn an_exit_record_classifies_the_abnormal_exit_report() {
     let crash_doc: Value = serde_json::from_slice(&built.crash_json).unwrap();
     assert_eq!(crash_doc["exception"]["name"], "AppExit");
     assert_eq!(crash_doc["exception"]["domain"], "AppExit::FastFail");
-    assert_eq!(built.meta.attrs["bugsee.exit.code"], 3_221_226_505u64);
+    // No new wire attribute rides along: the class is the whole difference.
+    assert!(!built.meta.attrs.contains_key("bugsee.exit.code"));
+    assert!(!built.meta.attrs.contains_key("bugsee.exit.signal"));
 
     // Delivered like any abnormal exit.
     let transport = Arc::new(MockTransport::default());
