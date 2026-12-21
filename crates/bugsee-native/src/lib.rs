@@ -229,8 +229,9 @@ mod imp {
                 MARKER_PATH.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
                 crate::sinks::fork_child();
             }
-            // SAFETY: registers a plain `extern "C"` fn that only does an atomic
-            // store. Failure (ENOMEM) just leaves the hook uninstalled.
+            // SAFETY: registers a plain `extern "C"` fn that only does atomic
+            // operations and calls the sinks' own async-signal-safe
+            // `after_fork_child`. Failure (ENOMEM) just leaves the hook uninstalled.
             unsafe {
                 libc::pthread_atfork(None, None, Some(child));
             }

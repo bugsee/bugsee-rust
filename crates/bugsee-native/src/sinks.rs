@@ -464,7 +464,9 @@ pub(crate) fn reap() {
 /// what it shares with the parent, then the child forgets all of them. Nothing is
 /// freed or dropped (no `Arc` is released), so no descriptor shared with the
 /// parent is closed here, and the child's handler records nothing through the
-/// inherited sinks. Async-signal-safe.
+/// inherited sinks. Async-signal-safe. A set caught mid-release (taken off its slot
+/// by `reap`, before `release_owned` ends) or not yet published is not reached: it
+/// is being torn down or not live yet.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(crate) fn fork_child() {
     let p = PUBLISHED.swap(core::ptr::null_mut(), Ordering::SeqCst);
