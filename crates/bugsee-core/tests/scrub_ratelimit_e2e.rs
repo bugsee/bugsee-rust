@@ -185,11 +185,8 @@ fn seeded_secrets_in_every_report_section_do_not_survive_by_default() {
             if name == ".apptoken" {
                 continue;
             }
-            for secret in secrets() {
-                assert!(
-                    !body.contains(&secret),
-                    "{secret:?} survived in {name}: {body}"
-                );
+            for (i, secret) in secrets().iter().enumerate() {
+                assert!(!body.contains(secret), "secrets()[{i}] survived in {name}");
             }
         }
         // Markers are present and the document still parses.
@@ -356,15 +353,15 @@ fn in_memory_mode_reports_are_scrubbed_too() {
             if name == ".apptoken" {
                 continue;
             }
-            for secret in secrets() {
-                assert!(!body.contains(&secret), "{secret:?} survived in {name}");
+            for (i, secret) in secrets().iter().enumerate() {
+                assert!(!body.contains(secret), "secrets()[{i}] survived in {name}");
             }
         }
     }
     for req in transport.created_requests.lock().unwrap().iter() {
         let body = String::from_utf8_lossy(req);
-        for secret in secrets() {
-            assert!(!body.contains(&secret), "{secret:?} in request.json");
+        for (i, secret) in secrets().iter().enumerate() {
+            assert!(!body.contains(secret), "secrets()[{i}] in request.json");
         }
     }
 }
@@ -439,8 +436,8 @@ fn recovered_crash_from_a_dead_session_is_scrubbed() {
     let log = files.iter().find(|f| f.0.ends_with(".log.json")).unwrap();
     assert!(log.1.contains("[email]"), "{}", log.1);
     for (name, body) in files.iter().filter(|f| f.0 != ".apptoken") {
-        for secret in secrets() {
-            assert!(!body.contains(&secret), "{secret:?} survived in {name}");
+        for (i, secret) in secrets().iter().enumerate() {
+            assert!(!body.contains(secret), "secrets()[{i}] survived in {name}");
         }
     }
 }
