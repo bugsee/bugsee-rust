@@ -183,7 +183,11 @@ impl VolatileFactsSource for HostVolatileFacts {
         let mut sys = System::new();
         sys.refresh_memory();
         facts.memory_free = to_mb(sys.available_memory());
-        (facts.disk_total, facts.disk_free) = volume_mb(&self.data_dir);
+        // No answer (memory mode with no directory on disk): keep the launch
+        // reading, which may have come from the mount list instead.
+        if let (total @ Some(_), free) | (total, free @ Some(_)) = volume_mb(&self.data_dir) {
+            (facts.disk_total, facts.disk_free) = (total, free);
+        }
         facts.debugger_attached = crate::hostinfo::debugger_attached();
         if std::process::id() == self.pid {
             let power = crate::hostinfo::power();
@@ -282,9 +286,11 @@ pub fn installation_id(data_dir: Option<&Path>) -> Option<String> {
     // file, so racing first launches cannot each publish their own id: the
     // holder publishes, the others wait for it and adopt what is stored. That
     // works on any file system (no hard links needed). A launch that cannot
-    // get the lock in time reports no id rather than an unpublished one.
+    // get the lock in time (0.5 s) reports no id rather than an unpublished one.
     let lock = dir.join(format!("{INSTALLATION_ID_FILE}.lock"));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    // Short: this runs on the host's launch thread, and a live holder
+    // publishes in microseconds.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
     loop {
         match std::fs::OpenOptions::new()
             .write(true)
@@ -303,6 +309,11 @@ pub fn installation_id(data_dir: Option<&Path>) -> Option<String> {
                     .ok()
                     .and_then(|t| t.elapsed().ok())
                     .is_some_and(|age| age > std::time::Duration::from_secs(10));
+                // Check-then-remove: two launches that both find the same
+                // stale lock can each remove the other's fresh one and both
+                // mint. That needs a crash mid-publish AND simultaneous first
+                // launches; the loser's id is then replaced once, which is
+                // accepted rather than adding a second lock level.
                 if stale {
                     let _ = std::fs::remove_file(&lock);
                     continue;

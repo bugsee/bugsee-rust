@@ -19,18 +19,25 @@
 /// Android's `currentTimeMillis() - elapsedRealtime()`, and readable where
 /// `/proc/stat` is not (Android 8+ denies apps `btime`).
 pub(crate) fn boot_time_ms() -> Option<i64> {
+    Some(bugsee_core::util::epoch_ms() - clock_ms(libc::CLOCK_BOOTTIME)?)
+}
+
+/// A clock's current reading, in ms.
+fn clock_ms(clock: libc::clockid_t) -> Option<i64> {
     let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
     // SAFETY: `ts` is a writable out-parameter.
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
+    if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
         return None;
     }
     #[allow(clippy::unnecessary_cast)] // `time_t` is 32-bit on 32-bit Android.
-    let up_ms = ts.tv_sec as i64 * 1000 + ts.tv_nsec as i64 / 1_000_000;
-    Some(bugsee_core::util::epoch_ms() - up_ms)
+    Some(ts.tv_sec as i64 * 1000 + ts.tv_nsec as i64 / 1_000_000)
 }
 
-/// Field 22 of `/proc/self/stat` (start time, clock ticks after boot) on top of
-/// the boot time: when this process started, epoch ms.
+/// When this process started, epoch ms: field 22 of `/proc/self/stat` (start
+/// time in clock ticks) measured against the clock the kernel counts it on.
+/// That is `CLOCK_BOOTTIME` from Linux 5.5 and `CLOCK_MONOTONIC` before, which
+/// excludes suspend: on an older kernel (most Android devices), adding the
+/// ticks to the boot time would skew the start by every sleep since boot.
 pub(crate) fn process_start_ms() -> Option<i64> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
     let ticks = start_ticks(&stat)?;
@@ -39,7 +46,34 @@ pub(crate) fn process_start_ms() -> Option<i64> {
     if hz <= 0 {
         return None;
     }
-    Some(boot_time_ms()? + (ticks as i64 * 1000) / hz as i64)
+    let clock = if kernel_at_least(&kernel_release()?, (5, 5)) {
+        libc::CLOCK_BOOTTIME
+    } else {
+        libc::CLOCK_MONOTONIC
+    };
+    let since_start = clock_ms(clock)? - (ticks as i64 * 1000) / hz as i64;
+    Some(bugsee_core::util::epoch_ms() - since_start.max(0))
+}
+
+/// `uname -r`, e.g. `6.8.0-45-generic` or `4.19.157-perf+`.
+fn kernel_release() -> Option<String> {
+    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: `uts` is a writable out-parameter; `release` is NUL-terminated.
+    if unsafe { libc::uname(&mut uts) } != 0 {
+        return None;
+    }
+    let release = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) };
+    Some(release.to_string_lossy().into_owned())
+}
+
+fn kernel_at_least(release: &str, (major, minor): (u32, u32)) -> bool {
+    let mut parts = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(a), Some(b)) => (a, b) >= (major, minor),
+        _ => false,
+    }
 }
 
 /// The `starttime` field. The command name (field 2) is parenthesised and may
@@ -302,6 +336,15 @@ pub(crate) use android::{
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kernel_releases_compare_by_major_and_minor() {
+        assert!(super::kernel_at_least("6.8.0-45-generic", (5, 5)));
+        assert!(super::kernel_at_least("5.5.0", (5, 5)));
+        assert!(!super::kernel_at_least("5.4.302-android12", (5, 5)));
+        assert!(!super::kernel_at_least("4.19.157-perf+", (5, 5)));
+        assert!(!super::kernel_at_least("garbage", (5, 5)));
+    }
+
     use super::*;
 
     #[test]
