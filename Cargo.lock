@@ -173,6 +173,7 @@ version = "0.1.0"
 dependencies = [
  "backtrace",
  "bugsee-core",
+ "bugsee-evidence",
  "bugsee-native",
  "bugsee-native-api",
  "bugsee-panic",

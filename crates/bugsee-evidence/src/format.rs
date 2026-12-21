@@ -152,6 +152,79 @@ pub mod crash_info {
     }
 }
 
+/// The dump levels (#17-D6), as recorded in `crash_done.bgsmeta` and as the
+/// recovering process's own setting. The on-disk spelling (`level=`) is defined
+/// here once; [`parse`](crate::parse) reads it back through [`DumpLevel::from_name`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DumpLevel {
+    /// No dump of any kind.
+    Off,
+    /// Frames, thread names, exception record and module list; nothing from
+    /// memory is uploaded. The default.
+    #[default]
+    Minimal,
+    /// The small minidump with stack memory, uploaded.
+    Stacks,
+}
+
+impl DumpLevel {
+    /// The value after `level=`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DumpLevel::Off => "off",
+            DumpLevel::Minimal => "minimal",
+            DumpLevel::Stacks => "stacks",
+        }
+    }
+
+    /// The level spelled `name`, `None` if it is not one.
+    pub fn from_name(name: &str) -> Option<DumpLevel> {
+        match name {
+            "off" => Some(DumpLevel::Off),
+            "minimal" => Some(DumpLevel::Minimal),
+            "stacks" => Some(DumpLevel::Stacks),
+            _ => None,
+        }
+    }
+}
+
+/// `crash_done.bgsmeta`: names the writer of a dump directory and the level it
+/// actually used.
+pub mod crash_done {
+    use super::{ByteWriter, DumpLevel};
+
+    /// `claimant=<name>\nlevel=<level>\n`. A claimant longer than
+    /// [`crate::layout::CLAIMANT_MAX_LEN`] is truncated by the buffer (callers
+    /// validate it with [`crate::layout::is_claimant`]).
+    pub fn render(w: &mut ByteWriter, claimant: &str, level: DumpLevel) {
+        w.s(b"claimant=");
+        w.s(claimant.as_bytes());
+        w.s(b"\nlevel=");
+        w.s(level.as_str().as_bytes());
+        w.byte(b'\n');
+    }
+}
+
+/// The record a dump writer keeps in `dump_claim.bgsmeta`, **after** the locked
+/// byte: the lock is on byte 0, and on Windows a byte-range lock is mandatory, so
+/// a record at offset 0 could not be read by recovery while the writer holds it.
+pub mod claimant {
+    use super::ByteWriter;
+
+    /// Offset of the record in `dump_claim.bgsmeta`. Everything before it is
+    /// reserved (it holds the lock byte).
+    pub const RECORD_OFFSET: u64 = 64;
+
+    /// `claimant=<name>\ntime=<epoch ms>\n`.
+    pub fn render(w: &mut ByteWriter, claimant: &str, time_ms: i64) {
+        w.s(b"claimant=");
+        w.s(claimant.as_bytes());
+        w.s(b"\ntime=");
+        w.dec(time_ms);
+        w.byte(b'\n');
+    }
+}
+
 /// `crash_modules.bgsfile`: the install-time module map.
 pub mod modules {
     use core::fmt::{self, Write};
@@ -177,6 +250,32 @@ mod tests {
 
     fn text(w: &ByteWriter) -> &str {
         core::str::from_utf8(w.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn crash_done_and_claimant_records() {
+        let mut w = ByteWriter::new();
+        crash_done::render(&mut w, "monitor", DumpLevel::Stacks);
+        assert_eq!(text(&w), "claimant=monitor\nlevel=stacks\n");
+        let mut w = ByteWriter::new();
+        claimant::render(&mut w, "wer", 1_700_000_000_123);
+        assert_eq!(text(&w), "claimant=wer\ntime=1700000000123\n");
+        // The longest claimant still fits the buffer whole.
+        let long = "x".repeat(crate::layout::CLAIMANT_MAX_LEN);
+        let mut w = ByteWriter::new();
+        crash_done::render(&mut w, &long, DumpLevel::Minimal);
+        assert!(text(&w).ends_with("level=minimal\n"));
+        assert!(text(&w).contains(&long));
+    }
+
+    #[test]
+    fn dump_levels_round_trip_and_default_to_minimal() {
+        for l in [DumpLevel::Off, DumpLevel::Minimal, DumpLevel::Stacks] {
+            assert_eq!(DumpLevel::from_name(l.as_str()), Some(l));
+        }
+        assert_eq!(DumpLevel::from_name("full"), None);
+        assert_eq!(DumpLevel::from_name("Stacks"), None);
+        assert_eq!(DumpLevel::default(), DumpLevel::Minimal);
     }
 
     #[test]

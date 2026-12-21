@@ -1334,7 +1334,9 @@ mod imp {
         }
         let mut body = String::with_capacity(modules.len() * 64);
         for (base, size, code_id, name) in modules {
-            body.push_str(&format!("{base:x}\t{size:x}\t{code_id}\t{name}\n"));
+            body.push_str(&bugsee_evidence::store::render_modules_line(
+                base, size, &code_id, &name,
+            ));
         }
         let _ = std::fs::write(path, body);
     }

@@ -9,12 +9,19 @@
 //! - [`format`]: their renderers, `core`-only and allocation-free so the crash
 //!   handler can use them;
 //! - [`signal`]: the signal vocabulary, including the Windows exception mapping;
-//! - [`lock`]: the cross-process claim primitive (OS byte-range locks).
+//! - [`lock`]: the cross-process claim primitive (OS byte-range locks);
+//! - [`bootclock`]: a clock a wall-clock step cannot move, for the stall caps;
+//! - [`store`]: the writers of the handshake files, the dump claim and the
+//!   `dump-<claimant>/` staging.
 //!
-//! The crate depends on no other `bugsee-*` crate and contains `unsafe` only in [`lock`].
+//! The crate depends on no other `bugsee-*` crate and contains `unsafe` only in
+//! [`lock`] and [`bootclock`].
 
 #![deny(unsafe_code)]
 
+// `unsafe` for the clock calls only.
+#[allow(unsafe_code)]
+pub mod bootclock;
 pub mod format;
 pub mod layout;
 // The one `unsafe` module: OS lock FFI and the fork-safe registry. Every `unsafe`
@@ -23,3 +30,4 @@ pub mod layout;
 pub mod lock;
 pub mod parse;
 pub mod signal;
+pub mod store;

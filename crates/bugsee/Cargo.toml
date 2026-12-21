@@ -34,6 +34,7 @@ sysinfo = { version = "0.33", optional = true, default-features = false, feature
 libc = "0.2"
 
 [dev-dependencies]
+bugsee-evidence = { workspace = true }
 zip = { version = "9.8", default-features = false, features = ["zstd"] }
 
 [features]

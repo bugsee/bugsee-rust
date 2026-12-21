@@ -112,6 +112,403 @@ pub fn parse_crash_info(text: &str) -> SignalInfo {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The handshake files (class N). Every reader is tolerant of unknown keys and
+// returns what it understood; a file that says nothing usable is not an error.
+// ---------------------------------------------------------------------------
+
+use crate::bootclock::{ClockKind, Stamp};
+use crate::format::{claimant as claimant_fmt, DumpLevel};
+
+/// The `key=value` lines of `text`, trimmed; lines without `=` are skipped.
+fn pairs(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim(), v.trim()))
+}
+
+/// How a process exited: the classes of the report domain (#17-D14). The first
+/// five are names the report domain already uses; the last four are the desktop
+/// additions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ExitClass {
+    LowMemory,
+    MemoryLimit,
+    NotResponding,
+    UserRequested,
+    Unknown,
+    FastFail,
+    Signaled,
+    Terminated,
+    ExitCode,
+}
+
+impl ExitClass {
+    /// The spelling in `class=` and, after `AppExit::`, in the report's domain.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ExitClass::LowMemory => "LowMemory",
+            ExitClass::MemoryLimit => "MemoryLimit",
+            ExitClass::NotResponding => "NotResponding",
+            ExitClass::UserRequested => "UserRequested",
+            ExitClass::Unknown => "Unknown",
+            ExitClass::FastFail => "FastFail",
+            ExitClass::Signaled => "Signaled",
+            ExitClass::Terminated => "Terminated",
+            ExitClass::ExitCode => "ExitCode",
+        }
+    }
+
+    /// The class spelled `name` exactly.
+    pub fn from_name(name: &str) -> Option<ExitClass> {
+        Some(match name {
+            "LowMemory" => ExitClass::LowMemory,
+            "MemoryLimit" => ExitClass::MemoryLimit,
+            "NotResponding" => ExitClass::NotResponding,
+            "UserRequested" => ExitClass::UserRequested,
+            "Unknown" => ExitClass::Unknown,
+            "FastFail" => ExitClass::FastFail,
+            "Signaled" => ExitClass::Signaled,
+            "Terminated" => ExitClass::Terminated,
+            "ExitCode" => ExitClass::ExitCode,
+            _ => return None,
+        })
+    }
+
+    /// The report's `domain` for this class: `AppExit::<class>`.
+    pub fn domain(self) -> String {
+        format!("AppExit::{}", self.as_str())
+    }
+}
+
+/// What an exit observer recorded in `crash_exit.bgsfile`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExitRecord {
+    /// An explicit `class=`, which wins over every derived class.
+    pub class: Option<ExitClass>,
+    /// The OS exit code as reported, unsigned decimal. Never a Unix wait status.
+    pub exit_code: Option<u32>,
+    /// Unix: the terminating signal, decoded from the wait status.
+    pub signal: Option<i32>,
+    /// Unix: the core-dump flag.
+    pub core: Option<bool>,
+    /// `low` or `limit`: evidence specific to this process that it died of memory.
+    pub mem_hint: Option<MemHint>,
+    pub rss_kb: Option<u64>,
+    pub threads: Option<u32>,
+    pub app_state: Option<String>,
+    pub monitor_version: Option<String>,
+    /// Epoch ms the record was written; `0` if absent.
+    pub time: i64,
+}
+
+/// The `mem_hint=` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemHint {
+    Low,
+    Limit,
+}
+
+/// Windows `STATUS_STACK_BUFFER_OVERRUN` (a fast fail).
+pub const STATUS_FAIL_FAST_EXCEPTION: u32 = 0xC000_0409;
+/// Windows `STATUS_HEAP_CORRUPTION`.
+pub const STATUS_HEAP_CORRUPTION: u32 = 0xC000_0374;
+/// Windows `STATUS_CONTROL_C_EXIT`: an unserved console Ctrl+C or close.
+pub const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+
+const SIGINT: i32 = 2;
+const SIGKILL: i32 = 9;
+const SIGTERM: i32 = 15;
+
+impl ExitRecord {
+    /// The class of this exit. `class=` wins when present; otherwise it is derived
+    /// from the other keys, in this order (the table is OOP-3's to refine):
+    ///
+    /// 1. a `mem_hint` together with `signal=9` on Unix, or with no signal on
+    ///    Windows (a job-object kill has an exit code and no signal; on Unix a
+    ///    record with no signal is a normal exit, so there the hint is ignored):
+    ///    `low` is `LowMemory`, `limit` is `MemoryLimit`; a hint beside any other
+    ///    signal is ignored;
+    /// 2. a fast-fail or heap-corruption status: `FastFail`;
+    /// 3. `signal=15` or `signal=2`: `Terminated`; any other signal: `Signaled`;
+    ///    the status of an unserved console Ctrl+C: `Terminated`;
+    /// 4. a non-zero exit code: `ExitCode`; else `Unknown`.
+    pub fn class(&self) -> ExitClass {
+        self.class_for(cfg!(windows))
+    }
+
+    /// [`ExitRecord::class`] for a record written on Windows (`windows`) or on a
+    /// Unix.
+    pub fn class_for(&self, windows: bool) -> ExitClass {
+        if let Some(class) = self.class {
+            return class;
+        }
+        if let Some(hint) = self.mem_hint {
+            let applies = match self.signal {
+                Some(sig) => sig == SIGKILL,
+                None => windows,
+            };
+            if applies {
+                return match hint {
+                    MemHint::Low => ExitClass::LowMemory,
+                    MemHint::Limit => ExitClass::MemoryLimit,
+                };
+            }
+        }
+        if matches!(
+            self.exit_code,
+            Some(STATUS_FAIL_FAST_EXCEPTION | STATUS_HEAP_CORRUPTION)
+        ) {
+            return ExitClass::FastFail;
+        }
+        match self.signal {
+            Some(SIGTERM | SIGINT) => return ExitClass::Terminated,
+            Some(sig) if sig > 0 => return ExitClass::Signaled,
+            _ => {}
+        }
+        match self.exit_code {
+            Some(STATUS_CONTROL_C_EXIT) => ExitClass::Terminated,
+            Some(code) if code != 0 => ExitClass::ExitCode,
+            _ => ExitClass::Unknown,
+        }
+    }
+}
+
+/// Parse `crash_exit.bgsfile`. Unknown keys and unreadable values are skipped, so
+/// an unnamed class falls back to the derived one.
+pub fn parse_exit(text: &str) -> ExitRecord {
+    let mut r = ExitRecord::default();
+    for (k, v) in pairs(text) {
+        match k {
+            "class" => r.class = ExitClass::from_name(v),
+            "exit_code" => r.exit_code = v.parse().ok(),
+            "signal" => r.signal = v.parse().ok(),
+            "core" => r.core = v.parse::<u8>().ok().map(|n| n != 0),
+            "mem_hint" => {
+                r.mem_hint = match v {
+                    "low" => Some(MemHint::Low),
+                    "limit" => Some(MemHint::Limit),
+                    _ => None,
+                }
+            }
+            "rss_kb" => r.rss_kb = v.parse().ok(),
+            "threads" => r.threads = v.parse().ok(),
+            "app_state" => r.app_state = Some(v.to_string()),
+            "monitor_version" => r.monitor_version = Some(v.to_string()),
+            "time" => r.time = v.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    r
+}
+
+/// Read and parse `crash_exit.bgsfile`; `None` if it is missing or unreadable.
+pub fn read_exit(path: &Path) -> Option<ExitRecord> {
+    std::fs::read_to_string(path).ok().map(|t| parse_exit(&t))
+}
+
+/// What a complete dump directory's `crash_done.bgsmeta` recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoneRecord {
+    /// The writer's name as recorded; `None` if the file did not carry one (the
+    /// directory name then names the writer).
+    pub claimant: Option<String>,
+    /// The level the writer actually used. A missing or unknown value is
+    /// [`DumpLevel::Off`]: what cannot be shown to have been allowed is not
+    /// bundled.
+    pub level: DumpLevel,
+}
+
+/// Parse `crash_done.bgsmeta`.
+pub fn parse_done(text: &str) -> DoneRecord {
+    let mut claimant = None;
+    let mut level = DumpLevel::Off;
+    for (k, v) in pairs(text) {
+        match k {
+            "claimant" => claimant = Some(v.to_string()),
+            "level" => level = DumpLevel::from_name(v).unwrap_or(DumpLevel::Off),
+            _ => {}
+        }
+    }
+    DoneRecord { claimant, level }
+}
+
+/// Read and parse `crash_done.bgsmeta`; `None` if it is missing or unreadable.
+pub fn read_done(path: &Path) -> Option<DoneRecord> {
+    std::fs::read_to_string(path).ok().map(|t| parse_done(&t))
+}
+
+/// The keys of a clock [`Stamp`] in a record, with a prefix: `<prefix>clock=`,
+/// `<prefix>boot_id=` and `<prefix>ms=`.
+pub(crate) fn stamp_from(
+    prefix: &str,
+    kv: &std::collections::HashMap<&str, &str>,
+) -> Option<Stamp> {
+    let kind = ClockKind::parse(kv.get(format!("{prefix}clock").as_str())?)?;
+    let ms = kv.get(format!("{prefix}ms").as_str())?.parse().ok()?;
+    let boot_id = if kind == ClockKind::Boot {
+        let id = kv.get(format!("{prefix}boot_id").as_str())?;
+        if id.is_empty() {
+            return None;
+        }
+        id.to_string()
+    } else {
+        String::new()
+    };
+    Some(Stamp { kind, boot_id, ms })
+}
+
+/// What the host recorded in `monitor_start.bgsmeta` before it spawned the monitor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorStart {
+    /// The reading of the writer's best clock, tagged with its kind and boot id.
+    pub stamp: Stamp,
+    /// The wall clock at the same moment, epoch ms.
+    pub wall_ms: u64,
+}
+
+/// Parse `monitor_start.bgsmeta`: `None` unless it names a usable clock stamp.
+pub fn parse_monitor_start(text: &str) -> Option<MonitorStart> {
+    let kv: std::collections::HashMap<&str, &str> = pairs(text).collect();
+    let stamp = stamp_from("", &kv)?;
+    let wall_ms = kv.get("time").and_then(|v| v.parse().ok()).unwrap_or(0);
+    Some(MonitorStart { stamp, wall_ms })
+}
+
+/// Read and parse `monitor_start.bgsmeta`.
+pub fn read_monitor_start(path: &Path) -> Option<MonitorStart> {
+    parse_monitor_start(&std::fs::read_to_string(path).ok()?)
+}
+
+/// Parse `monitor_progress.bgsmeta`: a counter, `None` if it holds none.
+pub fn parse_progress(text: &str) -> Option<u64> {
+    text.trim().parse().ok()
+}
+
+/// Read `monitor_progress.bgsmeta`.
+pub fn read_progress(path: &Path) -> Option<u64> {
+    parse_progress(&std::fs::read_to_string(path).ok()?)
+}
+
+/// The record in `dump_claim.bgsmeta`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimantRecord {
+    pub claimant: String,
+    /// Epoch ms the claim was made; `0` if absent.
+    pub time: i64,
+}
+
+/// Parse the claimant record (the bytes after the locked region): `None` unless it
+/// names a valid claimant.
+pub fn parse_claimant(bytes: &[u8]) -> Option<ClaimantRecord> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut claimant = None;
+    let mut time = 0;
+    for (k, v) in pairs(text) {
+        match k {
+            "claimant" => claimant = Some(v.to_string()),
+            "time" => time = v.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    let claimant = claimant.filter(|c| crate::layout::is_claimant(c))?;
+    Some(ClaimantRecord { claimant, time })
+}
+
+/// What reading the claimant record of `dump_claim.bgsmeta` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Claimant {
+    /// The record.
+    Named(ClaimantRecord),
+    /// The file is there but carries no usable record (a creator that has not
+    /// written it yet, or a damaged one).
+    Unnamed,
+    /// This process holds the claim itself, and reading the file could drop its
+    /// OS lock (POSIX locks are released by closing any descriptor of the file).
+    HeldHere,
+    /// There is no claim file.
+    Missing,
+}
+
+/// Read the claimant record of the claim file at `path` without disturbing a
+/// lock this process may hold on it.
+pub fn read_claimant(path: &Path) -> Claimant {
+    use crate::lock::{read_record, ReadRecord};
+    match read_record(
+        path,
+        claimant_fmt::RECORD_OFFSET,
+        crate::layout::CLAIMANT_MAX_LEN + 64,
+    ) {
+        ReadRecord::Bytes(b) => match parse_claimant(&b) {
+            Some(r) => Claimant::Named(r),
+            None => Claimant::Unnamed,
+        },
+        ReadRecord::HeldHere => Claimant::HeldHere,
+        ReadRecord::Missing => Claimant::Missing,
+        ReadRecord::Failed => Claimant::Unnamed,
+    }
+}
+
+/// A complete per-claimant dump directory: `dump-<claimant>/` with its
+/// `crash_done.bgsmeta` in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompleteDump {
+    pub claimant: String,
+    pub dir: std::path::PathBuf,
+}
+
+/// The complete dump directories of a generation's `crash/` directory, smallest
+/// name first (two complete directories resolve to the lexicographically smallest
+/// name). A staging directory (`dump-<claimant>-tmp`), a directory without
+/// `crash_done.bgsmeta` and anything not named as a dump are ignored.
+pub fn complete_dumps(crash: &Path) -> Vec<CompleteDump> {
+    let Ok(read) = std::fs::read_dir(crash) else {
+        return Vec::new();
+    };
+    let mut found: Vec<CompleteDump> = read
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let claimant = crate::layout::dump_dir_claimant(&name)?.to_string();
+            let dir = entry.path();
+            let is_dir = entry.file_type().ok()?.is_dir();
+            (is_dir && dir.join(crate::layout::CRASH_DONE_NAME).is_file())
+                .then_some(CompleteDump { claimant, dir })
+        })
+        .collect();
+    found.sort_by(|a, b| a.claimant.cmp(&b.claimant));
+    found
+}
+
+/// A stall observation, kept in `recover_stall_<kind>.bgsmeta` by recovery: what
+/// it first saw of a held writer lock and when, in the reader's own clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StallRecord {
+    /// When the writer was first seen held.
+    pub first: Stamp,
+    /// The last `monitor_progress.bgsmeta` counter seen; `None` if there was none.
+    pub progress: Option<u64>,
+    /// When the counter last changed (equal to `first` until it does).
+    pub changed: Stamp,
+}
+
+/// Parse a stall record: `None` unless it carries both stamps.
+pub fn parse_stall(text: &str) -> Option<StallRecord> {
+    let kv: std::collections::HashMap<&str, &str> = pairs(text).collect();
+    Some(StallRecord {
+        first: stamp_from("first_", &kv)?,
+        progress: kv.get("progress").and_then(|v| v.parse().ok()),
+        changed: stamp_from("changed_", &kv)?,
+    })
+}
+
+/// Read a stall record.
+pub fn read_stall(path: &Path) -> Option<StallRecord> {
+    parse_stall(&std::fs::read_to_string(path).ok()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,5 +651,91 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].name, "n");
+    }
+
+    fn exit(text: &str) -> ExitClass {
+        parse_exit(text).class_for(true)
+    }
+
+    #[test]
+    fn an_explicit_class_wins_over_every_derived_one() {
+        assert_eq!(
+            exit("class=NotResponding\nsignal=9\nmem_hint=low\nexit_code=3\n"),
+            ExitClass::NotResponding
+        );
+        // An unknown class name falls back to the derived one.
+        assert_eq!(exit("class=Banana\nexit_code=3\n"), ExitClass::ExitCode);
+    }
+
+    #[test]
+    fn the_class_is_derived_in_the_documented_order() {
+        // (1) a memory hint, with SIGKILL on Unix or no signal on Windows.
+        assert_eq!(exit("mem_hint=low\nsignal=9\n"), ExitClass::LowMemory);
+        assert_eq!(
+            exit("mem_hint=limit\nexit_code=1\n"),
+            ExitClass::MemoryLimit
+        );
+        // A hint beside another signal is ignored.
+        assert_eq!(exit("mem_hint=low\nsignal=11\n"), ExitClass::Signaled);
+        assert_eq!(exit("mem_hint=low\nsignal=15\n"), ExitClass::Terminated);
+        // (2) fast fail and heap corruption.
+        assert_eq!(exit("exit_code=3221226505\n"), ExitClass::FastFail);
+        assert_eq!(exit("exit_code=3221226356\n"), ExitClass::FastFail);
+        // (3) termination and other signals; the unserved Ctrl+C status.
+        assert_eq!(exit("signal=15\n"), ExitClass::Terminated);
+        assert_eq!(exit("signal=2\n"), ExitClass::Terminated);
+        assert_eq!(exit("signal=9\n"), ExitClass::Signaled);
+        assert_eq!(exit("signal=11\ncore=1\n"), ExitClass::Signaled);
+        assert_eq!(exit("exit_code=3221225786\n"), ExitClass::Terminated);
+        // (4) a plain non-zero exit code, else unknown.
+        assert_eq!(exit("exit_code=3\n"), ExitClass::ExitCode);
+        assert_eq!(exit("exit_code=0\n"), ExitClass::Unknown);
+        assert_eq!(exit(""), ExitClass::Unknown);
+        // A wait status is never folded into exit_code: signal alone classifies.
+        assert_eq!(exit("signal=6\ncore=1\n"), ExitClass::Signaled);
+    }
+
+    #[test]
+    fn class_names_are_the_owner_decided_nine() {
+        let all = [
+            ExitClass::LowMemory,
+            ExitClass::MemoryLimit,
+            ExitClass::NotResponding,
+            ExitClass::UserRequested,
+            ExitClass::Unknown,
+            ExitClass::FastFail,
+            ExitClass::Signaled,
+            ExitClass::Terminated,
+            ExitClass::ExitCode,
+        ];
+        for c in all {
+            assert_eq!(ExitClass::from_name(c.as_str()), Some(c));
+            assert_eq!(c.domain(), format!("AppExit::{}", c.as_str()));
+        }
+        assert_eq!(ExitClass::from_name("OomKilled"), None);
+    }
+
+    #[test]
+    fn crash_done_levels_fail_closed() {
+        let d = parse_done("claimant=monitor\nlevel=stacks\nformat=1\n");
+        assert_eq!(d.claimant.as_deref(), Some("monitor"));
+        assert_eq!(d.level, DumpLevel::Stacks);
+        // No level, or a level nobody knows, is not "allowed".
+        assert_eq!(parse_done("claimant=wer\n").level, DumpLevel::Off);
+        assert_eq!(parse_done("level=everything\n").level, DumpLevel::Off);
+        assert_eq!(parse_done("").claimant, None);
+    }
+
+    #[test]
+    fn a_claimant_record_needs_a_valid_name() {
+        let r = parse_claimant(b"claimant=monitor\ntime=12\n").unwrap();
+        assert_eq!((r.claimant.as_str(), r.time), ("monitor", 12));
+        assert_eq!(parse_claimant(b""), None);
+        assert_eq!(parse_claimant(b"claimant=../x\n"), None);
+        assert_eq!(parse_claimant(&[0xff, 0xfe]), None);
+        assert_eq!(
+            read_claimant(Path::new("/nonexistent/claim")),
+            Claimant::Missing
+        );
     }
 }
