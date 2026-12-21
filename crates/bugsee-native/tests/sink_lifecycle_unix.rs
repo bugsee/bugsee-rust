@@ -289,7 +289,11 @@ fn run_as_child_if_requested() {
             let mut status = 0;
             // SAFETY: waits for the process just forked.
             unsafe { libc::waitpid(pid, &mut status, 0) };
-            println!("CHILD_STATUS {}", libc::WEXITSTATUS(status));
+            if libc::WIFEXITED(status) {
+                println!("CHILD_STATUS {}", libc::WEXITSTATUS(status));
+            } else {
+                println!("CHILD_STATUS not exited (raw {status})");
+            }
             // The parent's connection is untouched: a byte written on its end of the
             // pair arrives on the other.
             let msg = b"x";

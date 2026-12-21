@@ -26,7 +26,7 @@
 //! resource therefore never has it closed under a handler that is still using it.
 
 use bugsee_native_api::{CrashEvent, CrashObserver, EvidenceSink, SetTicket};
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 type SharedSink = Arc<dyn EvidenceSink + Send + Sync>;
@@ -58,6 +58,12 @@ pub(crate) struct SinkSet {
     inflight: AtomicUsize,
     /// A leaked `Box<Owned>`, or null when there is none or it was released.
     owned: AtomicPtr<Owned>,
+    /// Link of the overflow stack (see [`OVERFLOW`]); written once, before the
+    /// set is pushed.
+    next_overflow: AtomicPtr<SinkSet>,
+    /// Set once the set is on the overflow stack: it is never retired again (so it
+    /// is never released while the stack still points at it).
+    overflowed: AtomicBool,
 }
 
 // SAFETY: the raw pointers refer to `Send + Sync` sinks and observers that are kept
@@ -77,6 +83,8 @@ impl SinkSet {
             flush,
             inflight: AtomicUsize::new(0),
             owned: AtomicPtr::new(core::ptr::null_mut()),
+            next_overflow: AtomicPtr::new(core::ptr::null_mut()),
+            overflowed: AtomicBool::new(false),
         }
     }
 
@@ -292,6 +300,11 @@ static PUBLISHED: AtomicPtr<SinkSet> = AtomicPtr::new(core::ptr::null_mut());
 const RETIRED_SLOTS: usize = 8;
 static RETIRED: [AtomicPtr<SinkSet>; RETIRED_SLOTS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; RETIRED_SLOTS];
+/// Sets a full retired list had to give up while a handler was still in them (or
+/// that were still published), kept reachable for [`fork_child`]: a push-only stack
+/// linked through [`SinkSet::next_overflow`], so pushing allocates nothing. Their
+/// sinks are never released (the documented leak), only told about a fork.
+static OVERFLOW: AtomicPtr<SinkSet> = AtomicPtr::new(core::ptr::null_mut());
 /// Which slot a full list gives up next (round robin).
 static RETIRE_CURSOR: AtomicUsize = AtomicUsize::new(0);
 
@@ -361,8 +374,12 @@ pub(crate) fn enter_or(fallback: &'static SinkSet) -> &'static SinkSet {
 
 /// Park a replaced set until it is idle. Class N.
 fn retire(p: *mut SinkSet) {
-    if p.is_null() {
-        return;
+    // SAFETY: sets are never freed.
+    match unsafe { p.as_ref() } {
+        // Nothing, or a set the overflow stack already keeps for good.
+        None => return,
+        Some(set) if set.overflowed.load(Ordering::SeqCst) => return,
+        Some(_) => {}
     }
     let try_place = || {
         RETIRED.iter().any(|slot| {
@@ -377,18 +394,34 @@ fn retire(p: *mut SinkSet) {
     if try_place() {
         return;
     }
-    // Still full: every entry is in use. Give up the entry the cursor reaches. It is released if it
-    // happens to be idle, and otherwise forgotten (its sinks stay open, which is
-    // bounded by the handlers that were still in a set when its slot was reused).
+    // Still full: every entry is in use. Give up the entry the cursor reaches. It
+    // is released if it is idle, and otherwise kept on the overflow stack, never
+    // released (its sinks stay open, which is bounded by the handlers that were
+    // still in a set when its slot was reused), but still told about a fork.
     let i = RETIRE_CURSOR.fetch_add(1, Ordering::Relaxed) % RETIRED_SLOTS;
     let evicted = RETIRED[i].swap(p, Ordering::SeqCst);
     // SAFETY: sets are never freed.
     if let Some(set) = unsafe { evicted.as_ref() } {
-        if evicted != PUBLISHED.load(Ordering::SeqCst)
-            && evicted != p
-            && set.inflight.load(Ordering::SeqCst) == 0
-        {
+        if evicted == p {
+            return;
+        }
+        if evicted != PUBLISHED.load(Ordering::SeqCst) && set.inflight.load(Ordering::SeqCst) == 0 {
             set.release_owned();
+        } else {
+            push_overflow(evicted, set);
+        }
+    }
+}
+
+/// Keep `set` reachable for the fork hook without ever releasing it. Class N.
+fn push_overflow(p: *mut SinkSet, set: &SinkSet) {
+    set.overflowed.store(true, Ordering::SeqCst);
+    let mut head = OVERFLOW.load(Ordering::SeqCst);
+    loop {
+        set.next_overflow.store(head, Ordering::SeqCst);
+        match OVERFLOW.compare_exchange(head, p, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return,
+            Err(now) => head = now,
         }
     }
 }
@@ -417,7 +450,8 @@ pub(crate) fn reap() {
 }
 
 /// In a `fork()` child, from the `pthread_atfork` hook (atomic operations only):
-/// every sink and observer of the installed set and of the retired ones releases
+/// every sink and observer of the installed set, the retired ones and the ones a
+/// full retired list gave up while pinned releases
 /// what it shares with the parent, then the child forgets all of them. Nothing is
 /// freed or dropped (no `Arc` is released), so no descriptor shared with the
 /// parent is closed here, and the child's handler records nothing through the
@@ -435,6 +469,13 @@ pub(crate) fn fork_child() {
         if let Some(set) = unsafe { q.as_ref() } {
             set.after_fork_child();
         }
+    }
+    // The sets a full list gave up while they were pinned: still told.
+    let mut next = OVERFLOW.swap(core::ptr::null_mut(), Ordering::SeqCst);
+    // SAFETY: sets are never freed, and the stack is push-only.
+    while let Some(set) = unsafe { next.as_ref() } {
+        set.after_fork_child();
+        next = set.next_overflow.load(Ordering::SeqCst);
     }
 }
 
@@ -819,19 +860,85 @@ mod tests {
             publish(shared_set(name));
             held.push(enter().expect("published"));
         }
-        // Nine are retired, the list holds eight: one (S0, in the first slot the
-        // cursor reaches) was given up while pinned, so its sinks are never closed
-        // (and nothing else was released).
+        // Nine are retired, the list holds eight: one was given up while pinned (which
+        // one depends on where the shared cursor stands), so its sinks are never
+        // closed, and nothing else was released.
         assert!(take().is_empty());
         for set in held {
             set.leave();
         }
         clean();
-        let mut dropped = take();
-        dropped.sort();
-        let mut expected: Vec<String> = names[1..].iter().map(|n| format!("drop {n}")).collect();
+        let dropped = take();
+        let mut unique = dropped.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), dropped.len(), "released twice: {dropped:?}");
+        assert_eq!(dropped.len(), names.len() - 1, "{dropped:?}");
+        assert!(
+            dropped
+                .iter()
+                .all(|d| names.iter().any(|n| *d == format!("drop {n}"))),
+            "{dropped:?}"
+        );
+    }
+
+    /// A sink that counts the fork notifications it gets, and logs when dropped.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    struct ForkAware {
+        name: &'static str,
+    }
+
+    // SAFETY: test sink.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    unsafe impl EvidenceSink for ForkAware {
+        fn after_fork_child(&self) {
+            log(format!("fork {}", self.name));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    impl Drop for ForkAware {
+        fn drop(&mut self) {
+            log(format!("drop {}", self.name));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn a_fork_child_tells_every_set_including_the_ones_a_full_list_gave_up() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        clean();
+        take();
+        // Twelve sets, each pinned by a handler when the next replaces it: one is
+        // published, eight are on the retired list, three overflowed.
+        let names: [&'static str; 12] = [
+            "F0", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11",
+        ];
+        let mut held = Vec::new();
+        for name in names {
+            let mut s = SinkSet::new(leak("P", 1, Outcome::Done), flush);
+            let sinks: Vec<SharedSink> = vec![Arc::new(ForkAware { name })];
+            assert!(s.add_shared(sinks.iter(), [].iter()));
+            publish(Box::leak(Box::new(s)));
+            held.push(enter().expect("published"));
+        }
+        assert!(take().is_empty());
+        // What the `pthread_atfork` child hook runs: atomics and the sinks' own
+        // `after_fork_child`, and nothing is dropped.
+        fork_child();
+        let mut told = take();
+        told.sort();
+        let mut expected: Vec<String> = names.iter().map(|n| format!("fork {n}")).collect();
         expected.sort();
-        assert_eq!(dropped, expected);
+        assert_eq!(told, expected);
+        // The child forgot them all: nothing published, nothing left to release, so
+        // no `Arc` is ever dropped through the lists.
+        assert!(enter().is_none());
+        for set in held {
+            set.leave();
+        }
+        clean();
+        assert!(take().is_empty());
     }
 
     #[test]

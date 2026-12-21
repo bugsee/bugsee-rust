@@ -763,8 +763,10 @@ fn run_as_child_if_requested() {
             unsafe { libc::waitpid(pid, &mut status, 0) };
             std::process::exit(if libc::WIFSIGNALED(status) {
                 100 + libc::WTERMSIG(status)
-            } else {
+            } else if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
                 0
+            } else {
+                99
             });
         }
         "concurrent_recovered" => {
