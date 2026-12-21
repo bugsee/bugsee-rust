@@ -75,8 +75,28 @@ pub const ALIVE_BEAT_NAME: &str = "alive_beat.bgsmeta";
 pub const RECOVER_LOCK_NAME: &str = "recover.bgslock";
 /// Counter of recovery attempts.
 pub const RECOVER_ATTEMPTS_NAME: &str = "recover_attempts.bgsmeta";
+/// Written by the host before it spawns the monitor: reserves the monitor's
+/// startup window.
+pub const MONITOR_START_NAME: &str = "monitor_start.bgsmeta";
+/// The OS lock the monitor holds from its start to its last write. Never removed
+/// by the monitor.
+pub const MONITOR_LOCK_NAME: &str = "monitor.bgslock";
+/// A counter the monitor advances while it writes: recovery's progress signal.
+pub const MONITOR_PROGRESS_NAME: &str = "monitor_progress.bgsmeta";
+/// The monitor's very last write: no more writes follow.
+pub const MONITOR_DONE_NAME: &str = "monitor_done.bgsmeta";
+/// The arbiter between dump writers: locked by the one that writes a dump, with
+/// its name recorded after the locked byte.
+pub const DUMP_CLAIM_NAME: &str = "dump_claim.bgsmeta";
+/// How the process exited, written by an exit observer.
+pub const CRASH_EXIT_NAME: &str = "crash_exit.bgsfile";
+/// Written last inside a complete `dump-<claimant>/` directory: names the writer
+/// and the dump level it used.
+pub const CRASH_DONE_NAME: &str = "crash_done.bgsmeta";
 /// Start of a stall stamp's name: `recover_stall_<kind>.bgsmeta`.
 pub const RECOVER_STALL_PREFIX: &str = "recover_stall_";
+/// Start of an unreadable-lock stamp's name: `recover_unknown_<kind>.bgsmeta`.
+pub const RECOVER_UNKNOWN_PREFIX: &str = "recover_unknown_";
 /// Start of a per-claimant dump directory's name: `dump-<claimant>`.
 pub const DUMP_PREFIX: &str = "dump-";
 /// End of a dump directory's staging name: `dump-<claimant>-tmp`.
@@ -84,6 +104,29 @@ pub const DUMP_TMP_SUFFIX: &str = "-tmp";
 /// Suffix (with its dot) of the transient name a sweep gives a generation
 /// directory it is removing. Never a final name.
 pub const GC_SUFFIX: &str = ".gc";
+
+/// The claimant name of the out-of-process monitor.
+pub const MONITOR_CLAIMANT: &str = "monitor";
+/// The longest claimant name.
+pub const CLAIMANT_MAX_LEN: usize = 32;
+
+/// Whether `name` can name a dump writer: 1 to [`CLAIMANT_MAX_LEN`] characters of
+/// `a-z`, `0-9` and `_`. No dot (a directory never gets an extension) and no dash
+/// (which would make `dump-<claimant>-tmp` ambiguous).
+pub fn is_claimant(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= CLAIMANT_MAX_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The claimant a **complete** dump directory name (`dump-<claimant>`) names, or
+/// `None` for anything else, including a staging name (`dump-<claimant>-tmp`).
+pub fn dump_dir_claimant(dir_name: &str) -> Option<&str> {
+    let claimant = dir_name.strip_prefix(DUMP_PREFIX)?;
+    is_claimant(claimant).then_some(claimant)
+}
 
 /// A generation: one capture session of one process.
 ///
@@ -192,6 +235,13 @@ pub fn recover_stall_name(kind: &str) -> String {
     format!("{RECOVER_STALL_PREFIX}{kind}.{META_EXT}")
 }
 
+/// `recover_unknown_<kind>.bgsmeta`: when a lock of the generation first read
+/// `Unknown` (the grace before the sweep may take it is measured from here, not
+/// from the stall record, which may date from a writer that was merely `Held`).
+pub fn recover_unknown_name(kind: &str) -> String {
+    format!("{RECOVER_UNKNOWN_PREFIX}{kind}.{META_EXT}")
+}
+
 /// Byte form of [`MINIDUMP_NAME`], for building C paths without allocating.
 pub const MINIDUMP_NAME_BYTES: &[u8] = MINIDUMP_NAME.as_bytes();
 /// Byte form of [`CRASH_INFO_NAME`].
@@ -223,6 +273,54 @@ mod tests {
         assert_eq!(RECOVER_LOCK_NAME, "recover.bgslock");
         assert_eq!(RECOVER_ATTEMPTS_NAME, "recover_attempts.bgsmeta");
         assert_eq!(recover_stall_name("boot"), "recover_stall_boot.bgsmeta");
+        assert_eq!(MONITOR_START_NAME, "monitor_start.bgsmeta");
+        assert_eq!(MONITOR_LOCK_NAME, "monitor.bgslock");
+        assert_eq!(MONITOR_PROGRESS_NAME, "monitor_progress.bgsmeta");
+        assert_eq!(MONITOR_DONE_NAME, "monitor_done.bgsmeta");
+        assert_eq!(DUMP_CLAIM_NAME, "dump_claim.bgsmeta");
+        assert_eq!(CRASH_EXIT_NAME, "crash_exit.bgsfile");
+        assert_eq!(CRASH_DONE_NAME, "crash_done.bgsmeta");
+    }
+
+    #[test]
+    fn handshake_names_follow_the_extension_rule() {
+        for (n, ext) in [
+            (MONITOR_START_NAME, META_EXT),
+            (MONITOR_LOCK_NAME, LOCK_EXT),
+            (MONITOR_PROGRESS_NAME, META_EXT),
+            (MONITOR_DONE_NAME, META_EXT),
+            (DUMP_CLAIM_NAME, META_EXT),
+            (CRASH_EXIT_NAME, FILE_EXT),
+            (CRASH_DONE_NAME, META_EXT),
+        ] {
+            assert_eq!(n.rsplit_once('.').map(|x| x.1), Some(ext), "{n}");
+            assert_eq!(n.matches('.').count(), 1, "{n}");
+        }
+    }
+
+    #[test]
+    fn claimants_and_dump_directory_names() {
+        for ok in ["monitor", "wer", "a_1", &"x".repeat(CLAIMANT_MAX_LEN)] {
+            assert!(is_claimant(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "Monitor",
+            "a-b",
+            "a.b",
+            "a b",
+            "a/b",
+            "..",
+            &"x".repeat(33),
+        ] {
+            assert!(!is_claimant(bad), "{bad:?}");
+        }
+        assert_eq!(dump_dir_claimant("dump-monitor"), Some("monitor"));
+        // A staging name, a bare prefix and a foreign name are not complete dumps.
+        assert_eq!(dump_dir_claimant("dump-monitor-tmp"), None);
+        assert_eq!(dump_dir_claimant("dump-"), None);
+        assert_eq!(dump_dir_claimant("dumpster"), None);
+        assert_eq!(dump_dir_claimant("parts"), None);
     }
 
     #[test]

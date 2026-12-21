@@ -21,7 +21,7 @@ use crate::claim::ClaimOutcome;
 use crate::panic_info::PanicInfo;
 use crate::session::Session;
 
-use super::resolve::{resolve, resolve_root, ResolvedEvidence};
+use super::resolve::{resolve, resolve_dir, ResolvedEvidence};
 use super::PendingSession;
 
 /// How many peers found live (`Held`) one scan probes before it stops looking.
@@ -128,7 +128,7 @@ pub fn find_pending_bounded(
             }
             Liveness::Dead => spent += 1,
         }
-        let ev = resolve_root(&generation_dir);
+        let ev = resolve_dir(&generation_dir);
         let session = PendingSession {
             generation: id,
             generation_dir: ev.generation_dir,
@@ -286,8 +286,11 @@ fn touched_recently(dir: &Path) -> bool {
 /// discards (DESIGN.md §5).
 ///
 /// **Never removes a live generation.** A generation is removed only if it is not
-/// `own`, has no marker, has not been touched for [`SWEEP_GRACE`] and its liveness
-/// lock can be taken (a `Held` lock is a live peer). The order is: take the lock,
+/// `own`, has no marker, no out-of-process writer is at work in it (a held
+/// `monitor.bgslock` or `dump_claim.bgsmeta`, a young `monitor_start.bgsmeta`, a
+/// fresh empty claim; a lock that reads `Unknown` waits out a grace period), has
+/// not been touched for [`SWEEP_GRACE`] and its liveness lock can be taken (a
+/// `Held` lock is a live peer). The order is: take the lock,
 /// rename the directory to a `.gc` name, re-check the marker inside it (renaming
 /// back if a non-empty one appeared), then remove it. A late creator's next step
 /// then fails on its vanished parent and restarts with a fresh id. On Windows the
@@ -317,6 +320,12 @@ pub fn gc_orphans(data_dir: &Path, own: Option<GenerationId>) {
                 continue;
             };
             if Some(id) == own || alive(id) {
+                continue;
+            }
+            // A writer other than the dead session may still be at work in the
+            // directory (a monitor finishing its dump, a helper): leave it alone.
+            let crash = layout::crash_dir(&layout::generation_dir(data_dir, id));
+            if super::writers::sweep_must_skip(&crash, &bugsee_evidence::bootclock::Stamp::now()) {
                 continue;
             }
             sweep(data_dir, id);
@@ -685,6 +694,16 @@ pub enum DiscardMode {
 /// Equivalent to [`discard_with`] with [`DiscardMode::Delete`].
 pub fn discard(data_dir: &Path, pending: &PendingSession) {
     discard_with(data_dir, pending, DiscardMode::Delete);
+}
+
+/// Discard a session whose evidence is spent, in the mode its writers allow:
+/// [`DiscardMode::Delete`] if no out-of-process writer is, or may be, alive in
+/// it, otherwise [`DiscardMode::Release`], which settles the session and keeps the
+/// evidence directory for [`gc_orphans`]. This is what every post-decision site
+/// uses (delivery, a report dropped by `before_send` or a blacklist, a duplicate,
+/// the attempts cap).
+pub fn settle(data_dir: &Path, pending: &PendingSession) {
+    discard_with(data_dir, pending, super::writers::discard_mode(pending));
 }
 
 /// [`discard`] with a choice of what is kept; see [`DiscardMode`].

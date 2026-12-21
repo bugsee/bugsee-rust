@@ -14,6 +14,7 @@ mod build;
 mod legacy;
 mod liveness;
 mod resolve;
+mod writers;
 
 use std::path::PathBuf;
 
@@ -25,13 +26,16 @@ pub use build::{build_report, build_report_with, BuildOptions, EXIT_ATTR_PREFIX}
 pub use legacy::remove_legacy;
 pub use liveness::{
     bump_attempts, claim_pending, collect_remainder, discard, discard_with, find_pending,
-    find_pending_bounded, gc_orphans, undo_attempt, DiscardMode,
+    find_pending_bounded, gc_orphans, settle, undo_attempt, DiscardMode,
 };
-pub use resolve::{resolve, ResolvedEvidence};
+pub use resolve::{resolve, DumpSource, ResolvedEvidence};
+pub use writers::{discard_mode, writer_state, writer_state_at, WriterState};
 
 // The evidence file names are defined once, in `bugsee_evidence::layout`.
+pub use bugsee_evidence::format::DumpLevel;
 pub use bugsee_evidence::layout::{CRASH_INFO_NAME, MINIDUMP_NAME, MODULES_NAME};
-pub use bugsee_evidence::parse::ModuleEntry;
+pub use bugsee_evidence::parse::{ExitClass, ModuleEntry};
+pub use build::{reported_exit_domain, REPORT_DESKTOP_EXIT_CLASSES};
 
 pub(crate) use liveness::heartbeat_path;
 
@@ -46,11 +50,14 @@ pub struct PendingSession {
     /// directory, holding its `parts/`, `crash/`, scope and context. It is **not**
     /// the directory to hand the capture readers: see [`Self::parts_dir`].
     pub generation_dir: PathBuf,
-    /// Path to a native minidump, if the crash handler wrote one.
+    /// Path to a native minidump, if one existed when the scan resolved the
+    /// session's evidence (a root-level one, or one of a complete dump directory).
+    /// The scan's view only: [`resolve`] re-reads the directory, and is what report
+    /// building and discarding use.
     pub minidump: Option<PathBuf>,
-    /// Path to the native crash-info marker, if present.
+    /// Path to the native crash-info marker, as the scan saw it.
     pub crash_info: Option<PathBuf>,
-    /// Path to a persisted panic snapshot, if the observer wrote one.
+    /// Path to a persisted panic snapshot, as the scan saw it.
     pub panic_info: Option<PathBuf>,
 }
 
@@ -265,6 +272,36 @@ mod tests {
                 (gid(2), SessionStatus::Abnormal)
             ]
         );
+    }
+
+    /// A dump that exists only in a complete `dump-<claimant>/` directory settles
+    /// the health record as a crash, as a root-level one does; a staging directory
+    /// does not count.
+    #[test]
+    fn a_directory_only_dump_counts_as_a_crash_for_the_health_record() {
+        use crate::health::SessionStatus;
+        let dir = tmp();
+        let id = gid(1);
+        marker(&dir, id, "0");
+        let crash = crash_dir(&dir, id);
+        let tmp = layout::dump_tmp(&crash, "monitor");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join(layout::MINIDUMP_NAME), "x").unwrap();
+        let pending = find_pending(&dir, None).pop().expect("pending");
+        assert_eq!(dead_status(&pending), SessionStatus::Abnormal);
+        let done = layout::dump_dir(&crash, "monitor");
+        std::fs::rename(&tmp, &done).unwrap();
+        assert_eq!(
+            dead_status(&pending),
+            SessionStatus::Abnormal,
+            "no crash_done.bgsmeta yet: not complete"
+        );
+        std::fs::write(
+            done.join(layout::CRASH_DONE_NAME),
+            "claimant=monitor\nlevel=off\n",
+        )
+        .unwrap();
+        assert_eq!(dead_status(&pending), SessionStatus::Crashed);
     }
 
     /// A dead session with a marker, heartbeat, attempt counter, a live health

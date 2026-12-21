@@ -19,14 +19,16 @@
 //!   last);
 //! * the same on a small alternate stack, where the unwind runs before the host and
 //!   is not repeated on the fatal branch;
-//! * a nested `abort()` from the host's handler: the original fault's ticket is
-//!   committed, the secondary has none (the chain slot keeps no more);
+//! * a nested `abort()` from the host's handler: finished through the set the
+//!   original fault began with, each sink under its own ticket, also when the SDK
+//!   relaunched inside the host handler;
 //! * a `SIGABRT` sent with `kill` (Linux tells it from `abort()`): committed under
 //!   `NONE`, header only;
 //! * a second fault in flight: `begin` hands back `NONE`, and the fatal sequence is
 //!   the one for an event without a ticket (the primary writes the whole report
 //!   first, then the secondary sends);
-//! * no marker path (a `fork()` child): `begin` runs and nothing else;
+//! * a `fork()` child: no sink of the parent is called, nothing is recorded, and the
+//!   host still gets the fault;
 //! * a failing or timed-out secondary changes nothing in the fatal and nested-abort
 //!   cases.
 //!
@@ -281,16 +283,17 @@ fn install(secondary: Option<Outcome>) -> bugsee_native::NativeHandler {
         ticket: 0,
         outcome: Outcome::Done,
     }));
+    bugsee_native::tap_flush_for_test(flush_tap);
+    let marker = PathBuf::from(std::env::var(PATH_ENV).expect("marker path"));
+    let mut config = bugsee_native::BackendConfig::new(marker);
     if let Some(outcome) = secondary {
-        bugsee_native::add_secondary_sink_for_test(Arc::new(Recorder {
+        config = config.with_sink(Arc::new(Recorder {
             name: "S",
             ticket: SECONDARY_TICKET,
             outcome,
         }));
     }
-    bugsee_native::tap_flush_for_test(flush_tap);
-    let marker = PathBuf::from(std::env::var(PATH_ENV).expect("marker path"));
-    bugsee_native::install(marker).expect("install handler")
+    bugsee_native::install_with(&bugsee_native::InProcessBackend, config).expect("install handler")
 }
 
 fn put_default_back() {
@@ -417,6 +420,21 @@ extern "C" fn host_kill_abort(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut l
             &si as *const libc::siginfo_t,
         );
     }
+}
+
+/// Relaunches into another session, then is sent a `SIGABRT` as `kill` delivers one.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+extern "C" fn host_relaunch_then_kill_abort(
+    sig: libc::c_int,
+    info: *mut libc::siginfo_t,
+    uc: *mut libc::c_void,
+) {
+    let next = format!(
+        "{}.relaunched",
+        std::env::var(PATH_ENV).expect("marker path")
+    );
+    std::mem::forget(bugsee_native::install(PathBuf::from(next)).expect("relaunch"));
+    host_kill_abort(sig, info, uc);
 }
 
 /// The host of the thread that faults first: it never leaves its handler, so the
@@ -654,6 +672,12 @@ fn run_as_child_if_requested() {
             let _handler = install(Some(Outcome::Done));
             fault_on_null();
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "sent_abort_after_relaunch" => {
+            install_host(host_relaunch_then_kill_abort, libc::SIGSEGV);
+            let _handler = install(Some(Outcome::Done));
+            fault_on_null();
+        }
         "small_alt_stack_recovered" => {
             install_host(host_recover, libc::SIGSEGV);
             let _handler = install(Some(Outcome::Done));
@@ -739,8 +763,10 @@ fn run_as_child_if_requested() {
             unsafe { libc::waitpid(pid, &mut status, 0) };
             std::process::exit(if libc::WIFSIGNALED(status) {
                 100 + libc::WTERMSIG(status)
-            } else {
+            } else if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
                 0
+            } else {
+                99
             });
         }
         "concurrent_recovered" => {
@@ -787,8 +813,9 @@ fn run_as_child_if_requested() {
         "recovered_no_alloc" => {
             install_host(host_recover_silent, libc::SIGSEGV);
             let marker = PathBuf::from(std::env::var(PATH_ENV).expect("marker path"));
-            bugsee_native::add_secondary_sink_for_test(Arc::new(&COUNTER));
-            let _handler = bugsee_native::install(marker).expect("install handler");
+            let config = bugsee_native::BackendConfig::new(marker).with_sink(Arc::new(&COUNTER));
+            let _handler = bugsee_native::install_with(&bugsee_native::InProcessBackend, config)
+                .expect("install handler");
             let p = guarded_page();
             COUNTING.with(|c| c.set(true));
             // SAFETY: deliberate fault the host recovers from. The real writer runs
@@ -808,8 +835,9 @@ fn run_as_child_if_requested() {
         }
         "fatal_no_alloc" => {
             let marker = PathBuf::from(std::env::var(PATH_ENV).expect("marker path"));
-            bugsee_native::add_secondary_sink_for_test(Arc::new(Snapshot));
-            let _handler = bugsee_native::install(marker).expect("install handler");
+            let config = bugsee_native::BackendConfig::new(marker).with_sink(Arc::new(Snapshot));
+            let _handler = bugsee_native::install_with(&bugsee_native::InProcessBackend, config)
+                .expect("install handler");
             // The in-flight flush runs after the last sink: report what was
             // allocated up to there, from inside the dying handler.
             bugsee_native::tap_flush_for_test(report_allocs);
@@ -1037,8 +1065,8 @@ fn unix_sink_sequences() {
 
     // A host that ends the process with `abort()` from inside its handler: the
     // nested handler completes the ORIGINAL fault's report. Its event is built
-    // from the chain slot, which keeps the primary's ticket only, so the
-    // secondary commits under none.
+    // from the chain slot, which keeps the whole ticket of the set the fault
+    // began with, so the secondary commits under its own ticket.
     let run = run_child("nested_abort");
     assert_eq!(run.ends, [] as [&str; 0], "nested_abort");
     assert_eq!(run.status.signal(), Some(libc::SIGABRT), "{:?}", run.status);
@@ -1047,7 +1075,7 @@ fn unix_sink_sequences() {
         "S:begin",
         "host",
         "P:fatal_decided(ticket)",
-        "S:commit(0)",
+        "S:commit(77)",
         "P:unwind(ticket)",
         "P:commit(ticket)",
         "flush",
@@ -1069,10 +1097,8 @@ fn unix_sink_sequences() {
 
     // The SDK relaunched into another session while the host handled the fault,
     // and the host then aborted: the original fault's frames go to the file its
-    // header is in, and the new session's file is untouched. (The nested handler
-    // loads the set of the new session, so the first session's sinks see no
-    // `commit`: the sink sets are not yet tracked per fault, which the later
-    // relaunch work does.)
+    // header is in, and the new session's file is untouched. The nested handler
+    // finishes the fault through the set it began with, not the newer one.
     let run = run_child("relaunch_in_host");
     assert_eq!(run.ends, [] as [&str; 0], "relaunch_in_host");
     assert_eq!(run.status.signal(), Some(libc::SIGABRT), "{:?}", run.status);
@@ -1080,9 +1106,21 @@ fn unix_sink_sequences() {
     assert!(run.frame_lines() > 1, "{:?}", run.marker);
     assert_eq!(run.relaunched, "");
     assert_eq!(run.marker.matches("signal=").count(), 1, "{:?}", run.marker);
-    // The first session's sinks began the fault; the second session's set (with
-    // no test sinks) finished it, and the flush ran once.
-    assert_eq!(run.log, ["P:begin", "S:begin", "host", "flush"]);
+    // The first session's sinks began the fault and finished it (the secondary
+    // under its own ticket), and the flush ran once.
+    assert_eq!(
+        run.log,
+        [
+            "P:begin",
+            "S:begin",
+            "host",
+            "P:fatal_decided(ticket)",
+            "S:commit(77)",
+            "P:unwind(ticket)",
+            "P:commit(ticket)",
+            "flush"
+        ]
+    );
 
     // A `SIGABRT` sent with `kill` from the host's handler (only Linux can tell it
     // from `abort()`): reported as itself, header only, committed under none (no
@@ -1113,6 +1151,19 @@ fn unix_sink_sequences() {
         );
         assert!(run.marker.contains("signal=6"), "{:?}", run.marker);
         assert_eq!(run.frame_lines(), 1, "header only: {:?}", run.marker);
+    }
+
+    // A `SIGABRT` sent with `kill` after the SDK relaunched inside the host handler
+    // is a crash of its own: it goes through the new session's set and file, and
+    // the first session's sinks are not told.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let run = run_child("sent_abort_after_relaunch");
+        assert_eq!(run.status.signal(), Some(libc::SIGABRT), "{:?}", run.status);
+        // (the new set has no test sinks; it runs the flush)
+        assert_eq!(run.log, ["P:begin", "S:begin", "host", "flush"]);
+        assert!(run.relaunched.contains("signal=6"), "{:?}", run.relaunched);
+        assert!(!run.marker.contains("signal=6"), "{:?}", run.marker);
     }
 
     // A small alternate stack: the frames are written BEFORE the host runs (so
@@ -1238,17 +1289,19 @@ fn unix_sink_sequences() {
         ]
     );
 
-    // No marker path (a fork child): `begin` is still called and nothing after it
-    // is, and so no flush either.
+    // A fork child: the fork hook cleared the marker path and the published sink
+    // set, so none of the parent's sinks (the tap on the primary, the secondary
+    // that may hold the parent's connection) is called in the child, the fault is
+    // still handed to the host, and nothing is recorded.
     let run = run_child("no_marker_path");
-    assert_eq!(run.ends, ["P:end", "S:end"], "no_marker_path");
+    assert_eq!(run.ends, [] as [&str; 0], "no_marker_path");
     let code = run.status.code();
     assert!(
         code == Some(100 + libc::SIGSEGV) || code == Some(100 + libc::SIGBUS),
         "{:?}",
         run.status
     );
-    assert_eq!(run.log, ["P:begin", "S:begin", "host(header)"]);
+    assert_eq!(run.log, ["host(header)"]);
     assert_eq!(run.marker, "");
 }
 

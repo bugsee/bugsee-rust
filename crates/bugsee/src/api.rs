@@ -184,6 +184,11 @@ impl Bugsee {
         config.rate_limit = options.rate_limit.clone();
         config.launch_recovery_budget = options.launch_recovery_budget;
         config.release_health = options.release_health;
+        config.dump_level = match options.dump_level {
+            crate::DumpLevel::Off => bugsee_core::recovery::DumpLevel::Off,
+            crate::DumpLevel::Minimal => bugsee_core::recovery::DumpLevel::Minimal,
+            crate::DumpLevel::Stacks => bugsee_core::recovery::DumpLevel::Stacks,
+        };
         config.app_identity = bugsee_core::model::environment::AppIdentity {
             package_id: options.app_package_id.clone(),
             version: options.app_version.clone(),

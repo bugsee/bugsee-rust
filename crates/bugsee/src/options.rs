@@ -19,7 +19,7 @@ use bugsee_core::reporting::ReportMeta;
 use bugsee_core::runtime::{BeforeBreadcrumb, BeforeSend};
 use bugsee_core::transport::Transport;
 
-use crate::CrashSignals;
+use crate::{CrashSignals, DumpLevel};
 
 /// Configuration passed to [`crate::Bugsee::launch_with`].
 pub struct LaunchOptions {
@@ -47,6 +47,7 @@ pub struct LaunchOptions {
     pub(crate) flush_at_exit: Option<Duration>,
     pub(crate) launch_recovery_budget: Duration,
     pub(crate) release_health: bool,
+    pub(crate) dump_level: crate::DumpLevel,
 }
 
 impl LaunchOptions {
@@ -77,6 +78,7 @@ impl LaunchOptions {
             flush_at_exit: None,
             launch_recovery_budget: bugsee_core::runtime::DEFAULT_LAUNCH_RECOVERY_BUDGET,
             release_health: false,
+            dump_level: crate::DumpLevel::default(),
         }
     }
 
@@ -403,6 +405,27 @@ impl LaunchOptions {
     /// in that order; the server deduplicates by signature whatever the order.
     pub fn launch_recovery_budget(mut self, budget: Duration) -> Self {
         self.launch_recovery_budget = budget;
+        self
+    }
+
+    /// The crash dump level (default [`DumpLevel::Minimal`]).
+    ///
+    /// * `Off`: today's evidence only.
+    /// * `Minimal`: every thread's frames as addresses, thread names, the
+    ///   exception record, the module list and the crashed thread's registers.
+    ///   Nothing from memory is uploaded.
+    /// * `Stacks`: the small minidump with stack memory and all registers, capped
+    ///   at 2 MB, no heap. It is uploaded and cannot be redacted. A full-memory dump
+    ///   is never offered.
+    ///
+    /// For now this decides one thing, on the recovering side: a dump that a
+    /// separate crash-writer process left for a crashed session is attached to its
+    /// report only if that writer recorded `Stacks` **and** this process is also at
+    /// `Stacks` (the narrower of the two applies). A minidump the in-process
+    /// handler wrote is attached as before, whatever the level. Choosing the level
+    /// for the writer itself arrives with the out-of-process monitor.
+    pub fn dump_level(mut self, level: DumpLevel) -> Self {
+        self.dump_level = level;
         self
     }
 
