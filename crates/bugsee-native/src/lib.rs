@@ -219,8 +219,8 @@ mod imp {
     /// store, the one thing a multithreaded child may safely do) and the handler
     /// then records nothing rather than something misattributed. The published sink
     /// set takes the same hook: the sinks and observers in it (and in the retired
-    /// ones) release what they share with the parent and the pointer is cleared, so
-    /// the child's handler has no secondary sink to call (see `sinks::fork_child`).
+    /// ones and the overflow stack) release what they share with the parent and the
+    /// pointer is cleared, so the child's handler has no secondary sink to call (see `sinks::fork_child`).
     #[cfg(unix)]
     fn install_fork_hook() {
         static ONCE: std::sync::Once = std::sync::Once::new();

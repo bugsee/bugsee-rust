@@ -155,8 +155,8 @@ static ON_EVENT: AtomicUsize = AtomicUsize::new(0);
 /// The set of the last event the host may still recover from (an invalid-parameter
 /// event whose host handler is running), kept counted in flight from the event to
 /// its settle point, so a relaunch cannot close its sinks before a late `retract`.
-/// Written under the owner lock; released by the settle point, by the next event
-/// that replaces it, or by [`uninstall`].
+/// Swapped under the owner lock by events and the settle point, and without it by
+/// install and uninstall; every access is a swap, so each held set is left once.
 static HELD: AtomicPtr<SinkSet> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Stop holding the set kept in [`HELD`], if any.
