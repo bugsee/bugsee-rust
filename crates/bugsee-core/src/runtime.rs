@@ -342,10 +342,12 @@ struct Shared {
     /// worker that already did its one pass runs another.
     launch_deferred: AtomicBool,
     launch_wait_ms: AtomicU64,
-    /// Set when a pass deferred a session because a writer other than the dead
-    /// process was still at work in it (the worker re-scans, throttled, rather
-    /// than waiting). Not `launch_deferred`, which has no throttle.
-    writers_deferred: AtomicBool,
+    /// The generations a pass deferred because a writer other than the dead
+    /// process was still at work in them (the worker looks at exactly these again,
+    /// throttled, rather than waiting; looking at every session again would
+    /// re-deliver one that could not be queued). Not `launch_deferred`, which has
+    /// no throttle.
+    writers_deferred: ForkLock<BTreeSet<GenerationId>>,
     /// How recovery builds reports: the dump level it bundles at.
     build_options: recovery::BuildOptions,
     /// This session's health record (issue #12); `None` unless release health is
@@ -559,12 +561,14 @@ impl ForkLockable for Shared {
         self.delivered_stuck.fork_lock();
         self.launch_plan.fork_lock();
         self.launch_attempted.fork_lock();
+        self.writers_deferred.fork_lock();
         self.health.fork_lock();
         self.limiter.fork_lock();
     }
     fn fork_unlock(&self) {
         self.limiter.fork_unlock();
         self.health.fork_unlock();
+        self.writers_deferred.fork_unlock();
         self.launch_attempted.fork_unlock();
         self.launch_plan.fork_unlock();
         self.delivered_stuck.fork_unlock();
@@ -721,7 +725,7 @@ impl Recorder {
             launch_done: AtomicBool::new(false),
             launch_deferred: AtomicBool::new(false),
             launch_wait_ms: AtomicU64::new(0),
-            writers_deferred: AtomicBool::new(false),
+            writers_deferred: ForkLock::new(BTreeSet::new()),
             build_options: recovery::BuildOptions::default().with_dump_level(config.dump_level),
             health: ForkLock::new(None),
             health_errors: AtomicU64::new(0),
@@ -1671,6 +1675,32 @@ fn run_recovery(
     }
 }
 
+/// Look again at exactly the sessions a writer held up (the worker's throttled
+/// re-scan): any other pending session was already handled by an earlier pass, and
+/// one that could not be queued then must not be reported again.
+fn rescan_deferred(
+    shared: &Shared,
+    data_dir: &Path,
+    own: Option<GenerationId>,
+    heartbeat_of: Option<&Path>,
+    only: &BTreeSet<GenerationId>,
+) {
+    if crate::crash_flush::is_dying() {
+        return;
+    }
+    if let Some(marker) = heartbeat_of {
+        touch_heartbeat(marker);
+    }
+    for pending in recovery::find_pending(data_dir, own) {
+        if crate::crash_flush::is_dying() {
+            return;
+        }
+        if only.contains(&pending.generation) {
+            recover_claimed(shared, data_dir, &pending, false, None);
+        }
+    }
+}
+
 /// Claim one pending session and recover it. Returns whether this process won the
 /// claim: a session another process holds is skipped. `launch_pass` applies the
 /// launch path's dedup and queue cap to the recovered report. `wait_until` is how
@@ -1702,7 +1732,7 @@ fn recover_claimed(
         // a re-scan that began earlier would find the claim still held and skip.
         drop(claim);
         shared.launch_attempted.lock().remove(&pending.generation);
-        shared.writers_deferred.store(true, Ordering::SeqCst);
+        shared.writers_deferred.lock().insert(pending.generation);
         return true;
     }
     // Count the attempt *before* processing: a corrupt session that panics or
@@ -2111,12 +2141,11 @@ fn worker_loop(
         }
         // Sessions a writer held up: look again, at most every couple of seconds.
         if let Some(dir) = &recover_dir {
-            if Instant::now() >= next_writer_rescan
-                && shared.writers_deferred.swap(false, Ordering::SeqCst)
-            {
+            if Instant::now() >= next_writer_rescan && !shared.writers_deferred.lock().is_empty() {
                 next_writer_rescan = Instant::now() + WRITER_RESCAN_EVERY;
+                let only = std::mem::take(&mut *shared.writers_deferred.lock());
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_recovery(&shared, dir, generation, marker.as_deref(), true);
+                    rescan_deferred(&shared, dir, generation, marker.as_deref(), &only);
                 }));
                 let _ = upload_tx.send(UploadMsg::Wake);
             }

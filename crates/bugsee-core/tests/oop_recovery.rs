@@ -1028,3 +1028,39 @@ fn a_stamp_an_hour_ahead_is_given_up_within_the_ceiling_of_fixture_time() {
     }
     holder.end();
 }
+
+/// The worker's re-scan looks at the deferred sessions only: a session it could
+/// not queue (here, a read-only queue directory) is held in memory once, not once
+/// per re-scan while some other session waits on its writer.
+#[cfg(unix)]
+#[test]
+fn a_rescan_for_a_deferred_session_does_not_redeliver_an_unqueueable_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new();
+    seed_crashed(&dir.0, 1);
+    seed_crashed(&dir.0, 2);
+    let queue = dir.0.join("queue");
+    std::fs::create_dir_all(&queue).unwrap();
+    std::fs::set_permissions(&queue, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = queue.join(".w");
+    if std::fs::write(&probe, b"").is_ok() {
+        // Running as root: a read-only directory does not stop us; nothing to test.
+        let _ = std::fs::remove_file(&probe);
+        std::fs::set_permissions(&queue, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let crash2 = common::crash_dir(&dir.0, 2);
+    let holder = Holder::start(&crash2, None);
+
+    let transport = Arc::new(MockTransport::default());
+    let recorder = launch(&dir.0, &transport, |c| {
+        c.launch_recovery_budget = Duration::ZERO;
+    });
+    // Several re-scan intervals with session 2 still held.
+    std::thread::sleep(Duration::from_millis(7000));
+    let sent = uploads(&transport);
+    holder.end();
+    drop(recorder);
+    std::fs::set_permissions(&queue, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(sent <= 1, "session 1 was reported {sent} times");
+}

@@ -346,7 +346,9 @@ pub fn claim_monitor_lock(crash: &Path) -> Result<Claim, Skip> {
 /// thread of this one, is [`Skip::Held`]. Anything that stops the lock being taken
 /// at all is [`Skip::Unavailable`], never permission to write.
 ///
-/// Errors only for an invalid claimant name.
+/// Errors for an invalid claimant name, and when the claimant record cannot be
+/// written once the lock is won (a full volume): the claim is then released and
+/// nothing was staged, so the caller writes no dump.
 pub fn claim_dump(crash: &Path, claimant: &str) -> io::Result<ClaimResult> {
     if !layout::is_claimant(claimant) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad claimant"));
