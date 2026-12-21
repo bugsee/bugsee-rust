@@ -67,8 +67,9 @@ host's `LaunchOptions` identity and `sdk.options`. What fills where with it:
 ¹ iOS, iPadOS, tvOS, visionOS, watchOS. `UIDevice`/`UIScreen` are main-thread-only, so
 battery and display metrics are left to the host's Swift layer, as are Android's
 (Java-only services). ² Only when the host has Foundation loaded. ³ Only in an AppKit
-app: querying displays connects a process to the window server, which the SDK never does
-for a command-line tool. ⁴ Logical size and scale only when the thread is per-monitor
+app (AppKit loaded and the executable inside an `.app` bundle): querying displays connects
+a process to the window server, which the SDK never does for a command-line tool or
+daemon, even one that links AppKit. ⁴ Logical size and scale only when the thread is per-monitor
 DPI-aware or DPI-unaware; a system-aware one gets pixels only.
 
 Free memory, free disk (of the data directory's volume only), battery, low power mode,

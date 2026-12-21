@@ -278,25 +278,54 @@ pub fn installation_id(data_dir: Option<&Path>) -> Option<String> {
     if let Some(existing) = read() {
         return Some(existing);
     }
-    let id = new_uuid_v4();
-    // Written whole to a temp file, then published with `hard_link`, which
-    // fails if the name exists: the first launch to publish wins, and every
-    // racing launch adopts its id instead of replacing it (an id already sent
-    // must stay the stored one). A reader never sees a torn file.
-    let tmp = path.with_extension(format!("tmp.{}", bugsee_core::util::random_hex(4)));
-    std::fs::write(&tmp, &id).ok()?;
-    let published = match std::fs::hard_link(&tmp, &path) {
-        Ok(()) => Some(id),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match read() {
-            Some(winner) => Some(winner),
-            // What is there is not an id (a corrupt file): replace it.
-            None => std::fs::rename(&tmp, &path).ok().and_then(|()| read()),
-        },
-        // A file system without hard links (FAT, some network shares):
-        // replace, then adopt whatever is stored.
-        Err(_) => std::fs::rename(&tmp, &path).ok().and_then(|()| read()),
-    };
-    let _ = std::fs::remove_file(&tmp);
+    // Minting (or replacing a corrupt file) happens under an exclusive lock
+    // file, so racing first launches cannot each publish their own id: the
+    // holder publishes, the others wait for it and adopt what is stored. That
+    // works on any file system (no hard links needed). A launch that cannot
+    // get the lock in time reports no id rather than an unpublished one.
+    let lock = dir.join(format!("{INSTALLATION_ID_FILE}.lock"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+        {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Some(published) = read() {
+                    return Some(published);
+                }
+                // A holder that died mid-publish leaves the lock behind;
+                // publishing takes microseconds, so an old lock is stale.
+                let stale = std::fs::metadata(&lock)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > std::time::Duration::from_secs(10));
+                if stale {
+                    let _ = std::fs::remove_file(&lock);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
+    let published = read().or_else(|| {
+        let id = new_uuid_v4();
+        // Whole file, then rename: a reader never sees a torn id. Replacing is
+        // safe here, every writer holds the lock.
+        let tmp = path.with_extension(format!("tmp.{}", bugsee_core::util::random_hex(4)));
+        let written = std::fs::write(&tmp, &id).is_ok() && std::fs::rename(&tmp, &path).is_ok();
+        // Also on failure: a full disk must not collect one stray file a launch.
+        let _ = std::fs::remove_file(&tmp);
+        written.then_some(id)
+    });
+    let _ = std::fs::remove_file(&lock);
     published
 }
 
@@ -520,6 +549,30 @@ mod host_facts_tests {
         assert_eq!(&first[14..15], "4", "version 4");
         assert!("89ab".contains(&first[19..20]), "RFC 4122 variant");
         assert_eq!(installation_id(Some(&dir)).as_deref(), Some(first.as_str()));
+
+        // A corrupt file is replaced rather than reported, by one launch only.
+        std::fs::write(dir.join(INSTALLATION_ID_FILE), "not-a-uuid").unwrap();
+        let racers: Vec<String> = (0..8)
+            .map(|_| {
+                let dir = dir.clone();
+                std::thread::spawn(move || installation_id(Some(&dir)).unwrap())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect();
+        assert!(racers.windows(2).all(|w| w[0] == w[1]), "one replacement");
+        assert_ne!(racers[0], first);
+
+        // A stale lock (a launch that died mid-publish) does not block forever.
+        std::fs::remove_file(dir.join(INSTALLATION_ID_FILE)).unwrap();
+        let lock = dir.join(format!("{INSTALLATION_ID_FILE}.lock"));
+        let old = std::fs::File::create(&lock).unwrap();
+        old.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+            .unwrap();
+        drop(old);
+        assert!(installation_id(Some(&dir)).is_some(), "stale lock broken");
+        assert!(!lock.exists(), "lock released");
 
         // A corrupt file is replaced rather than reported.
         std::fs::write(dir.join(INSTALLATION_ID_FILE), "not-a-uuid").unwrap();

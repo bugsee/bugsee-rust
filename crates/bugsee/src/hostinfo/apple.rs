@@ -18,8 +18,9 @@
 //! app is instead asked of the Objective-C runtime: `objc_getClass` finds a
 //! class only once its framework is loaded, so `NSProcessInfo` exists only with
 //! Foundation and `NSApplication` only with AppKit. Low Power Mode is read only
-//! with Foundation loaded, and the displays only with AppKit loaded: a
-//! command-line tool never queries the window server on the SDK's account
+//! with Foundation loaded, and the displays only with AppKit loaded AND the
+//! executable inside an `.app` bundle: a command-line tool or daemon, even one
+//! linking AppKit, never queries the window server on the SDK's account
 //! (loading CoreGraphics does not connect to it; querying displays does).
 //!
 //! UIKit (`UIDevice` battery, `UIScreen` metrics) is deliberately absent: those
@@ -260,16 +261,23 @@ pub(crate) fn debugger_attached() -> Option<bool> {
     kinfo_self().map(|(_, traced)| traced)
 }
 
-/// The iOS SDK's jailbreak probe: the files a jailbreak leaves behind. Not
-/// meaningful on macOS (`None`, reported as `false`) or in the simulator,
-/// which runs on a Mac that may well have `/usr/sbin/sshd`.
+/// The iOS SDK's jailbreak probe: the files a jailbreak leaves behind.
+///
+/// Not meaningful (`None`, reported as `false`) wherever the process actually
+/// runs on macOS, which ships `/usr/sbin/sshd` and `/usr/libexec/sftp-server`
+/// on every install: macOS itself, Mac Catalyst (`target_abi = "macabi"`), and
+/// an unmodified iPhone/iPad build on Apple silicon (`isiOSAppOnMac`). In the
+/// simulator, which also runs on a Mac, `false`.
 pub(crate) fn jailbreak() -> Option<bool> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_abi = "macabi"))]
     return None;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_abi = "macabi")))]
     {
         if cfg!(target_abi = "sim") || std::env::var_os("SIMULATOR_DEVICE_NAME").is_some() {
             return Some(false);
+        }
+        if process_info_flag(c"isiOSAppOnMac") == Some(true) {
+            return None;
         }
         const PATHS: [&str; 7] = [
             "/Applications/Cydia.app",
@@ -334,6 +342,15 @@ pub(crate) fn is_app_extension() -> bool {
     })
 }
 
+/// Whether the executable is inside an `.app` bundle (`Foo.app/Contents/MacOS/Foo`).
+#[cfg(target_os = "macos")]
+fn in_app_bundle() -> bool {
+    std::env::current_exe().ok().is_some_and(|p| {
+        p.ancestors()
+            .any(|a| a.extension().is_some_and(|e| e == "app"))
+    })
+}
+
 /// Every preferred language, as the system spells them (`en-US`, `zh-Hans-CN`).
 pub(crate) fn preferred_languages() -> Vec<String> {
     // SAFETY: "Copy" returns a +1 array, released once; elements are borrowed
@@ -386,10 +403,16 @@ fn class_loaded(name: &CStr) -> bool {
     !unsafe { objc_getClass(name.as_ptr()) }.is_null()
 }
 
-/// `NSProcessInfo.processInfo.isLowPowerModeEnabled` through the Objective-C
-/// runtime, when Foundation is loaded and the OS has the property (macOS 12+,
-/// iOS 9+, watchOS, visionOS; tvOS does not).
+/// `NSProcessInfo.processInfo.isLowPowerModeEnabled`, when Foundation is
+/// loaded and the OS has the property (macOS 12+, iOS 9+, watchOS, visionOS;
+/// tvOS does not).
 pub(crate) fn low_power_mode() -> Option<bool> {
+    process_info_flag(c"isLowPowerModeEnabled")
+}
+
+/// A Boolean property of `NSProcessInfo.processInfo`, through the Objective-C
+/// runtime: `None` when Foundation is not loaded or the OS lacks the property.
+fn process_info_flag(property: &CStr) -> Option<bool> {
     type SendObj = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
     type SendSelBool = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i8;
     type SendBool = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8;
@@ -405,7 +428,7 @@ pub(crate) fn low_power_mode() -> Option<bool> {
         }
         let shared = sel_registerName(c"processInfo".as_ptr());
         let responds = sel_registerName(c"respondsToSelector:".as_ptr());
-        let low_power = sel_registerName(c"isLowPowerModeEnabled".as_ptr());
+        let getter = sel_registerName(property.as_ptr());
         let msg_send = objc_msgSend as unsafe extern "C" fn();
         let send_obj: SendObj = std::mem::transmute(msg_send);
         let info = send_obj(cls, shared);
@@ -413,11 +436,11 @@ pub(crate) fn low_power_mode() -> Option<bool> {
             return None;
         }
         let send_sel_bool: SendSelBool = std::mem::transmute(msg_send);
-        if send_sel_bool(info, responds, low_power) == 0 {
+        if send_sel_bool(info, responds, getter) == 0 {
             return None;
         }
         let send_bool: SendBool = std::mem::transmute(msg_send);
-        Some(send_bool(info, low_power) != 0)
+        Some(send_bool(info, getter) != 0)
     }
 }
 
@@ -525,8 +548,12 @@ pub(crate) fn screens() -> (Option<Screen>, Vec<Screen>) {
         fn CGDisplayModeRelease(mode: CFTypeRef);
     }
     // Querying displays connects the process to the window server: a GUI app
-    // already is, a command-line tool must not be made to.
-    if !class_loaded(c"NSApplication") {
+    // already is, a command-line tool or daemon must not be made to. AppKit
+    // being loaded is not enough (a CLI may link it for NSImage or
+    // NSWorkspace), so the executable must also live in an `.app` bundle. The
+    // `NSApp` global would say it outright, but reading it needs `dlsym` or
+    // linking AppKit, and neither is acceptable here.
+    if !class_loaded(c"NSApplication") || !in_app_bundle() {
         return (None, Vec::new());
     }
     // SAFETY: the display list buffer is the size passed; each mode is a +1
@@ -646,7 +673,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn displays_are_read_once_appkit_is_loaded() {
+    fn displays_are_read_only_in_an_appkit_app() {
         // A plain test binary has no AppKit: nothing is read, so the SDK never
         // connects a command-line tool to the window server.
         if !class_loaded(c"NSApplication") {
@@ -657,6 +684,12 @@ mod tests {
         let handle = unsafe { libc::dlopen(appkit.as_ptr(), libc::RTLD_LAZY) };
         assert!(!handle.is_null(), "AppKit must load on macOS");
         assert!(class_loaded(c"NSApplication"));
+        if !in_app_bundle() {
+            // AppKit alone does not make a GUI app: a CLI linking it for
+            // NSImage must not be connected to the window server either.
+            assert_eq!(screens(), (None, Vec::new()));
+            return;
+        }
         let (main, all) = screens();
         // A headless runner may have no display; what is reported must be sane.
         for s in &all {

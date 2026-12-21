@@ -688,6 +688,14 @@ impl Recorder {
         };
         let mode = if disk.is_some() { "Disk" } else { "Memory" };
         env.sdk.options.insert("storage_mode".into(), mode.into());
+        // `data_dir_source` names the step that produced the directory IN USE,
+        // as the facade's `StorageStatus::source` does: with no directory in
+        // use there is none, whichever step picked the one that failed.
+        if disk.is_none() {
+            if let Some(source) = env.sdk.options.get_mut("data_dir_source") {
+                *source = "None".into();
+            }
+        }
         let scrubber = config
             .scrub
             .enabled
@@ -1840,7 +1848,7 @@ fn recover_one(
     // Not re-sampled: what this process reads now describes the new run, and
     // `for_recovered_session` clears the instantaneous facts anyway.
     let mut env = shared.env.clone();
-    env.for_recovered_session(built.session_app.take(), data_dir == shared.data_dir);
+    env.for_recovered_session(built.session_app.take(), data_dir == shared.data_dir, end);
     // Scrubbed here, once: the recovered crash's capture channels, crash.json and
     // metadata all pass through `assemble_docs`, whichever way it is delivered.
     let assembled = reporting::assemble_scrubbed(

@@ -481,7 +481,14 @@ impl Environment {
     /// uptime) were taken in this process, not the dead one, and are cleared
     /// rather than reported as if they were the crash's: free memory after a
     /// relaunch says nothing about an out-of-memory kill. Slow-moving facts
-    /// (OS, hardware, locale, displays) are kept.
+    /// (OS, hardware, locale, displays) are kept, except a `boot_time` later
+    /// than `ended_at` (epoch ms, the dead session's last activity): the
+    /// machine rebooted since, so it is this boot's, not the crash's.
+    ///
+    /// What is kept describes THIS run where it may have changed in between:
+    /// an OS update that rebooted the machine, or an SDK upgrade, shows its
+    /// new `platform.version`/`build`/`kernel_version` and `sdk.*` here. Only
+    /// the app identity is persisted with a session today.
     ///
     /// `saved` is the app identity the dead session persisted, when it did: it
     /// ran the release that died, which after an update is not this one. Only
@@ -489,7 +496,15 @@ impl Environment {
     /// `platform.locale`. `same_installation` is false when the session is
     /// recovered from another data directory (a previous default location),
     /// whose installation id may not be this one: the id is then omitted.
-    pub fn for_recovered_session(&mut self, saved: Option<App>, same_installation: bool) {
+    pub fn for_recovered_session(
+        &mut self,
+        saved: Option<App>,
+        same_installation: bool,
+        ended_at: i64,
+    ) {
+        if self.hardware.boot_time.is_some_and(|boot| boot > ended_at) {
+            self.hardware.boot_time = None;
+        }
         self.platform.memory_free = None;
         self.platform.disk_free = None;
         self.hardware.battery = None;
@@ -869,6 +884,7 @@ mod tests {
                 "1",
                 &HostFacts {
                     device_id: Some("this-install".into()),
+                    boot_time: Some(1_000),
                     volatile: VolatileFacts {
                         memory_free: Some(3200),
                         disk_free: Some(9000),
@@ -911,7 +927,7 @@ mod tests {
             debugger_attached: Some(false),
             ..Default::default()
         };
-        env.for_recovered_session(Some(saved), true);
+        env.for_recovered_session(Some(saved), true, 2_000);
         assert_eq!(
             env.app.version.as_deref(),
             Some("1.0"),
@@ -936,9 +952,19 @@ mod tests {
 
         // No saved identity: this run's; another directory: no installation id.
         let mut env = launch();
-        env.for_recovered_session(None, false);
+        env.for_recovered_session(None, false, 2_000);
         assert_eq!(env.app.version.as_deref(), Some("2.0"));
         assert_eq!(env.hardware.device_id, None);
+        assert_eq!(
+            env.hardware.boot_time,
+            Some(1_000),
+            "booted before the crash"
+        );
+
+        // Rebooted since the session ended: this boot is not the crash's.
+        let mut env = launch();
+        env.for_recovered_session(None, true, 500);
+        assert_eq!(env.hardware.boot_time, None);
     }
 
     #[test]
