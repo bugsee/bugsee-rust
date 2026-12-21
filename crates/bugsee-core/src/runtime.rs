@@ -330,9 +330,10 @@ struct Shared {
     /// The launch-path recovery pass to run, taken by
     /// [`Recorder::recover_on_launch_path`]; `None` when not armed.
     launch_plan: ForkLock<Option<LaunchPlan>>,
-    /// Generations the launch-path pass claimed, which the worker's pass skips:
-    /// one it could only hold in memory still has its evidence on disk, and doing
-    /// it again would report it twice.
+    /// Generations a pass claimed and took past the wait for writers (the launch
+    /// pass from its claim on; the worker's passes once they are past the wait),
+    /// which later passes skip: one that could only be held in memory still has its
+    /// evidence on disk, and doing it again would report it twice.
     launch_attempted: ForkLock<BTreeSet<GenerationId>>,
     /// Whether the worker holds its own recovery until the launch-path pass is
     /// over (it is armed and the pass has not finished).
@@ -1640,7 +1641,7 @@ fn install_crash_flush(tx: &Sender<Msg>) -> Option<CrashFlush> {
 ///
 /// `heartbeat_of` is this session's marker, touched as the pass makes progress so a
 /// peer does not take a long recovery for a dead session. With `skip_launch_pass`,
-/// generations the launch-path pass already claimed are left alone.
+/// generations a pass already took past the wait are left alone.
 fn run_recovery(
     shared: &Shared,
     data_dir: &Path,
@@ -1698,7 +1699,9 @@ fn rescan_deferred(
     }
     impl Drop for Unsettled<'_> {
         fn drop(&mut self) {
-            let mut back = self.shared.writers_deferred.lock();
+            // No two locks are held at once (the fork hook takes them in a fixed
+            // order): decide first, with nothing held, then insert.
+            let mut back = Vec::new();
             for id in &self.left {
                 // Another pass that got past the wait owns it now.
                 if self.shared.launch_attempted.lock().contains(id) {
@@ -1708,8 +1711,11 @@ fn rescan_deferred(
                     .join(layout::ALIVE_NAME);
                 // An unreadable answer is never "gone".
                 if marker.try_exists().unwrap_or(true) {
-                    back.insert(*id);
+                    back.push(*id);
                 }
+            }
+            if !back.is_empty() {
+                self.shared.writers_deferred.lock().extend(back);
             }
         }
     }
