@@ -315,6 +315,16 @@ BugseeStatus bugsee_options_set_scrubbing(BugseeOptions *options, int32_t enable
 BugseeStatus bugsee_options_set_rate_limiting(BugseeOptions *options, int32_t enabled);
 
 /*
+ Whether the application is a debug build (`environment.app.debug`). Unset,
+ the field is omitted: only the host knows how it was built.
+
+ # Safety
+ `options` must be a live handle from `bugsee_options_new` that no other
+ thread is using (NULL is `INVALID_ARGUMENT`). Any non-zero `debug` is true.
+ */
+BugseeStatus bugsee_options_set_app_debug(BugseeOptions *options, int32_t debug);
+
+/*
  Release-health session tracking. Default off.
 
  # Safety

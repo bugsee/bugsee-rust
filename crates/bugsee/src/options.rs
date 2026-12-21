@@ -28,6 +28,7 @@ pub struct LaunchOptions {
     pub(crate) app_version: Option<String>,
     pub(crate) app_build: Option<String>,
     pub(crate) app_package_id: Option<String>,
+    pub(crate) app_debug: Option<bool>,
     pub(crate) data_dir: Option<PathBuf>,
     pub(crate) max_window: Duration,
     pub(crate) max_bytes: u64,
@@ -58,6 +59,7 @@ impl LaunchOptions {
             app_version: None,
             app_build: None,
             app_package_id: None,
+            app_debug: None,
             data_dir: None,
             max_window: Duration::from_secs(60),
             max_bytes: 8 << 20,
@@ -323,6 +325,57 @@ impl LaunchOptions {
     pub fn app_package_id(mut self, package_id: impl Into<String>) -> Self {
         self.app_package_id = Some(package_id.into());
         self
+    }
+
+    /// Whether this is a debug build of the application (`app.debug`). The SDK
+    /// cannot tell — its own `debug_assertions` describe how the SDK was
+    /// compiled, not your crate — so pass `cfg!(debug_assertions)` from your
+    /// code, where it describes your build. Unset, the field is omitted.
+    pub fn app_debug(mut self, debug: bool) -> Self {
+        self.app_debug = Some(debug);
+        self
+    }
+
+    /// The effective configuration, for `environment.sdk.options`: what the
+    /// mobile SDKs report there, so a report says how the SDK that produced it
+    /// was set up. Values only, never callbacks or secrets: a callback is
+    /// reported as present or not, and the endpoint and data directory not at
+    /// all (they can name internal hosts and user paths).
+    pub(crate) fn effective_options(
+        &self,
+        data_dir_source: DataDirSource,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        use serde_json::json;
+        let ms = |d: Duration| json!(d.as_millis() as u64);
+        let mut m = serde_json::Map::new();
+        let mut put = |k: &str, v: serde_json::Value| {
+            m.insert(k.to_string(), v);
+        };
+        put("max_window_ms", ms(self.max_window));
+        put("max_bytes", json!(self.max_bytes));
+        put("max_events", json!(self.max_events));
+        put("rotate_interval_ms", ms(self.rotate_interval));
+        put("crash_signals", json!(self.crash_signals.resolve().bits()));
+        put(
+            "report_panics_from_hook",
+            json!(self.report_panics_from_hook),
+        );
+        put("system_telemetry", json!(self.system_telemetry));
+        put("sample_rate", json!(self.sample_rate));
+        put("scrubbing", json!(self.scrub.enabled));
+        put("rate_limiting", json!(self.rate_limit.enabled));
+        put("release_health", json!(self.release_health));
+        put("launch_recovery_budget_ms", ms(self.launch_recovery_budget));
+        if let Some(t) = self.flush_at_exit {
+            put("flush_at_exit_ms", ms(t));
+        }
+        put("custom_endpoint", json!(self.endpoint.is_some()));
+        put("custom_transport", json!(self.transport.is_some()));
+        put("before_send", json!(self.before_send.is_some()));
+        put("before_breadcrumb", json!(self.before_breadcrumb.is_some()));
+        put("on_report_dropped", json!(self.on_report_dropped.is_some()));
+        put("data_dir_source", json!(format!("{data_dir_source:?}")));
+        m
     }
 
     /// How long `launch` waits for the previous run's crash reports to be

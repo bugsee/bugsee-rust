@@ -167,6 +167,7 @@ fn seed(data: &Path, ev: Evidence) {
                 package_id: Some("golden-app".into()),
                 version: Some("1.2.3".into()),
                 build: Some("456".into()),
+                ..Default::default()
             },
             errors: Vec::new(),
         };

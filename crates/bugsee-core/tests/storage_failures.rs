@@ -138,6 +138,27 @@ fn missing_uncreatable_directory_runs_in_memory_and_still_reports() {
 }
 
 #[test]
+fn a_memory_fallback_is_what_the_environment_options_say() {
+    let dir = TempDir::new();
+    let transport = Arc::new(MockTransport::default());
+    // Probing would pass (the facade resolved it), but the store cannot open.
+    let mut config = RecorderConfig::new(blocked_path(&dir.path), "T");
+    config
+        .sdk_options
+        .insert("data_dir_source".into(), "Explicit".into());
+    let recorder = Recorder::launch(config, transport.clone()).expect("launch");
+    assert_eq!(recorder.storage_mode(), StorageMode::Memory);
+    assert_eq!(report_and_flush(&recorder, &transport), 1);
+
+    let registered = transport.session_environments.lock().unwrap();
+    let env: serde_json::Value =
+        serde_json::from_slice(registered.first().expect("a session was registered")).unwrap();
+    let options = &env["sdk"]["options"];
+    assert_eq!(options["storage_mode"], "Memory", "{options}");
+    assert_eq!(options["data_dir_source"], "None", "{options}");
+}
+
+#[test]
 fn memory_only_config_skips_the_disk_entirely() {
     let dir = TempDir::new();
     let transport = Arc::new(MockTransport::default());

@@ -500,6 +500,7 @@ mod tests {
                 package_id: Some("app".into()),
                 version: Some("1.2.3".into()),
                 build: Some("45".into()),
+                ..Default::default()
             },
         )
     }

@@ -48,6 +48,7 @@ fn full_public_api_flow() {
     let mock = Arc::new(MockTransport::default());
     let options = LaunchOptions::new("APP_TOKEN_XYZ")
         .data_dir(&dir.path)
+        .app_debug(true)
         .with_transport(mock.clone());
 
     let guard = Bugsee::launch_with(options).expect("launch");
@@ -148,6 +149,53 @@ fn full_public_api_flow() {
             );
             assert!(platform["locale"].is_string(), "{platform}");
         }
+
+        // Parity with the mobile SDKs' environment (see
+        // bugsee-core/src/model/environment.rs). Required where every host of
+        // the platform resolves them; battery, screens and locale details
+        // depend on the machine and are covered by the unit tests.
+        let env = &req["environment"];
+        let hw = &env["hardware"];
+        let app = &env["app"];
+        assert!(platform["release_name"].is_string(), "{platform}");
+        assert_eq!(platform["jailbreak"], false, "{platform}");
+        assert!(hw["boot_time"].as_i64().unwrap_or(0) > 0, "{hw}");
+        let device_id = hw["device_id"].as_str().expect("installation id");
+        assert_eq!(device_id.len(), 36, "{device_id}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path.join("installation_id")).unwrap(),
+            device_id,
+            "the id is the one kept in the data directory"
+        );
+        assert!(app["uptime_s"].as_u64().is_some_and(|u| u < 3600), "{app}");
+        // A Boolean either way: running the suite under a debugger is legitimate.
+        assert!(app["debugger_attached"].is_boolean(), "{app}");
+        assert_eq!(app["debug"], true, "set by LaunchOptions::app_debug");
+        assert_eq!(app["locale"], platform["locale"], "{app}");
+        let options = &env["sdk"]["options"];
+        assert_eq!(options["custom_transport"], true, "{options}");
+        assert_eq!(options["sample_rate"], 1.0, "{options}");
+        assert_eq!(options["data_dir_source"], "Explicit", "{options}");
+        assert_eq!(options["storage_mode"], "Disk", "{options}");
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            assert!(platform["build"].is_string(), "{platform}");
+            assert!(hw["chipset"].is_string(), "{hw}");
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(app["extension"], false, "{app}");
+
+        // The session registration carries the same environment (as on iOS and
+        // Android, where both are built by the same function).
+        let sessions = mock.session_environments.lock().unwrap();
+        let session: Value = serde_json::from_slice(sessions.first().expect("registered"))
+            .expect("session environment is JSON");
+        assert_eq!(session["hardware"]["device_id"], device_id);
+        assert_eq!(
+            session["platform"]["release_name"],
+            platform["release_name"]
+        );
+        assert_eq!(session["sdk"]["options"], *options);
     }
 
     let mut mbytes = Vec::new();

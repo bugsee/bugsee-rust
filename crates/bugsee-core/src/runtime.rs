@@ -170,6 +170,12 @@ pub struct RecorderConfig {
     /// Application identity (package id / version / build). Core cannot infer a
     /// host's version, so it must be supplied; unset fields are omitted.
     pub app_identity: crate::model::environment::AppIdentity,
+    /// Re-samples the run-time environment facts (free memory, battery,
+    /// locale, …) for each report, as the mobile SDKs do. `None` keeps the
+    /// launch-time values of `host_facts.volatile` on every report.
+    pub volatile_facts: Option<Arc<dyn crate::model::environment::VolatileFactsSource>>,
+    /// `environment.sdk.options`: the host's effective configuration.
+    pub sdk_options: serde_json::Map<String, Value>,
     /// Base delay for upload retry backoff (doubles per attempt, capped at 300 s).
     pub upload_backoff_base: Duration,
     /// Optional callback to mutate or drop reports before delivery.
@@ -231,6 +237,8 @@ impl RecorderConfig {
             sampler: None,
             host_facts: Default::default(),
             app_identity: Default::default(),
+            volatile_facts: None,
+            sdk_options: serde_json::Map::new(),
             upload_backoff_base: Duration::from_secs(30),
             before_send: None,
             on_report_dropped: None,
@@ -291,6 +299,11 @@ struct Shared {
     /// call. A scope that changed is always written.
     scope_retry_at: AtomicI64,
     env: Environment,
+    /// Refreshes `env`'s run-time facts for each report ([`report_env`]).
+    volatile_facts: Option<Arc<dyn crate::model::environment::VolatileFactsSource>>,
+    /// This launch's data directory (empty in memory mode), to tell its own
+    /// recovered sessions from those of a previous location.
+    data_dir: PathBuf,
     environment_json: Vec<u8>,
     app_token: String,
     session: ForkLock<Option<String>>,
@@ -673,11 +686,34 @@ impl Recorder {
     /// calls after installing its crash handlers (see there). Whatever it does not
     /// cover is recovered by the worker thread.
     pub fn launch(config: RecorderConfig, transport: Arc<dyn Transport>) -> std::io::Result<Self> {
-        let env = Environment::detect_with(
+        let mut env = Environment::detect_with(
             &config.sdk_version,
             &config.host_facts,
             &config.app_identity,
         );
+        env.sdk.options = config.sdk_options.clone();
+        // An unusable data directory degrades to memory mode instead of failing
+        // the launch: the host must not lose error reporting (or its startup)
+        // because a volume is read-only or full. Decided before the environment
+        // is serialized, so the options it carries say where reports live.
+        let (disk, storage_reason) = if let Some(reason) = config.memory_only.clone() {
+            (None, Some(reason))
+        } else {
+            match open_disk(&config.data_dir, config.caps) {
+                Ok(disk) => (Some(disk), None),
+                Err(e) => (None, Some(format!("{}: {e}", config.data_dir.display()))),
+            }
+        };
+        let mode = if disk.is_some() { "Disk" } else { "Memory" };
+        env.sdk.options.insert("storage_mode".into(), mode.into());
+        // `data_dir_source` names the step that produced the directory IN USE,
+        // as the facade's `StorageStatus::source` does: with no directory in
+        // use there is none, whichever step picked the one that failed.
+        if disk.is_none() {
+            if let Some(source) = env.sdk.options.get_mut("data_dir_source") {
+                *source = "None".into();
+            }
+        }
         let scrubber = config
             .scrub
             .enabled
@@ -700,6 +736,8 @@ impl Recorder {
             scope_lagging: AtomicBool::new(false),
             scope_retry_at: AtomicI64::new(0),
             env,
+            volatile_facts: config.volatile_facts.clone(),
+            data_dir: config.data_dir.clone(),
             environment_json,
             app_token: config.app_token.clone(),
             session: ForkLock::new(None),
@@ -738,17 +776,6 @@ impl Recorder {
         crate::fork::register_weak(&shared);
 
         let data_dir = config.data_dir.clone();
-        // An unusable data directory degrades to memory mode instead of failing
-        // the launch: the host must not lose error reporting (or its startup)
-        // because a volume is read-only or full.
-        let (disk, storage_reason) = if let Some(reason) = config.memory_only.clone() {
-            (None, Some(reason))
-        } else {
-            match open_disk(&data_dir, config.caps) {
-                Ok(disk) => (Some(disk), None),
-                Err(e) => (None, Some(format!("{}: {e}", data_dir.display()))),
-            }
-        };
         if let Some(reason) = &storage_reason {
             static WARNED: AtomicBool = AtomicBool::new(false);
             crate::util::warn_once(
@@ -1987,18 +2014,17 @@ fn recover_one(
     let window = TimeWindow { start, end };
     // An abnormal exit reports the release that died, which after an update is
     // not the one now running.
-    let session_env = built.session_app.take().map(|app| {
-        let mut env = shared.env.clone();
-        env.app = app;
-        env
-    });
+    // Not re-sampled: what this process reads now describes the new run, and
+    // `for_recovered_session` clears the instantaneous facts anyway.
+    let mut env = shared.env.clone();
+    env.for_recovered_session(built.session_app.take(), data_dir == shared.data_dir, end);
     // Scrubbed here, once: the recovered crash's capture channels, crash.json and
     // metadata all pass through `assemble_docs`, whichever way it is delivered.
     let assembled = reporting::assemble_scrubbed(
         &pending.parts_dir(),
         window,
         &built.meta,
-        session_env.as_ref().unwrap_or(&shared.env),
+        &env,
         Some(built.crash_json),
         &built.extra_files,
         &shared.app_token,
@@ -2428,7 +2454,7 @@ fn deliver_snapshot(
         &handle.dir,
         handle.window,
         &meta,
-        &shared.env,
+        &report_env(shared),
         None,
         &[],
         &shared.app_token,
@@ -2465,6 +2491,17 @@ fn persist_or_hold(shared: &Shared, data_dir: Option<&Path>, assembled: Assemble
     true
 }
 
+/// The environment for a report assembled now: the launch-time one with its
+/// run-time facts (free memory, battery, locale, …) re-sampled, as the mobile
+/// SDKs build a fresh environment for every report.
+fn report_env(shared: &Shared) -> Environment {
+    let mut env = shared.env.clone();
+    if let Some(source) = &shared.volatile_facts {
+        env.apply_volatile(&source.sample());
+    }
+    env
+}
+
 /// Assemble a bundle with no capture context and no file system access.
 fn assemble_in_memory(
     shared: &Shared,
@@ -2476,7 +2513,7 @@ fn assemble_in_memory(
         Vec::new(),
         window,
         meta,
-        &shared.env,
+        &report_env(shared),
         crash_json,
         &[],
         &shared.app_token,
@@ -2712,7 +2749,7 @@ fn assemble_from_disk(
         &handle.dir,
         window,
         meta,
-        &shared.env,
+        &report_env(shared),
         crash_json,
         &[],
         &shared.app_token,

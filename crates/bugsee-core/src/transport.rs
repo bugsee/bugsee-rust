@@ -129,6 +129,8 @@ pub fn deliver(
 #[derive(Default)]
 pub struct MockTransport {
     pub sessions: Mutex<u32>,
+    /// The `environment` body of each session registration, in order.
+    pub session_environments: Mutex<Vec<Vec<u8>>>,
     pub created_requests: Mutex<Vec<Vec<u8>>>,
     pub uploaded_bundles: Mutex<Vec<Vec<u8>>>,
 }
@@ -137,9 +139,13 @@ impl Transport for MockTransport {
     fn register_session(
         &self,
         _app_token: &str,
-        _environment_json: &[u8],
+        environment_json: &[u8],
     ) -> Result<String, TransportError> {
         *self.sessions.lock().unwrap() += 1;
+        self.session_environments
+            .lock()
+            .unwrap()
+            .push(environment_json.to_vec());
         Ok("mock-access-token".into())
     }
 

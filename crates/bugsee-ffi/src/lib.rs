@@ -246,6 +246,7 @@ pub struct BugseeOptions {
     app_version: Option<String>,
     app_build: Option<String>,
     app_package_id: Option<String>,
+    app_debug: Option<bool>,
     native_crash_capture: Option<bool>,
     system_telemetry: Option<bool>,
     report_panics_from_hook: Option<bool>,
@@ -267,6 +268,7 @@ impl BugseeOptions {
             app_version: None,
             app_build: None,
             app_package_id: None,
+            app_debug: None,
             native_crash_capture: None,
             system_telemetry: None,
             report_panics_from_hook: None,
@@ -296,6 +298,9 @@ impl BugseeOptions {
         }
         if let Some(v) = &self.app_package_id {
             o = o.app_package_id(v.clone());
+        }
+        if let Some(v) = self.app_debug {
+            o = o.app_debug(v);
         }
         if let Some(v) = self.native_crash_capture {
             // The C setter is an on/off switch: on is the SDK's choice of kinds,
@@ -583,6 +588,23 @@ pub unsafe extern "C" fn bugsee_options_set_rate_limiting(
 ) -> BugseeStatus {
     guarded_result(|| {
         unsafe { options_mut(options) }?.rate_limiting = Some(enabled != 0);
+        Ok(())
+    })
+}
+
+/// Whether the application is a debug build (`environment.app.debug`). Unset,
+/// the field is omitted: only the host knows how it was built.
+///
+/// # Safety
+/// `options` must be a live handle from `bugsee_options_new` that no other
+/// thread is using (NULL is `INVALID_ARGUMENT`). Any non-zero `debug` is true.
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_options_set_app_debug(
+    options: *mut BugseeOptions,
+    debug: i32,
+) -> BugseeStatus {
+    guarded_result(|| {
+        unsafe { options_mut(options) }?.app_debug = Some(debug != 0);
         Ok(())
     })
 }
@@ -1459,6 +1481,7 @@ mod tests {
                 BugseeStatus::Ok
             );
             assert_eq!(bugsee_options_set_scrubbing(handle, 0), BugseeStatus::Ok);
+            assert_eq!(bugsee_options_set_app_debug(handle, 1), BugseeStatus::Ok);
             assert_eq!(
                 bugsee_options_set_rate_limiting(handle, 0),
                 BugseeStatus::Ok
@@ -1489,6 +1512,7 @@ mod tests {
             assert_eq!(o.scrubbing, Some(false));
             assert_eq!(o.rate_limiting, Some(false));
             assert_eq!(o.release_health, Some(true));
+            assert_eq!(o.app_debug, Some(true));
             assert_eq!(o.native_crash_capture, Some(false));
             assert_eq!(o.sample_rate, Some(0.25));
             assert_eq!(o.launch_recovery_budget, Some(Duration::from_millis(1500)));

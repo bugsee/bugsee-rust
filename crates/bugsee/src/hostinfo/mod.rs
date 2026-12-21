@@ -22,13 +22,15 @@
 /// multithreaded (an SDK always is), because `localtime_r` reads `TZ` through
 /// `getenv` and a concurrent `setenv` elsewhere in the process is a data race
 /// that, in glibc, can be a use-after-free of `environ` — not merely a wrong
-/// number. We accept that risk for one diagnostic value because this is called
-/// exactly once, from `init` (`api.rs`), before the SDK starts its own threads.
-/// Hosts that mutate the environment from other threads should call `init`
-/// first.
+/// number. We accept that risk for one diagnostic value because, off Windows,
+/// this is called exactly once, from `init` (`api.rs`), before the SDK starts
+/// its own threads; the per-report sample keeps that launch value
+/// (`telemetry::HostVolatileFacts`). Hosts that mutate the environment from
+/// other threads should call `init` first. Windows reads no environment
+/// (`GetTimeZoneInformation`) and is re-sampled for every report.
 ///
-/// Sampled once when the environment is built, so a DST change during a very
-/// long run is not reflected in that run's reports. Unix targets whose `libc`
+/// Off Windows it is sampled once at launch, so a DST change during a very long
+/// run is not reflected in that run's reports. Unix targets whose `libc`
 /// has no `tm_gmtoff` (illumos, Solaris, AIX, newlib, VxWorks) report `None`.
 pub(crate) fn utc_offset_minutes() -> Option<i32> {
     imp::utc_offset_minutes()
@@ -99,7 +101,10 @@ fn clean_model(raw: &str) -> Option<String> {
 /// digits; a tag without one (`fr`, `sr-Latn`) yields the bare language.
 /// Anything from a `_` on (`de-DE_phoneb`, a Windows sort-order suffix) is cut
 /// first.
-#[cfg_attr(not(any(windows, target_vendor = "apple")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_vendor = "apple", target_os = "android")),
+    allow(dead_code)
+)]
 fn locale_from_bcp47(tag: &str) -> Option<String> {
     let tag = tag.split('_').next().unwrap_or("");
     let mut parts = tag.split('-');
@@ -114,8 +119,301 @@ fn locale_from_bcp47(tag: &str) -> Option<String> {
     })
 }
 
+/// An Android build property (`ro.product.model`, `persist.sys.locale`).
+/// Android exposes neither DMI nor a device tree to an app, but the `ro.*`
+/// build properties are world-readable through bionic.
+#[cfg(target_os = "android")]
+fn system_property(name: &std::ffi::CStr) -> Option<String> {
+    // PROP_VALUE_MAX: the value buffer bionic requires, terminator included.
+    let mut buf = [0u8; 92];
+    // SAFETY: `name` is NUL-terminated and `buf` is the PROP_VALUE_MAX
+    // bytes the function is documented to write at most.
+    let n = unsafe { libc::__system_property_get(name.as_ptr(), buf.as_mut_ptr().cast()) };
+    if n <= 0 {
+        return None;
+    }
+    clean_model(&String::from_utf8_lossy(
+        &buf[..(n as usize).min(buf.len() - 1)],
+    ))
+}
+
+#[cfg(target_vendor = "apple")]
+mod apple;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod linux;
+#[cfg(windows)]
+mod windows;
+
+use bugsee_core::model::environment::{LocaleExtendedInfo, Screen};
+
+/// The OS identity fields beyond what `sysinfo` reports.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct OsIdentity {
+    /// Replaces `sysinfo`'s `os_version` where the platform has a better
+    /// source: Apple's marketing version (sysinfo has no iOS-family support),
+    /// Android's API level (what the Android SDK sends as the version).
+    pub version: Option<String>,
+    pub release_name: Option<String>,
+    pub build: Option<String>,
+}
+
+#[allow(clippy::needless_return)]
+pub(crate) fn os_identity() -> OsIdentity {
+    #[cfg(target_vendor = "apple")]
+    {
+        let version = apple::os_version();
+        let model = hardware_model();
+        return OsIdentity {
+            release_name: apple::release_name(version.as_deref(), model.as_deref()),
+            build: apple::os_build(),
+            version,
+        };
+    }
+    #[cfg(target_os = "android")]
+    return OsIdentity {
+        version: linux::os_version(),
+        release_name: linux::release_name(),
+        build: linux::os_build(),
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let (release_name, build) = linux::os_release();
+        return OsIdentity {
+            version: None,
+            release_name,
+            build,
+        };
+    }
+    #[cfg(windows)]
+    return OsIdentity {
+        version: None,
+        release_name: windows::release_name(),
+        build: windows::os_build(),
+    };
+    #[allow(unreachable_code)]
+    OsIdentity::default()
+}
+
+/// `platform.supported_abis` (Android only).
+pub(crate) fn supported_abis() -> Option<Vec<String>> {
+    #[cfg(target_os = "android")]
+    return linux::supported_abis();
+    #[cfg(not(target_os = "android"))]
+    None
+}
+
+/// `platform.jailbreak` from a real probe, where the mobile SDKs run one
+/// (the iOS family and Android). `None` elsewhere, reported as `false`.
+pub(crate) fn jailbreak() -> Option<bool> {
+    #[cfg(target_vendor = "apple")]
+    return apple::jailbreak();
+    #[cfg(target_os = "android")]
+    return Some(linux::jailbreak());
+    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+    None
+}
+
+/// `hardware.chipset`: the CPU or SoC name.
+#[allow(clippy::needless_return)]
+pub(crate) fn chipset() -> Option<String> {
+    #[cfg(target_vendor = "apple")]
+    return apple::chipset();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    return linux::chipset().and_then(|c| clean_model(&c));
+    #[cfg(windows)]
+    return windows::chipset();
+    #[allow(unreachable_code)]
+    None
+}
+
+/// `hardware.boot_time`, epoch ms.
+#[allow(clippy::needless_return)]
+pub(crate) fn boot_time_ms() -> Option<i64> {
+    #[cfg(target_vendor = "apple")]
+    return apple::boot_time_ms();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    return linux::boot_time_ms();
+    #[cfg(windows)]
+    return windows::boot_time_ms();
+    #[allow(unreachable_code)]
+    None
+}
+
+/// When this process started, epoch ms (for `app.uptime_s`).
+#[allow(clippy::needless_return)]
+pub(crate) fn process_start_ms() -> Option<i64> {
+    #[cfg(target_vendor = "apple")]
+    return apple::process_start_ms();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    return linux::process_start_ms();
+    #[cfg(windows)]
+    return windows::process_start_ms();
+    #[allow(unreachable_code)]
+    None
+}
+
+/// `app.debugger_attached`.
+#[allow(clippy::needless_return)]
+pub(crate) fn debugger_attached() -> Option<bool> {
+    #[cfg(target_vendor = "apple")]
+    return apple::debugger_attached();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    return linux::debugger_attached();
+    #[cfg(windows)]
+    return windows::debugger_attached();
+    #[allow(unreachable_code)]
+    None
+}
+
+/// Battery and power-saving state.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct Power {
+    /// `(percent, charging)` when the device has a battery that can be read.
+    pub battery: Option<(f64, bool)>,
+    pub low_power_mode: Option<bool>,
+}
+
+#[allow(clippy::needless_return)]
+pub(crate) fn power() -> Power {
+    #[cfg(target_vendor = "apple")]
+    return Power {
+        battery: apple::battery(),
+        low_power_mode: apple::low_power_mode(),
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    return Power {
+        battery: linux::battery(),
+        low_power_mode: None,
+    };
+    #[cfg(windows)]
+    {
+        let (battery, low_power_mode) = windows::power();
+        return Power {
+            battery,
+            low_power_mode,
+        };
+    }
+    #[allow(unreachable_code)]
+    Power::default()
+}
+
+/// `hardware.screen` and `hardware.screens`.
+#[allow(clippy::needless_return)]
+pub(crate) fn screens() -> (Option<Screen>, Vec<Screen>) {
+    #[cfg(target_vendor = "apple")]
+    return apple::screens();
+    #[cfg(target_os = "linux")]
+    return linux::screens();
+    #[cfg(windows)]
+    return windows::screens();
+    #[allow(unreachable_code)]
+    (None, Vec::new())
+}
+
+/// What the platform itself declares about the application.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PlatformApp {
+    pub package_id: Option<String>,
+    pub version: Option<String>,
+    pub build: Option<String>,
+    pub extension: Option<bool>,
+    pub dt_xcode: Option<String>,
+    pub dt_sdk_name: Option<String>,
+}
+
+#[allow(clippy::needless_return)]
+pub(crate) fn platform_app() -> PlatformApp {
+    #[cfg(target_vendor = "apple")]
+    {
+        let b = apple::bundle_info();
+        return PlatformApp {
+            package_id: b.package_id,
+            version: b.version,
+            build: b.build,
+            extension: Some(apple::is_app_extension()),
+            dt_xcode: b.dt_xcode,
+            dt_sdk_name: b.dt_sdk_name,
+        };
+    }
+    #[cfg(target_os = "android")]
+    return PlatformApp {
+        package_id: linux::package_id(),
+        ..Default::default()
+    };
+    #[cfg(windows)]
+    return PlatformApp {
+        version: windows::exe_version(),
+        ..Default::default()
+    };
+    #[allow(unreachable_code)]
+    PlatformApp::default()
+}
+
+/// `platform.locale_extended_info`: the user's language list and the display
+/// and format locales, from the same settings `locale` reads. `None` when the
+/// platform says nothing beyond `locale` itself.
+pub(crate) fn locale_extended_info(locale: Option<&str>) -> Option<LocaleExtendedInfo> {
+    let info = imp_locale_extended(locale);
+    (info != LocaleExtendedInfo::default()).then_some(info)
+}
+
+#[cfg(target_vendor = "apple")]
+fn imp_locale_extended(locale: Option<&str>) -> LocaleExtendedInfo {
+    LocaleExtendedInfo {
+        chosen_locales: apple::preferred_languages(),
+        format_locale: apple::format_locale(),
+        display_locale: locale.map(String::from),
+    }
+}
+
+#[cfg(windows)]
+fn imp_locale_extended(locale: Option<&str>) -> LocaleExtendedInfo {
+    LocaleExtendedInfo {
+        chosen_locales: imp::ui_languages(),
+        format_locale: imp::regional_locale(),
+        display_locale: locale.map(String::from),
+    }
+}
+
+/// POSIX: `LANGUAGE` is the user's ordered language list; the format locale is
+/// what `LC_TIME`/`LC_NUMERIC` resolve to, `LC_ALL` overriding both.
+#[cfg(not(any(target_vendor = "apple", windows)))]
+fn imp_locale_extended(locale: Option<&str>) -> LocaleExtendedInfo {
+    posix_locale_extended(&|k| std::env::var(k).ok(), locale)
+}
+
+#[cfg_attr(
+    all(not(test), any(target_vendor = "apple", windows)),
+    allow(dead_code)
+)]
+fn posix_locale_extended(
+    var: &dyn Fn(&str) -> Option<String>,
+    locale: Option<&str>,
+) -> LocaleExtendedInfo {
+    let norm = |v: String| {
+        let v = v.split(['.', '@']).next().unwrap_or("").trim().to_string();
+        (!v.is_empty() && v != "C" && v != "POSIX").then_some(v)
+    };
+    let chosen_locales = var("LANGUAGE")
+        .map(|l| l.split(':').filter_map(|x| norm(x.to_string())).collect())
+        .unwrap_or_default();
+    // The C library's precedence: the first variable that is SET wins, even
+    // when its value is `C` (which is then reported as no format locale, not
+    // as a lower-priority variable it overrides).
+    let format_locale = ["LC_ALL", "LC_TIME", "LC_NUMERIC", "LANG"]
+        .into_iter()
+        .find_map(|k| var(k).filter(|v| !v.trim().is_empty()))
+        .and_then(norm);
+    LocaleExtendedInfo {
+        chosen_locales,
+        format_locale,
+        display_locale: locale.map(String::from),
+    }
+}
+
 #[cfg(unix)]
 mod imp {
+    #[cfg(not(target_os = "android"))]
     use super::clean_model;
 
     // The OSes whose `libc::tm` carries `tm_gmtoff`.
@@ -229,31 +527,14 @@ mod imp {
         clean_model(&std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").ok()?)
     }
 
-    /// Android exposes neither DMI nor a device tree to an app, but the
-    /// `ro.product.*` build properties are world-readable through bionic.
-    #[cfg(target_os = "android")]
-    fn system_property(name: &std::ffi::CStr) -> Option<String> {
-        // PROP_VALUE_MAX: the value buffer bionic requires, terminator included.
-        let mut buf = [0u8; 92];
-        // SAFETY: `name` is NUL-terminated and `buf` is the PROP_VALUE_MAX
-        // bytes the function is documented to write at most.
-        let n = unsafe { libc::__system_property_get(name.as_ptr(), buf.as_mut_ptr().cast()) };
-        if n <= 0 {
-            return None;
-        }
-        clean_model(&String::from_utf8_lossy(
-            &buf[..(n as usize).min(buf.len() - 1)],
-        ))
-    }
-
     #[cfg(target_os = "android")]
     pub(super) fn hardware_model() -> Option<String> {
-        system_property(c"ro.product.model")
+        super::system_property(c"ro.product.model")
     }
 
     #[cfg(target_os = "android")]
     pub(super) fn manufacturer() -> Option<String> {
-        system_property(c"ro.product.manufacturer")
+        super::system_property(c"ro.product.manufacturer")
     }
 
     #[cfg(target_vendor = "apple")]
@@ -312,7 +593,18 @@ mod imp {
         super::locale_from_bcp47(&tag?)
     }
 
-    #[cfg(not(target_vendor = "apple"))]
+    /// Android keeps the user's language in a property, not the environment:
+    /// `persist.sys.locale` once the user picked one (a BCP-47 tag), else the
+    /// image's default `ro.product.locale`.
+    #[cfg(target_os = "android")]
+    pub(super) fn locale() -> Option<String> {
+        [c"persist.sys.locale", c"ro.product.locale"]
+            .into_iter()
+            .find_map(super::system_property)
+            .and_then(|tag| super::locale_from_bcp47(&tag))
+    }
+
+    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
     pub(super) fn locale() -> Option<String> {
         None
     }
@@ -460,6 +752,15 @@ mod imp {
     /// The user's first preferred UI language (`en-US`), which is what POSIX
     /// `LC_MESSAGES` and Android's `Locale.getDefault()` correspond to.
     fn ui_language() -> Option<String> {
+        super::locale_from_bcp47(ui_languages().first()?)
+    }
+
+    /// Every preferred UI language, as Windows spells them (`en-US`, `de-DE`).
+    pub(super) fn ui_languages() -> Vec<String> {
+        ui_languages_raw().unwrap_or_default()
+    }
+
+    fn ui_languages_raw() -> Option<Vec<String>> {
         let mut count: u32 = 0;
         let mut len: u32 = 0;
         // SAFETY: a null buffer asks for the required length (in u16 units).
@@ -482,9 +783,13 @@ mod imp {
         if ok == 0 {
             return None;
         }
-        // A double-NUL-terminated list; the first entry is the preferred one.
-        let first = buf.split(|&c| c == 0).next()?;
-        super::locale_from_bcp47(&String::from_utf16_lossy(first))
+        // A double-NUL-terminated list, most preferred first.
+        Some(
+            buf.split(|&c| c == 0)
+                .filter(|s| !s.is_empty())
+                .map(String::from_utf16_lossy)
+                .collect(),
+        )
     }
 
     /// Prefers the UI language, falling back to the regional-format locale
@@ -495,7 +800,7 @@ mod imp {
         ui_language().or_else(regional_locale)
     }
 
-    fn regional_locale() -> Option<String> {
+    pub(super) fn regional_locale() -> Option<String> {
         // LOCALE_NAME_MAX_LENGTH is 85, including the terminator.
         let mut buf = [0u16; 85];
         // SAFETY: `buf` is writable for the `len` code units we pass.
@@ -525,6 +830,39 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_format_locale_follows_the_c_librarys_precedence() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        // LC_ALL=C overrides LANG: no format locale, not the overridden German.
+        let info =
+            super::posix_locale_extended(&env(&[("LC_ALL", "C"), ("LANG", "de_DE.UTF-8")]), None);
+        assert_eq!(info.format_locale, None);
+        // An empty variable is unset and does not override.
+        let info = super::posix_locale_extended(
+            &env(&[
+                ("LC_ALL", ""),
+                ("LC_TIME", "fr_FR.UTF-8"),
+                ("LANG", "de_DE"),
+            ]),
+            Some("de_DE"),
+        );
+        assert_eq!(info.format_locale.as_deref(), Some("fr_FR"));
+        assert_eq!(info.display_locale.as_deref(), Some("de_DE"));
+        let info = super::posix_locale_extended(
+            &env(&[("LANGUAGE", "pt_BR:C:en"), ("LANG", "pt_BR.UTF-8")]),
+            None,
+        );
+        assert_eq!(info.chosen_locales, ["pt_BR", "en"]);
+        assert_eq!(info.format_locale.as_deref(), Some("pt_BR"));
+    }
+
     use super::*;
 
     #[test]
