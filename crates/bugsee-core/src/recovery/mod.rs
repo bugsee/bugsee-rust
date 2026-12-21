@@ -35,6 +35,7 @@ pub use writers::{discard_mode, writer_state, writer_state_at, WriterState};
 pub use bugsee_evidence::format::DumpLevel;
 pub use bugsee_evidence::layout::{CRASH_INFO_NAME, MINIDUMP_NAME, MODULES_NAME};
 pub use bugsee_evidence::parse::{ExitClass, ModuleEntry};
+pub use build::{reported_exit_domain, REPORT_DESKTOP_EXIT_CLASSES};
 
 pub(crate) use liveness::heartbeat_path;
 

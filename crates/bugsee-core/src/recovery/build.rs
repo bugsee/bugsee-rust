@@ -221,6 +221,26 @@ fn read_minidump(evidence: &ResolvedEvidence, options: &BuildOptions) -> Vec<Ext
 /// under a prefix a host's own attributes do not use.
 pub const EXIT_ATTR_PREFIX: &str = "bugsee.exit.";
 
+/// Whether the four desktop exit classes (`FastFail`, `Signaled`, `Terminated`,
+/// `ExitCode`) are reported under their own domain. **The one switch OOP-3 flips**
+/// once the backend has agreed to the names; until then they are reported as
+/// `AppExit::Unknown`. The classification itself (`ExitRecord::class`, and the
+/// record kept on `ResolvedEvidence::exit`) is not affected.
+pub const REPORT_DESKTOP_EXIT_CLASSES: bool = false;
+
+/// The report domain for an exit class: `AppExit::<class>`, with the desktop
+/// additions gated by [`REPORT_DESKTOP_EXIT_CLASSES`].
+pub fn reported_exit_domain(class: ExitClass) -> String {
+    match class {
+        ExitClass::FastFail | ExitClass::Signaled | ExitClass::Terminated | ExitClass::ExitCode
+            if !REPORT_DESKTOP_EXIT_CLASSES =>
+        {
+            ExitClass::Unknown.domain()
+        }
+        other => other.domain(),
+    }
+}
+
 /// An abnormal termination: the process just stopped. The crash document and its
 /// signature stay the same for every such exit (they group together); what the
 /// dead session left on disk rides alongside, as report attributes (when it
@@ -228,13 +248,14 @@ pub const EXIT_ATTR_PREFIX: &str = "bugsee.exit.";
 /// errors, each as a scalar) and as the application identity of the release that died.
 fn build_abnormal_exit(evidence: &ResolvedEvidence, timestamp: i64) -> RecoveredReport {
     // What an exit observer recorded enriches the report: its class is the
-    // domain (no attribute is added: their names wait for the backend). The signature stays
+    // domain, through the one gate [`reported_exit_domain`] (no attribute is added:
+    // names wait for the backend). The signature stays
     // the same for every abnormal exit (they group together); grouping by class
     // needs the backend's agreement and is not part of this.
     let exit = evidence.exit.as_deref().and_then(read_exit);
     let domain = exit
         .as_ref()
-        .map(|e| e.class().domain())
+        .map(|e| reported_exit_domain(e.class()))
         .unwrap_or_else(|| ExitClass::Unknown.domain());
     let signature = panic_signature(
         "AppExit",

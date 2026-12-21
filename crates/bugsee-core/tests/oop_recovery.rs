@@ -577,7 +577,17 @@ fn an_exit_record_classifies_the_abnormal_exit_report() {
     let built = recovery::build_report(&pending(&dir.0, 1), 9);
     let crash_doc: Value = serde_json::from_slice(&built.crash_json).unwrap();
     assert_eq!(crash_doc["exception"]["name"], "AppExit");
-    assert_eq!(crash_doc["exception"]["domain"], "AppExit::FastFail");
+    // The class is FastFail internally, but the four desktop names are not reported
+    // until the backend has agreed to them (OOP-3): the domain is the gated one.
+    assert_eq!(crash_doc["exception"]["domain"], "AppExit::Unknown");
+    let resolved = recovery::resolve(&pending(&dir.0, 1));
+    let record = bugsee_evidence::parse::read_exit(resolved.exit.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        record.class(),
+        ExitClass::FastFail,
+        "the classification is kept"
+    );
+    assert_eq!(record.exit_code, Some(0xC000_0409));
     // No new wire attribute rides along: the class is the whole difference.
     assert!(!built.meta.attrs.contains_key("bugsee.exit.code"));
     assert!(!built.meta.attrs.contains_key("bugsee.exit.signal"));
@@ -588,12 +598,12 @@ fn an_exit_record_classifies_the_abnormal_exit_report() {
     assert!(recorder.flush(Duration::from_secs(5)));
     assert_eq!(uploads(&transport), 1);
     let sent = crash_json(&transport.uploaded_bundles.lock().unwrap()[0]);
-    assert_eq!(sent["exception"]["domain"], "AppExit::FastFail");
+    assert_eq!(sent["exception"]["domain"], "AppExit::Unknown");
     drop(recorder);
 }
 
 #[test]
-fn every_exit_class_is_a_report_domain_and_the_signature_does_not_change() {
+fn every_exit_class_has_a_pinned_report_domain_and_the_signature_does_not_change() {
     let dir = TempDir::new();
     seed_crashed(&dir.0, 1);
     let crash = common::crash_dir(&dir.0, 1);
@@ -619,10 +629,17 @@ fn every_exit_class_is_a_report_domain_and_the_signature_does_not_change() {
         .unwrap();
         let built = recovery::build_report(&pending(&dir.0, 1), 9);
         let doc: Value = serde_json::from_slice(&built.crash_json).unwrap();
-        assert_eq!(
-            doc["exception"]["domain"],
-            format!("AppExit::{}", class.as_str())
-        );
+        // Pinned: the first five classes are reported under their names, the four
+        // desktop additions as `Unknown` until OOP-3 flips the gate.
+        let expected = match class {
+            ExitClass::FastFail
+            | ExitClass::Signaled
+            | ExitClass::Terminated
+            | ExitClass::ExitCode => "AppExit::Unknown".to_string(),
+            other => format!("AppExit::{}", other.as_str()),
+        };
+        assert_eq!(doc["exception"]["domain"], expected);
+        assert_eq!(recovery::reported_exit_domain(class), expected);
         // Grouping by class awaits the backend's agreement: signatures are as before.
         assert_eq!(built.meta.signatures, plain.meta.signatures);
     }
