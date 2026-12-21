@@ -24,6 +24,8 @@
 //! released only once it is no longer published and its own in-flight count is
 //! zero (see [`publish`], [`unpublish`] and [`reap`]). A sink that owns an OS
 //! resource therefore never has it closed under a handler that is still using it.
+//! A set a full retired list has to give up while it is still in use is kept on an
+//! overflow stack instead, never released, but still reachable by [`fork_child`].
 
 use bugsee_native_api::{CrashEvent, CrashObserver, EvidenceSink, SetTicket};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
@@ -58,8 +60,8 @@ pub(crate) struct SinkSet {
     inflight: AtomicUsize,
     /// A leaked `Box<Owned>`, or null when there is none or it was released.
     owned: AtomicPtr<Owned>,
-    /// Link of the overflow stack (see [`OVERFLOW`]); written once, before the
-    /// set is pushed.
+    /// Link of the overflow stack (see [`OVERFLOW`]); written only by the push,
+    /// before its compare-exchange.
     next_overflow: AtomicPtr<SinkSet>,
     /// Set once the set is on the overflow stack: it is never retired again (so it
     /// is never released while the stack still points at it).
@@ -68,7 +70,7 @@ pub(crate) struct SinkSet {
 
 // SAFETY: the raw pointers refer to `Send + Sync` sinks and observers that are kept
 // alive by `owned`, and are only read after a successful `enter` (or by a holder of
-// the count), which `release_owned` waits out.
+// the count), which its callers check (the count is zero and the set is not published).
 unsafe impl Send for SinkSet {}
 // SAFETY: as above; every other field is an atomic, a `fn` or a shared reference.
 unsafe impl Sync for SinkSet {}
@@ -399,17 +401,24 @@ fn retire(p: *mut SinkSet) {
     // released (its sinks stay open, which is bounded by the handlers that were
     // still in a set when its slot was reused), but still told about a fork.
     let i = RETIRE_CURSOR.fetch_add(1, Ordering::Relaxed) % RETIRED_SLOTS;
-    let evicted = RETIRED[i].swap(p, Ordering::SeqCst);
+    // Callers are serialized, so the slot can be read, decided on and then
+    // overwritten. A pinned set goes on the overflow stack BEFORE it leaves the
+    // list, so a fork in between still finds it (on both).
+    let evicted = RETIRED[i].load(Ordering::SeqCst);
     // SAFETY: sets are never freed.
-    if let Some(set) = unsafe { evicted.as_ref() } {
-        if evicted == p {
-            return;
+    match unsafe { evicted.as_ref() } {
+        Some(set) if evicted != p => {
+            let keep = set.inflight.load(Ordering::SeqCst) != 0
+                || evicted == PUBLISHED.load(Ordering::SeqCst);
+            if keep {
+                push_overflow(evicted, set);
+            }
+            RETIRED[i].store(p, Ordering::SeqCst);
+            if !keep {
+                set.release_owned();
+            }
         }
-        if evicted != PUBLISHED.load(Ordering::SeqCst) && set.inflight.load(Ordering::SeqCst) == 0 {
-            set.release_owned();
-        } else {
-            push_overflow(evicted, set);
-        }
+        _ => RETIRED[i].store(p, Ordering::SeqCst),
     }
 }
 
