@@ -380,6 +380,7 @@ extern "C" {
 
 /// Whether a class is registered, i.e. its framework is in the process. Never
 /// loads anything.
+#[cfg(any(target_os = "macos", test))]
 fn class_loaded(name: &CStr) -> bool {
     // SAFETY: `name` is NUL-terminated; objc_getClass only looks it up.
     !unsafe { objc_getClass(name.as_ptr()) }.is_null()

@@ -515,9 +515,10 @@ mod host_facts_tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let first = installation_id(Some(&dir)).expect("minted");
-        assert!(is_uuid(&first), "{first}");
-        assert_eq!(&first[14..15], "4", "version 4: {first}");
-        assert!("89ab".contains(&first[19..20]), "RFC 4122 variant: {first}");
+        // Messages do not echo the id: it is an identifier, never logged.
+        assert!(is_uuid(&first), "not a UUID");
+        assert_eq!(&first[14..15], "4", "version 4");
+        assert!("89ab".contains(&first[19..20]), "RFC 4122 variant");
         assert_eq!(installation_id(Some(&dir)).as_deref(), Some(first.as_str()));
 
         // A corrupt file is replaced rather than reported.
@@ -537,7 +538,7 @@ mod host_facts_tests {
             .map(|t| t.join().unwrap())
             .collect();
         let stored = std::fs::read_to_string(dir.join(INSTALLATION_ID_FILE)).unwrap();
-        assert!(ids.iter().all(|id| *id == stored), "{ids:?} vs {stored}");
+        assert!(ids.iter().all(|id| *id == stored), "one id for every racer");
         let leftovers = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(leftovers, 1, "temp files are removed");
 
