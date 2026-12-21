@@ -1064,3 +1064,36 @@ fn a_rescan_for_a_deferred_session_does_not_redeliver_an_unqueueable_one() {
     std::fs::set_permissions(&queue, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(sent <= 1, "session 1 was reported {sent} times");
 }
+
+/// A deferred session whose recovery claim a peer held during a re-scan is looked
+/// at again on a later one, not forgotten until the next launch.
+#[test]
+fn a_deferred_session_a_peer_held_during_a_rescan_is_revisited() {
+    let dir = TempDir::new();
+    seed_crashed(&dir.0, 1);
+    seed_crashed(&dir.0, 2);
+    let crash1 = common::crash_dir(&dir.0, 1);
+    let crash2 = common::crash_dir(&dir.0, 2);
+    let holder1 = Holder::start(&crash1, None);
+    // Session 2's writer is a helper with a claim only: it has the 30 s ceiling and
+    // no 10 s no-progress cap, so it outlasts this test.
+    let holder2 = Holder::start_with(&crash2, false, Some("wer"));
+
+    let transport = Arc::new(MockTransport::default());
+    let recorder = launch(&dir.0, &transport, |c| {
+        c.launch_recovery_budget = Duration::ZERO;
+    });
+    // Both are deferred; a peer takes session 1's recovery claim across a re-scan.
+    std::thread::sleep(Duration::from_millis(800));
+    let peer = bugsee_core::claim::try_claim(&crash1.join(layout::RECOVER_LOCK_NAME))
+        .expect("the recovery claim is free while the session is deferred");
+    std::thread::sleep(Duration::from_millis(4500));
+    drop(peer);
+    holder1.end();
+    assert!(
+        wait_for(Duration::from_secs(12), || uploads(&transport) >= 1),
+        "session 1 was forgotten after the peer let go"
+    );
+    holder2.end();
+    drop(recorder);
+}

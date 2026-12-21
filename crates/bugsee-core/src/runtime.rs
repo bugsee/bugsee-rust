@@ -1678,13 +1678,40 @@ fn run_recovery(
 /// Look again at exactly the sessions a writer held up (the worker's throttled
 /// re-scan): any other pending session was already handled by an earlier pass, and
 /// one that could not be queued then must not be reported again.
+///
+/// A session this pass did not get to settle (a peer held its recovery claim, a
+/// liveness probe skipped it for a moment, the pass was cut short) goes back into
+/// the set as long as its marker is still there, so the next tick looks again.
 fn rescan_deferred(
     shared: &Shared,
     data_dir: &Path,
     own: Option<GenerationId>,
     heartbeat_of: Option<&Path>,
-    only: &BTreeSet<GenerationId>,
+    only: BTreeSet<GenerationId>,
 ) {
+    /// Puts back, on any exit (a panic included), the sessions not settled.
+    struct Unsettled<'a> {
+        shared: &'a Shared,
+        data_dir: &'a Path,
+        left: BTreeSet<GenerationId>,
+    }
+    impl Drop for Unsettled<'_> {
+        fn drop(&mut self) {
+            let mut back = self.shared.writers_deferred.lock();
+            for id in &self.left {
+                let marker = layout::crash_dir(&layout::generation_dir(self.data_dir, *id))
+                    .join(layout::ALIVE_NAME);
+                if marker.exists() {
+                    back.insert(*id);
+                }
+            }
+        }
+    }
+    let mut guard = Unsettled {
+        shared,
+        data_dir,
+        left: only,
+    };
     if crate::crash_flush::is_dying() {
         return;
     }
@@ -1695,8 +1722,11 @@ fn rescan_deferred(
         if crate::crash_flush::is_dying() {
             return;
         }
-        if only.contains(&pending.generation) {
-            recover_claimed(shared, data_dir, &pending, false, None);
+        if guard.left.contains(&pending.generation)
+            && recover_claimed(shared, data_dir, &pending, false, None)
+        {
+            // Settled here; a deferral again re-inserted it itself.
+            guard.left.remove(&pending.generation);
         }
     }
 }
@@ -1781,7 +1811,7 @@ enum WriterWait {
 /// live health record stay as they are, and no attempt has been counted yet (the
 /// caller counts one only after this returns, so the session's attempts are
 /// not spent by waiting; `DiscardMode::Defer` is for a caller that already
-/// counted). The caller then drops its claim and sets the throttled re-scan flag.
+/// counted). The caller then drops its claim and records the generation for the throttled re-scan.
 /// The stall caps live on disk, so a wedged writer is given up on after at most
 /// 30 s from the first sighting, in this process or another.
 fn wait_for_writers(pending: &recovery::PendingSession, wait_until: Option<Instant>) -> WriterWait {
@@ -2145,7 +2175,7 @@ fn worker_loop(
                 next_writer_rescan = Instant::now() + WRITER_RESCAN_EVERY;
                 let only = std::mem::take(&mut *shared.writers_deferred.lock());
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    rescan_deferred(&shared, dir, generation, marker.as_deref(), &only);
+                    rescan_deferred(&shared, dir, generation, marker.as_deref(), only);
                 }));
                 let _ = upload_tx.send(UploadMsg::Wake);
             }
