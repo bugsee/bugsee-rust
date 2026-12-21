@@ -295,6 +295,9 @@ struct Shared {
     env: Environment,
     /// Refreshes `env`'s run-time facts for each report ([`report_env`]).
     volatile_facts: Option<Arc<dyn crate::model::environment::VolatileFactsSource>>,
+    /// This launch's data directory (empty in memory mode), to tell its own
+    /// recovered sessions from those of a previous location.
+    data_dir: PathBuf,
     environment_json: Vec<u8>,
     app_token: String,
     session: ForkLock<Option<String>>,
@@ -671,6 +674,20 @@ impl Recorder {
             &config.app_identity,
         );
         env.sdk.options = config.sdk_options.clone();
+        // An unusable data directory degrades to memory mode instead of failing
+        // the launch: the host must not lose error reporting (or its startup)
+        // because a volume is read-only or full. Decided before the environment
+        // is serialized, so the options it carries say where reports live.
+        let (disk, storage_reason) = if let Some(reason) = config.memory_only.clone() {
+            (None, Some(reason))
+        } else {
+            match open_disk(&config.data_dir, config.caps) {
+                Ok(disk) => (Some(disk), None),
+                Err(e) => (None, Some(format!("{}: {e}", config.data_dir.display()))),
+            }
+        };
+        let mode = if disk.is_some() { "Disk" } else { "Memory" };
+        env.sdk.options.insert("storage_mode".into(), mode.into());
         let scrubber = config
             .scrub
             .enabled
@@ -694,6 +711,7 @@ impl Recorder {
             scope_retry_at: AtomicI64::new(0),
             env,
             volatile_facts: config.volatile_facts.clone(),
+            data_dir: config.data_dir.clone(),
             environment_json,
             app_token: config.app_token.clone(),
             session: ForkLock::new(None),
@@ -730,17 +748,6 @@ impl Recorder {
         crate::fork::register_weak(&shared);
 
         let data_dir = config.data_dir.clone();
-        // An unusable data directory degrades to memory mode instead of failing
-        // the launch: the host must not lose error reporting (or its startup)
-        // because a volume is read-only or full.
-        let (disk, storage_reason) = if let Some(reason) = config.memory_only.clone() {
-            (None, Some(reason))
-        } else {
-            match open_disk(&data_dir, config.caps) {
-                Ok(disk) => (Some(disk), None),
-                Err(e) => (None, Some(format!("{}: {e}", data_dir.display()))),
-            }
-        };
         if let Some(reason) = &storage_reason {
             static WARNED: AtomicBool = AtomicBool::new(false);
             crate::util::warn_once(
@@ -1830,13 +1837,10 @@ fn recover_one(
     let window = TimeWindow { start, end };
     // An abnormal exit reports the release that died, which after an update is
     // not the one now running.
-    let mut env = report_env(shared);
-    match built.session_app.take() {
-        Some(app) => env.app = app,
-        // This process's uptime says nothing about the session that died; the
-        // Android SDK drops it the same way when the dead one's is unknown.
-        None => env.app.uptime_s = None,
-    }
+    // Not re-sampled: what this process reads now describes the new run, and
+    // `for_recovered_session` clears the instantaneous facts anyway.
+    let mut env = shared.env.clone();
+    env.for_recovered_session(built.session_app.take(), data_dir == shared.data_dir);
     // Scrubbed here, once: the recovered crash's capture channels, crash.json and
     // metadata all pass through `assemble_docs`, whichever way it is delivered.
     let assembled = reporting::assemble_scrubbed(

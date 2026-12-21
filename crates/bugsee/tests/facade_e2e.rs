@@ -168,13 +168,15 @@ fn full_public_api_flow() {
             "the id is the one kept in the data directory"
         );
         assert!(app["uptime_s"].as_u64().is_some_and(|u| u < 3600), "{app}");
-        assert_eq!(app["debugger_attached"], false, "{app}");
+        // A Boolean either way: running the suite under a debugger is legitimate.
+        assert!(app["debugger_attached"].is_boolean(), "{app}");
         assert_eq!(app["debug"], true, "set by LaunchOptions::app_debug");
         assert_eq!(app["locale"], platform["locale"], "{app}");
         let options = &env["sdk"]["options"];
         assert_eq!(options["custom_transport"], true, "{options}");
         assert_eq!(options["sample_rate"], 1.0, "{options}");
         assert_eq!(options["data_dir_source"], "Explicit", "{options}");
+        assert_eq!(options["storage_mode"], "Disk", "{options}");
         #[cfg(any(target_os = "macos", windows))]
         {
             assert!(platform["build"].is_string(), "{platform}");

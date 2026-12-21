@@ -474,6 +474,43 @@ impl Environment {
         self.hardware.screens = v.screens.clone();
     }
 
+    /// Make this (launch) environment describe a session that ended in an
+    /// EARLIER process: a recovered crash or abnormal exit.
+    ///
+    /// Instantaneous readings (free memory and disk, power, the debugger,
+    /// uptime) were taken in this process, not the dead one, and are cleared
+    /// rather than reported as if they were the crash's: free memory after a
+    /// relaunch says nothing about an out-of-memory kill. Slow-moving facts
+    /// (OS, hardware, locale, displays) are kept.
+    ///
+    /// `saved` is the app identity the dead session persisted, when it did: it
+    /// ran the release that died, which after an update is not this one. Only
+    /// its identity fields are taken, so `app.locale` stays equal to
+    /// `platform.locale`. `same_installation` is false when the session is
+    /// recovered from another data directory (a previous default location),
+    /// whose installation id may not be this one: the id is then omitted.
+    pub fn for_recovered_session(&mut self, saved: Option<App>, same_installation: bool) {
+        self.platform.memory_free = None;
+        self.platform.disk_free = None;
+        self.hardware.battery = None;
+        self.hardware.charging = None;
+        self.hardware.low_power_mode = None;
+        self.app.debugger_attached = None;
+        self.app.uptime_s = None;
+        if let Some(saved) = saved {
+            self.app.package_id = saved.package_id;
+            self.app.version = saved.version;
+            self.app.build = saved.build;
+            self.app.debug = saved.debug;
+            self.app.extension = saved.extension;
+            self.app.dt_xcode = saved.dt_xcode;
+            self.app.dt_sdk_name = saved.dt_sdk_name;
+        }
+        if !same_installation {
+            self.hardware.device_id = None;
+        }
+    }
+
     fn detect_baseline(sdk_version: &str) -> Self {
         let os_type = source_platform().to_string();
 
@@ -823,6 +860,85 @@ mod tests {
         });
         assert_eq!(env.platform.memory_free, Some(7));
         assert_eq!(env.hardware.battery, None, "an unreadable fact is cleared");
+    }
+
+    #[test]
+    fn a_recovered_session_keeps_its_identity_but_not_this_runs_readings() {
+        let launch = || {
+            let mut env = Environment::detect_with(
+                "1",
+                &HostFacts {
+                    device_id: Some("this-install".into()),
+                    volatile: VolatileFacts {
+                        memory_free: Some(3200),
+                        disk_free: Some(9000),
+                        disk_total: Some(10000),
+                        battery: Some(80.0),
+                        charging: Some(true),
+                        low_power_mode: Some(false),
+                        debugger_attached: Some(true),
+                        locale: Some("de_DE".into()),
+                        ..Default::default()
+                    },
+                    app_uptime_s: Some(2),
+                    ..Default::default()
+                },
+                &AppIdentity {
+                    version: Some("2.0".into()),
+                    debug: Some(false),
+                    ..Default::default()
+                },
+            );
+            env.apply_volatile(&VolatileFacts {
+                memory_free: Some(3200),
+                disk_free: Some(9000),
+                disk_total: Some(10000),
+                battery: Some(80.0),
+                charging: Some(true),
+                low_power_mode: Some(false),
+                debugger_attached: Some(true),
+                locale: Some("de_DE".into()),
+                ..Default::default()
+            });
+            env
+        };
+        let mut env = launch();
+        let saved = App {
+            version: Some("1.0".into()),
+            debug: Some(true),
+            uptime_s: Some(1),
+            locale: Some("en_US".into()),
+            debugger_attached: Some(false),
+            ..Default::default()
+        };
+        env.for_recovered_session(Some(saved), true);
+        assert_eq!(
+            env.app.version.as_deref(),
+            Some("1.0"),
+            "the release that died"
+        );
+        assert_eq!(env.app.debug, Some(true));
+        assert_eq!(env.app.locale, env.platform.locale, "locales stay equal");
+        assert_eq!(env.app.locale.as_deref(), Some("de_DE"));
+        for (name, cleared) in [
+            ("memory_free", env.platform.memory_free.is_none()),
+            ("disk_free", env.platform.disk_free.is_none()),
+            ("battery", env.hardware.battery.is_none()),
+            ("charging", env.hardware.charging.is_none()),
+            ("low_power_mode", env.hardware.low_power_mode.is_none()),
+            ("debugger_attached", env.app.debugger_attached.is_none()),
+            ("uptime_s", env.app.uptime_s.is_none()),
+        ] {
+            assert!(cleared, "{name} describes this run, not the crash");
+        }
+        assert_eq!(env.platform.disk_total, Some(10000), "slow-moving: kept");
+        assert_eq!(env.hardware.device_id.as_deref(), Some("this-install"));
+
+        // No saved identity: this run's; another directory: no installation id.
+        let mut env = launch();
+        env.for_recovered_session(None, false);
+        assert_eq!(env.app.version.as_deref(), Some("2.0"));
+        assert_eq!(env.hardware.device_id, None);
     }
 
     #[test]

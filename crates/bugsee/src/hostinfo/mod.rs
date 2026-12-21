@@ -22,13 +22,15 @@
 /// multithreaded (an SDK always is), because `localtime_r` reads `TZ` through
 /// `getenv` and a concurrent `setenv` elsewhere in the process is a data race
 /// that, in glibc, can be a use-after-free of `environ` — not merely a wrong
-/// number. We accept that risk for one diagnostic value because this is called
-/// exactly once, from `init` (`api.rs`), before the SDK starts its own threads.
-/// Hosts that mutate the environment from other threads should call `init`
-/// first.
+/// number. We accept that risk for one diagnostic value because, off Windows,
+/// this is called exactly once, from `init` (`api.rs`), before the SDK starts
+/// its own threads; the per-report sample keeps that launch value
+/// (`telemetry::HostVolatileFacts`). Hosts that mutate the environment from
+/// other threads should call `init` first. Windows reads no environment
+/// (`GetTimeZoneInformation`) and is re-sampled for every report.
 ///
-/// Sampled once when the environment is built, so a DST change during a very
-/// long run is not reflected in that run's reports. Unix targets whose `libc`
+/// Off Windows it is sampled once at launch, so a DST change during a very long
+/// run is not reflected in that run's reports. Unix targets whose `libc`
 /// has no `tm_gmtoff` (illumos, Solaris, AIX, newlib, VxWorks) report `None`.
 pub(crate) fn utc_offset_minutes() -> Option<i32> {
     imp::utc_offset_minutes()
@@ -380,7 +382,10 @@ fn imp_locale_extended(locale: Option<&str>) -> LocaleExtendedInfo {
     posix_locale_extended(&|k| std::env::var(k).ok(), locale)
 }
 
-#[cfg_attr(any(target_vendor = "apple", windows), allow(dead_code))]
+#[cfg_attr(
+    all(not(test), any(target_vendor = "apple", windows)),
+    allow(dead_code)
+)]
 fn posix_locale_extended(
     var: &dyn Fn(&str) -> Option<String>,
     locale: Option<&str>,
@@ -392,9 +397,13 @@ fn posix_locale_extended(
     let chosen_locales = var("LANGUAGE")
         .map(|l| l.split(':').filter_map(|x| norm(x.to_string())).collect())
         .unwrap_or_default();
+    // The C library's precedence: the first variable that is SET wins, even
+    // when its value is `C` (which is then reported as no format locale, not
+    // as a lower-priority variable it overrides).
     let format_locale = ["LC_ALL", "LC_TIME", "LC_NUMERIC", "LANG"]
         .into_iter()
-        .find_map(|k| var(k).and_then(norm));
+        .find_map(|k| var(k).filter(|v| !v.trim().is_empty()))
+        .and_then(norm);
     LocaleExtendedInfo {
         chosen_locales,
         format_locale,
@@ -821,6 +830,39 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_format_locale_follows_the_c_librarys_precedence() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        // LC_ALL=C overrides LANG: no format locale, not the overridden German.
+        let info =
+            super::posix_locale_extended(&env(&[("LC_ALL", "C"), ("LANG", "de_DE.UTF-8")]), None);
+        assert_eq!(info.format_locale, None);
+        // An empty variable is unset and does not override.
+        let info = super::posix_locale_extended(
+            &env(&[
+                ("LC_ALL", ""),
+                ("LC_TIME", "fr_FR.UTF-8"),
+                ("LANG", "de_DE"),
+            ]),
+            Some("de_DE"),
+        );
+        assert_eq!(info.format_locale.as_deref(), Some("fr_FR"));
+        assert_eq!(info.display_locale.as_deref(), Some("de_DE"));
+        let info = super::posix_locale_extended(
+            &env(&[("LANGUAGE", "pt_BR:C:en"), ("LANG", "pt_BR.UTF-8")]),
+            None,
+        );
+        assert_eq!(info.chosen_locales, ["pt_BR", "en"]);
+        assert_eq!(info.format_locale.as_deref(), Some("pt_BR"));
+    }
+
     use super::*;
 
     #[test]

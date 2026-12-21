@@ -112,11 +112,14 @@ pub fn host_facts(data_dir: &Path) -> HostFacts {
     }
 }
 
-/// The run-time facts, sampled now. See [`VolatileFacts`].
+/// The run-time facts, sampled at launch. See [`VolatileFacts`].
 pub fn volatile_facts(data_dir: &Path) -> VolatileFacts {
     let mut sys = System::new();
     sys.refresh_memory();
-    let (disk_total, disk_free) = disk_for(data_dir);
+    let (disk_total, disk_free) = match volume_mb(data_dir) {
+        (None, None) => disk_for(data_dir),
+        found => found,
+    };
     let locale = locale().or_else(crate::hostinfo::locale);
     let power = crate::hostinfo::power();
     let (screen, screens) = crate::hostinfo::screens();
@@ -136,16 +139,26 @@ pub fn volatile_facts(data_dir: &Path) -> VolatileFacts {
     }
 }
 
-/// Re-samples [`volatile_facts`] for each report.
+/// Re-samples the run-time facts for each report, on the SDK's worker thread.
 ///
-/// In a forked child only the facts read by plain syscalls are refreshed (free
-/// memory, disk, debugger); the rest keep their launch values. CoreFoundation
-/// aborts a process that uses it after `fork` ("The process has forked and you
-/// cannot use this CoreFoundation functionality safely"), and the locale,
-/// power-source, display and Objective-C probes all go through it on Apple
-/// platforms; `tzset` behind the UTC offset takes a libc lock a parent thread
-/// may have held at the fork. A prefork server's worker reports from the child
-/// for hours, so the cheap facts are still worth refreshing.
+/// What is re-read: free memory; the free space of the data directory's own
+/// volume, by one `statvfs`/`GetDiskFreeSpaceExW` call (never the whole mount
+/// table, where one hung network mount would stall the worker); the debugger;
+/// and, outside a forked child, power and the displays. On Windows the UTC
+/// offset too (`GetTimeZoneInformation` reads no environment).
+///
+/// What keeps its launch value: the locale and, off Windows, the UTC offset.
+/// Both come from the environment (`LANG`, `LC_*`, `TZ`), which a process does
+/// not change behind its own back, and `tzset` reads `TZ` through `getenv`,
+/// which races a host thread's `setenv` (in glibc a possible use-after-free of
+/// `environ`). See [`crate::hostinfo::utc_offset_minutes`].
+///
+/// In a forked child only the plain-syscall facts are refreshed (memory, disk,
+/// debugger). CoreFoundation aborts a process that uses it after `fork` ("The
+/// process has forked and you cannot use this CoreFoundation functionality
+/// safely"), and the power-source, display and Objective-C probes go through it
+/// on Apple platforms. A prefork server's worker reports from the child for
+/// hours, so the cheap facts are still worth refreshing.
 pub struct HostVolatileFacts {
     data_dir: PathBuf,
     pid: u32,
@@ -154,7 +167,7 @@ pub struct HostVolatileFacts {
 
 impl HostVolatileFacts {
     /// `launch` is the sample taken at launch (`HostFacts::volatile`), reused
-    /// for what a forked child must not re-read.
+    /// for what is not re-read.
     pub fn new(data_dir: impl Into<PathBuf>, launch: VolatileFacts) -> Self {
         HostVolatileFacts {
             data_dir: data_dir.into(),
@@ -166,27 +179,31 @@ impl HostVolatileFacts {
 
 impl VolatileFactsSource for HostVolatileFacts {
     fn sample(&self) -> VolatileFacts {
-        if std::process::id() == self.pid {
-            return volatile_facts(&self.data_dir);
-        }
+        let mut facts = self.launch.clone();
         let mut sys = System::new();
         sys.refresh_memory();
-        // Not `disk_for`: sysinfo's macOS disk list goes through CoreFoundation.
-        let (disk_total, disk_free) = statvfs_mb(&self.data_dir);
-        VolatileFacts {
-            memory_free: to_mb(sys.available_memory()),
-            disk_total,
-            disk_free,
-            debugger_attached: crate::hostinfo::debugger_attached(),
-            ..self.launch.clone()
+        facts.memory_free = to_mb(sys.available_memory());
+        (facts.disk_total, facts.disk_free) = volume_mb(&self.data_dir);
+        facts.debugger_attached = crate::hostinfo::debugger_attached();
+        if std::process::id() == self.pid {
+            let power = crate::hostinfo::power();
+            facts.battery = power.battery.map(|(pct, _)| pct);
+            facts.charging = power.battery.map(|(_, charging)| charging);
+            facts.low_power_mode = power.low_power_mode;
+            (facts.screen, facts.screens) = crate::hostinfo::screens();
+            #[cfg(windows)]
+            {
+                facts.utc_offset = crate::hostinfo::utc_offset_minutes();
+            }
         }
+        facts
     }
 }
 
 /// `(total, free)` in MB of the file system holding `path`, by one `statvfs`
 /// call: safe in a forked child. Free is what an unprivileged writer can use.
 #[cfg(unix)]
-fn statvfs_mb(path: &Path) -> (Option<u64>, Option<u64>) {
+fn volume_mb(path: &Path) -> (Option<u64>, Option<u64>) {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return (None, None);
@@ -204,9 +221,34 @@ fn statvfs_mb(path: &Path) -> (Option<u64>, Option<u64>) {
     )
 }
 
-/// There is no `fork` off unix, so the forked-child path never runs.
-#[cfg(not(unix))]
-fn statvfs_mb(_path: &Path) -> (Option<u64>, Option<u64>) {
+/// `(total, free)` in MB of the volume holding `path`, by one
+/// `GetDiskFreeSpaceExW` call. Free is what this user can use (quotas apply).
+#[cfg(windows)]
+fn volume_mb(path: &Path) -> (Option<u64>, Option<u64>) {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            free_to_caller: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
+    if path.as_os_str().is_empty() {
+        return (None, None);
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (mut avail, mut total, mut total_free) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated; the three out-parameters are writable.
+    if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut total_free) } == 0 {
+        return (None, None);
+    }
+    (to_mb(total), to_mb(avail))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn volume_mb(_path: &Path) -> (Option<u64>, Option<u64>) {
     (None, None)
 }
 
@@ -227,26 +269,35 @@ pub fn installation_id(data_dir: Option<&Path>) -> Option<String> {
     let dir = data_dir?;
     std::fs::create_dir_all(dir).ok()?;
     let path = dir.join(INSTALLATION_ID_FILE);
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        let existing = existing.trim();
-        if is_uuid(existing) {
-            return Some(existing.to_string());
-        }
+    let read = || {
+        std::fs::read_to_string(&path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_uuid(s))
+    };
+    if let Some(existing) = read() {
+        return Some(existing);
     }
     let id = new_uuid_v4();
-    // Temp file and rename, so a concurrent first launch never sees a torn id;
-    // if two race, both ids are valid and the later rename wins from then on.
+    // Written whole to a temp file, then published with `hard_link`, which
+    // fails if the name exists: the first launch to publish wins, and every
+    // racing launch adopts its id instead of replacing it (an id already sent
+    // must stay the stored one). A reader never sees a torn file.
     let tmp = path.with_extension(format!("tmp.{}", bugsee_core::util::random_hex(4)));
     std::fs::write(&tmp, &id).ok()?;
-    if std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return None;
-    }
-    // Re-read: a racing launch's rename may have landed after ours.
-    std::fs::read_to_string(&path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| is_uuid(s))
+    let published = match std::fs::hard_link(&tmp, &path) {
+        Ok(()) => Some(id),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match read() {
+            Some(winner) => Some(winner),
+            // What is there is not an id (a corrupt file): replace it.
+            None => std::fs::rename(&tmp, &path).ok().and_then(|()| read()),
+        },
+        // A file system without hard links (FAT, some network shares):
+        // replace, then adopt whatever is stored.
+        Err(_) => std::fs::rename(&tmp, &path).ok().and_then(|()| read()),
+    };
+    let _ = std::fs::remove_file(&tmp);
+    published
 }
 
 fn new_uuid_v4() -> String {
@@ -321,10 +372,13 @@ fn disk_for(data_dir: &Path) -> (Option<u64>, Option<u64>) {
 /// platform's own setting (`hostinfo::locale`, Windows only). The field is
 /// optional, so a host with neither simply omits it.
 fn locale() -> Option<String> {
+    // The first variable that is set wins, as in the C library: `LC_ALL=C`
+    // means no locale even when `LANG` names one.
     ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
         .filter_map(|key| std::env::var(key).ok())
-        .find_map(|raw| normalize_locale(&raw))
+        .find(|raw| !raw.trim().is_empty())
+        .and_then(|raw| normalize_locale(&raw))
 }
 
 /// `en_US.UTF-8@euro` -> `en_US`; `C`/`POSIX`/empty -> `None`.
@@ -471,6 +525,22 @@ mod host_facts_tests {
         let replaced = installation_id(Some(&dir)).unwrap();
         assert!(is_uuid(&replaced) && replaced != first);
 
+        // Racing first launches all end up with the one stored id.
+        std::fs::remove_file(dir.join(INSTALLATION_ID_FILE)).unwrap();
+        let ids: Vec<String> = (0..8)
+            .map(|_| {
+                let dir = dir.clone();
+                std::thread::spawn(move || installation_id(Some(&dir)).unwrap())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect();
+        let stored = std::fs::read_to_string(dir.join(INSTALLATION_ID_FILE)).unwrap();
+        assert!(ids.iter().all(|id| *id == stored), "{ids:?} vs {stored}");
+        let leftovers = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(leftovers, 1, "temp files are removed");
+
         assert_eq!(installation_id(None), None, "no directory, no id");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -483,7 +553,8 @@ mod host_facts_tests {
         assert!(boot > 946_684_800_000 && boot < bugsee_core::util::epoch_ms());
         // The test binary started moments ago (minutes at most, under a slow CI).
         assert!(facts.app_uptime_s.expect("uptime") < 3600);
-        assert_eq!(facts.volatile.debugger_attached, Some(false));
+        // Readable; `true` when the suite itself runs under a debugger.
+        assert!(facts.volatile.debugger_attached.is_some());
         #[cfg(any(target_os = "macos", windows))]
         assert!(facts.os_build.is_some(), "OS build");
     }
@@ -492,7 +563,7 @@ mod host_facts_tests {
     #[test]
     fn statvfs_agrees_with_the_disk_list_on_the_data_volume() {
         let dir = std::env::temp_dir();
-        let (total, free) = statvfs_mb(&dir);
+        let (total, free) = volume_mb(&dir);
         let total = total.expect("statvfs total");
         assert!(free.expect("statvfs free") <= total);
         // Same volume, two code paths: the totals agree to within rounding

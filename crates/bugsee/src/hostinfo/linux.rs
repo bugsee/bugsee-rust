@@ -143,10 +143,10 @@ mod desktop {
         field("model name").or_else(|| field("Hardware"))
     }
 
-    /// Connected DRM connectors and their current mode, in pixels. Linux has no
-    /// display-server-independent notion of a scale or of a main display, so
-    /// only the pixel size is reported, and `screen` only when there is
-    /// exactly one display.
+    /// Enabled DRM connectors and their preferred (native) mode, in pixels.
+    /// Linux has no display-server-independent notion of a scale or of a main
+    /// display, so only the pixel size is reported, and `screen` only when
+    /// there is exactly one display.
     pub(crate) fn screens() -> (Option<Screen>, Vec<Screen>) {
         let Ok(dir) = std::fs::read_dir("/sys/class/drm") else {
             return (None, Vec::new());
@@ -163,9 +163,15 @@ mod desktop {
         connectors.sort();
         let all: Vec<Screen> = connectors
             .iter()
+            // Connected AND driven: a monitor switched off in the display
+            // settings stays `connected` but is not `enabled`.
             .filter(|p| {
-                std::fs::read_to_string(p.join("status")).is_ok_and(|s| s.trim() == "connected")
+                let read = |f: &str| std::fs::read_to_string(p.join(f)).unwrap_or_default();
+                read("status").trim() == "connected" && read("enabled").trim() == "enabled"
             })
+            // sysfs has no current mode (that lives in the compositor, behind
+            // KMS ioctls or X11/Wayland); the first listed mode is the panel's
+            // preferred, native one, which desktops run at by default.
             .filter_map(|p| {
                 parse_mode(
                     std::fs::read_to_string(p.join("modes"))
@@ -324,7 +330,8 @@ mod tests {
             boot <= start + 10 && start <= now,
             "boot {boot} start {start} now {now}"
         );
-        assert_eq!(debugger_attached(), Some(false));
+        // Readable; `true` when the suite itself runs under a debugger.
+        assert!(debugger_attached().is_some());
     }
 
     #[cfg(target_os = "linux")]

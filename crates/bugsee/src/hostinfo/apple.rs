@@ -8,13 +8,19 @@
 //! Environment probes for every Apple OS: macOS, iOS, iPadOS, tvOS, visionOS
 //! and watchOS (and Mac Catalyst, which is `target_os = "ios"`).
 //!
-//! Only interfaces present on all of them are linked: `sysctl` (libSystem) and
-//! CoreFoundation. IOKit (battery) is linked on macOS alone, where it is public
-//! API. Anything that lives in a framework a plain Rust binary does not load —
-//! Foundation for Low Power Mode, CoreGraphics for the displays — is looked up
-//! with `dlopen(RTLD_NOLOAD)`, so it is used when the host app already has the
-//! framework loaded (every GUI app does) and simply skipped otherwise: linking
-//! CoreGraphics into a command-line tool would connect it to the window server.
+//! Only interfaces present on all of them are linked: `sysctl` (libSystem),
+//! CoreFoundation and the Objective-C runtime (libobjc, which CoreFoundation
+//! loads anyway). IOKit (battery) and CoreGraphics (displays) are linked on
+//! macOS alone, where they are public API.
+//!
+//! Nothing is looked up with `dlsym`: the shipped library must not import it
+//! (CI checks; it is how private API gets reached). Whether the host is a GUI
+//! app is instead asked of the Objective-C runtime: `objc_getClass` finds a
+//! class only once its framework is loaded, so `NSProcessInfo` exists only with
+//! Foundation and `NSApplication` only with AppKit. Low Power Mode is read only
+//! with Foundation loaded, and the displays only with AppKit loaded: a
+//! command-line tool never queries the window server on the SDK's account
+//! (loading CoreGraphics does not connect to it; querying displays does).
 //!
 //! UIKit (`UIDevice` battery, `UIScreen` metrics) is deliberately absent: those
 //! objects are main-thread-only and this SDK samples on its own threads. The
@@ -363,57 +369,43 @@ pub(crate) fn format_locale() -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
-/// A symbol from a framework the process has ALREADY loaded, or null. Never
-/// loads the framework itself (`RTLD_NOLOAD`).
-fn loaded_symbol(framework: &CStr, symbol: &CStr) -> *mut c_void {
-    // SAFETY: both strings are NUL-terminated; the handle from a NOLOAD open
-    // holds a reference that is deliberately kept (the image is never unloaded
-    // while a GUI app runs, and leaking one refcount is harmless).
-    unsafe {
-        let handle = libc::dlopen(framework.as_ptr(), libc::RTLD_LAZY | libc::RTLD_NOLOAD);
-        if handle.is_null() {
-            return std::ptr::null_mut();
-        }
-        libc::dlsym(handle, symbol.as_ptr())
-    }
+#[link(name = "objc")]
+extern "C" {
+    fn objc_getClass(name: *const c_char) -> *mut c_void;
+    fn sel_registerName(name: *const c_char) -> *mut c_void;
+    // Declared without arguments: it must be cast to each message's exact
+    // signature before the call.
+    fn objc_msgSend();
+}
+
+/// Whether a class is registered, i.e. its framework is in the process. Never
+/// loads anything.
+fn class_loaded(name: &CStr) -> bool {
+    // SAFETY: `name` is NUL-terminated; objc_getClass only looks it up.
+    !unsafe { objc_getClass(name.as_ptr()) }.is_null()
 }
 
 /// `NSProcessInfo.processInfo.isLowPowerModeEnabled` through the Objective-C
 /// runtime, when Foundation is loaded and the OS has the property (macOS 12+,
 /// iOS 9+, watchOS, visionOS; tvOS does not).
 pub(crate) fn low_power_mode() -> Option<bool> {
-    type GetClass = unsafe extern "C" fn(*const c_char) -> *mut c_void;
-    type RegisterSel = unsafe extern "C" fn(*const c_char) -> *mut c_void;
     type SendObj = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
     type SendSelBool = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i8;
     type SendBool = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8;
 
-    let libobjc = c"/usr/lib/libobjc.A.dylib";
-    let foundation = c"/System/Library/Frameworks/Foundation.framework/Foundation";
-    // Foundation must already be in the process; libobjc always is once it is.
-    if loaded_symbol(foundation, c"NSLog").is_null() {
-        return None;
-    }
-    let get_class = loaded_symbol(libobjc, c"objc_getClass");
-    let register = loaded_symbol(libobjc, c"sel_registerName");
-    let msg_send = loaded_symbol(libobjc, c"objc_msgSend");
-    if get_class.is_null() || register.is_null() || msg_send.is_null() {
-        return None;
-    }
-    // SAFETY: the symbols are the documented runtime entry points, cast to the
-    // exact signatures of the messages sent (objc_msgSend must be cast per call
-    // site). `processInfo` is a shared autoreleased singleton, not retained
-    // here; the selectors are checked with `respondsToSelector:` first.
+    // SAFETY: objc_msgSend is cast to the exact signature of each message sent
+    // (it must be cast per call site). The class is nil unless Foundation is
+    // loaded. `processInfo` is a shared autoreleased singleton, not retained
+    // here; the selector is checked with `respondsToSelector:` first.
     unsafe {
-        let get_class: GetClass = std::mem::transmute(get_class);
-        let register: RegisterSel = std::mem::transmute(register);
-        let cls = get_class(c"NSProcessInfo".as_ptr());
+        let cls = objc_getClass(c"NSProcessInfo".as_ptr());
         if cls.is_null() {
             return None;
         }
-        let shared = register(c"processInfo".as_ptr());
-        let responds = register(c"respondsToSelector:".as_ptr());
-        let low_power = register(c"isLowPowerModeEnabled".as_ptr());
+        let shared = sel_registerName(c"processInfo".as_ptr());
+        let responds = sel_registerName(c"respondsToSelector:".as_ptr());
+        let low_power = sel_registerName(c"isLowPowerModeEnabled".as_ptr());
+        let msg_send = objc_msgSend as unsafe extern "C" fn();
         let send_obj: SendObj = std::mem::transmute(msg_send);
         let info = send_obj(cls, shared);
         if info.is_null() {
@@ -516,59 +508,49 @@ pub(crate) fn battery() -> Option<(f64, bool)> {
     None
 }
 
-/// The active displays from CoreGraphics, `(main, all)`, when the process has
-/// CoreGraphics loaded (any AppKit app). macOS only; the iOS family's
-/// `UIScreen` is main-thread-only.
+/// The active displays from CoreGraphics, `(main, all)`, when the process is
+/// an AppKit app. macOS only; the iOS family's `UIScreen` is main-thread-only.
 #[cfg(target_os = "macos")]
 pub(crate) fn screens() -> (Option<Screen>, Vec<Screen>) {
-    type GetActive = unsafe extern "C" fn(u32, *mut u32, *mut u32) -> i32;
-    type MainId = unsafe extern "C" fn() -> u32;
-    type CopyMode = unsafe extern "C" fn(u32) -> CFTypeRef;
-    type ModeSize = unsafe extern "C" fn(CFTypeRef) -> usize;
-    type ModeRelease = unsafe extern "C" fn(CFTypeRef);
-
-    let cg = c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
-    let syms = [
-        loaded_symbol(cg, c"CGGetActiveDisplayList"),
-        loaded_symbol(cg, c"CGMainDisplayID"),
-        loaded_symbol(cg, c"CGDisplayCopyDisplayMode"),
-        loaded_symbol(cg, c"CGDisplayModeGetWidth"),
-        loaded_symbol(cg, c"CGDisplayModeGetHeight"),
-        loaded_symbol(cg, c"CGDisplayModeGetPixelWidth"),
-        loaded_symbol(cg, c"CGDisplayModeGetPixelHeight"),
-        loaded_symbol(cg, c"CGDisplayModeRelease"),
-    ];
-    if syms.iter().any(|s| s.is_null()) {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGGetActiveDisplayList(max: u32, ids: *mut u32, count: *mut u32) -> i32;
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayCopyDisplayMode(id: u32) -> CFTypeRef;
+        fn CGDisplayModeGetWidth(mode: CFTypeRef) -> usize;
+        fn CGDisplayModeGetHeight(mode: CFTypeRef) -> usize;
+        fn CGDisplayModeGetPixelWidth(mode: CFTypeRef) -> usize;
+        fn CGDisplayModeGetPixelHeight(mode: CFTypeRef) -> usize;
+        fn CGDisplayModeRelease(mode: CFTypeRef);
+    }
+    // Querying displays connects the process to the window server: a GUI app
+    // already is, a command-line tool must not be made to.
+    if !class_loaded(c"NSApplication") {
         return (None, Vec::new());
     }
-    // SAFETY: each symbol is cast to its documented CoreGraphics signature; the
-    // display list buffer is the size passed; each mode is a +1 copy released
-    // once after its four reads.
+    // SAFETY: the display list buffer is the size passed; each mode is a +1
+    // copy released once after its four reads.
     unsafe {
-        let get_active: GetActive = std::mem::transmute(syms[0]);
-        let main_id: MainId = std::mem::transmute(syms[1]);
-        let copy_mode: CopyMode = std::mem::transmute(syms[2]);
-        let width: ModeSize = std::mem::transmute(syms[3]);
-        let height: ModeSize = std::mem::transmute(syms[4]);
-        let px_width: ModeSize = std::mem::transmute(syms[5]);
-        let px_height: ModeSize = std::mem::transmute(syms[6]);
-        let release: ModeRelease = std::mem::transmute(syms[7]);
-
         let mut ids = [0u32; 16];
         let mut count = 0u32;
-        if get_active(ids.len() as u32, ids.as_mut_ptr(), &mut count) != 0 {
+        if CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) != 0 {
             return (None, Vec::new());
         }
-        let main = main_id();
+        let main = CGMainDisplayID();
         let mut all = Vec::new();
         let mut primary = None;
         for (i, id) in ids.iter().take(count as usize).enumerate() {
-            let mode = copy_mode(*id);
+            let mode = CGDisplayCopyDisplayMode(*id);
             if mode.is_null() {
                 continue;
             }
-            let (w, h, pw, ph) = (width(mode), height(mode), px_width(mode), px_height(mode));
-            release(mode);
+            let (w, h, pw, ph) = (
+                CGDisplayModeGetWidth(mode),
+                CGDisplayModeGetHeight(mode),
+                CGDisplayModeGetPixelWidth(mode),
+                CGDisplayModeGetPixelHeight(mode),
+            );
+            CGDisplayModeRelease(mode);
             if w == 0 || h == 0 || pw == 0 || ph == 0 {
                 continue;
             }
@@ -647,8 +629,8 @@ mod tests {
             boot < start && start <= now,
             "boot {boot} start {start} now {now}"
         );
-        // The test runner is not under a debugger.
-        assert_eq!(debugger_attached(), Some(false));
+        // Readable; `true` when the suite itself runs under a debugger.
+        assert!(debugger_attached().is_some());
         assert_eq!(jailbreak(), None);
     }
 
@@ -663,13 +645,17 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn displays_are_read_once_coregraphics_is_loaded() {
-        // A plain test binary has no CoreGraphics, so nothing is read and
-        // nothing is loaded on the SDK's account.
-        let cg = c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
-        // SAFETY: loading a system framework by path, as AppKit would.
-        let handle = unsafe { libc::dlopen(cg.as_ptr(), libc::RTLD_LAZY) };
-        assert!(!handle.is_null(), "CoreGraphics must load on macOS");
+    fn displays_are_read_once_appkit_is_loaded() {
+        // A plain test binary has no AppKit: nothing is read, so the SDK never
+        // connects a command-line tool to the window server.
+        if !class_loaded(c"NSApplication") {
+            assert_eq!(screens(), (None, Vec::new()));
+        }
+        let appkit = c"/System/Library/Frameworks/AppKit.framework/AppKit";
+        // SAFETY: loading a system framework by path, as a GUI app's link does.
+        let handle = unsafe { libc::dlopen(appkit.as_ptr(), libc::RTLD_LAZY) };
+        assert!(!handle.is_null(), "AppKit must load on macOS");
+        assert!(class_loaded(c"NSApplication"));
         let (main, all) = screens();
         // A headless runner may have no display; what is reported must be sane.
         for s in &all {
@@ -686,6 +672,16 @@ mod tests {
                 main.is_some_and(|m| all.contains(&m)),
                 "main is one of them"
             );
+        }
+    }
+
+    #[test]
+    fn low_power_mode_needs_foundation() {
+        // Read only through a loaded Foundation; with it, a plain Boolean.
+        if class_loaded(c"NSProcessInfo") {
+            let _ = low_power_mode();
+        } else {
+            assert_eq!(low_power_mode(), None);
         }
     }
 

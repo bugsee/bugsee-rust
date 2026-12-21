@@ -42,7 +42,10 @@ in [`DESIGN.md`](./DESIGN.md); the wire contract is `bugsee/specs` (`sdk/reporti
 ## Environment parity with the iOS and Android SDKs
 
 `environment` now carries every key the appserver stores (its `EnvironmentSchema`
-drops undeclared keys) that a Rust process can read. What fills where:
+drops undeclared keys) that a Rust process can read. The platform probes run only with
+the `telemetry` feature (on by default); without it the environment has the portable
+baseline alone: `os_type`, `cpu_count`, `package_id` from the executable name, the
+host's `LaunchOptions` identity and `sdk.options`. What fills where with it:
 
 | key | macOS | iOS family¹ | Windows | Linux | Android |
 |---|:-:|:-:|:-:|:-:|:-:|
@@ -54,7 +57,7 @@ drops undeclared keys) that a Rust process can read. What fills where:
 | `hardware.boot_time` / `device_id` | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `hardware.battery` / `charging` | ✓ (IOKit) | – | ✓ | ✓ (sysfs) | when sysfs is readable |
 | `hardware.low_power_mode` | ✓² | ✓ | ✓ (battery saver) | – | – |
-| `hardware.screen` / `screens` | ✓² | – | ✓ | pixels only (DRM) | – |
+| `hardware.screen` / `screens` | ✓³ | – | ✓⁴ | pixels only, native mode (DRM) | – |
 | `app.uptime_s` / `debugger_attached` | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `app` identity from the platform | bundle | bundle | version resource | – | package name |
 | `app.extension` / `DTXcode` / `DTSDKName` | ✓ | ✓ | – | – | – |
@@ -63,11 +66,22 @@ drops undeclared keys) that a Rust process can read. What fills where:
 
 ¹ iOS, iPadOS, tvOS, visionOS, watchOS. `UIDevice`/`UIScreen` are main-thread-only, so
 battery and display metrics are left to the host's Swift layer, as are Android's
-(Java-only services). ² Only when the host already loaded Foundation / CoreGraphics
-(any GUI app); the SDK never loads them itself.
+(Java-only services). ² Only when the host has Foundation loaded. ³ Only in an AppKit
+app: querying displays connects a process to the window server, which the SDK never does
+for a command-line tool. ⁴ Logical size and scale only when the thread is per-monitor
+DPI-aware or DPI-unaware; a system-aware one gets pixels only.
 
-Free memory and disk, locale, UTC offset, battery, displays and the debugger flag are
-re-sampled for every report, as both mobile SDKs build a fresh environment per report.
+Free memory, free disk (of the data directory's volume only), battery, low power mode,
+displays and the debugger flag are re-sampled for every report, as both mobile SDKs build
+a fresh environment per report; on Windows the UTC offset too. The locale and, off
+Windows, the UTC offset keep their launch values: they come from the environment
+(`LANG`, `LC_*`, `TZ`), and reading `TZ` from the worker would race a host `setenv`. In a
+forked child only free memory, disk and the debugger flag are refreshed: CoreFoundation
+aborts after `fork`. A crash or abnormal exit recovered at the next launch carries none
+of those instantaneous readings (they would describe the new process), the identity of
+the release that died when its session recorded it, and no `device_id` when recovered
+from another data directory. `sdk.options.storage_mode` (`Disk`/`Memory`) says where the
+launch ended up keeping its state.
 `hardware.device_id` is a random UUID kept in the data directory (`installation_id`),
 never derived from a hardware or OS identifier.
 

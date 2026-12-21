@@ -340,13 +340,71 @@ fn monitor_dpi(monitor: isize) -> Option<u32> {
     }
 }
 
+/// How the calling thread sees DPI, which decides what the monitor APIs return.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DpiAwareness {
+    /// Told 96 DPI everywhere and handed virtualised (logical) rectangles.
+    Unaware,
+    /// Told the system DPI for every monitor, whatever each one's own is.
+    System,
+    /// Told each monitor's effective DPI.
+    PerMonitor,
+}
+
+/// The calling thread's DPI awareness (Windows 10 1607+), else the process's
+/// (8.1+); `None` before that or when neither call answers. Both are loaded at
+/// run time, like [`monitor_dpi`].
+fn dpi_awareness() -> Option<DpiAwareness> {
+    type ThreadContext = unsafe extern "system" fn() -> isize;
+    type ContextAwareness = unsafe extern "system" fn(isize) -> i32;
+    type ProcessAwareness = unsafe extern "system" fn(isize, *mut i32) -> i32;
+    let from = |v: i32| match v {
+        0 => Some(DpiAwareness::Unaware),
+        1 => Some(DpiAwareness::System),
+        2 => Some(DpiAwareness::PerMonitor),
+        _ => None,
+    };
+    // SAFETY: LoadLibrary of system DLLs by name, never freed (user32 is in
+    // every GUI process, shcore in most). Each symbol is cast to its documented
+    // signature; the out-parameter is writable.
+    unsafe {
+        let user32 = LoadLibraryW(wide("user32.dll").as_ptr());
+        if user32 != 0 {
+            let thread = GetProcAddress(user32, c"GetThreadDpiAwarenessContext".as_ptr().cast());
+            let awareness = GetProcAddress(
+                user32,
+                c"GetAwarenessFromDpiAwarenessContext".as_ptr().cast(),
+            );
+            if !thread.is_null() && !awareness.is_null() {
+                let thread: ThreadContext = std::mem::transmute(thread);
+                let awareness: ContextAwareness = std::mem::transmute(awareness);
+                if let Some(a) = from(awareness(thread())) {
+                    return Some(a);
+                }
+            }
+        }
+        let shcore = LoadLibraryW(wide("shcore.dll").as_ptr());
+        if shcore == 0 {
+            return None;
+        }
+        let f = GetProcAddress(shcore, c"GetProcessDpiAwareness".as_ptr().cast());
+        if f.is_null() {
+            return None;
+        }
+        let get: ProcessAwareness = std::mem::transmute(f);
+        let mut value = -1;
+        (get(0, &mut value) == 0).then(|| from(value)).flatten()
+    }
+}
+
 /// The monitors: `(primary, all)`.
 ///
 /// Pixels come from the display mode, which is never DPI-virtualised. The
-/// scale is the monitor's effective DPI over 96 when the process is DPI-aware;
-/// an unaware process is told 96 everywhere, but is then handed virtualised
-/// (logical) monitor rectangles instead, so the ratio of pixels to that
-/// rectangle recovers the scale.
+/// scale depends on how this thread sees DPI ([`DpiAwareness`]): a per-monitor
+/// aware one is told each monitor's effective DPI; an unaware one is handed
+/// virtualised (logical) monitor rectangles, so the ratio of pixels to that
+/// rectangle recovers the scale; a system-aware one is told one DPI for all
+/// monitors, so no per-monitor scale is known and only pixels are reported.
 pub(crate) fn screens() -> (Option<Screen>, Vec<Screen>) {
     unsafe extern "system" fn collect(monitor: isize, _: isize, _: *mut Rect, data: isize) -> i32 {
         // SAFETY: `data` is the `Vec` passed to EnumDisplayMonitors below,
@@ -368,6 +426,7 @@ pub(crate) fn screens() -> (Option<Screen>, Vec<Screen>) {
     if ok == 0 {
         return (None, Vec::new());
     }
+    let awareness = dpi_awareness();
     let mut all = Vec::new();
     let mut primary = None;
     for (i, &monitor) in monitors.iter().enumerate() {
@@ -391,6 +450,7 @@ pub(crate) fn screens() -> (Option<Screen>, Vec<Screen>) {
             mode.pels_width,
             mode.pels_height,
             info.rc_monitor,
+            awareness,
             monitor_dpi(monitor),
         ) else {
             continue;
@@ -403,25 +463,34 @@ pub(crate) fn screens() -> (Option<Screen>, Vec<Screen>) {
     (primary, all)
 }
 
-fn screen_from(id: u32, pw: u32, ph: u32, rect: Rect, dpi: Option<u32>) -> Option<Screen> {
+fn screen_from(
+    id: u32,
+    pw: u32,
+    ph: u32,
+    rect: Rect,
+    awareness: Option<DpiAwareness>,
+    dpi: Option<u32>,
+) -> Option<Screen> {
     if pw == 0 || ph == 0 {
         return None;
     }
     let rect_w = (rect.right - rect.left).max(0) as f64;
-    let scale = match dpi {
-        Some(dpi) if dpi != 96 => dpi as f64 / 96.0,
-        // Unaware (or truly 100%): the rectangle is logical, the mode physical.
-        _ if rect_w > 0.0 => (pw as f64 / rect_w * 4.0).round() / 4.0,
-        _ => 1.0,
-    };
-    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let scale = match awareness {
+        Some(DpiAwareness::PerMonitor) => dpi.map(|dpi| dpi as f64 / 96.0),
+        // Two decimals, not quarter steps: Windows also offers 110%, 175%...
+        Some(DpiAwareness::Unaware) if rect_w > 0.0 => {
+            Some((pw as f64 / rect_w * 100.0).round() / 100.0)
+        }
+        _ => None,
+    }
+    .filter(|s| *s > 0.0);
     Some(Screen {
         display_id: id,
-        width: Some((pw as f64 / scale).round() as u32),
-        height: Some((ph as f64 / scale).round() as u32),
+        width: scale.map(|s| (pw as f64 / s).round() as u32),
+        height: scale.map(|s| (ph as f64 / s).round() as u32),
         width_px: pw,
         height_px: ph,
-        scale: Some(scale),
+        scale,
     })
 }
 
@@ -459,14 +528,18 @@ pub(crate) fn exe_version() -> Option<String> {
             return None;
         }
         // VS_FIXEDFILEINFO: signature, struc version, file MS/LS, product MS/LS, …
-        let words = info as *const u32;
-        if std::ptr::read_unaligned(words) != 0xFEEF_04BD {
+        // Read through a slice of exactly `len` bytes, so every access is
+        // bounds-checked rather than pointer arithmetic.
+        let fixed = std::slice::from_raw_parts(info as *const u8, len as usize);
+        let word = |i: usize| {
+            fixed
+                .get(i * 4..i * 4 + 4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        if word(0) != Some(0xFEEF_04BD) {
             return None;
         }
-        (
-            std::ptr::read_unaligned(words.add(4)),
-            std::ptr::read_unaligned(words.add(5)),
-        )
+        (word(4)?, word(5)?)
     };
     version_string(ms, ls)
 }
@@ -529,16 +602,25 @@ mod tests {
             right: w,
             bottom: h,
         };
+        use DpiAwareness::*;
         // Per-monitor aware at 150%.
-        let s = screen_from(0, 2880, 1620, rect(2880, 1620), Some(144)).unwrap();
+        let s = screen_from(0, 2880, 1620, rect(2880, 1620), Some(PerMonitor), Some(144)).unwrap();
         assert_eq!(
             (s.width, s.height, s.scale),
             (Some(1920), Some(1080), Some(1.5))
         );
         // Unaware at 150%: told 96 DPI, handed the logical rectangle.
-        let s = screen_from(0, 2880, 1620, rect(1920, 1080), Some(96)).unwrap();
+        let s = screen_from(0, 2880, 1620, rect(1920, 1080), Some(Unaware), Some(96)).unwrap();
         assert_eq!((s.width, s.scale), (Some(1920), Some(1.5)));
-        assert!(screen_from(0, 0, 0, rect(0, 0), None).is_none());
+        // Unaware at 110%: not snapped to a quarter step.
+        let s = screen_from(0, 3840, 2160, rect(3491, 1964), Some(Unaware), Some(96)).unwrap();
+        assert_eq!(s.scale, Some(1.1));
+        // System aware: one DPI for every monitor says nothing about this one.
+        let s = screen_from(0, 3840, 2160, rect(2560, 1440), Some(System), Some(144)).unwrap();
+        assert_eq!((s.width, s.height, s.scale), (None, None, None));
+        assert_eq!((s.width_px, s.height_px), (3840, 2160));
+        assert!(screen_from(0, 0, 0, rect(0, 0), None, None).is_none());
+        assert!(dpi_awareness().is_some(), "Windows 10+ answers");
     }
 
     #[test]
@@ -570,6 +652,7 @@ mod tests {
         let boot = boot_time_ms().unwrap();
         let start = process_start_ms().unwrap();
         assert!(boot < start && start <= bugsee_core::util::epoch_ms());
-        assert_eq!(debugger_attached(), Some(false));
+        // Readable; `true` when the suite itself runs under a debugger.
+        assert!(debugger_attached().is_some());
     }
 }
