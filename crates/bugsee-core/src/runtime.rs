@@ -345,8 +345,9 @@ struct Shared {
     /// The generations a pass deferred because a writer other than the dead
     /// process was still at work in them (the worker looks at exactly these again,
     /// throttled, rather than waiting; looking at every session again would
-    /// re-deliver one that could not be queued). Not `launch_deferred`, which has
-    /// no throttle.
+    /// re-deliver one that could not be queued; one another pass already took past
+    /// the wait is skipped through `launch_attempted`). Not `launch_deferred`,
+    /// which has no throttle.
     writers_deferred: ForkLock<BTreeSet<GenerationId>>,
     /// How recovery builds reports: the dump level it bundles at.
     build_options: recovery::BuildOptions,
@@ -1699,9 +1700,14 @@ fn rescan_deferred(
         fn drop(&mut self) {
             let mut back = self.shared.writers_deferred.lock();
             for id in &self.left {
+                // Another pass that got past the wait owns it now.
+                if self.shared.launch_attempted.lock().contains(id) {
+                    continue;
+                }
                 let marker = layout::crash_dir(&layout::generation_dir(self.data_dir, *id))
                     .join(layout::ALIVE_NAME);
-                if marker.exists() {
+                // An unreadable answer is never "gone".
+                if marker.try_exists().unwrap_or(true) {
                     back.insert(*id);
                 }
             }
@@ -1723,6 +1729,7 @@ fn rescan_deferred(
             return;
         }
         if guard.left.contains(&pending.generation)
+            && !shared.launch_attempted.lock().contains(&pending.generation)
             && recover_claimed(shared, data_dir, &pending, false, None)
         {
             // Settled here; a deferral again re-inserted it itself.
@@ -1765,6 +1772,10 @@ fn recover_claimed(
         shared.writers_deferred.lock().insert(pending.generation);
         return true;
     }
+    // Past the wait, this pass owns the session's report: any later pass (the
+    // worker's re-scan of deferred sessions, a re-run) leaves it alone, so a report
+    // that could only be held in memory is not made a second time.
+    shared.launch_attempted.lock().insert(pending.generation);
     // Count the attempt *before* processing: a corrupt session that panics or
     // faults in the build/assemble path is a poison pill that would otherwise
     // re-run on every launch. After the cap, abandon it.

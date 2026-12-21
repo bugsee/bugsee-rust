@@ -1097,3 +1097,43 @@ fn a_deferred_session_a_peer_held_during_a_rescan_is_revisited() {
     holder2.end();
     drop(recorder);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_deferred_session_another_pass_recovered_but_could_not_queue_is_not_delivered_again() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+    let dir = TempDir::new();
+    seed_crashed(&dir.0, 1); // G: deferred on its writer
+    seed_crashed(&dir.0, 2); // S: alive for the launch pass, dead for the worker
+    let queue = dir.0.join("queue");
+    std::fs::create_dir_all(&queue).unwrap();
+    std::fs::set_permissions(&queue, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(queue.join(".w"), b"").is_ok() {
+        // Running as root: a read-only directory does not stop us; nothing to test.
+        let _ = std::fs::remove_file(queue.join(".w"));
+        return;
+    }
+    let beat = common::crash_dir(&dir.0, 2).join(layout::ALIVE_BEAT_NAME);
+    std::fs::write(&beat, b"").unwrap();
+    common::set_mtime(&beat, Duration::from_secs(180) - Duration::from_millis(250));
+    let crash1 = common::crash_dir(&dir.0, 1);
+    let holder = Arc::new(Mutex::new(Some(Holder::start(&crash1, None))));
+    let h2 = holder.clone();
+    let transport = Arc::new(MockTransport::default());
+    let recorder = launch(&dir.0, &transport, move |c| {
+        c.launch_recovery_budget = Duration::from_millis(600);
+        c.before_send = Some(Box::new(move |_m| {
+            if let Some(h) = h2.lock().unwrap().take() {
+                h.end();
+            }
+            true
+        }));
+    });
+    recorder.recover_on_launch_path();
+    std::thread::sleep(Duration::from_millis(6000));
+    let sent = uploads(&transport);
+    drop(recorder);
+    std::fs::set_permissions(&queue, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(sent, 2, "S and G once each; got {sent}");
+}
