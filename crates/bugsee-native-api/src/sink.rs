@@ -34,6 +34,7 @@ pub unsafe trait EvidenceSink: Send + Sync {
 
     /// Fork child only, async-signal-safe: release the OS resource shared with
     /// the parent (`dup2` `/dev/null` over it, set a forked flag), never close it.
+    /// May be called more than once for the same sink, so it must be idempotent.
     fn after_fork_child(&self) {}
 
     /// The expensive local step: complete the local evidence (frames).

@@ -152,10 +152,39 @@ unsafe extern "C" {
 /// degrades to a plain pass-through.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static ON_EVENT: AtomicUsize = AtomicUsize::new(0);
-/// The installed sink set (null = none installed). Leaked by the caller of
-/// [`install`], never freed: a hook still reachable after [`uninstall`] may be
-/// reading it.
-static SINKS: AtomicPtr<SinkSet> = AtomicPtr::new(core::ptr::null_mut());
+/// The set of the last event the host may still recover from (an invalid-parameter
+/// event whose host handler is running), kept counted in flight from the event to
+/// its settle point, so a relaunch cannot close its sinks before a late `retract`.
+/// Swapped under the owner lock by events and the settle point, and without it by
+/// install and uninstall; every access is a swap, so each held set is left once.
+static HELD: AtomicPtr<SinkSet> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Stop holding the set kept in [`HELD`], if any.
+fn release_held() {
+    let held = HELD.swap(core::ptr::null_mut(), Ordering::SeqCst);
+    // SAFETY: only ever a leaked set, never freed.
+    if let Some(set) = unsafe { held.as_ref() } {
+        set.leave();
+    }
+}
+
+/// A set entered for the length of one event, left again when dropped (however the
+/// callback ends) unless it is [`keep`](Self::keep)t.
+struct Entered(Option<&'static SinkSet>);
+
+impl Entered {
+    fn keep(mut self) -> Option<&'static SinkSet> {
+        self.0.take()
+    }
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        if let Some(set) = self.0 {
+            set.leave();
+        }
+    }
+}
 /// The whole ticket of the last admitted event, one atomic per sink, for the
 /// settle point of a recovered invalid-parameter event. Written under the owner
 /// lock after the event's callback (and reset by [`install`], before any event
@@ -263,8 +292,7 @@ impl Drop for RecoveredIph {
             // Another host handler is still running; its event may yet be fatal.
             return;
         }
-        let sinks = SINKS.load(Ordering::Acquire);
-        if sinks.is_null() || !ENABLED.load(Ordering::Acquire) {
+        if !ENABLED.load(Ordering::Acquire) {
             return;
         }
         // Hold the lock across the check and the removal, so no other event can
@@ -279,8 +307,13 @@ impl Drop for RecoveredIph {
                 && !FATAL_REPORTED.load(Ordering::Acquire)
                 && EVENT_SEQ.load(Ordering::Acquire) == IPH_LAST_SEQ.load(Ordering::Acquire)
             {
-                // SAFETY: only ever a leaked set, never freed (see `SINKS`).
-                unsafe { &*sinks }.retract(&load_last_ticket());
+                // The set the event began with.
+                let held = HELD.swap(core::ptr::null_mut(), Ordering::AcqRel);
+                // SAFETY: only ever a leaked set, never freed (see `HELD`).
+                if let Some(set) = unsafe { held.as_ref() } {
+                    set.retract(&load_last_ticket());
+                    set.leave();
+                }
             }
             OWNER.store(0, Ordering::Release);
         }
@@ -342,10 +375,8 @@ fn dispatch(
     if cb == 0 {
         return None;
     }
-    let sinks = SINKS.load(Ordering::Acquire);
-    if sinks.is_null() {
-        return None;
-    }
+    let entered = Entered(crate::sinks::enter());
+    let sinks = entered.0?;
     let accepts = ACCEPTS.load(Ordering::Acquire);
     if accepts == 0 {
         return None;
@@ -377,10 +408,24 @@ fn dispatch(
     let cb: OnEvent = unsafe { core::mem::transmute::<usize, OnEvent>(cb) };
     // Released however the callback ends (it may unwind through a `C-unwind` hook).
     let _release = OwnerRelease;
-    // SAFETY: only ever a leaked set, never freed (see `SINKS`).
-    cb(unsafe { &*sinks }, &cc);
+    cb(sinks, &cc);
     if !may_recover || code == STATUS_FATAL_APP_EXIT {
         FATAL_REPORTED.store(true, Ordering::Release);
+    }
+    if may_recover {
+        // The host may recover, and the settle point then retracts through this
+        // very set: keep it counted until then.
+        if let Some(held) = entered.keep() {
+            let prev = HELD.swap(held as *const SinkSet as *mut SinkSet, Ordering::SeqCst);
+            // SAFETY: only ever a leaked set, never freed (see `HELD`).
+            if let Some(prev) = unsafe { prev.as_ref() } {
+                prev.leave();
+            }
+        }
+        // Uninstalled while the callback ran: nothing will settle this event.
+        if !ENABLED.load(Ordering::SeqCst) {
+            release_held();
+        }
     }
     Some(seq)
 }
@@ -704,7 +749,8 @@ pub(crate) fn install(
     FATAL_REPORTED.store(false, Ordering::Release);
     FATAL_EXC_THREAD.store(0, Ordering::Release);
     ON_EVENT.store(on_event as usize, Ordering::Release);
-    SINKS.store(sinks as *const SinkSet as *mut SinkSet, Ordering::Release);
+    release_held();
+    crate::sinks::publish(sinks);
     record_ticket(&SetTicket::NONE);
     SELECTED_BITS.store(selection.bits, Ordering::Release);
     ACCEPTS.store(selection.accepts as usize, Ordering::Release);
@@ -754,7 +800,11 @@ pub(crate) fn uninstall() {
     if !INSTALLED.load(Ordering::Acquire) {
         return;
     }
-    ENABLED.store(false, Ordering::Release);
+    ENABLED.store(false, Ordering::SeqCst);
+    // No event is waiting for a settle point any more, and no new event can enter
+    // the set; it is released as soon as the events already running are done.
+    release_held();
+    crate::sinks::unpublish();
 
     // SAFETY: documented Win32/CRT registration calls; each restores a value the
     // same call returned at install time, and puts the current one back if it was

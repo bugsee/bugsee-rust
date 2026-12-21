@@ -106,7 +106,6 @@ mod policy;
 ))]
 mod imp {
     use bugsee_native_api::CrashSignals;
-    use std::path::PathBuf;
 
     #[cfg(unix)]
     use self::posix::WRITER;
@@ -195,12 +194,13 @@ mod imp {
             &self,
             config: &bugsee_native_api::BackendConfig,
         ) -> std::io::Result<Box<dyn bugsee_native_api::BackendGuard>> {
-            // `NONE` installs nothing at all (the facade does not even ask).
+            // `NONE` installs nothing at all (the facade does not even ask), so the
+            // configured sinks and observers are never called.
             let signals = config.crash_signals.resolve();
             if signals == CrashSignals::NONE {
                 return Ok(Box::new(NoopGuard));
             }
-            let guard = install_in_process(config.crash_info_path.clone(), signals)?;
+            let guard = install_in_process(config, signals)?;
             Ok(Box::new(guard))
         }
     }
@@ -217,16 +217,21 @@ mod imp {
     /// session. Until the child installs its own handler, a crash would write there
     /// and be recovered as the parent's — so the hook clears the path (an atomic
     /// store, the one thing a multithreaded child may safely do) and the handler
-    /// then records nothing rather than something misattributed.
+    /// then records nothing rather than something misattributed. The published sink
+    /// set takes the same hook: the sinks and observers in it (and in the retired
+    /// ones and the overflow stack) release what they share with the parent and the
+    /// pointer is cleared, so the child's handler has no secondary sink to call (see `sinks::fork_child`).
     #[cfg(unix)]
     fn install_fork_hook() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             extern "C" fn child() {
                 MARKER_PATH.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+                crate::sinks::fork_child();
             }
-            // SAFETY: registers a plain `extern "C"` fn that only does an atomic
-            // store. Failure (ENOMEM) just leaves the hook uninstalled.
+            // SAFETY: registers a plain `extern "C"` fn that only does atomic
+            // operations and calls the sinks' own async-signal-safe
+            // `after_fork_child`. Failure (ENOMEM) just leaves the hook uninstalled.
             unsafe {
                 libc::pthread_atfork(None, None, Some(child));
             }
@@ -241,9 +246,13 @@ mod imp {
     /// Install the native crash handler, writing the marker to `crash_info_path` on
     /// a fatal crash. Keep the returned guard alive for the handler to stay active.
     fn install_in_process(
-        crash_info_path: PathBuf,
+        config: &bugsee_native_api::BackendConfig,
         signals: CrashSignals,
     ) -> std::io::Result<InProcessGuard> {
+        let crash_info_path = config.crash_info_path.clone();
+        // Refused before anything is published, so a bad configuration leaves the
+        // running handler (if any) as it was.
+        let sinks: &'static SinkSet = Box::leak(Box::new(build_sink_set(config)?));
         #[cfg(unix)]
         install_fork_hook();
         publish_marker_path(&crash_info_path);
@@ -262,7 +271,6 @@ mod imp {
 
         #[cfg(unix)]
         {
-            let sinks: &'static SinkSet = Box::leak(Box::new(build_sink_set()));
             posix::install(signals.bits(), sinks)?;
             Ok(InProcessGuard { _private: () })
         }
@@ -275,8 +283,9 @@ mod imp {
                 crt_hooks: signals.contains(CrashSignals::ABRT),
                 accepts: accepts_code,
             };
-            let sinks: &'static SinkSet = Box::leak(Box::new(build_sink_set()));
             windows_hooks::install(sinks, handle_event, selection).map_err(|e| {
+                // Never published: nothing can be using it.
+                sinks.release_owned();
                 std::io::Error::new(e.kind(), format!("crash handler attach failed: {e}"))
             })?;
             Ok(InProcessGuard { _private: () })
@@ -496,10 +505,11 @@ mod imp {
         unsafe { win32::DeleteFileW(path.as_ptr()) };
     }
 
-    /// Test-only seams, so the call sequence of a real hooked event can be
-    /// observed before the sink set is published through `with_sink` (which
-    /// arrives later). The sinks are taken when a handler is installed; the flush
-    /// tap is read at every flush.
+    /// Test-only seams: a tap that mirrors every call on the primary sink (the
+    /// primary is not configurable; secondary sinks and observers come in through
+    /// `BackendConfig::with_sink` and `with_observer`), and a tap where the
+    /// in-flight flush runs. The primary tap is taken when a handler is installed;
+    /// the flush tap is read at every flush.
     #[cfg(any(unix, windows))]
     mod test_seams {
         use super::*;
@@ -507,7 +517,6 @@ mod imp {
 
         type Shared = Arc<dyn EvidenceSink + Send + Sync>;
 
-        pub(super) static SECONDARIES: Mutex<Vec<Shared>> = Mutex::new(Vec::new());
         pub(super) static PRIMARY_TAP: Mutex<Option<Shared>> = Mutex::new(None);
         pub(super) static FLUSH_TAP: core::sync::atomic::AtomicUsize =
             core::sync::atomic::AtomicUsize::new(0);
@@ -552,16 +561,6 @@ mod imp {
         }
     }
 
-    /// Add a secondary sink to the set the next [`install`](crate::install) builds
-    /// (at most two; the rest are ignored). Tests only.
-    #[cfg(any(unix, windows))]
-    #[doc(hidden)]
-    pub fn add_secondary_sink_for_test(sink: std::sync::Arc<dyn EvidenceSink + Send + Sync>) {
-        if let Ok(mut v) = test_seams::SECONDARIES.lock() {
-            v.push(sink);
-        }
-    }
-
     /// Mirror every call the next installed set makes on its primary sink to
     /// `sink`, which observes and decides nothing. Tests only.
     #[cfg(any(unix, windows))]
@@ -579,10 +578,11 @@ mod imp {
         test_seams::FLUSH_TAP.store(f as usize, core::sync::atomic::Ordering::SeqCst);
     }
 
-    /// The set a handler is installed with: the in-process writer and, only when
-    /// a test asked for them, a tap on it and secondary sinks.
+    /// The set a handler is installed with: the in-process writer (with a tap on
+    /// it, only when a test asked for one) and the configured secondary sinks and
+    /// observers. Refuses more than the set holds rather than dropping any.
     #[cfg(any(unix, windows))]
-    fn build_sink_set() -> SinkSet {
+    fn build_sink_set(config: &bugsee_native_api::BackendConfig) -> std::io::Result<SinkSet> {
         let primary: &'static dyn EvidenceSink = match test_seams::PRIMARY_TAP
             .lock()
             .ok()
@@ -594,12 +594,13 @@ mod imp {
             None => &WRITER,
         };
         let mut set = SinkSet::new(primary, flush_inflight_events);
-        if let Ok(mut secondaries) = test_seams::SECONDARIES.lock() {
-            for sink in secondaries.drain(..) {
-                set.add_secondary(test_seams::leak(sink));
-            }
+        if !set.add_shared(config.sinks(), config.observers()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a sink set holds at most two secondary sinks and two observers",
+            ));
         }
-        set
+        Ok(set)
     }
 
     /// How long a dying process waits for the capture worker to write out the
@@ -2236,12 +2237,16 @@ mod imp {
         static STATE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
         /// Mirror of the above for the handler (which must not lock).
         static ARMED: AtomicUsize = AtomicUsize::new(0);
-        /// The sink set the handler drives, published by `install`.
-        static SINKS: AtomicPtr<SinkSet> = AtomicPtr::new(core::ptr::null_mut());
+        /// What the handler drives when no set is published (a fork child, until it
+        /// installs its own): the in-process writer alone, which records nothing
+        /// while there is no marker path. The fault is still handed to the host.
+        static NO_SINKS: SinkSet = SinkSet::new(&WRITER, flush_inflight_events);
         /// One slot per thread currently inside a host handler we called: the stack
-        /// address of the frame that called it, and the original fault's registers
-        /// and marker generation — so a fault *inside* that handler can be told
-        /// apart from a fresh one and the original report completed. Several
+        /// address of the frame that called it, the original fault's registers, the
+        /// sink set the fault began with and its whole ticket — so a fault *inside*
+        /// that handler can be told apart from a fresh one and the original report
+        /// completed, by the set (and with the tickets) it began with, however
+        /// many installs have happened since. Several
         /// threads can be chaining at once (a host recovering faults on many
         /// threads), so this is a small table, not one global slot.
         struct ChainSlot {
@@ -2249,7 +2254,11 @@ mod imp {
             sp: AtomicUsize,
             pc: AtomicUsize,
             fp: AtomicUsize,
-            generation: AtomicU64,
+            /// The set the fault entered, which stays counted in flight (so its
+            /// sinks stay open) until the handler that called the host returns.
+            set: AtomicPtr<SinkSet>,
+            /// One ticket per sink of that set.
+            tickets: [AtomicU64; SetTicket::LEN],
             /// The fault itself (as recorded in a marker), for a report that has
             /// to be written from here if it was not the first in flight.
             sig: AtomicI32,
@@ -2263,7 +2272,8 @@ mod imp {
                 sp: AtomicUsize::new(0),
                 pc: AtomicUsize::new(0),
                 fp: AtomicUsize::new(0),
-                generation: AtomicU64::new(0),
+                set: AtomicPtr::new(core::ptr::null_mut()),
+                tickets: [const { AtomicU64::new(0) }; SetTicket::LEN],
                 sig: AtomicI32::new(0),
                 code: AtomicI32::new(0),
                 addr: AtomicUsize::new(0),
@@ -2281,10 +2291,52 @@ mod imp {
                     .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
+                    // A slot's old state must not read as live (see `call_host`).
+                    slot.sp.store(0, Ordering::Release);
                     return Some(slot);
                 }
             }
             None
+        }
+
+        impl ChainSlot {
+            /// Remember the fault's own state, `sp` last: it is what says the rest
+            /// is valid. Out of line, so that its frame is gone before the host runs.
+            #[inline(never)]
+            unsafe fn record(
+                &self,
+                sig: libc::c_int,
+                info: *const libc::siginfo_t,
+                regs: Regs,
+                sinks: &'static SinkSet,
+                t: &SetTicket,
+                sp: usize,
+            ) {
+                // SAFETY: kernel-provided siginfo.
+                unsafe {
+                    self.sig.store(recorded_signal(sig), Ordering::Release);
+                    self.code.store((*info).si_code, Ordering::Release);
+                    self.addr.store(fault_address(info, sig), Ordering::Release);
+                }
+                self.pc.store(regs.pc, Ordering::Release);
+                self.fp.store(regs.fp, Ordering::Release);
+                self.set
+                    .store(sinks as *const SinkSet as *mut SinkSet, Ordering::Release);
+                for (i, cell) in self.tickets.iter().enumerate() {
+                    cell.store(t.get(i).raw(), Ordering::Release);
+                }
+                self.sp.store(sp, Ordering::Release);
+            }
+
+            /// The whole ticket of the fault that called the host.
+            #[inline(never)]
+            fn ticket(&self) -> SetTicket {
+                let mut t = SetTicket::NONE;
+                for (i, cell) in self.tickets.iter().enumerate() {
+                    t.set(i, Ticket::from_raw(cell.load(Ordering::Acquire)));
+                }
+                t
+            }
         }
 
         fn find_chain(tid: i32) -> Option<&'static ChainSlot> {
@@ -2436,16 +2488,21 @@ mod imp {
         /// selected are armed, ones no longer selected are given back.
         pub(super) fn install(mask: u16, sinks: &'static SinkSet) -> std::io::Result<()> {
             let mut count = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            // Published before any signal can be armed, and replaced by a later
-            // install (the old set is leaked, as a handler on another thread may
-            // still be reading it).
-            SINKS.store(sinks as *const SinkSet as *mut SinkSet, Ordering::Release);
             if *count > 0 {
                 // SAFETY: `STATE` is held, the only writer of `PREVIOUS` and the mask.
-                unsafe { rearm(mask) }?;
+                if let Err(err) = unsafe { rearm(mask) } {
+                    // Never published: the running handler keeps its own set.
+                    sinks.release_owned();
+                    return Err(err);
+                }
+                // Replaces the running set, which is retired (see `sinks::publish`):
+                // its sinks stay open for as long as a handler is using it.
+                crate::sinks::publish(sinks);
                 *count += 1;
                 return Ok(());
             }
+            // Published before any signal can be armed.
+            crate::sinks::publish(sinks);
             ensure_alt_stack();
             #[cfg(any(target_os = "linux", target_os = "android"))]
             super::pivot::ensure();
@@ -2456,6 +2513,7 @@ mod imp {
                 if let Err(err) = rearm(mask) {
                     ARMED.store(0, Ordering::Release);
                     restore_alt_stack();
+                    crate::sinks::unpublish();
                     return Err(err);
                 }
             }
@@ -2594,6 +2652,9 @@ mod imp {
                 return;
             }
             ARMED.store(0, Ordering::Release);
+            // Nothing can be handed to the sinks any more; they are released as
+            // soon as no handler that is already running is using them.
+            crate::sinks::unpublish();
             // SAFETY: restores the dispositions saved by `install`.
             unsafe {
                 let prev = (*PREVIOUS.0.get()).as_ptr().cast::<libc::sigaction>();
@@ -3224,6 +3285,9 @@ mod imp {
         /// retry would fault identically forever (a logging-only handler; macOS does
         /// not even report `SA_RESETHAND`, so a one-shot one cannot be recognised
         /// by its flags).
+        // One argument over clippy's limit: the fault's own identity (tid, signal,
+        // siginfo, context, registers) and the set and ticket the chain slot keeps.
+        #[allow(clippy::too_many_arguments)]
         #[inline(never)]
         unsafe fn call_host(
             prev: &libc::sigaction,
@@ -3232,22 +3296,23 @@ mod imp {
             info: *mut libc::siginfo_t,
             uc: *mut libc::c_void,
             regs: Regs,
-            generation: u64,
+            sinks: &'static SinkSet,
+            t: &SetTicket,
         ) -> HostOutcome {
             let here = 0u8;
             let slot = claim_chain(tid);
             if let Some(slot) = slot {
                 // SAFETY: kernel-provided siginfo.
                 unsafe {
-                    slot.sig.store(recorded_signal(sig), Ordering::Release);
-                    slot.code.store((*info).si_code, Ordering::Release);
-                    slot.addr.store(fault_address(info, sig), Ordering::Release);
-                }
-                slot.pc.store(regs.pc, Ordering::Release);
-                slot.fp.store(regs.fp, Ordering::Release);
-                slot.generation.store(generation, Ordering::Release);
-                slot.sp
-                    .store(core::ptr::addr_of!(here) as usize, Ordering::Release);
+                    slot.record(
+                        sig,
+                        info,
+                        regs,
+                        sinks,
+                        t,
+                        core::ptr::addr_of!(here) as usize,
+                    )
+                };
             }
             // SAFETY: `prev.sa_sigaction` was a valid handler of the recorded kind
             // when saved; the other calls are async-signal-safe.
@@ -3277,6 +3342,10 @@ mod imp {
                 }
                 libc::pthread_sigmask(libc::SIG_SETMASK, &saved, core::ptr::null_mut());
                 if let Some(slot) = slot {
+                    // Cleared before the slot is given up: a stale set pointer must
+                    // never be read by a later nested abort on this thread.
+                    slot.sp.store(0, Ordering::Release);
+                    slot.set.store(core::ptr::null_mut(), Ordering::Release);
                     slot.tid.store(0, Ordering::Release);
                 }
                 // A signal that was only sent is swallowed by doing nothing, and a
@@ -3326,20 +3395,23 @@ mod imp {
 
         /// The `abort()` that ends Rust's own stack-overflow handler (or any host
         /// handler that aborts): the process is dying of the ORIGINAL fault, whose
-        /// report is still missing its frames.
+        /// report is still missing its frames. `set` is the sink set that fault
+        /// began with (still in flight, because its handler is inside the host).
         #[inline(never)]
-        unsafe fn finish_original_report(sinks: &SinkSet, tid: i32, path: *mut Vec<PathChar>) {
-            let Some(slot) = find_chain(tid) else {
-                return;
-            };
-            let generation = slot.generation.load(Ordering::Acquire);
-            if path.is_null() && generation == 0 {
+        unsafe fn finish_original_report(
+            set: &SinkSet,
+            slot: &ChainSlot,
+            tid: i32,
+            path: *mut Vec<PathChar>,
+        ) {
+            let t = slot.ticket();
+            // The primary's ticket is the generation of the header the original
+            // fault wrote, 0 when it was not first in flight, in which case the
+            // report is written whole under `NONE`.
+            if path.is_null() && t.get(0).is_none() {
                 return;
             }
-            // Built from what the chain slot keeps: no saved registers, and no
-            // ticket of any sink but the primary's (the generation of the header
-            // the original fault wrote, 0 when it was not first in flight, in which
-            // case the report is written whole under `NONE`).
+            // Built from what the chain slot keeps: no saved registers.
             let ev = CrashEvent {
                 kind: EventKind::Signal,
                 origin: Origin::NestedAbort,
@@ -3358,9 +3430,7 @@ mod imp {
                 saved: core::ptr::null(),
                 ctx: core::ptr::null(),
             };
-            let mut t = SetTicket::NONE;
-            t.set(0, Ticket::from_raw(generation));
-            sinks.fatal(&ev, &t, false, true);
+            set.fatal(&ev, &t, false, true);
         }
 
         /// Was this signal sent with `kill` (`SI_USER`)? Only Linux says so reliably:
@@ -3401,19 +3471,57 @@ mod imp {
             sinks.fatal(&ev, &SetTicket::NONE, false, true);
         }
 
-        /// Is this `SIGABRT` raised from inside the host handler we called?
+        /// Is this `SIGABRT` raised from inside the host handler we called? Returns
+        /// the chain slot of the fault that called it.
         #[inline(never)]
-        fn aborting_inside_host(tid: i32, sig: libc::c_int) -> bool {
+        fn aborting_inside_host(tid: i32, sig: libc::c_int) -> Option<&'static ChainSlot> {
             if sig != libc::SIGABRT {
-                return false;
+                return None;
             }
-            let Some(slot) = find_chain(tid) else {
-                return false;
-            };
+            let slot = find_chain(tid)?;
             let here = 0u8;
             let sp = core::ptr::addr_of!(here) as usize;
             let chain_sp = slot.sp.load(Ordering::Acquire);
-            chain_sp != 0 && sp < chain_sp && chain_sp - sp < NESTED_WINDOW
+            (chain_sp != 0 && sp < chain_sp && chain_sp - sp < NESTED_WINDOW).then_some(slot)
+        }
+
+        /// Report a `SIGABRT` inside the host handler we called (see the call in
+        /// `handler`), through the set that fault began with (not the newest one,
+        /// which a relaunch inside the host handler may have published).
+        ///
+        /// It can also be a SIGABRT merely SENT to this thread while it is in the
+        /// host (`kill` by a supervisor or another thread, which only happens to
+        /// land here; `pthread_kill`, which looks exactly like `abort()`'s own
+        /// raise). Linux says when it was `kill`: that is a crash of its own, and the
+        /// recovering fault's report must not stand in for it. Either way the process
+        /// ends of SIGABRT right here, as `abort()` would a moment later, so nothing
+        /// is swallowed.
+        #[inline(never)]
+        unsafe fn report_nested(
+            slot: &ChainSlot,
+            tid: i32,
+            sig: libc::c_int,
+            info: *const libc::siginfo_t,
+            uc: *const libc::c_void,
+        ) {
+            // Stored before `sp`, which `aborting_inside_host` has just seen set.
+            // SAFETY: a published set is leaked and never freed, and this one is
+            // counted in flight by the handler that is inside the host.
+            let Some(set) = (unsafe { slot.set.load(Ordering::Acquire).as_ref() }) else {
+                return;
+            };
+            let path = MARKER_PATH.load(Ordering::Acquire);
+            // SAFETY (the calls below): kernel-provided `info`/`uc`.
+            if unsafe { sent_by_kill(info) } {
+                // A crash of its own, not the recovering fault's: it goes through
+                // the set installed now, like the marker path it is written to (the
+                // process ends right after, so the count taken is never given back).
+                let current = crate::sinks::enter_or(&NO_SINKS);
+                let regs = unsafe { regs_of(uc) };
+                unsafe { report_sent_abort(current, tid, path, sig, info, uc, regs) };
+            } else {
+                unsafe { finish_original_report(set, slot, tid, path) };
+            }
         }
 
         /// Is this handler running on an alternate stack with under 32 KiB left?
@@ -3500,39 +3608,26 @@ mod imp {
                 unsafe { die_of(sig, info) };
                 return;
             }
-            // Published by `install` before the first signal was armed, so never
-            // null here; there is nothing to record with if it somehow were.
-            let Some(sinks) = (unsafe { SINKS.load(Ordering::Acquire).as_ref() }) else {
+            // A SIGABRT inside the host handler we called is, nearly always, that
+            // host's own `abort()`: the process is dying of the fault it was
+            // recovering, whose report is still missing its frames. It ends of
+            // SIGABRT right here, as `abort()` would a moment later, so nothing is
+            // swallowed.
+            if let Some(slot) = aborting_inside_host(tid, sig) {
+                unsafe { report_nested(slot, tid, sig, info, uc) };
                 unsafe { die_of(sig, info) };
                 return;
-            };
+            }
+            // The installed set, counted in flight until this handler is done with
+            // it so that a relaunch cannot close its sinks underneath it. No set
+            // (a fork child, until it installs its own): the writer alone.
+            let sinks = crate::sinks::enter_or(&NO_SINKS);
             // Whether a marker path was published when the fault arrived. The
             // sinks read the path themselves (the same box unless a relaunch or a
             // fork child's install swaps it mid-fault, in which case a report is
             // written to the file its own header went to, or to the newest one
             // when it has none).
             let path = MARKER_PATH.load(Ordering::Acquire);
-            if aborting_inside_host(tid, sig) {
-                // A SIGABRT inside the host handler we called is, nearly always,
-                // that host's own `abort()`: the process is dying of the fault it
-                // was recovering, whose report is still missing its frames.
-                //
-                // It can also be a SIGABRT merely SENT to this thread while it is in
-                // the host (`kill` by a supervisor or another thread, which only
-                // happens to land here; `pthread_kill`, which looks exactly like
-                // `abort()`'s own raise). Linux says when it was `kill`: that is a
-                // crash of its own, and the recovering fault's report must not
-                // stand in for it. Either way the process ends of SIGABRT right
-                // here, as `abort()` would a moment later, so nothing is swallowed.
-                if unsafe { sent_by_kill(info) } {
-                    let regs = unsafe { regs_of(uc) };
-                    unsafe { report_sent_abort(sinks, tid, path, sig, info, uc, regs) };
-                } else {
-                    unsafe { finish_original_report(sinks, tid, path) };
-                }
-                unsafe { die_of(sig, info) };
-                return;
-            }
 
             let regs = unsafe { regs_of(uc) };
             let t = unsafe { begin_phase(sinks, tid, sig, info, uc, regs) };
@@ -3560,7 +3655,7 @@ mod imp {
                 return;
             }
             let outcome = if h != libc::SIG_IGN {
-                unsafe { call_host(prev, tid, sig, info, uc, regs, generation) }
+                unsafe { call_host(prev, tid, sig, info, uc, regs, sinks, &t) }
             } else {
                 HostOutcome::Unknown
             };
@@ -3600,6 +3695,14 @@ mod imp {
                 sinks.retract(&t);
                 sinks.end();
             }
+            // Returning means the process lives, or dies of the retried fault (or of
+            // `die_of`, whose signal is delivered when this handler returns): the
+            // set is no longer in use. The exits that call `die_of` and return
+            // early do not leave it: the process is ending.
+            // A host that leaves its handler by `siglongjmp` never gets here: it
+            // pins the one set this fault entered (a bounded, documented limit; the
+            // design note allows at most one retained endpoint per such fault).
+            sinks.leave();
         }
     }
 
