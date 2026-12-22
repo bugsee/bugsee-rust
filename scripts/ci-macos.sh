@@ -27,8 +27,12 @@ while [ -L "$self" ]; do
   link="$(readlink "$self")"
   case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
 done
-self="$(cd "$(dirname "$self")" && pwd)/$(basename "$self")"
-root="$(cd "$(dirname "$self")/.." && pwd)"
+caller_pwd="$PWD"
+self="$(cd -P "$(dirname "$self")" && pwd -P)/$(basename "$self")"
+root="$(cd -P "$(dirname "$self")/.." && pwd -P)"
+if [ ! -f "$root/Cargo.toml" ] || [ ! -d "$root/apps/desktop-sample" ]; then
+  echo "error: $root is not the bugsee-rust repo root" >&2; exit 2
+fi
 cd "$root"
 
 quick=0
@@ -53,7 +57,13 @@ if [ "$(uname -s)" != "Darwin" ]; then
   echo "ci-macos.sh must run on macOS" >&2; exit 2
 fi
 
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/ci-macos}"
+# A relative override is relative to where the script was run, as with cargo.
+case "${CARGO_TARGET_DIR:-}" in
+  "") CARGO_TARGET_DIR="$root/target/ci-macos" ;;
+  /*) ;;
+  *) CARGO_TARGET_DIR="$caller_pwd/$CARGO_TARGET_DIR" ;;
+esac
+export CARGO_TARGET_DIR
 export CARGO_TERM_COLOR=never
 export RUST_BACKTRACE=1
 # Hosted Actions sets CI=true, which makes golden checks strict; match it, and
@@ -61,7 +71,7 @@ export RUST_BACKTRACE=1
 export CI=true
 unset BUGSEE_BLESS
 # An env toolchain would override the sample's rust-toolchain.toml pin.
-unset RUSTUP_TOOLCHAIN
+unset RUSTUP_TOOLCHAIN RUSTC RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_TARGET
 # Never let rustup download a toolchain behind our back.
 export RUSTUP_AUTO_INSTALL=0
 mkdir -p "$CARGO_TARGET_DIR"
