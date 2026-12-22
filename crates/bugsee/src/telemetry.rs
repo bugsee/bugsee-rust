@@ -298,7 +298,17 @@ pub fn installation_id(data_dir: Option<&Path>) -> Option<String> {
             .open(&lock)
         {
             Ok(_) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // On Windows a lock file that was just released (deleted) stays
+            // "delete pending" while any handle to it is open, and opening
+            // it again then fails with an access error instead of
+            // `AlreadyExists`. That is the same "someone else holds it" case,
+            // so wait for it like one. A directory that really denies access
+            // costs the same bounded wait on Windows (the deadline below)
+            // before reporting no id; elsewhere the error ends the attempt.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
                 if let Some(published) = read() {
                     return Some(published);
                 }
@@ -314,8 +324,10 @@ pub fn installation_id(data_dir: Option<&Path>) -> Option<String> {
                 // mint. That needs a crash mid-publish AND simultaneous first
                 // launches; the loser's id is then replaced once, which is
                 // accepted rather than adding a second lock level.
-                if stale {
-                    let _ = std::fs::remove_file(&lock);
+                // Retry at once only after a removal that worked; a lock that
+                // cannot be removed falls through to the deadline instead of
+                // spinning on it forever.
+                if stale && std::fs::remove_file(&lock).is_ok() {
                     continue;
                 }
                 if std::time::Instant::now() >= deadline {
@@ -607,6 +619,44 @@ mod host_facts_tests {
         assert_eq!(leftovers, 1, "temp files are removed");
 
         assert_eq!(installation_id(None), None, "no directory, no id");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Racing launches (first ones, and ones replacing a corrupt file) must all
+    /// get the one stored id, round after round.
+    /// On Windows a lock that was just released can answer the next opener with
+    /// an access error (the file is still being deleted) instead of
+    /// `AlreadyExists`; giving up on that returned no id and made a CI test
+    /// flaky about once in a hundred runs, so many rounds are raced here.
+    #[test]
+    fn racing_first_launches_never_end_up_without_an_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "bugsee-instid-race-{}",
+            bugsee_core::util::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for round in 0..300 {
+            // Alternate between a missing id file and a corrupt one to replace.
+            let file = dir.join(INSTALLATION_ID_FILE);
+            if round % 2 == 0 {
+                let _ = std::fs::remove_file(&file);
+            } else {
+                std::fs::write(&file, "not-a-uuid").unwrap();
+            }
+            let ids: Vec<Option<String>> = (0..8)
+                .map(|_| {
+                    let dir = dir.clone();
+                    std::thread::spawn(move || installation_id(Some(&dir)))
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect();
+            assert!(
+                ids.iter().all(|id| id.is_some() && *id == ids[0]),
+                "round {round}: racers disagree or got no id"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
