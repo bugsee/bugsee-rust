@@ -23,8 +23,9 @@
 //! this adapter is already raising a report on the same thread never raises
 //! another one (SDK threads are recognised by their `bugsee-` name prefix). A
 //! hook or transport that hands its logging to a thread of its own is not
-//! covered; the global rate limit bounds that, because the per-signature limit
-//! only helps while the message text is stable. Each reported record also pays
+//! covered, and the rate limiters do not stop such a loop (`before_send` runs
+//! ahead of them), so keep logging out of threads spawned from those callbacks.
+//! Each reported record also pays
 //! for a stack capture on the logging thread, so keep `error!` out of hot loops.
 //!
 //! ```no_run
