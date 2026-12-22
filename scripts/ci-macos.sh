@@ -54,6 +54,9 @@ unset BUGSEE_BLESS
 # Never let rustup download a toolchain behind our back.
 export RUSTUP_AUTO_INSTALL=0
 mkdir -p "$CARGO_TARGET_DIR"
+# Absolute, so the sample (built from its own directory) uses the same root.
+CARGO_TARGET_DIR="$(cd "$CARGO_TARGET_DIR" && pwd)"
+export CARGO_TARGET_DIR
 
 results=()   # "PASS|FAIL|SKIP<TAB>section/step"
 failed=0
