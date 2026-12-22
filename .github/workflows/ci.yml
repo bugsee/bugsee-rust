@@ -225,7 +225,7 @@ jobs:
           echo "AR_aarch64_linux_android=$BIN/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
 
-      - name: Clippy (core, native, ffi)
+      - name: Clippy (core, native, monitor, ffi)
         run: cargo clippy --target "$TARGET" -p bugsee-evidence -p bugsee-core -p bugsee-native -p bugsee-monitor -p bugsee-ffi --all-targets -- -D warnings
 
       # The monitor does not run on Android: with the feature on it must still
@@ -261,7 +261,7 @@ jobs:
         with:
           key: ios-${{ matrix.target }}
 
-      - name: Clippy (core, native, ffi)
+      - name: Clippy (core, native, monitor, ffi)
         run: cargo clippy --target ${{ matrix.target }} -p bugsee-evidence -p bugsee-core -p bugsee-native -p bugsee-monitor -p bugsee-ffi --all-targets -- -D warnings
 
       - name: Check with the out-of-process feature

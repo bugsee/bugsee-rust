@@ -31,21 +31,13 @@ pub const fn support() -> Support {
     imp::SUPPORT
 }
 
-#[cfg(any(
-    all(target_os = "linux", not(target_os = "android")),
-    target_os = "macos",
-    target_os = "windows"
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod imp {
     use super::Support;
     pub(super) const SUPPORT: Support = Support::Supported;
 }
 
-#[cfg(not(any(
-    all(target_os = "linux", not(target_os = "android")),
-    target_os = "macos",
-    target_os = "windows"
-)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod imp {
     use super::Support;
     pub(super) const SUPPORT: Support =
@@ -59,7 +51,7 @@ mod tests {
     #[test]
     fn support_matches_the_desktop_targets() {
         let desktop = cfg!(any(
-            all(target_os = "linux", not(target_os = "android")),
+            target_os = "linux",
             target_os = "macos",
             target_os = "windows"
         ));

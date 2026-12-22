@@ -32,10 +32,11 @@ confidence-threshold = 0.9
 
 [advisories]
 # Vulnerabilities and yanked crates fail the check. Unmaintained and unsound
-# notices are reported without failing: they are worth knowing and are decided
-# one by one, not blocked wholesale.
+# notices fail only for crates this workspace depends on directly (the
+# cargo-deny default); for transitive crates they are not reported.
 yanked = "deny"
 unmaintained = "workspace"
+unsound = "workspace"
 
 [bans]
 # Duplicate versions are reported so they stay visible; the platform crates

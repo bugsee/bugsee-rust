@@ -21,8 +21,10 @@
 //!   compiles as an unsupported stub.
 //!
 //! `unsafe` is confined to a small, named set of `sys` modules that arrive with
-//! the spawn and endpoint code; the rest of the crate is `forbid(unsafe_code)`,
-//! which a lint on one module could not guarantee.
+//! the spawn and endpoint code. Until then the whole crate is
+//! `forbid(unsafe_code)`; a crate-level `forbid` cannot be relaxed per module, so
+//! when the first `sys` module lands the attribute moves onto every other module,
+//! which is what keeps the `unsafe` confined.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

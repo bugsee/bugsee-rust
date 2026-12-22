@@ -70,7 +70,8 @@ macro_rules! app_package_id {
 }
 
 pub use api::{Bugsee, LaunchGuard, ResultExt};
-/// The out-of-process crash monitor (feature `out-of-process`).
+/// The out-of-process crash monitor (feature `out-of-process`). Unstable: it
+/// grows with the runtime selection that is not yet part of the facade.
 #[cfg(feature = "out-of-process")]
 pub use bugsee_monitor as monitor;
 pub use bugsee_native_api::{CrashSignals, DumpLevel};
