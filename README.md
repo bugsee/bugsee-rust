@@ -66,6 +66,23 @@ cargo fmt --all --check
 
 MSRV is 1.89 and `Cargo.lock` is committed (CI builds with `--locked`).
 
+### macOS and iOS checks
+
+Hosted macOS runners are scarce, so CI does not run the macOS and iOS jobs on pull
+requests or pushes (they remain available through a manual `workflow_dispatch`).
+macOS and iOS are verified locally with `scripts/ci-macos.sh` before merge:
+
+```sh
+scripts/ci-macos.sh                  # everything CI used to run on macOS
+scripts/ci-macos.sh --quick          # skip release builds and the desktop sample
+scripts/ci-macos.sh --section ios    # one of: workspace, private-api, ios, sample
+```
+
+It needs the `aarch64-apple-ios` and `aarch64-apple-ios-sim` rustup targets and the
+desktop sample's pinned toolchain; it installs nothing and prints the command for
+anything missing. Build output goes to `target/ci-macos` (override with
+`CARGO_TARGET_DIR`). It prints a pass/fail summary and exits non-zero on failure.
+
 ### Sample app
 
 [`apps/desktop-sample`](./apps/desktop-sample) is a desktop app (a GUI built with
