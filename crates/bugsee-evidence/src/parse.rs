@@ -76,6 +76,12 @@ pub struct SignalInfo {
     /// Absolute PCs of the crashing thread's frames (resolved to module offsets
     /// at signature time); empty if the handler captured none.
     pub frames: Vec<usize>,
+    /// The thrown type of an uncaught C++ exception, as the runtime spells it
+    /// (`cxx_type=`; the MSVC decorated name on Windows). `None` for any other
+    /// crash.
+    pub cxx_type: Option<String>,
+    /// The `what()` text of an uncaught C++ exception (`cxx_what=`).
+    pub cxx_what: Option<String>,
 }
 
 /// Parse the async-signal-safe `key=value` crash-info marker.
@@ -85,11 +91,15 @@ pub fn parse_crash_info(text: &str) -> SignalInfo {
     let mut addr = "0x0".to_string();
     let mut time = 0;
     let mut frames = Vec::new();
+    let mut cxx_type = None;
+    let mut cxx_what = None;
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
         match k.trim() {
+            "cxx_type" => cxx_type = Some(v.trim().to_string()).filter(|v| !v.is_empty()),
+            "cxx_what" => cxx_what = Some(v.trim().to_string()).filter(|v| !v.is_empty()),
             "signal" => number = v.trim().parse().unwrap_or(0),
             "code" => code = v.trim().parse().unwrap_or(0),
             "address" | "addr" => addr = v.trim().to_string(),
@@ -109,6 +119,8 @@ pub fn parse_crash_info(text: &str) -> SignalInfo {
         addr,
         time,
         frames,
+        cxx_type,
+        cxx_what,
     }
 }
 
@@ -526,8 +538,25 @@ mod tests {
                 addr: "0xdeadbeef".into(),
                 time: 1_700_000_000_123,
                 frames: vec![0x1000, 0x2abc],
+                cxx_type: None,
+                cxx_what: None,
             }
         );
+    }
+
+    #[test]
+    fn crash_info_reads_the_cxx_exception_keys() {
+        let info = parse_crash_info(
+            "signal=0\ncxx_type=.?AVruntime_error@std@@\ncxx_what= boom = 1 \nframe=0x10\n",
+        );
+        assert_eq!(info.cxx_type.as_deref(), Some(".?AVruntime_error@std@@"));
+        assert_eq!(info.cxx_what.as_deref(), Some("boom = 1"));
+        assert_eq!(info.frames, vec![0x10]);
+        // Empty values are absent; a marker without the keys has neither.
+        let info = parse_crash_info("cxx_type=\ncxx_what=  \n");
+        assert_eq!((info.cxx_type, info.cxx_what), (None, None));
+        let info = parse_crash_info("signal=11\n");
+        assert_eq!((info.cxx_type, info.cxx_what), (None, None));
     }
 
     #[test]

@@ -150,6 +150,37 @@ pub mod crash_info {
         w.hex(pc);
         w.byte(b'\n');
     }
+
+    /// `cxx_type=<name>\n`: the thrown type of an uncaught C++ exception, as the
+    /// runtime spells it (MSVC's decorated form, e.g. `.?AVruntime_error@std@@`).
+    /// See [`text_line`].
+    pub fn cxx_type(w: &mut ByteWriter, name: &[u8]) {
+        text_line(w, b"cxx_type=", name);
+    }
+
+    /// `cxx_what=<text>\n`: the message of an uncaught C++ exception (its
+    /// `what()` text). See [`text_line`].
+    pub fn cxx_what(w: &mut ByteWriter, text: &[u8]) {
+        text_line(w, b"cxx_what=", text);
+    }
+
+    /// One `key=value\n` line whose value is text of the host's making. Control
+    /// bytes (newlines included) become spaces, so a value can never end its line
+    /// early or start another one, and the value is cut so that the line always
+    /// fits the buffer **with its newline**: a truncated value is a prefix, never a
+    /// line without a terminator. A value stops at its first NUL.
+    pub fn text_line(w: &mut ByteWriter, key: &[u8], value: &[u8]) {
+        w.s(key);
+        let room = super::CAPACITY.saturating_sub(key.len()).saturating_sub(1);
+        for &b in value.iter().take(room) {
+            match b {
+                0 => break,
+                b if b < 0x20 || b == 0x7f => w.byte(b' '),
+                b => w.byte(b),
+            }
+        }
+        w.byte(b'\n');
+    }
 }
 
 /// The dump levels (#17-D6), as recorded in `crash_done.bgsmeta` and as the
@@ -286,6 +317,25 @@ mod tests {
             text(&w),
             "signal=11\ncode=1\naddress=0xdeadbeef\ntime=1700000000123\nframe=0x1000\n"
         );
+    }
+
+    #[test]
+    fn text_lines_cannot_forge_lines_and_always_end_in_a_newline() {
+        let mut w = ByteWriter::new();
+        crash_info::cxx_what(&mut w, b"a\nsignal=9\r\x01b\x7f");
+        assert_eq!(text(&w), "cxx_what=a signal=9  b \n");
+        let mut w = ByteWriter::new();
+        crash_info::cxx_type(&mut w, b"ab\0cd");
+        assert_eq!(text(&w), "cxx_type=ab\n");
+        // The longest value is cut to fit with its terminator.
+        let mut w = ByteWriter::new();
+        crash_info::cxx_what(&mut w, &[b'x'; 400]);
+        assert_eq!(w.as_bytes().len(), CAPACITY);
+        assert!(text(&w).ends_with("x\n"));
+        // Valid UTF-8 in, valid UTF-8 out (when not cut mid-character).
+        let mut w = ByteWriter::new();
+        crash_info::cxx_what(&mut w, "café".as_bytes());
+        assert_eq!(text(&w), "cxx_what=café\n");
     }
 
     #[test]

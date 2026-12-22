@@ -72,6 +72,8 @@
 //! rather than failing the build, which is what lets the iOS C ABI link at all.
 //! Native crash capture for iOS needs its own backend; it is not provided here.
 
+#[cfg(any(windows, test))]
+mod cxx_exception;
 #[cfg(any(
     target_os = "linux",
     target_os = "android",
@@ -115,6 +117,8 @@ mod imp {
     use crate::budget::TEST_WEDGE_HANDLER;
     #[cfg(windows)]
     pub use crate::budget::{wedge_handler_for_test, WATCHDOG_EXIT_CODE};
+    #[cfg(windows)]
+    use crate::cxx_exception;
     #[cfg(windows)]
     use crate::policy::{accepts_code, exception_to_signal};
     #[cfg(any(unix, windows))]
@@ -456,6 +460,10 @@ mod imp {
         fn unwind(&self, ev: &CrashEvent, t: Ticket) {
             // SAFETY: the ticket came from `begin` (the sink set only hands a sink its own).
             if let Some(path) = unsafe { Self::path_of(t) } {
+                // Before the walk, and apart from it: the thing that is read is
+                // the host's memory, and the frames are what the report cannot
+                // do without.
+                append_cxx_exception(path, ev);
                 write_frames(path, ev);
             }
         }
@@ -480,6 +488,60 @@ mod imp {
                 discard_marker(path);
             }
         }
+    }
+
+    /// For an uncaught C++ exception, append the thrown type and its message
+    /// (`cxx_type=`, `cxx_what=`) to the marker. Anything else, and an exception
+    /// whose throw data does not read back, appends nothing.
+    ///
+    /// Out of line so the buffers it holds are gone before the frame walk starts.
+    #[cfg(windows)]
+    #[inline(never)]
+    fn append_cxx_exception(path: &[PathChar], ev: &CrashEvent) {
+        const INVALID_HANDLE_VALUE: isize = -1;
+
+        if ev.native_code as u32 != cxx_exception::CXX_EXCEPTION_CODE || ev.ctx.is_null() {
+            return;
+        }
+        // SAFETY: `ctx` is the event's `EXCEPTION_POINTERS` (the hooks' contract:
+        // null or valid for the whole callback), and its record likewise.
+        let record =
+            unsafe { (*ev.ctx.cast::<windows_hooks::ExceptionPointers>()).ExceptionRecord };
+        if record.is_null() {
+            return;
+        }
+        let record = unsafe { &*record };
+        if record.ExceptionCode as u32 != cxx_exception::CXX_EXCEPTION_CODE {
+            return;
+        }
+        let n = (record.NumberParameters as usize).min(record.ExceptionInformation.len());
+        let Some(params) = record.ExceptionInformation.get(..n) else {
+            return;
+        };
+        let Some(found) = cxx_exception::read(
+            &cxx_exception::OwnProcess,
+            cxx_exception::Layout::NATIVE,
+            params,
+        ) else {
+            return;
+        };
+        let handle = unsafe { open_marker(path, true) };
+        if handle as isize == INVALID_HANDLE_VALUE {
+            return;
+        }
+        // One line at a time, each in its own buffer, so one that fails to write
+        // costs only itself.
+        if !found.type_name().is_empty() {
+            let mut w = ByteWriter::new();
+            crash_info::cxx_type(&mut w, found.type_name());
+            unsafe { write_all(handle, w.as_bytes()) };
+        }
+        if !found.what().is_empty() {
+            let mut w = ByteWriter::new();
+            crash_info::cxx_what(&mut w, found.what());
+            unsafe { write_all(handle, w.as_bytes()) };
+        }
+        unsafe { win32::CloseHandle(handle) };
     }
 
     /// Capture the crashing thread's frames and append them to the marker.

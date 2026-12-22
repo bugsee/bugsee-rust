@@ -17,6 +17,7 @@ use crate::panic_info::PanicInfo;
 use crate::reporting::{ExtraFile, ReportMeta};
 use crate::signature::panic_signature;
 
+use bugsee_evidence::cxx::msvc_type_name;
 use bugsee_evidence::format::DumpLevel;
 use bugsee_evidence::parse::{
     parse_crash_info, read_exit, read_modules, ExitClass, ModuleEntry, SignalInfo,
@@ -424,7 +425,10 @@ fn build_native(
         "code": signal.as_ref().map(|s| s.code).unwrap_or(0),
         "addr": signal.as_ref().map(|s| s.addr.clone()).unwrap_or_else(|| "0x0".into()),
         "code_name": serde_json::Value::Null,
-        "abort_message": serde_json::Value::Null,
+        "abort_message": signal
+            .as_ref()
+            .and_then(cxx_exception_text)
+            .map_or(serde_json::Value::Null, serde_json::Value::from),
         "cause": serde_json::Value::Null,
     });
     let crash_json = serde_json::to_vec(&crash).unwrap_or_default();
@@ -434,6 +438,20 @@ fn build_native(
         crash_json,
         extra_files: read_minidump(evidence, options),
         session_app: None,
+    }
+}
+
+/// The text a native report carries in its existing `signal.abort_message`
+/// field for an uncaught C++ exception: `<type>: <what()>`, the type alone when
+/// there is no message, the message alone when the type could not be read.
+/// `None` for any other crash.
+fn cxx_exception_text(signal: &SignalInfo) -> Option<String> {
+    let name = signal.cxx_type.as_deref().map(msvc_type_name);
+    match (name, signal.cxx_what.as_deref()) {
+        (Some(name), Some(what)) => Some(format!("{name}: {what}")),
+        (Some(name), None) => Some(name),
+        (None, Some(what)) => Some(what.to_string()),
+        (None, None) => None,
     }
 }
 
