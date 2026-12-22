@@ -61,7 +61,9 @@ fn known_name(raw: &str) -> Option<&'static str> {
 }
 
 fn is_identifier(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    // A leading digit is a back-reference in the decorated form, not a name.
+    s.bytes().next().is_some_and(|b| !b.is_ascii_digit())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 #[cfg(test)]
@@ -102,6 +104,7 @@ mod tests {
             ".?AVNoTerminator",
             ".?AV@@",
             ".?AVa@@b@@",
+            ".?AVX@a@0b@@",
             ".PEAUs@@",
             "garbage",
             "",

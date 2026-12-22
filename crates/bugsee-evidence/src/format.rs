@@ -170,7 +170,7 @@ pub mod crash_info {
     /// put in memory: control bytes (newlines included) become spaces, so a value
     /// can never end its line early or start another one; a byte sequence that is
     /// not UTF-8 (text in an ANSI code page, a name cut by a stale pointer) becomes
-    /// `?` for each bad run; and a value that does not fit is cut at a character
+    /// `?` for each invalid piece; and a value that does not fit is cut at a character
     /// boundary, never inside a character, so the line always fits the buffer
     /// **with its newline**. A value stops at its first NUL.
     pub fn text_line(w: &mut ByteWriter, key: &[u8], value: &[u8]) {

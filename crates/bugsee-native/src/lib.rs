@@ -460,9 +460,9 @@ mod imp {
         fn unwind(&self, ev: &CrashEvent, t: Ticket) {
             // SAFETY: the ticket came from `begin` (the sink set only hands a sink its own).
             if let Some(path) = unsafe { Self::path_of(t) } {
-                // Before the walk, and apart from it: the thing that is read is
-                // the host's memory, and the frames are what the report cannot
-                // do without.
+                // Before the walk: this read cannot fault and is bounded, while the
+                // walk is the step that can, and what it loses (the frames) it
+                // loses alone.
                 if ev.native_code as u32 == cxx_exception::CXX_EXCEPTION_CODE {
                     append_cxx_exception(path, ev);
                 }

@@ -329,7 +329,10 @@ mod tests {
                     return false;
                 };
                 let off = off as usize;
-                match bytes.get(off..off + out.len()) {
+                match off
+                    .checked_add(out.len())
+                    .and_then(|end| bytes.get(off..end))
+                {
                     Some(src) => {
                         out.copy_from_slice(src);
                         true
