@@ -29,7 +29,7 @@ const DIR: &str = "BUGSEE_LR_DIR";
 const OUT: &str = "BUGSEE_LR_OUT";
 const LAUNCH_THREAD: &str = "bugsee-launch-recovery";
 
-/// The launch-path budget of the crash-loop test. `recover_on_launch_path` returns
+/// The launch-path budget of the tests that read the queue right after the pass. `recover_on_launch_path` returns
 /// when the pass is done or the budget is spent, whichever is first, and a pass
 /// that is cut off finishes (or, in a child, is lost to the abort) behind the
 /// caller. On a slow shared runner a pass can outlast a short budget, and the
@@ -97,7 +97,8 @@ fn seed_crashed(dir: &Path, generations: std::ops::RangeInclusive<u64>) {
 }
 
 /// The generations under `dir` that still hold a liveness marker, for a failure
-/// message: a session the recovery skipped would still be marked.
+/// message: a session the recovery skipped would still be marked. The running
+/// recorder's own generation is always among them.
 fn marked_generations(dir: &Path) -> Vec<String> {
     std::fs::read_dir(bugsee_core::layout::generations_dir(dir))
         .into_iter()
@@ -143,8 +144,7 @@ fn the_previous_crash_is_queued_before_the_launch_path_returns() {
     let dir = tmp.0.join("data");
     seed_crashed(&dir, 1..=1);
 
-    let rec =
-        Recorder::launch(config(&dir, Duration::from_millis(500)), Arc::new(Offline)).unwrap();
+    let rec = Recorder::launch(config(&dir, PASS_BUDGET), Arc::new(Offline)).unwrap();
     rec.recover_on_launch_path();
     // No flush, no waiting: it is on disk the moment the launch path returns.
     assert_eq!(queue::list_pending(&dir).len(), 1);
@@ -397,7 +397,7 @@ fn a_crash_loop_queues_the_first_crash_before_each_relaunch_and_collapses_repeat
     assert_eq!(
         queue::repeats(&kept),
         (CRASHES - 1) as u64,
-        "generations still marked on disk (a skipped session): {:?}",
+        "marked generations (all but the running one were skipped): {:?}",
         marked_generations(&dir)
     );
     drop(rec);
