@@ -96,6 +96,22 @@ fn seed_crashed(dir: &Path, generations: std::ops::RangeInclusive<u64>) {
     }
 }
 
+/// The generations under `dir` that still hold a liveness marker, for a failure
+/// message: a session the recovery skipped would still be marked.
+fn marked_generations(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(bugsee_core::layout::generations_dir(dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            bugsee_core::layout::crash_dir(&e.path())
+                .join(bugsee_core::layout::ALIVE_NAME)
+                .exists()
+        })
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
 /// A `before_send` that records the name of the thread it runs on and sleeps.
 fn recording_hook(
     threads: &Arc<Mutex<Vec<String>>>,
@@ -378,7 +394,12 @@ fn a_crash_loop_queues_the_first_crash_before_each_relaunch_and_collapses_repeat
     // The dropped repeats are counted on the kept report: children 2..CRASHES and
     // this launch each found another copy of the crash already queued.
     let kept = queue::list_pending(&dir).pop().unwrap();
-    assert_eq!(queue::repeats(&kept), (CRASHES - 1) as u64);
+    assert_eq!(
+        queue::repeats(&kept),
+        (CRASHES - 1) as u64,
+        "generations still marked on disk (a skipped session): {:?}",
+        marked_generations(&dir)
+    );
     drop(rec);
 
     // A healthy run delivers the queued crash, once.
