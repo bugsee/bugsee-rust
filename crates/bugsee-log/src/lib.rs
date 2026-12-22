@@ -18,10 +18,11 @@
 //! Optionally, `error!` records are also raised as non-fatal error reports
 //! ([`BugseeLogger::capture_errors`], off by default). Reports go through the
 //! same pipeline as [`Bugsee::capture_message`], so the SDK's per-signature and
-//! global rate limiting and de-duplication apply. A record logged by the SDK's
-//! own threads (a `before_send` hook or a transport) or while this adapter is
-//! already raising a report never raises another one, so a failing report
-//! cannot feed itself.
+//! global rate limiting and de-duplication apply. A record logged on one of the
+//! SDK's own threads (where `before_send` hooks and transports run) or while
+//! this adapter is already raising a report on the same thread never raises
+//! another one. A hook or transport that hands its logging to a thread of its
+//! own is not covered; the rate limiter bounds that.
 //!
 //! ```no_run
 //! bugsee_log::init_with(bugsee_log::BugseeLogger::new().capture_errors(true)).unwrap();
@@ -60,7 +61,7 @@ impl BugseeLogger {
     }
 
     /// Also raise a non-fatal error report for each `error!` record (off by
-    /// default). Only records that pass the logger's level filter are reported.
+    /// default).
     pub fn capture_errors(mut self, enabled: bool) -> Self {
         self.capture_errors = enabled;
         self
@@ -83,16 +84,22 @@ impl Log for BugseeLogger {
             return;
         }
         let message = record.args().to_string();
+        // Clone only when a report will also need the text.
+        let (message, report) = if self.capture_errors && record.level() == Level::Error {
+            (message.clone(), Some(message))
+        } else {
+            (message, None)
+        };
         Bugsee::capture_log(LogEntry {
             timestamp: epoch_ms(),
             level: map_level(record.level()),
             source: LogSource::Custom,
             tag: Some(record.target().to_string()),
-            message: Some(message.clone()),
+            message: Some(message),
             custom: Default::default(),
         });
 
-        if self.capture_errors && record.level() == Level::Error {
+        if let Some(message) = report {
             report_error(message);
         }
     }

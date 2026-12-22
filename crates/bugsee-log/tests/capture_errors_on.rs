@@ -7,9 +7,11 @@
 //! `capture_errors(true)`: error records raise reports (own process: the global logger is installed once).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bugsee::core::ratelimit::{Rate, RateLimitConfig};
 use bugsee::core::MockTransport;
 use bugsee::{Bugsee, LaunchOptions};
 
@@ -30,8 +32,6 @@ impl Drop for TempDir {
     }
 }
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 #[test]
 fn error_records_raise_reports_with_limiting_and_no_recursion() {
     let dir = TempDir::new();
@@ -42,6 +42,10 @@ fn error_records_raise_reports_with_limiting_and_no_recursion() {
         LaunchOptions::new("T")
             .data_dir(&dir.path)
             .with_transport(mock.clone())
+            // No refill during the test, so the burst assertions are exact.
+            .rate_limit(
+                RateLimitConfig::default().per_signature(Rate::new(5, Duration::from_secs(3600))),
+            )
             // Logs an error on the SDK's own worker thread: must not raise
             // another report, or each delivery would spawn the next.
             .before_send(move |_| {
@@ -70,9 +74,6 @@ fn error_records_raise_reports_with_limiting_and_no_recursion() {
     // the hook's own error records raised nothing (else this would exceed 31).
     assert_eq!(hook_calls.load(Ordering::SeqCst), 31);
     let delivered = mock.uploaded_bundles.lock().unwrap().len() - 1;
-    assert!(
-        delivered <= 5,
-        "per-signature burst bounds the storm: {delivered}"
-    );
+    assert_eq!(delivered, 5, "per-signature burst bounds the storm");
     assert!(Bugsee::suppressed_reports() >= 25);
 }
