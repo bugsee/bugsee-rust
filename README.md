@@ -45,6 +45,7 @@ next launch, so give the process a data directory that survives restarts
 | `bugsee-evidence` | On-disk crash evidence contract: file names, readers, renderers, signal vocabulary. |
 | `bugsee-panic` | Panic observer and `catch_unwind` boundary guards. |
 | `bugsee-native`, `bugsee-native-api` | Native fatal-crash handler and its backend contract. |
+| `bugsee-monitor` | Out-of-process crash monitor (opt-in `out-of-process` feature of `bugsee`; under construction). |
 | `bugsee-reqwest` | `reqwest` network-capture middleware. |
 | `bugsee-tracing`, `bugsee-log` | `tracing` layer and `log` adapter. |
 | `bugsee-ffi` | C ABI for embedding in iOS, Android and other hosts. |

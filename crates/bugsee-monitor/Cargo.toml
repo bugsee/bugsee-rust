@@ -1,0 +1,15 @@
+[package]
+name = "bugsee-monitor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Out-of-process crash monitor for the Bugsee SDK: the engine contract, budgets and platform support."
+
+# Only the dependency-free contract crate (for `DumpLevel`). Spawn, endpoint and
+# engine dependencies arrive with the pieces that need them, each one reviewed
+# against the `deny.toml` gate.
+[dependencies]
+bugsee-native-api = { workspace = true }
