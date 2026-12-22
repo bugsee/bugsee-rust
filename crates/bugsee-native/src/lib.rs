@@ -463,7 +463,9 @@ mod imp {
                 // Before the walk, and apart from it: the thing that is read is
                 // the host's memory, and the frames are what the report cannot
                 // do without.
-                append_cxx_exception(path, ev);
+                if ev.native_code as u32 == cxx_exception::CXX_EXCEPTION_CODE {
+                    append_cxx_exception(path, ev);
+                }
                 write_frames(path, ev);
             }
         }
@@ -475,6 +477,9 @@ mod imp {
             if t.is_none() {
                 if let Some(path) = Self::current_path() {
                     unsafe { write_marker(path, ev.signo, ev.code, ev.address, ev.time_ms) };
+                    if ev.native_code as u32 == cxx_exception::CXX_EXCEPTION_CODE {
+                        append_cxx_exception(path, ev);
+                    }
                     write_frames(path, ev);
                 }
             }
@@ -500,7 +505,7 @@ mod imp {
     fn append_cxx_exception(path: &[PathChar], ev: &CrashEvent) {
         const INVALID_HANDLE_VALUE: isize = -1;
 
-        if ev.native_code as u32 != cxx_exception::CXX_EXCEPTION_CODE || ev.ctx.is_null() {
+        if ev.ctx.is_null() {
             return;
         }
         // SAFETY: `ctx` is the event's `EXCEPTION_POINTERS` (the hooks' contract:

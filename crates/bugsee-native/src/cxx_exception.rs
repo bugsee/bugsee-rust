@@ -246,7 +246,8 @@ pub(crate) fn read(mem: &impl Memory, layout: Layout, params: &[usize]) -> Optio
             scratch.get(..n).unwrap_or(&[])
         };
         if out.what_len != 0 {
-            continue;
+            // Both are known: the type came with the first entry.
+            break;
         }
         let source = if name == STD_EXCEPTION && pdisp as i32 == -1 {
             // `std::exception { vtable, what, free }`, at the base's offset in

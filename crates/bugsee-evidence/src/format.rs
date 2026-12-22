@@ -164,19 +164,54 @@ pub mod crash_info {
         text_line(w, b"cxx_what=", text);
     }
 
-    /// One `key=value\n` line whose value is text of the host's making. Control
-    /// bytes (newlines included) become spaces, so a value can never end its line
-    /// early or start another one, and the value is cut so that the line always
-    /// fits the buffer **with its newline**: a truncated value is a prefix, never a
-    /// line without a terminator. A value stops at its first NUL.
+    /// One `key=value\n` line whose value is text of the host's making.
+    ///
+    /// What is written is always valid UTF-8 on a single line, whatever the host
+    /// put in memory: control bytes (newlines included) become spaces, so a value
+    /// can never end its line early or start another one; a byte sequence that is
+    /// not UTF-8 (text in an ANSI code page, a name cut by a stale pointer) becomes
+    /// `?` for each bad run; and a value that does not fit is cut at a character
+    /// boundary, never inside a character, so the line always fits the buffer
+    /// **with its newline**. A value stops at its first NUL.
     pub fn text_line(w: &mut ByteWriter, key: &[u8], value: &[u8]) {
         w.s(key);
-        let room = super::CAPACITY.saturating_sub(key.len()).saturating_sub(1);
-        for &b in value.iter().take(room) {
-            match b {
-                0 => break,
-                b if b < 0x20 || b == 0x7f => w.byte(b' '),
-                b => w.byte(b),
+        let mut room = super::CAPACITY
+            .saturating_sub(w.as_bytes().len())
+            .saturating_sub(1);
+        let mut rest = value;
+        'value: while !rest.is_empty() {
+            let (valid, bad) = match core::str::from_utf8(rest) {
+                Ok(text) => (text, None),
+                Err(e) => {
+                    let upto = e.valid_up_to();
+                    let text = core::str::from_utf8(rest.get(..upto).unwrap_or(&[])).unwrap_or("");
+                    (text, Some((upto, e.error_len())))
+                }
+            };
+            for c in valid.chars() {
+                let n = c.len_utf8();
+                if c == '\0' || n > room {
+                    break 'value;
+                }
+                room -= n;
+                if c.is_ascii_control() {
+                    w.byte(b' ');
+                } else {
+                    let mut buf = [0u8; 4];
+                    w.s(c.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+            match bad {
+                // An incomplete character at the very end: dropped.
+                None | Some((_, None)) => break,
+                Some((upto, Some(len))) => {
+                    if room == 0 {
+                        break;
+                    }
+                    room -= 1;
+                    w.byte(b'?');
+                    rest = rest.get(upto.saturating_add(len)..).unwrap_or(&[]);
+                }
             }
         }
         w.byte(b'\n');
@@ -332,10 +367,57 @@ mod tests {
         crash_info::cxx_what(&mut w, &[b'x'; 400]);
         assert_eq!(w.as_bytes().len(), CAPACITY);
         assert!(text(&w).ends_with("x\n"));
-        // Valid UTF-8 in, valid UTF-8 out (when not cut mid-character).
+        // Valid UTF-8 passes through.
         let mut w = ByteWriter::new();
         crash_info::cxx_what(&mut w, "café".as_bytes());
         assert_eq!(text(&w), "cxx_what=café\n");
+    }
+
+    #[test]
+    fn text_lines_are_always_valid_utf8_cut_at_a_character() {
+        // A value that overruns the buffer in the middle of a 3-byte character.
+        let long = "日本語".repeat(60);
+        let mut w = ByteWriter::new();
+        crash_info::cxx_what(&mut w, long.as_bytes());
+        let line = text(&w);
+        assert!(line.ends_with("本\n") && line.len() <= CAPACITY, "{line:?}");
+        assert!(line.len() > CAPACITY - 4, "{}", line.len());
+        // Text in an ANSI code page, a stray continuation byte, a truncated
+        // sequence at the end, and the bytes of a surrogate.
+        for (value, want) in [
+            (&b"\xe9chec"[..], "cxx_what=?chec\n"),
+            (&b"a\x80b"[..], "cxx_what=a?b\n"),
+            (&b"ab\xe6\x97"[..], "cxx_what=ab\n"),
+            (&b"a\xed\xa0\x80b"[..], "cxx_what=a???b\n"),
+            (&b"\xff\xff"[..], "cxx_what=??\n"),
+        ] {
+            let mut w = ByteWriter::new();
+            crash_info::cxx_what(&mut w, value);
+            assert_eq!(text(&w), want, "{value:x?}");
+        }
+        // Whatever the bytes, the line is text and ends in its newline.
+        for seed in 0u32..200 {
+            let mut x = seed.wrapping_mul(2654435761);
+            let value: Vec<u8> = (0..300)
+                .map(|_| {
+                    x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (x >> 24) as u8
+                })
+                .collect();
+            let mut w = ByteWriter::new();
+            crash_info::cxx_what(&mut w, &value);
+            let line = text(&w);
+            assert!(
+                line.ends_with('\n') && line.matches('\n').count() == 1,
+                "{seed}"
+            );
+        }
+        // A writer that already holds text keeps its newline.
+        let mut w = ByteWriter::new();
+        w.s(&[b'x'; 100]);
+        crash_info::cxx_type(&mut w, &[b'y'; 200]);
+        assert_eq!(w.as_bytes().len(), CAPACITY);
+        assert!(text(&w).ends_with("y\n"));
     }
 
     #[test]

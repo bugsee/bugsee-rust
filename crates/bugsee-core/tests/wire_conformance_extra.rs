@@ -651,6 +651,28 @@ fn native_crash_json_carries_an_uncaught_cxx_exception_in_abort_message() {
     assert!(plain["signal"]["abort_message"].is_null());
 }
 
+/// The marker carries text of the crashed host's making; a byte that is not
+/// UTF-8 in it must not cost the signal, the address or the frames.
+#[test]
+fn a_marker_with_text_that_is_not_utf8_is_still_read() {
+    let dir = TempDir::new();
+    seed_alive_marker(&dir.path, 1);
+    let gen_dir = common::crash_dir(&dir.path, 1);
+    std::fs::create_dir_all(&gen_dir).unwrap();
+    std::fs::write(
+        gen_dir.join("crash_info.bgsfile"),
+        b"signal=11\ncode=1\naddress=0x10\ncxx_what=caf\xe9\nframe=0x10\n",
+    )
+    .unwrap();
+    let pending = find_pending(&dir.path, None);
+    assert_eq!(pending.len(), 1);
+    let report = build_report(&pending[0], 1_720_531_200_000);
+    let crash: Value = serde_json::from_slice(&report.crash_json).expect("parse crash.json");
+    assert_eq!(crash["signal"]["number"], json!(11));
+    assert_eq!(crash["signal"]["addr"], json!("0x10"));
+    assert_eq!(crash["frames"][0]["addr"], json!("0x10"));
+}
+
 #[test]
 fn native_crash_json_without_crash_info_still_emits_signal() {
     // A minidump-only session (no crash-info marker) must not produce an

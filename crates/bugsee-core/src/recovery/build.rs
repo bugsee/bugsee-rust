@@ -123,8 +123,11 @@ fn read_modules_of(evidence: &ResolvedEvidence) -> Vec<ModuleEntry> {
 
 fn read_signal_info(evidence: &ResolvedEvidence) -> Option<SignalInfo> {
     let path = evidence.crash_info.as_ref()?;
-    let text = std::fs::read_to_string(path).ok()?;
-    Some(parse_crash_info(&text))
+    // Lossy: the marker carries text of the crashed host's making (a C++
+    // exception message), and one byte that is not UTF-8 must not cost the
+    // signal, the address and the frames beside it.
+    let bytes = std::fs::read(path).ok()?;
+    Some(parse_crash_info(&String::from_utf8_lossy(&bytes)))
 }
 
 /// A Rust panic that aborted into `SIGABRT` — one managed crash event carrying

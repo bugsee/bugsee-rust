@@ -15,6 +15,9 @@
 /// demangle it, where a half-parsed one would be wrong.
 pub fn msvc_type_name(raw: &str) -> String {
     let raw = raw.trim();
+    if let Some(known) = known_name(raw) {
+        return known.to_string();
+    }
     if let Some(rest) = ["V", "U"]
         .iter()
         .find_map(|c| raw.strip_prefix(".?A").and_then(|r| r.strip_prefix(c)))
@@ -25,9 +28,13 @@ pub fn msvc_type_name(raw: &str) -> String {
                 return parts.iter().rev().copied().collect::<Vec<_>>().join("::");
             }
         }
-        return raw.to_string();
     }
-    let known = match raw {
+    raw.to_string()
+}
+
+/// The names with an entry of their own.
+fn known_name(raw: &str) -> Option<&'static str> {
+    Some(match raw {
         ".?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@" => "std::string",
         ".?AV?$basic_string@_WU?$char_traits@_W@std@@V?$allocator@_W@2@@std@@" => "std::wstring",
         ".H" => "int",
@@ -49,9 +56,8 @@ pub fn msvc_type_name(raw: &str) -> String {
         ".PEAD" | ".PAD" => "char *",
         ".PEB_W" | ".PB_W" => "const wchar_t *",
         ".PEA_W" | ".PA_W" => "wchar_t *",
-        _ => return raw.to_string(),
-    };
-    known.to_string()
+        _ => return None,
+    })
 }
 
 fn is_identifier(s: &str) -> bool {
