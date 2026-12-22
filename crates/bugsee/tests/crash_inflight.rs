@@ -73,7 +73,8 @@ fn emit_burst(prefix: &str, count: usize) {
 /// handler is done in 0.3 s, the process is gone 5.2 s later), which is the OS
 /// tearing the process down, not the handler. This test bounds the handler, so the
 /// child asks for no WER report (`SEM_NOGPFAULTERRORBOX`); the handler is unaffected
-/// by it, and the bound below stays tight enough to catch the 5 s watchdog.
+/// by it, and the bound below stays tight enough to catch the 5 s watchdog. (So this
+/// case does not cover the time an app with WER enabled takes to die.)
 #[cfg(windows)]
 fn suppress_wer() {
     #[link(name = "kernel32")]
@@ -203,6 +204,10 @@ fn crash_child(kind: &str, dir: &std::path::Path) -> Result<Duration, String> {
     let took = faulted.elapsed();
     if status.success() {
         return Err("child should have died".into());
+    }
+    #[cfg(windows)]
+    if status.code() == Some(bugsee_native::WATCHDOG_EXIT_CODE as i32) {
+        return Err("the watchdog ended the child: the handler overran its budget".into());
     }
     Ok(took)
 }
