@@ -14,7 +14,7 @@ use std::io::{Cursor, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bugsee_core::model::entry::{Breadcrumb, CaptureEntry, EventEntry, LogEntry, TraceEntry};
 use bugsee_core::model::enums::{BreadcrumbLevel, IssueType, LogLevel, LogSource};
@@ -197,10 +197,13 @@ fn seeded_secrets_in_every_report_section_do_not_survive_by_default() {
         assert!(log.1.contains("[email]") && log.1.contains("[token]") && log.1.contains("[card]"));
         serde_json::from_str::<Value>(&log.1).unwrap();
     }
-    assert!(
-        unzip_all(&bundles[0]).iter().any(|f| f.0 == "crash.json"),
-        "crash.json scrubbed, not dropped"
-    );
+    // Upload order is the queue directory's listing order (bundle names are
+    // random), so which bundle is the crash is not fixed: look for it by content.
+    let with_crash = bundles
+        .iter()
+        .filter(|b| unzip_all(b).iter().any(|f| f.0 == "crash.json"))
+        .count();
+    assert_eq!(with_crash, 1, "crash.json scrubbed, not dropped");
 }
 
 #[test]
@@ -253,6 +256,7 @@ fn error_storm_is_bounded_crashes_survive_and_drops_are_summarised() {
         m.signatures = vec![sig.into()];
         m
     };
+    let started = Instant::now();
     for _ in 0..200 {
         r.report(error("hot"), None);
     }
@@ -264,12 +268,31 @@ fn error_storm_is_bounded_crashes_survive_and_drops_are_summarised() {
     r.report(crash, Some(b"{}".to_vec()));
     assert!(r.flush(Duration::from_secs(20)));
 
+    let storm = started.elapsed();
     let created = transport.created_requests.lock().unwrap().len();
-    // 3 hot errors + 1 other + 1 crash (+ at most a refill or two while the
-    // storm was being processed).
-    assert!((5..=7).contains(&created), "created {created}");
     let n_dropped = dropped.load(Ordering::SeqCst);
-    assert!((190..=197).contains(&n_dropped), "dropped {n_dropped}");
+    // Every hot error was either admitted or dropped, however slowly the storm
+    // was processed; "other" and the crash must each have arrived exactly once.
+    let (mut hot_admitted, mut other, mut crashes) = (0, 0, 0);
+    for req in transport.created_requests.lock().unwrap().iter() {
+        let req: Value = serde_json::from_slice(req).unwrap();
+        match (req["type"].as_str(), req["signatures"][0].as_str()) {
+            (Some("error"), Some("hot")) => hot_admitted += 1,
+            (Some("error"), Some("other")) => other += 1,
+            (Some("crash"), _) => crashes += 1,
+            _ => panic!("unexpected report {req}"),
+        }
+    }
+    assert_eq!((other, crashes), (1, 1), "created {created}");
+    assert_eq!(hot_admitted + n_dropped, 200, "created {created}");
+    // The bucket starts with 3 tokens and gains one per 300 ms the storm took, so
+    // the bound follows the measured time: a loaded CI host that needs longer than
+    // a refill period gets a legitimately larger allowance, never a fixed guess.
+    let refills = storm.as_millis() as usize / 300 + 1;
+    assert!(
+        (3..=3 + refills).contains(&hot_admitted),
+        "hot admitted {hot_admitted} in {storm:?}"
+    );
     {
         let reqs = transport.created_requests.lock().unwrap();
         assert!(reqs
@@ -282,8 +305,10 @@ fn error_storm_is_bounded_crashes_survive_and_drops_are_summarised() {
     r.report(error("hot"), None);
     assert!(r.flush(Duration::from_secs(10)));
 
-    // The suppressed count rode on the first report admitted after the storm
-    // (and was then reset, so it is not repeated).
+    // The suppressed count rides on the next admitted non-crash report and is then
+    // reset. A refill during a slow storm can admit a hot error part-way through,
+    // splitting the count across reports, so assert that nothing is lost or
+    // repeated rather than which report carried it.
     let bundles = transport.uploaded_bundles.lock().unwrap();
     assert_eq!(bundles.len(), created + 1);
     let counts: Vec<u64> = bundles
@@ -295,8 +320,7 @@ fn error_storm_is_bounded_crashes_survive_and_drops_are_summarised() {
             m["attrs"]["bugsee.reports_suppressed"].as_u64()
         })
         .collect();
-    assert_eq!(counts.len(), 1, "{counts:?}");
-    assert!(counts[0] >= 190, "{counts:?}");
+    assert_eq!(counts.iter().sum::<u64>(), n_dropped as u64, "{counts:?}");
 }
 
 #[test]
