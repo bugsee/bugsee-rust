@@ -47,6 +47,10 @@ fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/ci-macos}"
 export CARGO_TERM_COLOR=never
 export RUST_BACKTRACE=1
+# Hosted Actions sets CI=true, which makes golden checks strict; match it, and
+# never let a stray BUGSEE_BLESS rewrite goldens during verification.
+export CI=true
+unset BUGSEE_BLESS
 # Never let rustup download a toolchain behind our back.
 export RUSTUP_AUTO_INSTALL=0
 mkdir -p "$CARGO_TARGET_DIR"
