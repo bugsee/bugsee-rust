@@ -45,6 +45,36 @@ fn raise_av(params: &[usize]) {
     unsafe { RaiseException(0xC000_0005, 0, params.len() as u32, params.as_ptr()) }
 }
 
+/// Raise an access violation with `n` parameters through `RtlRaiseException`, from a
+/// record whose unused `ExceptionInformation` slots hold a stale value, as a
+/// reused or hand-built record can. `RaiseException` zeroes them, so it cannot
+/// show the difference.
+#[inline(never)]
+fn raise_av_record(n: u32) {
+    #[repr(C)]
+    struct Record {
+        code: u32,
+        flags: u32,
+        chained: *mut Record,
+        address: *mut core::ffi::c_void,
+        number_parameters: u32,
+        information: [usize; 15],
+    }
+    unsafe extern "system" {
+        fn RtlRaiseException(record: *mut Record);
+    }
+    let mut record = Record {
+        code: 0xC000_0005,
+        flags: 0,
+        chained: std::ptr::null_mut(),
+        address: std::ptr::null_mut(),
+        number_parameters: n,
+        information: [0xDEAD_BEEF; 15],
+    };
+    // SAFETY: deliberately raising; the record is fully initialised.
+    unsafe { RtlRaiseException(&mut record) }
+}
+
 fn run_as_child_if_requested() {
     let Ok(kind) = std::env::var(KIND_ENV) else {
         return;
@@ -79,6 +109,8 @@ fn run_as_child_if_requested() {
         "av_params_0" => raise_av(&[]),
         "av_params_1" => raise_av(&[1]),
         "av_params_2" => raise_av(&[1, 0x1234]),
+        "av_stale_0" => raise_av_record(0),
+        "av_stale_1" => raise_av_record(1),
         "wedged_handler" => {
             bugsee_native::wedge_handler_for_test();
             fault_null();
@@ -188,6 +220,16 @@ fn windows_crashes() {
         assert!(
             marker.contains(address),
             "[{kind}] wrong address: {marker:?}"
+        );
+    }
+
+    // The same with stale slots in the record: still 0, never the stale value.
+    for kind in ["av_stale_0", "av_stale_1"] {
+        let (output, marker, _) = spawn_child(kind);
+        assert!(!output.status.success(), "[{kind}] child must die");
+        assert!(
+            marker.contains("address=0x0\n"),
+            "[{kind}] stale slot reported as the address: {marker:?}"
         );
     }
 
