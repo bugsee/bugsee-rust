@@ -35,6 +35,16 @@ fn fault_null() {
     unsafe { std::ptr::write_volatile(std::hint::black_box(std::ptr::null_mut::<u8>()), 1) }
 }
 
+/// Raise an access violation carrying `params` as its `ExceptionInformation`.
+#[inline(never)]
+fn raise_av(params: &[usize]) {
+    unsafe extern "system" {
+        fn RaiseException(code: u32, flags: u32, nargs: u32, args: *const usize);
+    }
+    // SAFETY: deliberately raising; `params` outlives the call.
+    unsafe { RaiseException(0xC000_0005, 0, params.len() as u32, params.as_ptr()) }
+}
+
 fn run_as_child_if_requested() {
     let Ok(kind) = std::env::var(KIND_ENV) else {
         return;
@@ -66,6 +76,9 @@ fn run_as_child_if_requested() {
             // (`int 0x29`), which no in-process handler can see.
             std::process::abort()
         }
+        "av_params_0" => raise_av(&[]),
+        "av_params_1" => raise_av(&[1]),
+        "av_params_2" => raise_av(&[1, 0x1234]),
         "wedged_handler" => {
             bugsee_native::wedge_handler_for_test();
             fault_null();
@@ -160,6 +173,22 @@ fn windows_crashes() {
             "[{kind}] no frames recorded: {marker:?}"
         );
         check_goldens(kind, &marker, &modules);
+    }
+
+    // An access violation raised with fewer than two parameters has no fault
+    // address: it is recorded as 0, not as the unset slot's contents. With both
+    // parameters the address is reported.
+    for (kind, address) in [
+        ("av_params_0", "address=0x0\n"),
+        ("av_params_1", "address=0x0\n"),
+        ("av_params_2", "address=0x1234\n"),
+    ] {
+        let (output, marker, _) = spawn_child(kind);
+        assert!(!output.status.success(), "[{kind}] child must die");
+        assert!(
+            marker.contains(address),
+            "[{kind}] wrong address: {marker:?}"
+        );
     }
 
     // The CRT abort() IS observable: SIGABRT, reported as the abort family.
