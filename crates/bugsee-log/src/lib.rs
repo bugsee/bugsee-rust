@@ -21,8 +21,11 @@
 //! global rate limiting and de-duplication apply. A record logged on one of the
 //! SDK's own threads (where `before_send` hooks and transports run) or while
 //! this adapter is already raising a report on the same thread never raises
-//! another one. A hook or transport that hands its logging to a thread of its
-//! own is not covered; the rate limiter bounds that.
+//! another one (SDK threads are recognised by their `bugsee-` name prefix). A
+//! hook or transport that hands its logging to a thread of its own is not
+//! covered; the global rate limit bounds that, because the per-signature limit
+//! only helps while the message text is stable. Each reported record also pays
+//! for a stack capture on the logging thread, so keep `error!` out of hot loops.
 //!
 //! ```no_run
 //! bugsee_log::init_with(bugsee_log::BugseeLogger::new().capture_errors(true)).unwrap();
@@ -130,6 +133,8 @@ fn on_sdk_thread() -> bool {
 }
 
 /// Raise the report for an `error!` record, unless that would recurse.
+/// The thread-local flag is defensive: nothing on the caller's thread runs host
+/// code while the report is built today.
 fn report_error(message: String) {
     if on_sdk_thread() || REPORTING.with(|r| r.replace(true)) {
         return;

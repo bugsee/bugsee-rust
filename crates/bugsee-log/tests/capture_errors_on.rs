@@ -44,7 +44,9 @@ fn error_records_raise_reports_with_limiting_and_no_recursion() {
             .with_transport(mock.clone())
             // No refill during the test, so the burst assertions are exact.
             .rate_limit(
-                RateLimitConfig::default().per_signature(Rate::new(5, Duration::from_secs(3600))),
+                RateLimitConfig::default()
+                    .global(Rate::new(1000, Duration::from_secs(1)))
+                    .per_signature(Rate::new(5, Duration::from_secs(3600))),
             )
             // Logs an error on the SDK's own worker thread: must not raise
             // another report, or each delivery would spawn the next.
