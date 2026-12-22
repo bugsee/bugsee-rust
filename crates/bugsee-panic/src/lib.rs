@@ -37,10 +37,10 @@ pub struct PanicReport {
     /// Name of the thread that panicked, when it is **not** the main thread.
     ///
     /// `None` means the panic happened on the process's main thread (Rust's
-    /// `main`, or the host's own main thread under the C API). `Some(name)` marks a panic that killed only a
-    /// worker thread — the process survived it, so it is reported as a non-fatal
-    /// error rather than a crash, and the thread name rides the report as
-    /// context.
+    /// `main`, or the host's own main thread under the C API). `Some(name)`
+    /// marks a panic that killed only a worker thread — the process survived it,
+    /// so it is reported as a non-fatal error rather than a crash, and the
+    /// thread name rides the report as context.
     pub thread: Option<String>,
 }
 

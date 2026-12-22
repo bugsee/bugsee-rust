@@ -131,11 +131,12 @@ fn check_main_panic() -> Result<(), String> {
 fn check_thread_panic() -> Result<(), String> {
     let reports = reports_for("thread_panic")?;
     let non_fatal: Vec<_> = reports.iter().filter(|r| r["handled"] == true).collect();
-    let marked = non_fatal.iter().all(|r| {
-        r["exception"]["reason"]
-            .as_str()
-            .is_some_and(|s| s.contains(PANIC_TEXT) && s.contains("uncaught on thread"))
-    });
+    let marked = non_fatal.len() == 1
+        && non_fatal.iter().all(|r| {
+            r["exception"]["reason"]
+                .as_str()
+                .is_some_and(|s| s.contains(PANIC_TEXT) && s.contains("uncaught on thread"))
+        });
     if !marked || reports.len() != 1 {
         return Err(format!(
             "a non-main host thread panic must stay a non-fatal error: {reports:?}"

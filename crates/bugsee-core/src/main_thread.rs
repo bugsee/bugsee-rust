@@ -11,15 +11,38 @@
 //! entry point, so its main thread carries no Rust name at all. The operating
 //! system knows better:
 //!
-//! - Apple platforms: `pthread_main_np`.
+//! - Apple platforms: `pthread_main_np`, plus the forking thread of a `fork()`
+//!   child (the system keeps reporting the parent's main thread, which does not
+//!   exist in the child), noted by the SDK's `pthread_atfork` hook.
 //! - Linux and Android: the main thread is the one whose thread id equals the
 //!   process id. This also holds in a `fork()` child, whose only thread gets the
 //!   child's pid as its id.
 //! - Windows: there is no such query, so [`init`] finds the process's initial
 //!   thread once (the earliest-created thread) and remembers its id.
 //!
+//! In a `fork()` child the only thread is the process's main thread, on every
+//! platform. The Windows rule assumes the initial thread is still alive: if a host
+//! has ended it, the earliest-created surviving thread is taken as main, which
+//! errs toward "fatal".
+//!
 //! Other platforms report `false`, which leaves the caller on its name-based
 //! heuristic.
+
+#[cfg(target_vendor = "apple")]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// `pthread_self()` of the thread that survived the latest `fork()` in this
+/// process, or 0 when the process is not a fork child.
+#[cfg(target_vendor = "apple")]
+static FORK_CHILD_MAIN: AtomicUsize = AtomicUsize::new(0);
+
+/// In a `fork()` child, from the `pthread_atfork` hook on the forking thread:
+/// that thread is now the process's main thread. Atomics only.
+pub(crate) fn note_fork_child() {
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: `pthread_self` has no preconditions.
+    FORK_CHILD_MAIN.store(unsafe { libc::pthread_self() } as usize, Ordering::Relaxed);
+}
 
 /// Prepare the answer for platforms that cannot compute it on demand (Windows).
 /// Idempotent and cheap after the first call; a no-op elsewhere. Call it at
@@ -35,7 +58,12 @@ pub fn is_main_thread() -> bool {
     #[cfg(target_vendor = "apple")]
     {
         // SAFETY: no preconditions.
-        unsafe { libc::pthread_main_np() != 0 }
+        unsafe {
+            libc::pthread_main_np() != 0 || {
+                let child = FORK_CHILD_MAIN.load(Ordering::Relaxed);
+                child != 0 && child == libc::pthread_self() as usize
+            }
+        }
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -79,6 +107,11 @@ mod windows {
     }
 
     /// The id of the thread of this process with the earliest creation time.
+    ///
+    /// Creation times have a coarse resolution, so a loader worker started within
+    /// the same tick could tie with the initial thread. The strict comparison
+    /// keeps the first of equals, and Toolhelp lists a process's threads in
+    /// creation order, so the initial thread wins the tie.
     fn initial_thread_id() -> Option<u32> {
         // SAFETY: plain Win32 calls; every handle opened here is closed, and the
         // entry is a correctly sized, initialised `THREADENTRY32`.
@@ -133,5 +166,30 @@ mod tests {
     fn a_spawned_thread_is_not_the_main_thread() {
         init();
         assert!(!std::thread::spawn(is_main_thread).join().unwrap());
+    }
+
+    /// A `fork()` child's only thread is its main thread, even when the parent
+    /// forked from a worker thread.
+    #[cfg(unix)]
+    #[test]
+    fn the_thread_that_survives_a_fork_is_the_main_thread() {
+        crate::fork::install_fork_hook();
+        let status = std::thread::spawn(|| {
+            // The forking thread is a worker here, so it is not main yet.
+            assert!(!is_main_thread());
+            // SAFETY: the child only reads atomics and `_exit`s.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork failed");
+            if pid == 0 {
+                unsafe { libc::_exit(if is_main_thread() { 0 } else { 1 }) };
+            }
+            let mut status = 0;
+            // SAFETY: `pid` is our child.
+            unsafe { libc::waitpid(pid, &mut status, 0) };
+            status
+        })
+        .join()
+        .unwrap();
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
     }
 }
