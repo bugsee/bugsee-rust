@@ -62,6 +62,13 @@ name = "crash_e2e_matrix"
 harness = false
 required-features = ["native"]
 
+# A host that owns the process entry point (the C API case): `#![no_main]`, so the
+# main thread carries no Rust name, which is the whole point of the test.
+[[test]]
+name = "host_main_thread"
+harness = false
+required-features = ["native", "panic"]
+
 # Same reason: the session-health matrix kills real child processes.
 [[test]]
 name = "release_health"

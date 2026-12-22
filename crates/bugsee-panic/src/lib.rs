@@ -36,8 +36,8 @@ pub struct PanicReport {
     pub handled: bool,
     /// Name of the thread that panicked, when it is **not** the main thread.
     ///
-    /// `None` means the panic happened on `main` (or on an unnamed thread we
-    /// could not distinguish). `Some(name)` marks a panic that killed only a
+    /// `None` means the panic happened on the process's main thread (Rust's
+    /// `main`, or the host's own main thread under the C API). `Some(name)` marks a panic that killed only a
     /// worker thread — the process survived it, so it is reported as a non-fatal
     /// error rather than a crash, and the thread name rides the report as
     /// context.
@@ -149,15 +149,20 @@ fn guard_active() -> bool {
 /// - a false `None` merely falls back to mark-and-recover, which for a surviving
 ///   process reports nothing — the status quo we are improving on.
 ///
-/// Rust names the initial thread `"main"`. An unnamed thread (`None` from
-/// `Thread::name()`) is therefore *not* main, but we cannot label it, so it is
-/// reported as `"<unnamed>"`.
+/// Rust names the thread that runs its own `main` `"main"`. A host that owns
+/// the process entry point (a C API embedder, a plugin host) has no such name on
+/// its main thread, so the operating system is asked too: the process's real
+/// main thread is never a worker. Any other unnamed thread (`None` from
+/// `Thread::name()`) cannot be labelled and is reported as `"<unnamed>"`.
 ///
 /// Caveat: under `panic = "abort"` **every** panic is process-fatal regardless of
 /// thread, and there is no runtime way to detect that build setting. Under abort
 /// a worker-thread panic reported here is followed by the process dying, which
 /// the SIGABRT correlation path also records.
 fn worker_thread_name() -> Option<String> {
+    if bugsee_core::main_thread::is_main_thread() {
+        return None;
+    }
     let current = std::thread::current();
     match current.name() {
         Some("main") => None,
@@ -171,6 +176,9 @@ fn worker_thread_name() -> Option<String> {
 pub fn install(reporter: Arc<dyn PanicReporter>) {
     let _ = REPORTER.set(reporter);
     INSTALL.call_once(|| {
+        // Windows cannot answer "is this the main thread" on demand; the hook
+        // must not do the lookup, so it is done here.
+        bugsee_core::main_thread::init();
         let previous = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
             // Minimal pre-unwind capture into thread-local storage.

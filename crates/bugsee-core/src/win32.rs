@@ -36,4 +36,31 @@ extern "system" {
     pub fn GetCurrentThreadId() -> u32;
     pub fn QueryPerformanceCounter(value: *mut i64) -> i32;
     pub fn QueryPerformanceFrequency(value: *mut i64) -> i32;
+    pub fn GetCurrentProcessId() -> u32;
+    pub fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
+    pub fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
+    pub fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
+    pub fn OpenThread(access: u32, inherit: i32, tid: u32) -> Handle;
+    pub fn GetThreadTimes(
+        thread: Handle,
+        creation: *mut u64,
+        exit: *mut u64,
+        kernel: *mut u64,
+        user: *mut u64,
+    ) -> i32;
+}
+
+pub const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+pub const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+
+/// `THREADENTRY32`.
+#[repr(C)]
+pub struct ThreadEntry32 {
+    pub size: u32,
+    pub usage: u32,
+    pub thread_id: u32,
+    pub owner_process_id: u32,
+    pub base_priority: i32,
+    pub delta_priority: i32,
+    pub flags: u32,
 }
