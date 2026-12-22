@@ -743,7 +743,11 @@ mod imp {
     /// the C library already gives each thread a small stack, which is kept).
     /// Call this from such a thread, early in its life, and it gets a 128 KiB
     /// stack that is unmapped again when the thread exits. A stack the thread
-    /// already has is never replaced. It does not depend on a handler being
+    /// already has is never replaced (and `true` then only means it has one, not
+    /// that it is large enough to unwind on). The stack lives until the thread's
+    /// Rust thread-local destructors run, so a fault in a destructor that runs
+    /// after them (a C library's own `pthread_key` destructors, for example) has
+    /// none again. It does not depend on a handler being
     /// installed yet, so it is safe to call before the SDK starts. Cheap to call
     /// repeatedly; allocates, so it is not for use inside a signal handler.
     ///
@@ -2867,7 +2871,14 @@ mod imp {
                     if libc::sigaltstack(core::ptr::null(), &mut cur) != 0 {
                         return; // cannot tell whether it is live: leak it
                     }
-                    if cur.ss_sp == self.0 {
+                    // Overlap, not equality: a host may have registered a sub-range of
+                    // our mapping.
+                    let (lo, hi) = (cur.ss_sp as usize, cur.ss_sp as usize + cur.ss_size);
+                    let ours = self.0 as usize;
+                    if cur.ss_flags & libc::SS_DISABLE == 0
+                        && lo < ours + ALT_STACK_BYTES
+                        && ours < hi
+                    {
                         let mut off: libc::stack_t = core::mem::zeroed();
                         off.ss_flags = libc::SS_DISABLE;
                         // Some macOS releases reject a disable request below the minimum size.
@@ -2876,8 +2887,8 @@ mod imp {
                             return; // still in use: leak it rather than unmap it
                         }
                     }
-                    // Not current any more (the thread switched to its own): ours is
-                    // unused either way.
+                    // Not current any more (the thread switched to a stack elsewhere):
+                    // ours is unused either way.
                     unmap_alt_stack(self.0);
                 }
             }
