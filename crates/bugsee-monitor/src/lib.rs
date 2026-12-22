@@ -33,7 +33,7 @@ pub mod engine;
 pub mod platform;
 
 pub use engine::{
-    run_capped, DumpOutcome, DumpRequest, DumpSizeCap, EngineError, NoProgress, NoopEngine,
-    OopEngine, Progress, DEFAULT_DUMP_SIZE_CAP,
+    run_capped, CappedFile, DumpDest, DumpOutcome, DumpRequest, DumpSizeCap, EngineError,
+    NoProgress, NoopEngine, OopEngine, Progress, DEFAULT_DUMP_SIZE_CAP,
 };
 pub use platform::{support, Support};

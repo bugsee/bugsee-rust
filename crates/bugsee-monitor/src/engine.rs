@@ -15,7 +15,9 @@
 //!
 //! * The destination offers a capped, seekable writer ([`DumpDest::writer`]) for
 //!   engines that write through `Write + Seek`: the write that would cross the
-//!   cap fails, so the engine stops early. It also offers the raw file
+//!   cap fails, so the engine stops early. The cap bounds what reaches the disk,
+//!   not the engine's own memory or time: a writer that builds a stream in memory
+//!   and writes it once has built it before the write is refused. It also offers the raw file
 //!   ([`DumpDest::file`]) for APIs that take a `File` themselves and cannot be
 //!   capped mid-way.
 //! * [`run_capped`] decides the outcome from the destination itself: the cap flag
@@ -307,8 +309,7 @@ impl DumpOutcome {
 
 /// Run `engine` for `req`, writing into `file` under `cap`.
 ///
-/// `file` is the monitor's temporary destination, expected empty and positioned
-/// at its start. Level [`DumpLevel::Off`] skips the engine. Otherwise, in this
+/// `file` is the monitor's temporary destination, which must be empty. Level [`DumpLevel::Off`] skips the engine. Otherwise, in this
 /// order:
 ///
 /// 1. [`Dropped`](DumpOutcome::Dropped) when the capped writer refused a write,
@@ -684,6 +685,65 @@ mod tests {
         );
         assert!(matches!(out, DumpOutcome::Failed(_)), "{out:?}");
         assert_eq!(ticks.0.get(), 0, "the engine must not have run");
+    }
+
+    #[test]
+    fn a_write_after_seeking_past_the_cap_is_refused() {
+        struct SeekFar;
+        impl OopEngine for SeekFar {
+            fn name(&self) -> &'static str {
+                "seek-far"
+            }
+            fn write_dump(
+                &mut self,
+                _: &DumpRequest,
+                dest: &mut DumpDest<'_>,
+            ) -> Result<(), EngineError> {
+                let mut out = dest.writer();
+                out.write_all(&[1; 8])?;
+                out.seek(SeekFrom::Start(1000))?;
+                out.write_all(&[2; 8])?;
+                Ok(())
+            }
+        }
+        let (_s, mut f) = Scratch::new("seek-far");
+        let out = run_capped(
+            &mut SeekFar,
+            &req(DumpLevel::Minimal),
+            DumpSizeCap::new(100),
+            &mut f,
+            &NoProgress,
+        );
+        assert!(matches!(out, DumpOutcome::Dropped { .. }), "{out:?}");
+        assert_eq!(len(&f), 8);
+    }
+
+    #[test]
+    fn the_writer_picks_up_the_position_after_raw_file_writes() {
+        struct RawThenCapped;
+        impl OopEngine for RawThenCapped {
+            fn name(&self) -> &'static str {
+                "raw-then-capped"
+            }
+            fn write_dump(
+                &mut self,
+                _: &DumpRequest,
+                dest: &mut DumpDest<'_>,
+            ) -> Result<(), EngineError> {
+                dest.file().write_all(&[1; 90])?;
+                dest.writer().write_all(&[2; 20])?;
+                Ok(())
+            }
+        }
+        let (_s, mut f) = Scratch::new("raw-then-capped");
+        let out = run_capped(
+            &mut RawThenCapped,
+            &req(DumpLevel::Minimal),
+            DumpSizeCap::new(100),
+            &mut f,
+            &NoProgress,
+        );
+        assert!(matches!(out, DumpOutcome::Dropped { .. }), "{out:?}");
     }
 
     #[test]
