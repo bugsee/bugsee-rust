@@ -290,7 +290,7 @@ fn error_storm_is_bounded_crashes_survive_and_drops_are_summarised() {
     // The bucket starts with 3 tokens and gains one per 300 ms the storm took, so
     // the bound follows the measured time: a loaded CI host that needs longer than
     // a refill period gets a legitimately larger allowance, never a fixed guess.
-    let refills = storm.as_millis() as usize / 300 + 1;
+    let refills = storm.as_millis() as usize / 300;
     assert!(
         (3..=3 + refills).contains(&hot_admitted),
         "hot admitted {hot_admitted} in {storm:?}"
