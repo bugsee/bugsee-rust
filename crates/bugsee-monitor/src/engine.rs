@@ -130,7 +130,9 @@ pub struct DumpDest<'a> {
     cap: u64,
     progress: &'a dyn Progress,
     exceeded: bool,
-    write_failed: bool,
+    /// The first write error that was not an interrupted write, kept in case the
+    /// engine swallows it.
+    write_error: Option<String>,
 }
 
 impl<'a> DumpDest<'a> {
@@ -138,7 +140,14 @@ impl<'a> DumpDest<'a> {
     /// take the dump past the cap fails with [`io::ErrorKind::FileTooLarge`]
     /// and writes nothing; every later write fails too.
     pub fn writer(&mut self) -> CappedFile<'_, 'a> {
-        let pos = self.file.stream_position().unwrap_or(0);
+        let pos = match self.file.stream_position() {
+            Ok(pos) => pos,
+            Err(e) => {
+                // Without a position the cap cannot be accounted: refuse to write.
+                self.write_error.get_or_insert_with(|| e.to_string());
+                u64::MAX
+            }
+        };
         CappedFile { dest: self, pos }
     }
 
@@ -152,6 +161,12 @@ impl<'a> DumpDest<'a> {
     /// The cap in bytes.
     pub fn cap(&self) -> DumpSizeCap {
         DumpSizeCap(self.cap)
+    }
+
+    /// The progress sink of this dump, for an engine to tick once per thread or
+    /// memory chunk. The capped writer already ticks on every successful write.
+    pub fn progress(&self) -> &'a dyn Progress {
+        self.progress
     }
 }
 
@@ -168,6 +183,9 @@ impl Write for CappedFile<'_, '_> {
         if self.dest.exceeded {
             return Err(over_cap());
         }
+        if self.pos == u64::MAX {
+            return Err(io::Error::other("the dump position is unknown"));
+        }
         if buf.is_empty() {
             return Ok(0);
         }
@@ -179,6 +197,13 @@ impl Write for CappedFile<'_, '_> {
             return Err(over_cap());
         }
         match self.dest.file.write(buf) {
+            Ok(0) => {
+                // `write_all` turns this into an error the engine may swallow.
+                self.dest
+                    .write_error
+                    .get_or_insert_with(|| "the dump file accepted no bytes".into());
+                Ok(0)
+            }
             Ok(n) => {
                 self.pos += n as u64;
                 self.dest.progress.tick();
@@ -188,7 +213,7 @@ impl Write for CappedFile<'_, '_> {
                 // `write_all` retries an interrupted write; anything else is a
                 // real failure, remembered in case the engine swallows it.
                 if e.kind() != io::ErrorKind::Interrupted {
-                    self.dest.write_failed = true;
+                    self.dest.write_error.get_or_insert_with(|| e.to_string());
                 }
                 Err(e)
             }
@@ -215,8 +240,8 @@ fn over_cap() -> io::Error {
 /// A dump engine: writes one minidump of a process into `dest`.
 ///
 /// Implementations write through `dest` only, use [`DumpDest::writer`] wherever
-/// the underlying API takes a `Write + Seek`, call `progress` from the writing
-/// loop, and leave the process they dump untouched beyond what the dump needs.
+/// the underlying API takes a `Write + Seek`, tick [`DumpDest::progress`] from the
+/// writing loop, and leave the process they dump untouched beyond what the dump needs.
 /// An engine runs in the monitor, never in the host, so it may allocate and take
 /// locks; it must still finish: the host is blocked until it does, and the
 /// host's own deadline decides when to give up.
@@ -225,12 +250,8 @@ pub trait OopEngine: Send {
     fn name(&self) -> &'static str;
 
     /// Write a dump of `req.pid` into `dest`.
-    fn write_dump(
-        &mut self,
-        req: &DumpRequest,
-        dest: &mut DumpDest<'_>,
-        progress: &dyn Progress,
-    ) -> Result<(), EngineError>;
+    fn write_dump(&mut self, req: &DumpRequest, dest: &mut DumpDest<'_>)
+        -> Result<(), EngineError>;
 }
 
 /// The engine that writes nothing. It is what the monitor runs until a platform
@@ -247,7 +268,6 @@ impl OopEngine for NoopEngine {
         &mut self,
         _req: &DumpRequest,
         _dest: &mut DumpDest<'_>,
-        _progress: &dyn Progress,
     ) -> Result<(), EngineError> {
         Ok(())
     }
@@ -259,7 +279,8 @@ impl OopEngine for NoopEngine {
 pub enum DumpOutcome {
     /// The level was [`DumpLevel::Off`]; the engine was not run.
     Skipped,
-    /// The engine ran and the file is empty.
+    /// The engine ran and the file is empty: there is no dump, and the caller
+    /// removes the file.
     Empty,
     /// The dump is complete and within the cap.
     Written {
@@ -295,12 +316,13 @@ impl DumpOutcome {
 ///    wrote through [`DumpDest::file`]), whatever the engine returned: one that
 ///    swallows the write error is still dropped;
 /// 2. [`Failed`](DumpOutcome::Failed) when a write to the file failed (even if
-///    the engine swallowed it), the engine returned an error, or the final flush
+///    the engine swallowed it), the engine returned an error, or the final sync
 ///    failed;
 /// 3. [`Written`](DumpOutcome::Written) or [`Empty`](DumpOutcome::Empty) by the
 ///    file's length.
 ///
-/// On anything but `Written`, `Empty` and `Skipped` the caller discards the file.
+/// Only `Written` leaves a dump worth keeping: on every other outcome the caller
+/// discards the file. A file that does not start empty is refused as `Failed`.
 pub fn run_capped(
     engine: &mut dyn OopEngine,
     req: &DumpRequest,
@@ -311,35 +333,45 @@ pub fn run_capped(
     if req.level == DumpLevel::Off {
         return DumpOutcome::Skipped;
     }
+    match file.metadata() {
+        Ok(m) if m.len() == 0 => {}
+        Ok(_) => return DumpOutcome::Failed(EngineError::new("the dump file is not empty")),
+        Err(e) => return DumpOutcome::Failed(e.into()),
+    }
     let mut dest = DumpDest {
         file,
         cap: cap.bytes(),
         progress,
         exceeded: false,
-        write_failed: false,
+        write_error: None,
     };
-    let result = engine.write_dump(req, &mut dest, progress);
-    let (exceeded, write_failed) = (dest.exceeded, dest.write_failed);
+    let result = engine.write_dump(req, &mut dest);
+    if dest.exceeded {
+        return DumpOutcome::Dropped { cap };
+    }
     let len = match dest.file.metadata() {
         Ok(m) => m.len(),
         Err(e) => return DumpOutcome::Failed(e.into()),
     };
-    if exceeded || len > cap.bytes() {
+    if len > cap.bytes() {
         return DumpOutcome::Dropped { cap };
     }
-    if write_failed {
-        return DumpOutcome::Failed(EngineError::new("a write to the dump file failed"));
+    if let Some(e) = dest.write_error {
+        return DumpOutcome::Failed(EngineError::new(format!(
+            "a write to the dump file failed: {e}"
+        )));
     }
     if let Err(e) = result {
         return DumpOutcome::Failed(e);
     }
-    if let Err(e) = dest.file.flush() {
+    if len == 0 {
+        return DumpOutcome::Empty;
+    }
+    // The dump is renamed into place next, so make it durable first.
+    if let Err(e) = dest.file.sync_data() {
         return DumpOutcome::Failed(e.into());
     }
-    match len {
-        0 => DumpOutcome::Empty,
-        bytes => DumpOutcome::Written { bytes },
-    }
+    DumpOutcome::Written { bytes: len }
 }
 
 #[cfg(test)]
@@ -394,8 +426,8 @@ mod tests {
             &mut self,
             _req: &DumpRequest,
             dest: &mut DumpDest<'_>,
-            progress: &dyn Progress,
         ) -> Result<(), EngineError> {
+            let progress = dest.progress();
             let chunk = vec![0xAB; self.size];
             let mut out = dest.writer();
             for _ in 0..self.chunks {
@@ -421,7 +453,6 @@ mod tests {
             &mut self,
             _: &DumpRequest,
             dest: &mut DumpDest<'_>,
-            _: &dyn Progress,
         ) -> Result<(), EngineError> {
             dest.file().write_all(&vec![1; self.size])?;
             Ok(())
@@ -439,7 +470,6 @@ mod tests {
             &mut self,
             _: &DumpRequest,
             dest: &mut DumpDest<'_>,
-            _: &dyn Progress,
         ) -> Result<(), EngineError> {
             let mut out = dest.writer();
             out.write_all(&[0; 32])?;
@@ -461,7 +491,6 @@ mod tests {
             &mut self,
             _: &DumpRequest,
             dest: &mut DumpDest<'_>,
-            _: &dyn Progress,
         ) -> Result<(), EngineError> {
             dest.writer().write_all(b"partial")?;
             Err(EngineError::new("the target went away"))
@@ -478,11 +507,11 @@ mod tests {
             &mut self,
             _: &DumpRequest,
             dest: &mut DumpDest<'_>,
-            _: &dyn Progress,
         ) -> Result<(), EngineError> {
             let mut out = dest.writer();
-            out.write_all(&[1; 10])?;
-            // The file below is opened read-only by the test, so this fails.
+            // The test hands in a read-only file, so every write fails; this
+            // engine ignores all of them and reports success.
+            let _ = out.write_all(&[1; 10]);
             let _ = out.write_all(&[2; 10]);
             Ok(())
         }
@@ -642,6 +671,22 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_does_not_start_empty_is_refused() {
+        let (_s, mut f) = Scratch::new("dirty");
+        f.write_all(b"left over").unwrap();
+        let ticks = Ticks::default();
+        let out = run_capped(
+            &mut chunky(1, 1),
+            &req(DumpLevel::Minimal),
+            DumpSizeCap::default(),
+            &mut f,
+            &ticks,
+        );
+        assert!(matches!(out, DumpOutcome::Failed(_)), "{out:?}");
+        assert_eq!(ticks.0.get(), 0, "the engine must not have run");
+    }
+
+    #[test]
     fn level_off_never_runs_the_engine() {
         let (_s, mut f) = Scratch::new("off");
         let ticks = Ticks::default();
@@ -695,7 +740,16 @@ mod tests {
         let (s, f) = Scratch::new("readonly");
         drop(f);
         let mut ro = File::open(&s.0).unwrap();
-        for engine in [&mut chunky(2, 10) as &mut dyn OopEngine, &mut Swallower] {
+        let mut swallowing_chunks = Chunky {
+            chunks: 2,
+            size: 10,
+            swallow_errors: true,
+        };
+        for engine in [
+            &mut swallowing_chunks as &mut dyn OopEngine,
+            &mut Swallower,
+            &mut chunky(2, 10),
+        ] {
             let out = run_capped(
                 engine,
                 &req(DumpLevel::Minimal),
@@ -720,10 +774,9 @@ mod tests {
                 &mut self,
                 _: &DumpRequest,
                 dest: &mut DumpDest<'_>,
-                _: &dyn Progress,
             ) -> Result<(), EngineError> {
                 dest.writer().write_all(&[1; 10])?;
-                dest.write_failed = true;
+                dest.write_error = Some("simulated".into());
                 Ok(())
             }
         }
