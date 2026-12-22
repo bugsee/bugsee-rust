@@ -105,8 +105,8 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: scripts/ffi-header.sh check
 
-  # Licences, advisories and sources of everything that ships in a host binary
-  # (policy in deny.toml).
+  # Licences, bans and sources of everything that ships in a host binary (policy
+  # in deny.toml). Blocking: these only change when the dependency graph does.
   deny:
     name: cargo deny
     runs-on: ubuntu-latest
@@ -115,7 +115,20 @@ jobs:
 
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check
+          command: check bans licenses sources
+
+  # Advisories come from a live database, so a new advisory can turn this red on a
+  # PR that changed nothing. Reported, never blocking.
+  deny-advisories:
+    name: cargo deny advisories (non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
 
   # What ships to Mac App Store / sandboxed apps is the C ABI library, so check
   # THAT binary's imports rather than inferring from tests: no `dlsym` (the way

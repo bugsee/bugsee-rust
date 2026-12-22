@@ -1,4 +1,5 @@
-# cargo-deny policy (`cargo deny check`, run in CI).
+# cargo-deny policy. CI runs `bans licenses sources` as a blocking job and
+# `advisories` as a separate, non-blocking one (the advisory database is live).
 #
 # The SDK ships inside other people's binaries, so what it depends on is part of
 # what it promises: licences must be redistributable with attribution, known
@@ -40,7 +41,7 @@ unsound = "workspace"
 
 [bans]
 # Duplicate versions are reported so they stay visible; the platform crates
-# (`windows-sys`, `getrandom`) legitimately appear more than once.
+# (`windows-sys`, `getrandom`, `syn`) legitimately appear more than once.
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
