@@ -21,7 +21,7 @@
 //!   ([`DumpDest::file`]) for APIs that take a `File` themselves and cannot be
 //!   capped mid-way.
 //! * [`run_capped`] decides the outcome from the destination itself: the cap flag
-//!   of the writer, a failed write through the writer that the engine swallowed
+//!   of the writer, a failed write or seek through the writer that the engine swallowed
 //!   (a raw write through [`DumpDest::file`] must be propagated by the engine), and the file's final
 //!   length. An over-cap dump is reported as [`DumpOutcome::Dropped`] and the
 //!   caller discards the file. The header evidence the host wrote is never
@@ -230,9 +230,19 @@ impl Write for CappedFile<'_, '_> {
 
 impl Seek for CappedFile<'_, '_> {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        let at = self.dest.file.seek(to)?;
-        self.pos = at;
-        Ok(at)
+        match self.dest.file.seek(to) {
+            Ok(at) => {
+                self.pos = at;
+                Ok(at)
+            }
+            Err(e) => {
+                // A swallowed failed seek would land the next write at the old
+                // position (a header patch appended at the end), so it counts
+                // like a failed write.
+                self.dest.write_error.get_or_insert_with(|| e.to_string());
+                Err(e)
+            }
+        }
     }
 }
 
@@ -330,7 +340,7 @@ impl DumpOutcome {
 /// discards the file. A file that does not start empty, or whose cursor is not at
 /// 0, is refused as `Failed`.
 ///
-/// Write errors are caught where the destination observes them: through
+/// Write and seek errors are caught where the destination observes them: through
 /// [`DumpDest::writer`]. An engine that writes through [`DumpDest::file`] must
 /// propagate a failed write itself; a swallowed raw write error is not visible
 /// here (the length check and sync cannot prove every requested byte landed).
@@ -776,6 +786,38 @@ mod tests {
         );
         assert!(matches!(out, DumpOutcome::Failed(_)), "{out:?}");
         assert_eq!(ticks.0.get(), 0, "the engine must not have run");
+    }
+
+    #[test]
+    fn a_swallowed_failed_seek_is_a_failure() {
+        struct BadSeek;
+        impl OopEngine for BadSeek {
+            fn name(&self) -> &'static str {
+                "bad-seek"
+            }
+            fn write_dump(
+                &mut self,
+                _: &DumpRequest,
+                dest: &mut DumpDest<'_>,
+            ) -> Result<(), EngineError> {
+                let mut out = dest.writer();
+                out.write_all(&[0; 16])?;
+                // A negative absolute position is an error on every platform;
+                // the engine ignores it and patches at the wrong place.
+                let _ = out.seek(SeekFrom::Current(-1000));
+                out.write_all(&[9; 8])?;
+                Ok(())
+            }
+        }
+        let (_s, mut f) = Scratch::new("bad-seek");
+        let out = run_capped(
+            &mut BadSeek,
+            &req(DumpLevel::Minimal),
+            DumpSizeCap::default(),
+            &mut f,
+            &NoProgress,
+        );
+        assert!(matches!(out, DumpOutcome::Failed(_)), "{out:?}");
     }
 
     #[test]
