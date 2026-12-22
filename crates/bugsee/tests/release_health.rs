@@ -70,7 +70,7 @@ fn fault_null() {
 }
 
 fn run_child(kind: &str, dir: &str) -> ! {
-    // A parent that ignores SIGTERM (nohup, a supervisor) would be inherited
+    // A parent that ignores SIGTERM (a supervisor, `trap "" TERM`) would be inherited
     // and make the hook stand down: start from the default action.
     #[cfg(unix)]
     if kind.starts_with("sigterm") {
