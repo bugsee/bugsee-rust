@@ -87,7 +87,9 @@ fn recurse(n: u64) -> u64 {
 fn crash_fn(kind: &str) -> Option<usize> {
     match kind {
         "segv" | "segv_thread" => Some(fault_null as fn() as usize),
-        "stack_overflow" | "stack_overflow_thread" => Some(recurse as fn(u64) -> u64 as usize),
+        "stack_overflow" | "stack_overflow_thread" | "stack_overflow_foreign_thread" => {
+            Some(recurse as fn(u64) -> u64 as usize)
+        }
         _ => None,
     }
 }
@@ -100,6 +102,11 @@ fn run_as_child_if_requested() {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if kind == "host_handler" {
         install_host_segv_handler();
+    }
+    if kind == "prepare_before_install" {
+        assert!(!bugsee_native::prepare_current_thread(), "no handler yet");
+        println!("PREPARE_BEFORE_INSTALL_OK");
+        std::process::exit(0);
     }
     let _handler = bugsee_native::install(PathBuf::from(marker)).expect("install handler");
     if let Some(f) = crash_fn(&kind) {
@@ -127,6 +134,41 @@ fn run_as_child_if_requested() {
                 .unwrap()
                 .join()
                 .unwrap();
+        }
+        "stack_overflow_foreign_thread" => {
+            // A thread made by `pthread_create` directly, as C code or another
+            // runtime would: it never goes through Rust's thread start, so it has
+            // no alternate signal stack of its own until the SDK gives it one.
+            extern "C" fn entry(_: *mut libc::c_void) -> *mut libc::c_void {
+                assert!(bugsee_native::prepare_current_thread());
+                recurse(0);
+                std::ptr::null_mut()
+            }
+            // SAFETY: plain pthread_create/join with a valid out-pointer.
+            unsafe {
+                let mut t: libc::pthread_t = std::mem::zeroed();
+                assert_eq!(
+                    libc::pthread_create(&mut t, std::ptr::null(), entry, std::ptr::null_mut()),
+                    0
+                );
+                libc::pthread_join(t, std::ptr::null_mut());
+            }
+        }
+        "prepare_contract" => prepare_contract(),
+        "stack_overflow_unprepared_foreign_thread" => {
+            extern "C" fn entry(_: *mut libc::c_void) -> *mut libc::c_void {
+                recurse(0);
+                std::ptr::null_mut()
+            }
+            // SAFETY: plain pthread_create/join with a valid out-pointer.
+            unsafe {
+                let mut t: libc::pthread_t = std::mem::zeroed();
+                assert_eq!(
+                    libc::pthread_create(&mut t, std::ptr::null(), entry, std::ptr::null_mut()),
+                    0
+                );
+                libc::pthread_join(t, std::ptr::null_mut());
+            }
         }
         "abort" => std::process::abort(),
         // A failed C `assert`: glibc prints the text and keeps it for the handler.
@@ -197,6 +239,95 @@ fn run_as_child_if_requested() {
     }
     // A handled-and-returned signal must still not let the process carry on.
     std::process::exit(0);
+}
+
+/// What `prepare_current_thread` promises, checked on threads made by
+/// `pthread_create` directly (no alternate stack of their own).
+fn prepare_contract() {
+    fn altstack() -> libc::stack_t {
+        // SAFETY: query into a zeroed struct.
+        unsafe {
+            let mut cur: libc::stack_t = std::mem::zeroed();
+            assert_eq!(libc::sigaltstack(std::ptr::null(), &mut cur), 0);
+            cur
+        }
+    }
+    fn on_foreign_thread(f: extern "C" fn(*mut libc::c_void) -> *mut libc::c_void) {
+        // SAFETY: plain pthread_create/join with a valid out-pointer.
+        unsafe {
+            let mut t: libc::pthread_t = std::mem::zeroed();
+            assert_eq!(
+                libc::pthread_create(&mut t, std::ptr::null(), f, std::ptr::null_mut()),
+                0
+            );
+            libc::pthread_join(t, std::ptr::null_mut());
+        }
+    }
+    extern "C" fn gives_one(_: *mut libc::c_void) -> *mut libc::c_void {
+        assert!(altstack().ss_flags & libc::SS_DISABLE != 0, "starts bare");
+        assert!(bugsee_native::prepare_current_thread());
+        let first = altstack();
+        assert!(first.ss_flags & libc::SS_DISABLE == 0 && first.ss_size >= 64 * 1024);
+        // Idempotent: a second call keeps the stack it made.
+        assert!(bugsee_native::prepare_current_thread());
+        assert_eq!(altstack().ss_sp, first.ss_sp);
+        std::ptr::null_mut()
+    }
+    extern "C" fn keeps_the_hosts(_: *mut libc::c_void) -> *mut libc::c_void {
+        let mut buf = vec![0u8; 64 * 1024].into_boxed_slice();
+        let st = libc::stack_t {
+            ss_sp: buf.as_mut_ptr().cast(),
+            ss_flags: 0,
+            ss_size: buf.len(),
+        };
+        // SAFETY: `buf` outlives the registration (disabled again below).
+        unsafe {
+            assert_eq!(libc::sigaltstack(&st, std::ptr::null_mut()), 0);
+            assert!(bugsee_native::prepare_current_thread());
+            assert_eq!(
+                altstack().ss_sp,
+                st.ss_sp,
+                "a host's stack is never replaced"
+            );
+            let mut off: libc::stack_t = std::mem::zeroed();
+            off.ss_flags = libc::SS_DISABLE;
+            off.ss_size = st.ss_size; // macOS wants a valid size even to disable
+            assert_eq!(libc::sigaltstack(&off, std::ptr::null_mut()), 0);
+        }
+        std::ptr::null_mut()
+    }
+    on_foreign_thread(gives_one);
+    on_foreign_thread(keeps_the_hosts);
+    // Thread exit gives the stacks back: many short-lived threads are fine.
+    // Compared against threads that do nothing, so the runtime's own stack
+    // caching (and an emulator's mapping bookkeeping) cancels out.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        extern "C" fn bare(_: *mut libc::c_void) -> *mut libc::c_void {
+            std::ptr::null_mut()
+        }
+        let maps = || {
+            std::fs::read_to_string("/proc/self/maps")
+                .unwrap()
+                .lines()
+                .count()
+        };
+        let start = maps();
+        for _ in 0..200 {
+            on_foreign_thread(bare);
+        }
+        let baseline = maps().saturating_sub(start);
+        let start = maps();
+        for _ in 0..200 {
+            on_foreign_thread(gives_one);
+        }
+        let grown = maps().saturating_sub(start);
+        assert!(
+            grown <= baseline + 20,
+            "thread stacks leaked: {grown} new mappings against {baseline} for bare threads"
+        );
+    }
+    println!("PREPARE_CONTRACT_OK");
 }
 
 /// Stand-in for a host application's (or another reporter's) own `SIGSEGV`
@@ -493,6 +624,55 @@ fn crash_matrix() {
         common::check_golden(
             &format!("{kind}.crash.modules"),
             &common::mask_modules(&c.modules, &common::test_binary_stem()),
+        );
+    }
+}
+
+/// A thread made outside Rust (no alternate signal stack) that gets one from
+/// `prepare_current_thread` still reaches the handler on a stack overflow.
+#[test]
+fn a_stack_overflow_on_a_prepared_foreign_thread_is_captured() {
+    let c = crash("stack_overflow_foreign_thread");
+    assert_eq!(
+        recorded_signal(&c.marker),
+        Some(libc::SIGSEGV),
+        "{:?}",
+        c.marker
+    );
+    assert!(!frames(&c.marker).is_empty(), "no frames: {:?}", c.marker);
+    assert!(c.status.signal().is_some(), "{:?}", c.status);
+}
+
+/// The documented limit, and the control for the test above: the same overflow
+/// on a thread that did not call `prepare_current_thread` has nowhere to run the
+/// handler, so the process dies of the signal with no marker. (glibc/musl only:
+/// Android's C library gives every thread a stack of its own, and Apple's
+/// handler path is covered separately.)
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[test]
+fn a_stack_overflow_on_an_unprepared_foreign_thread_leaves_no_marker() {
+    let c = crash("stack_overflow_unprepared_foreign_thread");
+    assert!(c.marker.is_empty(), "unexpected marker: {:?}", c.marker);
+    assert_eq!(c.status.signal(), Some(libc::SIGSEGV), "{:?}", c.status);
+}
+
+/// `prepare_current_thread` is idempotent, never replaces a stack the thread
+/// already has, and does nothing before a handler is installed.
+#[test]
+fn prepare_current_thread_contract() {
+    for (kind, want) in [
+        ("prepare_contract", "PREPARE_CONTRACT_OK"),
+        ("prepare_before_install", "PREPARE_BEFORE_INSTALL_OK"),
+    ] {
+        let dir = scratch_dir(kind);
+        let out = spawn_child(kind, &dir.join("crash_info.bgsfile"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(want),
+            "[{kind}] {:?} stdout={stdout:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }
