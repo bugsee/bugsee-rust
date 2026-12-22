@@ -143,12 +143,13 @@ fn run_child(kind: &str, dir: &str) -> ! {
         }
         // The same, but the process takes seconds to die, as a Windows fast-fail
         // abort can: the capture worker keeps sampling and rotating meanwhile, and
-        // that must not read as a session that survived the panic.
+        // that must not read as a session that survived the panic. (On POSIX this
+        // exercises the SIGABRT correlation window instead.)
         "aborting_panic_slow" => {
             let previous = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
                 previous(info);
-                std::thread::sleep(std::time::Duration::from_secs(8));
+                std::thread::sleep(std::time::Duration::from_secs(6));
                 std::process::abort();
             }));
             panic!("{PANIC_TEXT}");

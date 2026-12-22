@@ -125,13 +125,17 @@ fn run_child(kind: &str, dir: &str) -> ! {
             let _keep = &guard;
             panic!("health-e2e-deliberate-panic");
         }
-        // A destructor that takes longer than the panic-snapshot freshness tail
-        // runs before the guard drops, with the recorder still capturing.
+        // A destructor that takes longer than the app-capture tail of the panic
+        // snapshot runs before the guard drops, with the app still capturing
+        // (the event below lands past the tail), so only the unwinding mark the
+        // recorder leaves settles this as the panic's crash.
         "slow_unwinding_panic" => {
             struct SlowDrop;
             impl Drop for SlowDrop {
                 fn drop(&mut self) {
-                    std::thread::sleep(Duration::from_millis(6500));
+                    std::thread::sleep(Duration::from_millis(5500));
+                    Bugsee::event("during-the-unwind");
+                    std::thread::sleep(Duration::from_millis(1000));
                 }
             }
             let _keep = &guard;
