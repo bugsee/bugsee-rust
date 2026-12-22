@@ -7,7 +7,9 @@
 //! Windows fatal-crash cases beyond the plain access violation covered by
 //! `crash_subprocess.rs`: a real stack overflow (the handler runs with almost no
 //! stack), a wedged handler (the watchdog must end the process), and the abort
-//! paths: the CRT `abort()` (observable) versus Rust's fast-fail `abort()` (not).
+//! paths: the CRT `abort()` (observable) versus Rust's fast-fail `abort()` (not). It
+//! also pins the fault address of an access violation raised with fewer than two
+//! parameters (recorded as 0).
 //!
 //! Each case runs in a child process that re-enters the same test function.
 
@@ -38,6 +40,7 @@ fn fault_null() {
 /// Raise an access violation carrying `params` as its `ExceptionInformation`.
 #[inline(never)]
 fn raise_av(params: &[usize]) {
+    #[link(name = "kernel32")]
     unsafe extern "system" {
         fn RaiseException(code: u32, flags: u32, nargs: u32, args: *const usize);
     }
@@ -47,7 +50,7 @@ fn raise_av(params: &[usize]) {
 
 /// Raise an access violation with `n` parameters through `RtlRaiseException`, from a
 /// record whose unused `ExceptionInformation` slots hold a stale value, as a
-/// reused or hand-built record can. `RaiseException` zeroes them, so it cannot
+/// reused or hand-built record can. `RaiseException` normally leaves them zero, so it may not
 /// show the difference.
 #[inline(never)]
 fn raise_av_record(n: u32) {
@@ -60,6 +63,7 @@ fn raise_av_record(n: u32) {
         number_parameters: u32,
         information: [usize; 15],
     }
+    #[link(name = "ntdll")]
     unsafe extern "system" {
         fn RtlRaiseException(record: *mut Record);
     }
