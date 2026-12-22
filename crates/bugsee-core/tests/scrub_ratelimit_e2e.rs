@@ -283,8 +283,10 @@ fn error_storm_is_bounded_crashes_survive_and_drops_are_summarised() {
             _ => panic!("unexpected report {req}"),
         }
     }
-    assert_eq!((other, crashes), (1, 1), "created {created}");
-    assert_eq!(hot_admitted + n_dropped, 200, "created {created}");
+    // (Fewer than 256 reports are in flight, so nothing is dropped unreported.)
+    let detail = format!("hot {hot_admitted} dropped {n_dropped} in {storm:?}");
+    assert_eq!((other, crashes), (1, 1), "{detail}");
+    assert_eq!(hot_admitted + n_dropped, 200, "{detail}");
     // The bucket starts with 3 tokens and gains one per 300 ms the storm took, so
     // the bound follows the measured time: a loaded CI host that needs longer than
     // a refill period gets a legitimately larger allowance, never a fixed guess.
@@ -293,13 +295,6 @@ fn error_storm_is_bounded_crashes_survive_and_drops_are_summarised() {
         (3..=3 + refills).contains(&hot_admitted),
         "hot admitted {hot_admitted} in {storm:?}"
     );
-    {
-        let reqs = transport.created_requests.lock().unwrap();
-        assert!(reqs
-            .iter()
-            .any(|b| { serde_json::from_slice::<Value>(b).unwrap()["type"] == "crash" }));
-    }
-
     // After the bucket refills a hot error is admitted again.
     std::thread::sleep(Duration::from_millis(400));
     r.report(error("hot"), None);
