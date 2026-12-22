@@ -381,7 +381,7 @@ impl Bugsee {
     /// | Exit path | Captured data and queued reports | Next launch |
     /// |---|---|---|
     /// | `stop`/`shutdown`, or the launch guard dropped (return from `main`) | Everything captured is persisted; a report not yet uploaded stays in the durable queue | No abnormal-exit report; queued reports are delivered once |
-    /// | `exit()` / `process::exit` | As above only with [`LaunchOptions::flush_at_exit`]; otherwise whatever the worker had already written | With the option: as above. Without: one abnormal-exit report |
+    /// | `exit()` / `process::exit` | As above only with [`LaunchOptions::flush_at_exit`] (on Windows `process::exit` writes the unwritten entries and ends the session without a flush; a report still in flight leaves an abnormal exit: see the option); otherwise whatever the worker had already written | With the option: as above. Without: one abnormal-exit report |
     /// | `SIGTERM`/`SIGINT` with [`Bugsee::install_termination_flush`] | Flushed (bounded), then a clean stop if the signal would have terminated the process | As the first row. The host's own handler is still called |
     /// | `SIGTERM`/`SIGINT` without the hook, `SIGKILL`, OOM kill, power loss | Records are appended as the worker drains them, so completed records and queued reports survive; the last few in flight may not | One abnormal-exit report, carrying the recovered window |
     /// | Fatal signal, aborting panic, unwinding panic out of `main` | See the crash capture docs | One crash report |
@@ -734,7 +734,7 @@ impl Bugsee {
 }
 
 /// Exit-time flush timeout in milliseconds, `0` when not requested.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static EXIT_FLUSH_MS: AtomicU64 = AtomicU64::new(0);
 /// The process that registered the `atexit` handler. A `fork` child inherits
 /// the registration, and running `shutdown` there would revive the SDK in a
@@ -757,10 +757,6 @@ extern "C" fn flush_at_exit() {
 
 /// Arm (or, with `None`, disarm) the `atexit` handler. libc cannot unregister
 /// it, so it is registered once per process and consults the timeout.
-///
-/// Unix only: on Windows `std::process::exit` calls `ExitProcess` directly and
-/// never runs CRT `atexit` handlers, and in a `cdylib` such a handler would run
-/// at DLL detach under the loader lock. Windows hosts call `shutdown`.
 #[cfg(unix)]
 fn register_exit_flush(timeout: Option<Duration>) {
     static REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -775,8 +771,178 @@ fn register_exit_flush(timeout: Option<Duration>) {
     }
 }
 
-#[cfg(not(unix))]
+/// Windows: see [`windows_exit`].
+#[cfg(windows)]
+fn register_exit_flush(timeout: Option<Duration>) {
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    let ms = timeout.map_or(0, |t| t.as_millis().clamp(1, u64::MAX as u128) as u64);
+    EXIT_FLUSH_MS.store(ms, Ordering::SeqCst);
+    if ms > 0 && !REGISTERED.swap(true, Ordering::SeqCst) {
+        windows_exit::register();
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn register_exit_flush(_timeout: Option<Duration>) {}
+
+/// `LaunchOptions::flush_at_exit` on Windows, which has two ways a process ends
+/// and so two hooks. Neither waits for, joins or spawns a thread, so neither
+/// can block on one that is gone.
+///
+/// * **`exit()` / return from `main`** (the CRT runs its `atexit` handlers on
+///   the exiting thread, every thread still alive, no loader lock): a full,
+///   bounded [`Bugsee::shutdown`], as on unix. The handler is registered in the
+///   process-wide table (`_crt_atexit`), not the module-local one a plain
+///   `atexit` call from a DLL would fill, which only runs when the DLL is
+///   detached, after the threads are gone. The module is pinned so the table
+///   never holds a pointer into an unloaded DLL.
+/// * **`ExitProcess`, which is what `std::process::exit` calls** (no CRT
+///   handler runs): the kernel terminates every other thread, then notifies
+///   each module with `DLL_PROCESS_DETACH` under the loader lock, and the TLS
+///   callback below is the only code of ours that runs. The capture worker is
+///   already dead, so nothing can be joined or spawned: it writes the capture
+///   entries the worker had not written (they wait in a queue it can reach),
+///   then ends the session (health record, liveness marker), all with
+///   `try_lock`s, and does nothing if a lock was held by a thread that died.
+///   A report still in flight cannot be built there, so that session stays an
+///   abnormal exit and the next launch reports it with the window written
+///   above; completed records and queued reports are on disk as ever.
+///
+/// The second path still allocates and does file I/O on the dying thread, so a
+/// thread killed inside the allocator could in principle leave its lock held;
+/// on the default process heap a held lock makes Windows end the process at
+/// once (an abnormal exit, the safe side), and a custom allocator with a
+/// user-mode lock of its own is the one case that could hang. Neither hook runs
+/// after a fatal crash was recorded (`is_dying`), or once the native handler
+/// has left evidence of a fault for the session (a host's own handler may end
+/// the process after that): both stay a crash.
+/// `RtlDllShutdownInProgress` tells the two situations apart even when a
+/// handler is run late by a module-local table.
+#[cfg(windows)]
+mod windows_exit {
+    use super::*;
+    use std::ffi::c_void;
+
+    const DLL_PROCESS_DETACH: u32 = 0;
+    const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x1;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleExW(flags: u32, address: *const u16, module: *mut *mut c_void) -> i32;
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        /// Nonzero once `ExitProcess` has begun tearing the process down.
+        fn RtlDllShutdownInProgress() -> u8;
+    }
+    extern "C" {
+        /// The image's TLS directory, defined by the C runtime's startup code.
+        #[cfg(target_env = "msvc")]
+        static _tls_used: u8;
+        #[cfg(target_env = "msvc")]
+        fn _crt_atexit(callback: extern "C" fn()) -> std::os::raw::c_int;
+        #[cfg(not(target_env = "msvc"))]
+        fn atexit(callback: extern "C" fn()) -> std::os::raw::c_int;
+    }
+
+    fn armed() -> Option<u64> {
+        let ms = EXIT_FLUSH_MS.load(Ordering::SeqCst);
+        (ms > 0 && !bugsee_core::crash_flush::is_dying()).then_some(ms)
+    }
+
+    /// The process is being torn down: no other thread is alive.
+    fn tearing_down() -> bool {
+        // SAFETY: a plain query with no arguments.
+        unsafe { RtlDllShutdownInProgress() != 0 }
+    }
+
+    /// A fault was recorded for this session (see
+    /// [`Recorder::has_crash_evidence`]): its exit stays a crash, whatever ends it.
+    ///
+    /// Waits for the lock: only called with every thread alive and no loader
+    /// lock held, where its owners are brief.
+    fn crash_recorded() -> bool {
+        RECORDER
+            .lock()
+            .as_ref()
+            .is_some_and(Recorder::has_crash_evidence)
+    }
+
+    /// Terminated threads, loader lock: end the session without waiting.
+    fn end_session_only() {
+        // Dying of a panic (a host panic hook that ends the process): the
+        // marker stays so recovery reports it, as `Recorder::drop` does.
+        if std::thread::panicking() {
+            return;
+        }
+        // The lock is released before anything else runs, so a panic below
+        // (whose hook takes it) cannot spin on it under the loader lock.
+        let recorder = match RECORDER.try_lock() {
+            Some(mut slot) => slot.take(),
+            None => None,
+        };
+        if let Some(recorder) = recorder {
+            // Never dropped: its `Drop` waits on the terminated worker.
+            let recorder = std::mem::ManuallyDrop::new(recorder);
+            if !recorder.has_crash_evidence() {
+                recorder.end_after_threads_terminated();
+            }
+        }
+    }
+
+    extern "C" fn at_exit() {
+        let Some(ms) = armed() else {
+            return;
+        };
+        let _ = std::panic::catch_unwind(|| {
+            if tearing_down() {
+                end_session_only();
+            } else if !crash_recorded() {
+                Bugsee::shutdown(Duration::from_millis(ms));
+            }
+        });
+    }
+
+    unsafe extern "system" fn on_tls_event(_module: *mut c_void, reason: u32, _: *mut c_void) {
+        if reason == DLL_PROCESS_DETACH && armed().is_some() && tearing_down() {
+            let _ = std::panic::catch_unwind(end_session_only);
+        }
+    }
+
+    /// The loader finds TLS callbacks through this section (the image needs a
+    /// TLS directory, which the C runtime's startup object provides).
+    #[link_section = ".CRT$XLB"]
+    #[used]
+    static TLS_CALLBACK: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = on_tls_event;
+
+    pub(super) fn register() {
+        // Referenced from code that runs, so the object holding the callback is
+        // always linked in; so is the image's TLS directory, which the loader
+        // reads the callbacks from.
+        // SAFETY: reading statics.
+        unsafe {
+            let _ = std::ptr::read_volatile(&TLS_CALLBACK);
+            #[cfg(target_env = "msvc")]
+            let _ = std::ptr::read_volatile(std::ptr::addr_of!(_tls_used));
+        }
+        // SAFETY: pinning the module that holds `at_exit`, then registering it.
+        // A failed pin leaves a (rare) unload-before-exit window, no worse than
+        // any `atexit` from a DLL.
+        unsafe {
+            let mut module = std::ptr::null_mut();
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                at_exit as *const () as *const u16,
+                &mut module,
+            );
+            #[cfg(target_env = "msvc")]
+            _crt_atexit(at_exit);
+            #[cfg(not(target_env = "msvc"))]
+            atexit(at_exit);
+        }
+    }
+}
 
 /// If this process was `fork()`ed since the SDK last looked, rebuild what the
 /// fork did not carry over. Cheap on the hot path: one atomic load.
