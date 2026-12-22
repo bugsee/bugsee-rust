@@ -19,6 +19,9 @@
 # target/ci-macos) so it does not fight an IDE build. Exits non-zero on any failure.
 set -euo pipefail
 
+# CDPATH makes `cd` print its destination, which would pollute captured paths.
+unset CDPATH
+self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
@@ -30,7 +33,7 @@ while [ $# -gt 0 ]; do
     --section)
       [ $# -ge 2 ] || { echo "--section needs a name" >&2; exit 2; }
       sections+=("$2"); shift ;;
-    -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,/^set -euo/p' "$self" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
   shift
