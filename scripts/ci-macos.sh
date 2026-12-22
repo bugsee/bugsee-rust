@@ -21,8 +21,14 @@ set -euo pipefail
 
 # CDPATH makes `cd` print its destination, which would pollute captured paths.
 unset CDPATH
-self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-root="$(cd "$(dirname "$0")/.." && pwd)"
+# Resolve symlinks (bash 3.2 has no `readlink -f`) so a linked script finds the real repo.
+self="$0"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+self="$(cd "$(dirname "$self")" && pwd)/$(basename "$self")"
+root="$(cd "$(dirname "$self")/.." && pwd)"
 cd "$root"
 
 quick=0
@@ -54,6 +60,8 @@ export RUST_BACKTRACE=1
 # never let a stray BUGSEE_BLESS rewrite goldens during verification.
 export CI=true
 unset BUGSEE_BLESS
+# An env toolchain would override the sample's rust-toolchain.toml pin.
+unset RUSTUP_TOOLCHAIN
 # Never let rustup download a toolchain behind our back.
 export RUSTUP_AUTO_INSTALL=0
 mkdir -p "$CARGO_TARGET_DIR"
