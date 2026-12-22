@@ -775,7 +775,7 @@ mod imp {
     /// The loaded-module map, exposed for tests only.
     ///
     /// Lets a test cross-check the identity this crate reports at crash time
-    /// against `symbolic` — the crate the CLI keys an upload on and the worker keys
+    /// against `symbolic` — the crate the CLI keys an upload on and the backend keys
     /// the symbol store on. A mismatch there is silent: symbolication simply
     /// resolves nothing.
     #[doc(hidden)]
@@ -1717,7 +1717,7 @@ mod imp {
     /// - report each module's **code id** — the Mach-O `LC_UUID` on Apple, the GNU
     ///   build-id (`.note.gnu.build-id`) on Linux/Android.
     ///
-    /// The code id is what the backend's symbol store is keyed on (the worker
+    /// The code id is what the backend's symbol store is keyed on (the backend
     /// extracts the same value from uploaded symbols via `symbolic`), so without it
     /// a native crash can never be symbolicated no matter what the user uploads.
     /// `code_id` is empty when the module carries none (e.g. an ELF linked without
@@ -2295,7 +2295,7 @@ mod imp {
 
     /// Last path component. Windows separates with `\`, and accepts `/` too, so
     /// both are honoured — a module reported by its full path would never match the
-    /// frame's module name, which the worker joins on.
+    /// frame's module name, which the backend joins on.
     #[cfg(windows)]
     fn basename(path: &str) -> String {
         path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()

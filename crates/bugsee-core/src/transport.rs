@@ -6,7 +6,7 @@
 //
 
 //! The delivery contract: register session → create issue → PUT bundle to the
-//! returned presigned URL (report-bundle-structure §2). The trait abstracts the
+//! returned presigned URL (report-bundle spec §2). The trait abstracts the
 //! network so the pipeline is testable without a live server; a recording
 //! [`MockTransport`] backs the tests.
 

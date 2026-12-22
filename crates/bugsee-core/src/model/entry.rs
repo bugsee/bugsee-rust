@@ -8,7 +8,7 @@
 //! Capture entries — one typed struct per bundle capture-file. Every entry
 //! begins with `timestamp` (epoch ms). An attached custom-data map is flattened
 //! as additional top-level keys, except on breadcrumbs where it nests under
-//! `data` (report-bundle-structure §3.3).
+//! `data` (report-bundle spec §3.3).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -140,7 +140,7 @@ pub enum CaptureEntry {
 
 impl CaptureEntry {
     /// The wire `type` string / file-name infix for this entry
-    /// (report-bundle-structure §3.2).
+    /// (report-bundle spec §3.2).
     pub fn wire_type(&self) -> &'static str {
         match self {
             CaptureEntry::Log(_) => "log",

@@ -184,7 +184,7 @@ pub fn assemble_docs(
         // The manifest `type` is the SHARED base type per the cross-SDK contract
         // (`events.user`/`events.system` → `events`, `traces.user`/`traces.system`
         // → `traces`); the user/system split stays encoded in the FILENAME only.
-        // Type-keyed consumers (worker ingest, MCP get-resource) match on the base
+        // Type-keyed consumers (backend ingest and resource lookup) match on the base
         // type, so emitting the compound type here made those files unresolvable.
         // Channels without a dot (log, network, breadcrumbs, performance) are
         // unchanged.

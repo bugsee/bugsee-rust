@@ -109,14 +109,14 @@ fn full_public_api_flow() {
         env!("CARGO_PKG_VERSION")
     );
     // The backend ROUTING contract, asserted end-to-end (not just on the struct):
-    // worker/jobs/bundle.py dispatches on environment.sdk.type, so if this field
+    // the backend dispatches on environment.sdk.type, so if this field
     // ever stops reaching the wire every Rust report silently falls through to the
     // Apple/Mach-O branch. See DESIGN.md §15.
     assert_eq!(
         req["environment"]["sdk"]["type"], "rust",
         "sdk.type is the backend's routing discriminator and must reach request.json"
     );
-    // Rust reports an OS-typed platform (not ios/android); the appserver treats
+    // Rust reports an OS-typed platform (not ios/android); the backend treats
     // `rust` as an umbrella app type with the OS riding here.
     let platform_type = req["environment"]["platform"]["type"]
         .as_str()

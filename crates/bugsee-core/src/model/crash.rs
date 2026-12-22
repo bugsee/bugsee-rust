@@ -8,7 +8,7 @@
 //! `crash.json` — the exception payload. This is the managed-runtime variant
 //! used for Rust panics and handled errors (`exception` + `frames`, optional
 //! `cause` chain). The thin native variant (signal + minidump reference) is
-//! added in Phase 3. See report-bundle-structure §4.14.
+//! added in Phase 3. See report-bundle spec §4.14.
 
 use serde::{Deserialize, Serialize};
 
@@ -130,8 +130,8 @@ pub struct CrashReport {
     /// Makes `crash.json` **self-describing** so the backend can pick its
     /// processor from the document itself. Routing previously depended solely on
     /// `request.json`'s `environment.sdk.type`, but the two do not travel
-    /// together: on the worker's resymbolication path `crash.json` is fetched
-    /// from S3 while `environment` comes from a separate API/DB read, so a
+    /// together: on the backend's resymbolication path `crash.json` is fetched
+    /// from storage while `environment` comes from a separate read, so a
     /// missing or partial environment leaves the crash unroutable (or
     /// mis-routed to a platform-guessing fallback).
     ///
@@ -211,7 +211,7 @@ mod tests {
 
     #[test]
     fn hides_the_panic_runtime_and_hook_trampolines() {
-        // The exact frame the SDK↔worker E2E harness caught being reported as the
+        // The exact frame the SDK↔backend E2E harness caught being reported as the
         // crash site instead of the user's code: the panic hook is invoked
         // through a boxed-closure call, which sits directly above app code.
         assert!(is_internal_frame(

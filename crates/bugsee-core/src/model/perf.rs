@@ -8,7 +8,7 @@
 //! APM transactions and spans (`performance.json`). Unlike other capture files,
 //! the performance document uses a `{"transactions":[…]}` envelope. The span
 //! list is flat; reconstruct the tree via `spanId`/`parentSpanId`
-//! (report-bundle-structure §4.12).
+//! (report-bundle spec §4.12).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

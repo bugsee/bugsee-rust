@@ -6,7 +6,7 @@
 //
 
 //! The capture-file envelope: `{"version":2,"events":[…]}`. Every per-type
-//! capture document in a bundle uses this wrapper (report-bundle-structure §3.3).
+//! capture document in a bundle uses this wrapper (report-bundle spec §3.3).
 
 use serde::{Deserialize, Serialize};
 
