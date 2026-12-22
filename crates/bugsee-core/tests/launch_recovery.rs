@@ -29,10 +29,10 @@ const DIR: &str = "BUGSEE_LR_DIR";
 const OUT: &str = "BUGSEE_LR_OUT";
 const LAUNCH_THREAD: &str = "bugsee-launch-recovery";
 
-/// The launch-path budget of the tests that read the queue right after the pass. `recover_on_launch_path` returns
-/// when the pass is done or the budget is spent, whichever is first, and a pass
-/// that is cut off finishes (or, in a child, is lost to the abort) behind the
-/// caller. On a slow shared runner a pass can outlast a short budget, and the
+/// The launch-path budget of the tests that read the queue right after the pass.
+/// `recover_on_launch_path` returns when the pass is done or the budget is spent,
+/// whichever is first, and a pass that is cut off finishes (or, in a child, is
+/// lost to the abort) behind the caller. On a slow shared runner a pass can outlast a short budget, and the
 /// test would then read the queue before the repeat was counted. The wait ends
 /// the moment the pass does, so a generous budget costs nothing when it is not
 /// needed, and the budget itself is exercised by the other tests.
@@ -397,7 +397,7 @@ fn a_crash_loop_queues_the_first_crash_before_each_relaunch_and_collapses_repeat
     assert_eq!(
         queue::repeats(&kept),
         (CRASHES - 1) as u64,
-        "marked generations (all but the running one were skipped): {:?}",
+        "marked generations (the running one is expected): {:?}",
         marked_generations(&dir)
     );
     drop(rec);
