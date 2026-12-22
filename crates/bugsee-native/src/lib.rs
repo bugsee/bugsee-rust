@@ -34,13 +34,14 @@
 //!   because Rust's own handler for it ends in `abort()`.
 //!
 //!   Stack overflow needs an alternate signal stack on the faulting thread. The
-//!   SDK sets one up on the thread that installs it, and Rust's standard library
-//!   does for the threads it spawns. A thread created by C/C++ code or another
-//!   runtime has none, so an overflow there kills the process without a marker
-//!   (the next launch sees only an abnormal exit). Such a thread calls
-//!   [`prepare_current_thread`] early in its life to be covered. (Android's C
-//!   library already gives every thread a small one, which the handler then
-//!   works within.)
+//!   SDK sets one up on the thread that installs it. Rust's standard library
+//!   does for the threads it spawns, but only in a Rust executable: when the SDK
+//!   is loaded into a C, C++ or other host, even Rust threads have none, and so
+//!   do threads that host creates. An overflow on such a thread kills the process
+//!   without a marker (the next launch sees only an abnormal exit). A thread
+//!   calls [`prepare_current_thread`] early in its life to be covered. (Android's
+//!   C library already gives every thread a small one, which the handler then
+//!   works within.) Windows has no equivalent yet.
 //!
 //!   Limits: `SIGABRT` is always treated as fatal. A host that ends the process
 //!   from inside its own handler (its own dump, then `_exit`) leaves a marker
@@ -730,23 +731,26 @@ mod imp {
     type PathChar = u8;
 
     /// Make sure a stack overflow on the calling thread can still reach the crash
-    /// handler. Returns whether the thread is covered.
+    /// handler. Returns whether the thread now has an alternate signal stack.
     ///
     /// A signal handler runs on the thread that faulted, and a stack overflow
     /// leaves that thread no stack to run on unless it has an alternate signal
-    /// stack. The SDK gives one to the thread that installs it, and Rust's
-    /// standard library gives one to the threads it spawns; a thread made by C or
-    /// C++ code or another runtime has none, and an overflow there kills the
-    /// process before any marker is written (on Android the C library already gives
-    /// each thread a small stack, which is kept). Call this from such a thread (early
-    /// in its life) and it gets a 128 KiB stack that is unmapped again when the
-    /// thread exits. A stack the thread already has is never replaced. Cheap to
-    /// call repeatedly; allocates, so it is not for use inside a signal handler.
+    /// stack. The SDK gives one to the thread that installs it. Rust's standard
+    /// library gives one to the threads it spawns, but only in a Rust executable;
+    /// threads made by C or C++ code or another runtime, and every thread when
+    /// the SDK is loaded as a library into a non-Rust host, have none, and an
+    /// overflow there kills the process before any marker is written (on Android
+    /// the C library already gives each thread a small stack, which is kept).
+    /// Call this from such a thread, early in its life, and it gets a 128 KiB
+    /// stack that is unmapped again when the thread exits. A stack the thread
+    /// already has is never replaced. It does not depend on a handler being
+    /// installed yet, so it is safe to call before the SDK starts. Cheap to call
+    /// repeatedly; allocates, so it is not for use inside a signal handler.
     ///
-    /// Returns `false` when no handler is installed (nothing is changed), the
-    /// stack could not be set up, or the target has no native capture. On Windows
-    /// there is nothing to prepare (the handler does not depend on an alternate
-    /// stack) and it returns `true`.
+    /// Returns `false` when the stack could not be set up, or on a target where
+    /// there is nothing to set up: Windows is not covered by this call (a
+    /// foreign thread there keeps whatever stack reserve it was created with) and
+    /// targets without native capture have no handler.
     pub fn prepare_current_thread() -> bool {
         #[cfg(unix)]
         {
@@ -754,7 +758,7 @@ mod imp {
         }
         #[cfg(windows)]
         {
-            true
+            false
         }
     }
 
@@ -2866,7 +2870,7 @@ mod imp {
                     if cur.ss_sp == self.0 {
                         let mut off: libc::stack_t = core::mem::zeroed();
                         off.ss_flags = libc::SS_DISABLE;
-                        // macOS rejects a disable request below its minimum size.
+                        // Some macOS releases reject a disable request below the minimum size.
                         off.ss_size = ALT_STACK_BYTES;
                         if libc::sigaltstack(&off, core::ptr::null_mut()) != 0 {
                             return; // still in use: leak it rather than unmap it
@@ -2888,9 +2892,6 @@ mod imp {
         /// stack overflow on it can still run the handler (see the public
         /// `prepare_current_thread`).
         pub(super) fn prepare_current_thread() -> bool {
-            if ARMED_MASK.load(Ordering::Acquire) == 0 {
-                return false;
-            }
             // SAFETY: sigaltstack query/install with filled structs; the mapping is
             // owned by this thread's `THREAD_ALT` slot.
             unsafe {
@@ -2899,7 +2900,8 @@ mod imp {
                     return false;
                 }
                 // Any enabled stack is kept: a stack that is not ours is never
-                // replaced (`alt_stack_headroom` covers a small one at crash time).
+                // replaced (on Linux and Android the handler's own pivot covers a
+                // small one at crash time).
                 if cur.ss_flags & libc::SS_DISABLE == 0 && !cur.ss_sp.is_null() {
                     return true;
                 }

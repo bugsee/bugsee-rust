@@ -103,9 +103,9 @@ fn run_as_child_if_requested() {
     if kind == "host_handler" {
         install_host_segv_handler();
     }
-    if kind == "prepare_before_install" {
-        assert!(!bugsee_native::prepare_current_thread(), "no handler yet");
-        println!("PREPARE_BEFORE_INSTALL_OK");
+    if kind == "prepare_contract" {
+        // Installs the handler itself, after the first case (see below).
+        prepare_contract(PathBuf::from(marker));
         std::process::exit(0);
     }
     let _handler = bugsee_native::install(PathBuf::from(marker)).expect("install handler");
@@ -154,7 +154,6 @@ fn run_as_child_if_requested() {
                 libc::pthread_join(t, std::ptr::null_mut());
             }
         }
-        "prepare_contract" => prepare_contract(),
         "stack_overflow_unprepared_foreign_thread" => {
             extern "C" fn entry(_: *mut libc::c_void) -> *mut libc::c_void {
                 recurse(0);
@@ -243,7 +242,7 @@ fn run_as_child_if_requested() {
 
 /// What `prepare_current_thread` promises, checked on threads made by
 /// `pthread_create` directly (no alternate stack of their own).
-fn prepare_contract() {
+fn prepare_contract(marker: PathBuf) {
     fn altstack() -> libc::stack_t {
         // SAFETY: query into a zeroed struct.
         unsafe {
@@ -264,10 +263,14 @@ fn prepare_contract() {
         }
     }
     extern "C" fn gives_one(_: *mut libc::c_void) -> *mut libc::c_void {
+        // (Android's C library gives every thread a small stack of its own.)
+        #[cfg(not(target_os = "android"))]
         assert!(altstack().ss_flags & libc::SS_DISABLE != 0, "starts bare");
         assert!(bugsee_native::prepare_current_thread());
         let first = altstack();
-        assert!(first.ss_flags & libc::SS_DISABLE == 0 && first.ss_size >= 64 * 1024);
+        assert!(first.ss_flags & libc::SS_DISABLE == 0);
+        #[cfg(not(target_os = "android"))]
+        assert!(first.ss_size >= 64 * 1024);
         // Idempotent: a second call keeps the stack it made.
         assert!(bugsee_native::prepare_current_thread());
         assert_eq!(altstack().ss_sp, first.ss_sp);
@@ -296,6 +299,10 @@ fn prepare_contract() {
         }
         std::ptr::null_mut()
     }
+    // Before the SDK is installed (a host thread may start first)...
+    on_foreign_thread(gives_one);
+    // ...and after.
+    let _handler = bugsee_native::install(marker).expect("install handler");
     on_foreign_thread(gives_one);
     on_foreign_thread(keeps_the_hosts);
     // Thread exit gives the stacks back: many short-lived threads are fine.
@@ -645,36 +652,32 @@ fn a_stack_overflow_on_a_prepared_foreign_thread_is_captured() {
 
 /// The documented limit, and the control for the test above: the same overflow
 /// on a thread that did not call `prepare_current_thread` has nowhere to run the
-/// handler, so the process dies of the signal with no marker. (glibc/musl only:
-/// Android's C library gives every thread a stack of its own, and Apple's
-/// handler path is covered separately.)
-#[cfg(all(target_os = "linux", not(target_os = "android")))]
+/// handler, so the process dies of the signal with no marker. (Not on Android,
+/// whose C library gives every thread a stack of its own.)
+#[cfg(not(target_os = "android"))]
 #[test]
 fn a_stack_overflow_on_an_unprepared_foreign_thread_leaves_no_marker() {
     let c = crash("stack_overflow_unprepared_foreign_thread");
     assert!(c.marker.is_empty(), "unexpected marker: {:?}", c.marker);
-    assert_eq!(c.status.signal(), Some(libc::SIGSEGV), "{:?}", c.status);
+    // The kernel decides which signal ends it (SIGSEGV on Linux; macOS differs).
+    assert!(c.status.signal().is_some(), "{:?}", c.status);
 }
 
 /// `prepare_current_thread` is idempotent, never replaces a stack the thread
-/// already has, and does nothing before a handler is installed.
+/// already has, and works before the handler is installed.
 #[test]
 fn prepare_current_thread_contract() {
-    for (kind, want) in [
-        ("prepare_contract", "PREPARE_CONTRACT_OK"),
-        ("prepare_before_install", "PREPARE_BEFORE_INSTALL_OK"),
-    ] {
-        let dir = scratch_dir(kind);
-        let out = spawn_child(kind, &dir.join("crash_info.bgsfile"));
-        let _ = std::fs::remove_dir_all(&dir);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains(want),
-            "[{kind}] {:?} stdout={stdout:?} stderr={}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    let kind = "prepare_contract";
+    let dir = scratch_dir(kind);
+    let out = spawn_child(kind, &dir.join("crash_info.bgsfile"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("PREPARE_CONTRACT_OK"),
+        "{:?} stdout={stdout:?} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// A handler that can block (here: on a FIFO with no reader, standing in for a
