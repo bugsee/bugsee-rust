@@ -29,6 +29,15 @@ const DIR: &str = "BUGSEE_LR_DIR";
 const OUT: &str = "BUGSEE_LR_OUT";
 const LAUNCH_THREAD: &str = "bugsee-launch-recovery";
 
+/// The launch-path budget of the crash-loop test. `recover_on_launch_path` returns
+/// when the pass is done or the budget is spent, whichever is first, and a pass
+/// that is cut off finishes (or, in a child, is lost to the abort) behind the
+/// caller. On a slow shared runner a pass can outlast a short budget, and the
+/// test would then read the queue before the repeat was counted. The wait ends
+/// the moment the pass does, so a generous budget costs nothing when it is not
+/// needed, and the budget itself is exercised by the other tests.
+const PASS_BUDGET: Duration = Duration::from_secs(30);
+
 /// A transport that never delivers anything, so the queue keeps its entries.
 struct Offline;
 impl Transport for Offline {
@@ -57,8 +66,7 @@ fn child_entry() {
     }
     let dir = PathBuf::from(std::env::var(DIR).unwrap());
     let out = PathBuf::from(std::env::var(OUT).unwrap());
-    let rec =
-        Recorder::launch(config(&dir, Duration::from_millis(500)), Arc::new(Offline)).unwrap();
+    let rec = Recorder::launch(config(&dir, PASS_BUDGET), Arc::new(Offline)).unwrap();
     rec.recover_on_launch_path();
     // The instant the launch path is done: record what is queued, then die the
     // way a crash does, with no destructor and no flush.
@@ -364,8 +372,7 @@ fn a_crash_loop_queues_the_first_crash_before_each_relaunch_and_collapses_repeat
 
     // Another launch, offline so nothing is delivered behind the test's back,
     // recovers the last child's crash: a repeat of the queued one, so dropped.
-    let rec =
-        Recorder::launch(config(&dir, Duration::from_millis(500)), Arc::new(Offline)).unwrap();
+    let rec = Recorder::launch(config(&dir, PASS_BUDGET), Arc::new(Offline)).unwrap();
     rec.recover_on_launch_path();
     assert_eq!(queue::list_pending(&dir).len(), 1);
     // The dropped repeats are counted on the kept report: children 2..CRASHES and
@@ -376,8 +383,7 @@ fn a_crash_loop_queues_the_first_crash_before_each_relaunch_and_collapses_repeat
 
     // A healthy run delivers the queued crash, once.
     let transport = Arc::new(MockTransport::default());
-    let rec =
-        Recorder::launch(config(&dir, Duration::from_millis(500)), transport.clone()).unwrap();
+    let rec = Recorder::launch(config(&dir, PASS_BUDGET), transport.clone()).unwrap();
     rec.recover_on_launch_path();
     assert!(rec.flush(Duration::from_secs(20)));
     assert_eq!(transport.uploaded_bundles.lock().unwrap().len(), 1);
@@ -386,7 +392,7 @@ fn a_crash_loop_queues_the_first_crash_before_each_relaunch_and_collapses_repeat
 
     // And not again.
     let again = Arc::new(MockTransport::default());
-    let rec = Recorder::launch(config(&dir, Duration::from_millis(500)), again.clone()).unwrap();
+    let rec = Recorder::launch(config(&dir, PASS_BUDGET), again.clone()).unwrap();
     rec.recover_on_launch_path();
     assert!(rec.flush(Duration::from_secs(5)));
     assert!(again.uploaded_bundles.lock().unwrap().is_empty());
