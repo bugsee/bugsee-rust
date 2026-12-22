@@ -21,7 +21,8 @@
 //!   ([`DumpDest::file`]) for APIs that take a `File` themselves and cannot be
 //!   capped mid-way.
 //! * [`run_capped`] decides the outcome from the destination itself: the cap flag
-//!   of the writer, a failed write the engine swallowed, and the file's final
+//!   of the writer, a failed write through the writer that the engine swallowed
+//!   (a raw write through [`DumpDest::file`] must be propagated by the engine), and the file's final
 //!   length. An over-cap dump is reported as [`DumpOutcome::Dropped`] and the
 //!   caller discards the file. The header evidence the host wrote is never
 //!   touched by any of this, so an over-cap dump costs only the dump.
@@ -309,7 +310,10 @@ impl DumpOutcome {
 
 /// Run `engine` for `req`, writing into `file` under `cap`.
 ///
-/// `file` is the monitor's temporary destination, which must be empty. Level [`DumpLevel::Off`] skips the engine. Otherwise, in this
+/// `file` is the monitor's temporary destination: a regular file the monitor
+/// created for this dump, empty, with its cursor at 0, and not opened in append
+/// mode (an append-mode file ignores seeks, which the accounting relies on; std
+/// cannot report the mode, so this is the caller's obligation). Level [`DumpLevel::Off`] skips the engine. Otherwise, in this
 /// order:
 ///
 /// 1. [`Dropped`](DumpOutcome::Dropped) when the capped writer refused a write,
@@ -323,7 +327,13 @@ impl DumpOutcome {
 ///    file's length.
 ///
 /// Only `Written` leaves a dump worth keeping: on every other outcome the caller
-/// discards the file. A file that does not start empty is refused as `Failed`.
+/// discards the file. A file that does not start empty, or whose cursor is not at
+/// 0, is refused as `Failed`.
+///
+/// Write errors are caught where the destination observes them: through
+/// [`DumpDest::writer`]. An engine that writes through [`DumpDest::file`] must
+/// propagate a failed write itself; a swallowed raw write error is not visible
+/// here (the length check and sync cannot prove every requested byte landed).
 pub fn run_capped(
     engine: &mut dyn OopEngine,
     req: &DumpRequest,
@@ -337,6 +347,11 @@ pub fn run_capped(
     match file.metadata() {
         Ok(m) if m.len() == 0 => {}
         Ok(_) => return DumpOutcome::Failed(EngineError::new("the dump file is not empty")),
+        Err(e) => return DumpOutcome::Failed(e.into()),
+    }
+    match file.stream_position() {
+        Ok(0) => {}
+        Ok(_) => return DumpOutcome::Failed(EngineError::new("the dump file cursor is not at 0")),
         Err(e) => return DumpOutcome::Failed(e.into()),
     }
     let mut dest = DumpDest {
@@ -744,6 +759,23 @@ mod tests {
             &NoProgress,
         );
         assert!(matches!(out, DumpOutcome::Dropped { .. }), "{out:?}");
+    }
+
+    #[test]
+    fn a_file_whose_cursor_is_not_at_the_start_is_refused() {
+        let (_s, mut f) = Scratch::new("cursor");
+        f.set_len(0).unwrap();
+        f.seek(SeekFrom::Start(100)).unwrap();
+        let ticks = Ticks::default();
+        let out = run_capped(
+            &mut chunky(1, 1),
+            &req(DumpLevel::Minimal),
+            DumpSizeCap::default(),
+            &mut f,
+            &ticks,
+        );
+        assert!(matches!(out, DumpOutcome::Failed(_)), "{out:?}");
+        assert_eq!(ticks.0.get(), 0, "the engine must not have run");
     }
 
     #[test]
