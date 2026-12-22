@@ -66,7 +66,28 @@ fn emit_burst(prefix: &str, count: usize) {
     }
 }
 
+/// Keep Windows Error Reporting out of the child's death.
+///
+/// The crash hooks hand the fault on to the default action, which on Windows is
+/// WER. On a slow host it takes the process over for about 5 s (measured: the
+/// handler is done in 0.3 s, the process is gone 5.2 s later), which is the OS
+/// tearing the process down, not the handler. This test bounds the handler, so the
+/// child asks for no WER report (`SEM_NOGPFAULTERRORBOX`); the handler is unaffected
+/// by it, and the bound below stays tight enough to catch the 5 s watchdog.
+#[cfg(windows)]
+fn suppress_wer() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetErrorMode(mode: u32) -> u32;
+    }
+    const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
+    // SAFETY: a plain Win32 call with no pointers.
+    unsafe { SetErrorMode(SEM_NOGPFAULTERRORBOX) };
+}
+
 fn run_child(kind: &str, dir: &str) -> ! {
+    #[cfg(windows)]
+    suppress_wer();
     let wedge = kind == "wedged_worker_then_segv";
     let _guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
