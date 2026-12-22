@@ -809,10 +809,19 @@ pub(super) fn dead_status(pending: &PendingSession) -> crate::health::SessionSta
     }
 }
 
-/// How long after a panic snapshot the session may keep writing and still be
-/// the one the panic killed: unwinding out of `main` and the recorder's final
-/// flush take well under this.
+/// How long after a panic snapshot the session may keep capturing on the app's
+/// behalf and still be the one the panic killed: unwinding out of `main` and the
+/// recorder's final flush take well under this.
 const PANIC_TAIL_MS: i64 = 5_000;
+
+/// How long after a panic snapshot the capture worker alone (its periodic
+/// telemetry sample and part rotation, see [`crate::health::last_app_activity`])
+/// may keep running and still be the process dying of that panic. Longer than
+/// [`PANIC_TAIL_MS`] because on Windows an aborting panic ends in a fast-fail
+/// that has been seen to take about ten seconds to finish the process, and the
+/// worker runs throughout. Not unbounded: a session that sat idle for this long
+/// after a panic it survived (caught by foreign code) was not killed by it.
+const PANIC_WORKER_TAIL_MS: i64 = 30_000;
 
 /// Whether a panic snapshot with no native crash beside it can be what ended
 /// this session. A snapshot is written for every panic and deleted only when a
@@ -823,6 +832,13 @@ const PANIC_TAIL_MS: i64 = 5_000;
 /// the worker capturing too, so the recorder marks that case explicitly
 /// ([`crate::panic_info::PANIC_UNWINDING_NAME`]) and the clock only decides when
 /// there is no such mark.
+///
+/// The clock has two tiers, because the two kinds of later writes prove
+/// different things. Capture the app drove (a log, an event, a network record, a
+/// user trace, the scope) means app code ran after the panic: it survived it,
+/// after [`PANIC_TAIL_MS`]. The capture worker's own periodic telemetry sample
+/// only means the process was still alive, which a slow death also is, so it
+/// takes the longer [`PANIC_WORKER_TAIL_MS`].
 pub(super) fn panic_is_recent(evidence: &ResolvedEvidence, info: &PanicInfo) -> bool {
     // The recorder was dropped while unwinding from a panic: the process died of
     // it, however long the unwind took.
@@ -833,10 +849,17 @@ pub(super) fn panic_is_recent(evidence: &ResolvedEvidence, info: &PanicInfo) -> 
     {
         return true;
     }
-    match crate::health::last_activity(&evidence.generation_dir) {
-        Some(last) => info.timestamp == 0 || last - info.timestamp <= PANIC_TAIL_MS,
-        None => true,
+    if info.timestamp == 0 {
+        return true;
     }
+    let within = |last: Option<i64>, tail: i64| last.is_none_or(|t| t - info.timestamp <= tail);
+    within(
+        crate::health::last_app_activity(&evidence.generation_dir),
+        PANIC_TAIL_MS,
+    ) && within(
+        crate::health::last_activity(&evidence.generation_dir),
+        PANIC_WORKER_TAIL_MS,
+    )
 }
 
 #[cfg(test)]

@@ -112,7 +112,12 @@ fn run_child(kind: &str, dir: &str) -> ! {
                 .spawn(|| panic!("worker-thread-panic"))
                 .unwrap()
                 .join();
-            std::thread::sleep(Duration::from_millis(6500));
+            // The app carries on past the panic's tail: an event well after it is
+            // the evidence the session survived (the worker's own telemetry
+            // sample is not).
+            std::thread::sleep(Duration::from_millis(6200));
+            Bugsee::event("after-the-panic");
+            std::thread::sleep(Duration::from_millis(300));
             std::process::exit(3);
         }
         "segv" => fault_null(),

@@ -2558,7 +2558,7 @@ fn rotate_tick(
                         custom: Default::default(),
                     };
                     if let (Some(store), Ok(bytes)) = (store.as_mut(), serde_json::to_vec(&entry)) {
-                        let _ = store.append("traces.system", ts, &bytes);
+                        let _ = store.append(crate::capture::store::SAMPLER_CHANNEL, ts, &bytes);
                     }
                 }
             }
