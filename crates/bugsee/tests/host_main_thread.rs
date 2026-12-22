@@ -11,8 +11,8 @@
 //!
 //! `#![no_main]` with a C `main` is exactly such a host: Rust's runtime never
 //! runs, so the main thread is unnamed, as under the C API. The binary is its own
-//! child: the parent re-executes itself to die for real, then relaunches over the
-//! same data directory to read what recovery would deliver.
+//! child: the parent re-executes itself, and the child panics with the SDK
+//! reporting from the hook, then prints the reports it delivered.
 
 #![cfg(all(feature = "native", feature = "panic", any(unix, windows)))]
 #![no_main]
@@ -29,37 +29,42 @@ use zip::ZipArchive;
 
 const KIND_ENV: &str = "BUGSEE_HOST_MAIN_KIND";
 const DIR_ENV: &str = "BUGSEE_HOST_MAIN_DIR";
+const REPORT_PREFIX: &str = "REPORT:";
 const PANIC_TEXT: &str = "bugsee-host-main-deliberate-panic";
 
 fn run_child(kind: &str, dir: &str) -> ! {
-    // The hook below stands in for `panic = "abort"`: the process dies after the
-    // SDK's hook has run, as a panic out of a C host's `main` does.
-    let _guard = Bugsee::launch_with(
+    let mock = Arc::new(MockTransport::default());
+    let guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(dir)
-            .crash_signals(bugsee::CrashSignals::DEFAULT)
-            .with_transport(Arc::new(MockTransport::default())),
+            .crash_signals(bugsee::CrashSignals::NONE)
+            // Report from the hook itself: what the host sees is the panic's
+            // classification, which is all this test is about.
+            .report_panics_from_hook(true)
+            .with_transport(mock.clone()),
     )
     .expect("launch");
-    std::thread::sleep(Duration::from_millis(300));
 
-    // The thread under test must be unnamed on the host's main thread.
+    // The thread under test must be the host's unnamed main thread.
     if std::thread::current().name().is_some() {
         eprintln!("the host main thread unexpectedly has a Rust name");
         std::process::exit(2);
     }
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        previous(info);
-        std::process::abort();
-    }));
+    // A panic nothing of the SDK's catches, contained by the host itself.
     match kind {
-        "main_panic" => panic!("{PANIC_TEXT}"),
+        "main_panic" => {
+            let _ = std::panic::catch_unwind(|| panic!("{PANIC_TEXT}"));
+        }
         "thread_panic" => {
             let _ = std::thread::spawn(|| panic!("{PANIC_TEXT}")).join();
         }
         other => panic!("unknown kind {other}"),
     }
+    Bugsee::flush(Duration::from_secs(10));
+    for bundle in mock.uploaded_bundles.lock().unwrap().iter() {
+        println!("{REPORT_PREFIX}{}", crash_json_from(bundle));
+    }
+    drop(guard);
     std::process::exit(0);
 }
 
@@ -76,22 +81,7 @@ fn crash_json_from(bundle: &[u8]) -> Value {
     panic!("no crash.json in the delivered bundle");
 }
 
-fn relaunch_and_collect(dir: &std::path::Path) -> Vec<Value> {
-    let mock = Arc::new(MockTransport::default());
-    let guard = Bugsee::launch_with(
-        LaunchOptions::new("APP_TOKEN")
-            .data_dir(dir)
-            .crash_signals(bugsee::CrashSignals::NONE)
-            .with_transport(mock.clone()),
-    )
-    .expect("relaunch");
-    std::thread::sleep(Duration::from_millis(1500));
-    Bugsee::flush(Duration::from_secs(10));
-    let bundles = mock.uploaded_bundles.lock().unwrap().clone();
-    drop(guard);
-    bundles.iter().map(|b| crash_json_from(b)).collect()
-}
-
+/// Run the child for `kind` and return the reports it delivered.
 fn reports_for(kind: &str) -> Result<Vec<Value>, String> {
     let dir = std::env::temp_dir().join(format!(
         "bugsee-host-main-{kind}-{}",
@@ -102,24 +92,28 @@ fn reports_for(kind: &str) -> Result<Vec<Value>, String> {
         .env(KIND_ENV, kind)
         .env(DIR_ENV, &dir)
         .output()
-        .map_err(|e| format!("spawn: {e}"))?;
-    let result = if output.status.success() {
-        Err(format!(
-            "child should have died; stderr={}",
-            String::from_utf8_lossy(&output.stderr)
-        ))
-    } else {
-        Ok(relaunch_and_collect(&dir))
-    };
+        .map_err(|e| format!("spawn: {e}"));
     let _ = std::fs::remove_dir_all(&dir);
-    result
+    let output = output?;
+    if !output.status.success() {
+        return Err(format!(
+            "child failed: {:?}; stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|l| l.strip_prefix(REPORT_PREFIX))
+        .map(|j| serde_json::from_str(j).expect("report json"))
+        .collect())
 }
 
 fn check_main_panic() -> Result<(), String> {
     let reports = reports_for("main_panic")?;
     if reports.len() != 1 {
         return Err(format!(
-            "expected exactly one report (the crash), got {}: {reports:?}",
+            "expected exactly one report, got {}: {reports:?}",
             reports.len()
         ));
     }
@@ -137,12 +131,12 @@ fn check_main_panic() -> Result<(), String> {
 fn check_thread_panic() -> Result<(), String> {
     let reports = reports_for("thread_panic")?;
     let non_fatal: Vec<_> = reports.iter().filter(|r| r["handled"] == true).collect();
-    let marked = non_fatal.iter().any(|r| {
+    let marked = non_fatal.iter().all(|r| {
         r["exception"]["reason"]
             .as_str()
             .is_some_and(|s| s.contains(PANIC_TEXT) && s.contains("uncaught on thread"))
     });
-    if !marked {
+    if !marked || reports.len() != 1 {
         return Err(format!(
             "a non-main host thread panic must stay a non-fatal error: {reports:?}"
         ));
