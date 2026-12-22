@@ -117,7 +117,9 @@ fn run_child(kind: &str, dir: &str) -> ! {
             // sample is not).
             std::thread::sleep(Duration::from_millis(6200));
             Bugsee::event("after-the-panic");
-            std::thread::sleep(Duration::from_millis(300));
+            // Bounded; the result also reflects the upload drain, so it is not
+            // asserted. What matters is that the event is on disk before the kill.
+            Bugsee::flush(Duration::from_secs(10));
             std::process::exit(3);
         }
         "segv" => fault_null(),
@@ -135,7 +137,8 @@ fn run_child(kind: &str, dir: &str) -> ! {
                 fn drop(&mut self) {
                     std::thread::sleep(Duration::from_millis(5500));
                     Bugsee::event("during-the-unwind");
-                    std::thread::sleep(Duration::from_millis(1000));
+                    Bugsee::flush(Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_millis(500));
                 }
             }
             let _keep = &guard;
