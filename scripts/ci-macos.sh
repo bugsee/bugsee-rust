@@ -70,13 +70,15 @@ step() {
 skip() { record SKIP "$1 ($2)"; }
 
 need_component() { # <toolchain> <component>
-  rustup component list --installed --toolchain "$1" 2>/dev/null | grep -q "^$2-" || {
+  local out; out="$(rustup component list --installed --toolchain "$1" 2>/dev/null || true)"
+  grep -q "^$2-" <<<"$out" || {
     echo "missing component $2 for toolchain $1; add it with: rustup component add $2 --toolchain $1" >&2
     missing=1
   }
 }
 need_target() { # <toolchain> <target>
-  rustup target list --installed --toolchain "$1" 2>/dev/null | grep -qx "$2" || {
+  local out; out="$(rustup target list --installed --toolchain "$1" 2>/dev/null || true)"
+  grep -qx "$2" <<<"$out" || {
     echo "missing target $2 for toolchain $1; add it with: rustup target add $2 --toolchain $1" >&2
     missing=1
   }
@@ -99,7 +101,8 @@ sample_dir="$root/apps/desktop-sample"
 sample_tc=""
 if want sample && [ "$quick" = 0 ]; then
   sample_tc="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$sample_dir/rust-toolchain.toml")"
-  if rustup toolchain list | awk '{print $1}' | grep -q "^$sample_tc-"; then
+  tcs="$(rustup toolchain list | awk '{print $1}')"
+  if grep -qF "$sample_tc-" <<<"$tcs"; then
     need_component "$sample_tc" clippy
     need_component "$sample_tc" rustfmt
   else
@@ -183,4 +186,8 @@ echo "=== summary"
 for r in "${results[@]}"; do
   printf '%-5s %s\n' "${r%%	*}" "${r#*	}"
 done
-if [ "$failed" = 0 ]; then echo "RESULT: PASS"; else echo "RESULT: FAIL"; exit 1; fi
+passed=0
+for r in "${results[@]}"; do [ "${r%%	*}" = PASS ] && passed=$((passed + 1)); done
+if [ "$failed" != 0 ]; then echo "RESULT: FAIL"; exit 1; fi
+if [ "$passed" = 0 ]; then echo "RESULT: NOTHING RUN (every selected step was skipped)"; exit 1; fi
+echo "RESULT: PASS"
