@@ -20,10 +20,12 @@
 //! - Windows: there is no such query, so [`init`] finds the process's initial
 //!   thread once (the earliest-created thread) and remembers its id.
 //!
-//! In a `fork()` child the only thread is the process's main thread, on every
-//! platform. The Windows rule assumes the initial thread is still alive: if a host
-//! has ended it, the earliest-created surviving thread is taken as main, which
-//! errs toward "fatal".
+//! In a `fork()` child the only thread is the process's main thread: Linux and
+//! Android get that from the thread-id rule, Apple from the atfork note (so only
+//! when the SDK's fork hook was installed before the fork; otherwise the thread
+//! name decides, as before). The Windows rule assumes the initial thread is still
+//! alive: if a host has ended it, the earliest-created surviving thread is taken
+//! as main, and its panics follow the main-thread path (not reported inline).
 //!
 //! Other platforms report `false`, which leaves the caller on its name-based
 //! heuristic.
@@ -38,6 +40,7 @@ static FORK_CHILD_MAIN: AtomicUsize = AtomicUsize::new(0);
 
 /// In a `fork()` child, from the `pthread_atfork` hook on the forking thread:
 /// that thread is now the process's main thread. Atomics only.
+#[cfg(unix)]
 pub(crate) fn note_fork_child() {
     #[cfg(target_vendor = "apple")]
     // SAFETY: `pthread_self` has no preconditions.
@@ -110,8 +113,8 @@ mod windows {
     ///
     /// Creation times have a coarse resolution, so a loader worker started within
     /// the same tick could tie with the initial thread. The strict comparison
-    /// keeps the first of equals, and Toolhelp lists a process's threads in
-    /// creation order, so the initial thread wins the tie.
+    /// keeps the first of equals, and Toolhelp has been observed to list a
+    /// process's threads in creation order, so the initial thread wins the tie.
     fn initial_thread_id() -> Option<u32> {
         // SAFETY: plain Win32 calls; every handle opened here is closed, and the
         // entry is a correctly sized, initialised `THREADENTRY32`.
