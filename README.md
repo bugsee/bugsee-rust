@@ -78,7 +78,8 @@ scripts/ci-macos.sh --quick          # skip release builds and the desktop sampl
 scripts/ci-macos.sh --section ios    # one of: workspace, private-api, ios, sample
 ```
 
-It needs the `aarch64-apple-ios` and `aarch64-apple-ios-sim` rustup targets and the
+It needs an up-to-date stable toolchain (CI uses the latest stable) with `clippy` and
+`rustfmt`, the `aarch64-apple-ios` and `aarch64-apple-ios-sim` rustup targets and the
 desktop sample's pinned toolchain; it installs nothing and prints the command for
 anything missing. Build output goes to `target/ci-macos` (override with
 `CARGO_TARGET_DIR`). It prints a pass/fail summary and exits non-zero on failure.

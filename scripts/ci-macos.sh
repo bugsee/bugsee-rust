@@ -87,6 +87,7 @@ sdk_tc="$(rustup show active-toolchain | awk '{print $1}')"
 echo "root:       $root"
 echo "target dir: $CARGO_TARGET_DIR"
 echo "toolchain:  $(rustc --version) ($sdk_tc)"
+case "$sdk_tc" in stable-*) ;; *) echo "warning: active toolchain is not stable; CI uses the latest stable (rustup update stable)" >&2 ;; esac
 echo "quick:      $quick   sections: ${sections[*]}"
 
 if want workspace || want ios; then need_component "$sdk_tc" clippy; fi
@@ -126,7 +127,7 @@ check_imports() {
   local lib="$CARGO_TARGET_DIR/release/libbugsee_ffi.dylib"
   local imports="$CARGO_TARGET_DIR/imports.txt" want bad
   [ -f "$lib" ] || { echo "error: $lib not found"; return 1; }
-  nm -u -j "$lib" > "$imports"
+  nm -u -j "$lib" > "$imports" || { echo "error: nm failed"; return 1; }
   cat "$imports"
   for want in _proc_pidinfo _proc_pidpath; do
     grep -qx "$want" "$imports" || { echo "error: expected import $want not found; symbol listing unparsable"; return 1; }
@@ -134,7 +135,10 @@ check_imports() {
   if grep -qx '_dlsym' "$imports"; then echo "error: $lib imports _dlsym"; return 1; fi
   bad=$(grep -E '^_proc_' "$imports" | grep -vxE '_proc_(listallpids|pid_rusage|pidinfo|pidpath)' || true)
   if [ -n "$bad" ]; then echo "error: non-allowlisted libproc imports:"; echo "$bad"; return 1; fi
-  if strings "$lib" | grep -q 'proc_get_wakemon_params'; then
+  # Via a file: `strings | grep -q` under pipefail is killed by SIGPIPE and would
+  # silently report "not found".
+  strings "$lib" > "$CARGO_TARGET_DIR/strings.txt" || { echo "error: strings failed"; return 1; }
+  if grep -q 'proc_get_wakemon_params' "$CARGO_TARGET_DIR/strings.txt"; then
     echo "error: $lib references proc_get_wakemon_params"; return 1
   fi
 }
