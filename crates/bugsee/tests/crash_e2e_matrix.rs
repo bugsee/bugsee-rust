@@ -141,6 +141,18 @@ fn run_child(kind: &str, dir: &str) -> ! {
             }));
             panic!("{PANIC_TEXT}");
         }
+        // The same, but the process takes seconds to die, as a Windows fast-fail
+        // abort can: the capture worker keeps sampling and rotating meanwhile, and
+        // that must not read as a session that survived the panic.
+        "aborting_panic_slow" => {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                previous(info);
+                std::thread::sleep(std::time::Duration::from_secs(8));
+                std::process::abort();
+            }));
+            panic!("{PANIC_TEXT}");
+        }
         // The same on a worker thread: the SDK reports it inline (the process
         // "survives" as far as the hook knows) and must still keep the snapshot,
         // or the abort is recovered as a thin SIGABRT without the panic.
@@ -251,6 +263,10 @@ fn cases() -> Vec<Case> {
     });
     v.push(Case {
         kind: "aborting_panic_thread",
+        expect: Expect::Panic,
+    });
+    v.push(Case {
+        kind: "aborting_panic_slow",
         expect: Expect::Panic,
     });
     v

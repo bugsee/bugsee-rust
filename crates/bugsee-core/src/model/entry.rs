@@ -148,7 +148,7 @@ impl CaptureEntry {
             CaptureEntry::SystemEvent(_) => "events.system",
             CaptureEntry::Breadcrumb(_) => "breadcrumbs",
             CaptureEntry::Network(_) => "network",
-            CaptureEntry::SystemTrace(_) => "traces.system",
+            CaptureEntry::SystemTrace(_) => crate::capture::store::SAMPLER_CHANNEL,
             CaptureEntry::UserTrace(_) => "traces.user",
             CaptureEntry::Performance(_) => "performance",
         }

@@ -825,13 +825,12 @@ const PANIC_WORKER_TAIL_MS: i64 = 30_000;
 
 /// Whether a panic snapshot with no native crash beside it can be what ended
 /// this session. A snapshot is written for every panic and deleted only when a
-/// boundary of ours catches it (or the hook reports a worker-thread panic), so
-/// one left by a panic the app survived, caught by a foreign `catch_unwind`, is
-/// still there when the process is later SIGKILLed. A session that kept
-/// capturing long after the snapshot was not killed by it. A slow unwind keeps
-/// the worker capturing too, so the recorder marks that case explicitly
-/// ([`crate::panic_info::PANIC_UNWINDING_NAME`]) and the clock only decides when
-/// there is no such mark.
+/// boundary of ours catches it, so one left by a panic the app survived, caught
+/// by a foreign `catch_unwind`, is still there when the process is later
+/// SIGKILLed. A session that kept capturing long after the snapshot was not
+/// killed by it. A slow unwind keeps the worker capturing too, so the recorder
+/// marks that case explicitly ([`crate::panic_info::PANIC_UNWINDING_NAME`]) and
+/// the clock only decides when there is no such mark.
 ///
 /// The clock has two tiers, because the two kinds of later writes prove
 /// different things. Capture the app drove (a log, an event, a network record, a

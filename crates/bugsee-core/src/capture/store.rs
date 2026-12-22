@@ -24,8 +24,8 @@ use bugsee_evidence::layout::{self, PART_SUFFIX};
 
 use super::record;
 
-/// The channel the worker's periodic telemetry sampler writes to, on its own
-/// schedule and whatever the app is doing. A write there shows the capture worker
+/// The system-trace channel (`traces.system`): what the worker's periodic
+/// telemetry sampler writes, on its own schedule and whatever the app is doing. A write there shows the capture worker
 /// was running, not that the app was: next-launch recovery does not count it as
 /// the session's activity when judging whether a panic ended the session (see
 /// `health::last_app_activity`).
