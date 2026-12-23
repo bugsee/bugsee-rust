@@ -152,6 +152,140 @@ fn a_stuck_worker_costs_only_the_budget() {
     drop(recorder);
 }
 
+/// Plays the worker faulting: once `go` is raised it runs the crash handler's
+/// flush from the worker thread itself, then stays wedged (a dead thread answers
+/// nothing) until released.
+struct FaultingWorker {
+    entered: Arc<AtomicBool>,
+    go: Arc<AtomicBool>,
+    handled: Arc<AtomicBool>,
+    confirmed: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+}
+impl TelemetrySampler for FaultingWorker {
+    fn sample(&mut self) -> Vec<(String, Value)> {
+        if !self.handled.load(Ordering::SeqCst) {
+            self.entered.store(true, Ordering::SeqCst);
+            while !self.go.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let ok = bugsee_core::crash_flush::flush_for_crash(Duration::from_secs(30));
+            self.confirmed.store(ok, Ordering::SeqCst);
+            self.handled.store(true, Ordering::SeqCst);
+        }
+        while self.handled.load(Ordering::SeqCst) && !self.release.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Vec::new()
+    }
+}
+
+/// A fault ON the capture worker: it cannot flush, so the crash handler has the
+/// helper write out what the worker left in the tail. Everything queued
+/// before the fault must be on disk when the handler confirms, with the worker
+/// still stuck (it never ran again).
+#[test]
+fn a_fault_on_the_worker_still_saves_what_was_queued() {
+    fault_on_the_worker(false);
+}
+
+/// The same, with a normal flush already waiting on the (about to be dead)
+/// worker: the helper must give that wait up and serve the salvage in time,
+/// well inside the helper's own 10 s ack timeout.
+#[test]
+fn a_fault_on_the_worker_during_a_normal_flush_still_salvages() {
+    fault_on_the_worker(true);
+}
+
+fn fault_on_the_worker(flush_already_waiting: bool) {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    bugsee_core::crash_flush::reset_dying_for_test();
+    let dir = TempDir::new();
+    let (entered, go, handled, confirmed, release) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut cfg = RecorderConfig::new(&dir.0, "TOKEN");
+    cfg.rotate_interval = Duration::from_millis(20);
+    cfg.sampler = Some(Box::new(FaultingWorker {
+        entered: Arc::clone(&entered),
+        go: Arc::clone(&go),
+        handled: Arc::clone(&handled),
+        confirmed: Arc::clone(&confirmed),
+        release: Arc::clone(&release),
+    }));
+    let recorder = Recorder::launch(cfg, Arc::new(MockTransport::default())).unwrap();
+    // Park the worker in its first tick so the entries below stay queued: it is
+    // released into the "fault" only after they are all in the channel.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !entered.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the worker never reached a tick");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    const N: usize = 300;
+    for i in 0..N {
+        recorder.capture(event(i));
+    }
+    let pending = flush_already_waiting
+        .then(|| std::thread::spawn(|| flush_in_flight(Duration::from_secs(60))));
+    if pending.is_some() {
+        // Let the helper pick the request up and block on the parked worker.
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    go.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !handled.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the crash handler never ran");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        confirmed.load(Ordering::SeqCst),
+        "salvage confirmed within the budget"
+    );
+    // The worker is still stuck in its handler: only the helper wrote these.
+    assert_eq!(records_on_disk(&dir.0), N, "all {N} salvaged");
+    release.store(true, Ordering::SeqCst);
+    if let Some(p) = pending {
+        // The earlier request is covered by the salvage's ack.
+        assert!(p.join().unwrap(), "the waiting flush was confirmed too");
+    }
+    bugsee_core::crash_flush::reset_dying_for_test();
+    drop(recorder);
+}
+
+/// A fatal fault on some OTHER pipeline thread (a worker of a retired or
+/// memory-mode recorder: alive, not this target's) is not a salvage: it must not
+/// drain a live recorder's tail, and it costs nothing.
+#[test]
+fn a_fault_on_a_foreign_pipeline_thread_is_skipped() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    bugsee_core::crash_flush::reset_dying_for_test();
+    let dir = TempDir::new();
+    let recorder = Recorder::launch(
+        RecorderConfig::new(&dir.0, "TOKEN"),
+        Arc::new(MockTransport::default()),
+    )
+    .unwrap();
+    let t = Instant::now();
+    let r = std::thread::spawn(|| {
+        let _p = bugsee_core::crash_flush::register_pipeline_thread();
+        bugsee_core::crash_flush::flush_for_crash(Duration::from_secs(30))
+    })
+    .join()
+    .unwrap();
+    assert!(!r);
+    assert!(t.elapsed() < Duration::from_secs(5), "no wait");
+    assert!(
+        !bugsee_core::crash_flush::worker_faulted(),
+        "the target's worker did not fault"
+    );
+    bugsee_core::crash_flush::reset_dying_for_test();
+    drop(recorder);
+}
+
 /// A flush target that only counts its calls.
 fn counter() -> (Arc<AtomicUsize>, impl Fn() -> bool + Send + Sync + 'static) {
     let n = Arc::new(AtomicUsize::new(0));

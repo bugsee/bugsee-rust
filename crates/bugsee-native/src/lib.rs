@@ -706,7 +706,8 @@ mod imp {
 
     /// Best-effort drain of in-flight capture entries. Async-signal-safe (atomics,
     /// one non-blocking write, a bounded poll loop); the heavy lifting happens on
-    /// the capture worker. Call only once the marker is on disk. Also raises the
+    /// the capture worker (or, when the worker itself faulted, on the helper that
+    /// salvages its queue). Call only once the marker is on disk. Also raises the
     /// dying flag, so the runtime starts no new claims in the window.
     #[cfg(any(unix, windows))]
     #[inline(never)]

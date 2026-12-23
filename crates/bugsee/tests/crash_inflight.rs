@@ -21,6 +21,9 @@
 //!   no longer — proving the wait happens and is bounded; the 5 s watchdog must
 //!   not be what ends it — and the crash is still reported, with the events that
 //!   had already reached disk.
+//! * `fault_on_the_worker` — the fault is on the capture worker itself (a host
+//!   callback running there), with a burst still queued behind it. The worker
+//!   cannot flush; the burst must still be in the recovered report.
 //!
 //! `harness = false` (see `Cargo.toml`): the child must fault from the real main
 //! thread.
@@ -50,6 +53,11 @@ const SMALL_BURST: usize = 250;
 const LONG_BUDGET: Duration = Duration::from_secs(5);
 /// Budget used by the wedged case: long enough to measure, short enough to run.
 const WEDGE_BUDGET: Duration = Duration::from_millis(300);
+
+/// Raised by the worker once it is inside `before_send`.
+static WORKER_ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Raised by the main thread once its burst is queued: the worker then faults.
+static FAULT_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[inline(never)]
 fn fault_null() {
@@ -90,6 +98,7 @@ fn run_child(kind: &str, dir: &str) -> ! {
     #[cfg(windows)]
     suppress_wer();
     let wedge = kind == "wedged_worker_then_segv";
+    let fault_worker = kind == "fault_on_the_worker";
     let _guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(dir)
@@ -101,6 +110,14 @@ fn run_child(kind: &str, dir: &str) -> ! {
                     loop {
                         std::thread::sleep(Duration::from_secs(60));
                     }
+                }
+                if fault_worker {
+                    WORKER_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    // Wait for the main thread to queue its burst behind us.
+                    while !FAULT_NOW.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    fault_null();
                 }
                 #[allow(unreachable_code)]
                 true
@@ -128,6 +145,22 @@ fn run_child(kind: &str, dir: &str) -> ! {
             std::thread::sleep(Duration::from_millis(300));
             bugsee_native::set_inflight_flush_budget_for_test(WEDGE_BUDGET);
             emit_burst("stuck", 100);
+        }
+        "fault_on_the_worker" => {
+            bugsee_native::set_inflight_flush_budget_for_test(LONG_BUDGET);
+            // The worker takes this report, runs `before_send`, and faults there;
+            // the burst queues up behind it.
+            Bugsee::capture_message(LogLevel::Error, "fault the worker");
+            while !WORKER_ENTERED.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            emit_burst("queued", SMALL_BURST);
+            println!("FAULTING");
+            let _ = std::io::stdout().flush();
+            FAULT_NOW.store(true, std::sync::atomic::Ordering::SeqCst);
+            // The worker's fault ends the process.
+            std::thread::sleep(Duration::from_secs(30));
+            std::process::exit(0);
         }
         other => panic!("unknown kind {other}"),
     }
@@ -300,6 +333,28 @@ fn wedged_worker_then_segv() -> Result<(), String> {
     })
 }
 
+fn fault_on_the_worker() -> Result<(), String> {
+    with_dir("worker", |dir| {
+        crash_child("fault_on_the_worker", dir)?;
+        let bundles = recover(dir);
+        if bundles.len() != 1 {
+            return Err(format!("expected one report, got {}", bundles.len()));
+        }
+        let crash = crash_json(&bundles[0]);
+        if crash["signal"]["name"] != "SIGSEGV" {
+            return Err(format!("not a SIGSEGV report: {crash}"));
+        }
+        let names = event_names(&bundles[0]);
+        let have = names.iter().filter(|n| n.starts_with("queued-")).count();
+        if have != SMALL_BURST {
+            return Err(format!(
+                "only {have}/{SMALL_BURST} events queued behind the faulting worker recovered"
+            ));
+        }
+        Ok(())
+    })
+}
+
 type Case = fn() -> Result<(), String>;
 
 fn main() {
@@ -307,10 +362,11 @@ fn main() {
         run_child(&kind, &std::env::var(DIR_ENV).expect("dir"));
     }
     let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
-    let cases: [(&str, Case); 3] = [
+    let cases: [(&str, Case); 4] = [
         ("burst_then_segv", burst_then_segv),
         ("small_burst_real_budget", small_burst_real_budget),
         ("wedged_worker_then_segv", wedged_worker_then_segv),
+        ("fault_on_the_worker", fault_on_the_worker),
     ];
     let mut failed = Vec::new();
     for (name, case) in cases {
