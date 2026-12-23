@@ -985,22 +985,87 @@ fn a_corrupt_context_file_does_not_stop_recovery() {
     assert_eq!(manifest["attrs"]["bugsee.exit.capture.log"], 2);
 }
 
-#[test]
-fn a_native_crash_carries_no_abnormal_exit_context() {
-    let dir = TempDir::new();
-    seed_native_crash(&dir.path, 1);
-    std::fs::write(
-        common::gen_dir(&dir.path, 1).join("context.bgsfile"),
-        br#"{"v":1,"started_at":5,"app":{"version":"0.9.0"}}"#,
-    )
-    .unwrap();
-    let (req, manifest) = recover_dir(app_config(&dir.path, "2.0.0", "99"));
-    assert_eq!(req["environment"]["app"]["version"], "2.0.0");
+const DEAD_APP_CONTEXT: &[u8] = br#"{"v":1,"started_at":5,"app":{"version":"0.9.0","build":"7"}}"#;
+
+/// What a crash recovered after an update reports: the release that died, and
+/// none of the abnormal-exit attributes (those describe an exit with no evidence).
+fn assert_died_on_old_release(req: &Value, manifest: &Value) {
+    assert_eq!(req["environment"]["app"]["version"], "0.9.0");
+    assert_eq!(req["environment"]["app"]["build"], "7");
     assert!(!manifest["attrs"]
         .as_object()
         .unwrap()
         .keys()
         .any(|k| k.starts_with("bugsee.exit.")));
+}
+
+#[test]
+fn a_native_crash_carries_the_release_that_died() {
+    let dir = TempDir::new();
+    seed_native_crash(&dir.path, 1);
+    std::fs::write(
+        common::gen_dir(&dir.path, 1).join("context.bgsfile"),
+        DEAD_APP_CONTEXT,
+    )
+    .unwrap();
+    let (req, manifest) = recover_dir(app_config(&dir.path, "2.0.0", "99"));
+    assert_died_on_old_release(&req, &manifest);
+}
+
+#[test]
+fn an_aborting_panic_carries_the_release_that_died() {
+    let dir = TempDir::new();
+    seed_aborting_panic(&dir.path, 1);
+    std::fs::write(
+        common::gen_dir(&dir.path, 1).join("context.bgsfile"),
+        DEAD_APP_CONTEXT,
+    )
+    .unwrap();
+    let (req, manifest) = recover_dir(app_config(&dir.path, "2.0.0", "99"));
+    assert_died_on_old_release(&req, &manifest);
+}
+
+#[test]
+fn a_fatal_unwinding_panic_carries_the_release_that_died() {
+    let dir = TempDir::new();
+    seed_aborting_panic(&dir.path, 1);
+    // No native signal: a lone snapshot, as an unwinding panic leaves.
+    let crash = common::crash_dir(&dir.path, 1);
+    std::fs::remove_file(crash.join("crash_info.bgsfile")).unwrap();
+    std::fs::write(crash.join("panic_unwinding.bgsmeta"), b"").unwrap();
+    std::fs::write(
+        common::gen_dir(&dir.path, 1).join("context.bgsfile"),
+        DEAD_APP_CONTEXT,
+    )
+    .unwrap();
+    let (req, manifest) = recover_dir(app_config(&dir.path, "2.0.0", "99"));
+    assert_died_on_old_release(&req, &manifest);
+}
+
+#[test]
+fn a_native_crash_without_a_saved_app_reports_the_current_release() {
+    let dir = TempDir::new();
+    seed_native_crash(&dir.path, 1);
+    std::fs::write(
+        common::gen_dir(&dir.path, 1).join("context.bgsfile"),
+        br#"{"v":1,"started_at":5,"app":{}}"#,
+    )
+    .unwrap();
+    let (req, _) = recover_dir(app_config(&dir.path, "2.0.0", "99"));
+    assert_eq!(req["environment"]["app"]["version"], "2.0.0");
+}
+
+#[test]
+fn a_panic_without_a_saved_app_reports_the_current_release() {
+    let dir = TempDir::new();
+    seed_aborting_panic(&dir.path, 1);
+    std::fs::write(
+        common::gen_dir(&dir.path, 1).join("context.bgsfile"),
+        br#"{"v":1,"started_at":5,"app":{}}"#,
+    )
+    .unwrap();
+    let (req, _) = recover_dir(app_config(&dir.path, "2.0.0", "99"));
+    assert_eq!(req["environment"]["app"]["version"], "2.0.0");
 }
 
 #[test]

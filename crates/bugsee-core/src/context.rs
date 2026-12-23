@@ -5,7 +5,7 @@
 //  Copyright © 2026 Bugsee. All rights reserved.
 //
 
-//! The last-known context of a session, persisted for its abnormal-exit report.
+//! The last-known context of a session, persisted for its recovered report.
 //!
 //! A session that ends with no crash evidence (SIGKILL, an out-of-memory kill,
 //! power loss, a Windows fast-fail abort) leaves nothing but its capture window.
@@ -15,12 +15,16 @@
 //! when it started, which application version and build it was, and the last
 //! handled errors it reported.
 //!
+//! Every recovered report (native crash, panic or abnormal exit) takes the
+//! application identity from it; the start time and errors serve only the
+//! abnormal-exit report.
+//!
 //! One small JSON file, `<generation>/context.bgsfile`, with a single writer at a
 //! time: the thread that starts the session's pipeline writes it once, then the
 //! capture worker owns it and rewrites it each time a handled error is going
 //! out. Never on the crash path. It is temp-file-and-rename (not fsynced), so a
 //! reader sees a whole file or the previous one, and after power loss possibly
-//! an unreadable one, which counts as none. Best-effort: when it cannot be written the abnormal-exit report is just
+//! an unreadable one, which counts as none. Best-effort: when it cannot be written the recovered report is just
 //! thinner. The generation directory is discarded with the session, and so is this.
 
 use std::path::{Path, PathBuf};

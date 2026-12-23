@@ -62,4 +62,23 @@ ReportMeta {
 == extra_files ==
 
 == session_app ==
-None
+Some(
+    App {
+        package_id: Some(
+            "golden-app",
+        ),
+        version: Some(
+            "1.2.3",
+        ),
+        build: Some(
+            "456",
+        ),
+        uptime_s: None,
+        debugger_attached: None,
+        debug: None,
+        extension: None,
+        locale: None,
+        dt_xcode: None,
+        dt_sdk_name: None,
+    },
+)

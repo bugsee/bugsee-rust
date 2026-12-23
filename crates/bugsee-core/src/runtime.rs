@@ -1681,7 +1681,7 @@ fn spawn_pipeline(
     let crash_flush = store
         .as_ref()
         .and_then(|s| install_crash_flush(shared, &tx, s.parts_root().to_path_buf()));
-    // What an abnormal-exit report of this session can say about it (see
+    // What a recovered report of this session can say about it (see
     // `context`). Written here, before the worker starts (which may spend a long
     // time recovering earlier sessions first); the worker owns it from then on.
     // Only a session with a capture window has anywhere to keep it.
@@ -2235,7 +2235,7 @@ fn recover_one(
     }
 
     let window = TimeWindow { start, end };
-    // An abnormal exit reports the release that died, which after an update is
+    // A recovered report names the release that died, which after an update is
     // not the one now running.
     // Not re-sampled: what this process reads now describes the new run, and
     // `for_recovered_session` clears the instantaneous facts anyway.
