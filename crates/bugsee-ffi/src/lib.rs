@@ -1149,13 +1149,19 @@ pub extern "C" fn bugsee_shutdown(timeout_ms: u32) -> BugseeStatus {
 pub extern "C" fn bugsee_prepare_current_thread() -> BugseeStatus {
     guarded(|| match Bugsee::prepare_current_thread() {
         bugsee::ThreadStack::Ready => BugseeStatus::Ok,
-        bugsee::ThreadStack::Unsupported => BugseeStatus::Unsupported,
+        bugsee::ThreadStack::Unsupported => fail(
+            BugseeStatus::Unsupported,
+            "nothing to prepare on this platform (no alternate signal stack is used)",
+        ),
         bugsee::ThreadStack::Failed => fail(
             BugseeStatus::InternalError,
             "could not set up an alternate signal stack for this thread",
         ),
         // `ThreadStack` is non-exhaustive.
-        _ => BugseeStatus::InternalError,
+        _ => fail(
+            BugseeStatus::InternalError,
+            "unexpected thread preparation outcome",
+        ),
     })
 }
 

@@ -41,9 +41,8 @@
 //!   without a marker (the next launch sees only an abnormal exit). A thread
 //!   calls [`prepare_current_thread`] early in its life to be covered (the `bugsee`
 //!   facade and the C ABI expose it, and the threads the SDK starts itself make the
-//!   call). (Android's
-//!   C library already gives every thread a small one, which the handler then
-//!   works within.) Windows has no equivalent yet.
+//!   call). Android's C library already gives every thread a small one, which the
+//!   handler then works within. Windows has no equivalent yet.
 //!
 //!   Limits: `SIGABRT` is always treated as fatal. A host that ends the process
 //!   from inside its own handler (its own dump, then `_exit`) leaves a marker

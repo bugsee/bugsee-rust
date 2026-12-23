@@ -235,6 +235,7 @@ fn prepare_current_thread_needs_no_launch_and_is_idempotent() {
 #[test]
 fn prepare_current_thread_is_a_noop_on_windows() {
     assert_eq!(bugsee_prepare_current_thread(), BugseeStatus::Unsupported);
+    assert!(!bugsee_last_error().is_null());
     assert_eq!(
         bugsee::Bugsee::prepare_current_thread(),
         bugsee::ThreadStack::Unsupported

@@ -629,7 +629,8 @@ fn is_snapshot_of(on_disk: &PanicInfo, ctx: &CapturedContext) -> bool {
 }
 
 /// Spawn an SDK-owned thread whose root contains any panic (reported as
-/// `handled`, since the process survives).
+/// `handled`, since the process survives). Like every SDK thread it gets an
+/// alternate signal stack at start while native crash capture is installed.
 pub fn spawn_guarded<F>(name: &str, f: F) -> std::io::Result<std::thread::JoinHandle<()>>
 where
     F: FnOnce() + Send + 'static,
