@@ -97,7 +97,7 @@ mod windows {
     use crate::win32;
 
     /// Thread id of the initial thread; 0 until found (or if it cannot be).
-    static MAIN_TID: AtomicU32 = AtomicU32::new(0);
+    pub(super) static MAIN_TID: AtomicU32 = AtomicU32::new(0);
 
     pub(super) fn init() {
         if MAIN_TID.load(Ordering::Relaxed) == 0 {
@@ -149,12 +149,19 @@ mod windows {
                         entry.thread_id,
                     );
                     if thread.is_null() {
-                        incomplete = true;
+                        // A thread that ended after the snapshot (invalid
+                        // parameter) cannot be the live initial thread; any other
+                        // failure (access denied, ...) leaves it unknown.
+                        if win32::GetLastError() != win32::ERROR_INVALID_PARAMETER {
+                            incomplete = true;
+                        }
                     } else {
                         let (mut created, mut a, mut b, mut c) = (0u64, 0u64, 0u64, 0u64);
                         if win32::GetThreadTimes(thread, &mut created, &mut a, &mut b, &mut c) == 0
                         {
                             incomplete = true;
+                        } else if a != 0 {
+                            // Already exited: not the live initial thread.
                         } else if best.is_none_or(|(t, _)| created < t) {
                             best = Some((created, entry.thread_id));
                         }
@@ -176,6 +183,19 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows: the lookup must actually find a thread, or the whole rule is off.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_lookup_finds_the_initial_thread() {
+        use std::sync::atomic::Ordering;
+        init();
+        let main = windows::MAIN_TID.load(Ordering::Relaxed);
+        assert_ne!(main, 0, "initial thread not found");
+        // SAFETY: no preconditions.
+        let me = unsafe { crate::win32::GetCurrentThreadId() };
+        assert_ne!(main, me, "libtest runs this test on a spawned thread");
+    }
 
     #[test]
     fn a_spawned_thread_is_not_the_main_thread() {

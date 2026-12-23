@@ -21,6 +21,7 @@ pub const SYNCHRONIZE: u32 = 0x0010_0000;
 pub const WAIT_OBJECT_0: u32 = 0;
 pub const WAIT_TIMEOUT: u32 = 258;
 pub const ERROR_ACCESS_DENIED: i32 = 5;
+pub const ERROR_INVALID_PARAMETER: u32 = 87;
 
 extern "system" {
     pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
@@ -37,6 +38,7 @@ extern "system" {
     pub fn QueryPerformanceCounter(value: *mut i64) -> i32;
     pub fn QueryPerformanceFrequency(value: *mut i64) -> i32;
     pub fn GetCurrentProcessId() -> u32;
+    pub fn GetLastError() -> u32;
     pub fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
     pub fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
     pub fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
