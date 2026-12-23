@@ -393,11 +393,17 @@ fn persist_snapshot(
 }
 
 /// Whether `existing` (what is on disk) is still the header written at
-/// `header_time` for `reason`, or is gone: only then may the rewrite with frames
+/// `header_time` for the same panic (`own`: reason and location), or is gone: only then may the rewrite with frames
 /// replace it. Another panic's snapshot, written while this one captured its
 /// frames, is left alone.
-fn rewrite_may_replace(existing: Option<&PanicInfo>, header_time: i64, reason: &str) -> bool {
-    existing.is_none_or(|e| e.timestamp == header_time && e.reason == reason)
+fn rewrite_may_replace(existing: Option<&PanicInfo>, header_time: i64, own: &PanicInfo) -> bool {
+    existing.is_none_or(|e| {
+        e.timestamp == header_time
+            && e.reason == own.reason
+            && e.file == own.file
+            && e.line == own.line
+            && e.column == own.column
+    })
 }
 
 /// Whether a snapshot file is on disk at the current snapshot path. A busy lock
@@ -426,7 +432,7 @@ fn write_snapshot_at(path: &std::path::Path, snapshot: &PanicInfo, rewrite: Opti
     match rewrite {
         Some(header_time) => {
             let existing = PanicInfo::read_from(path);
-            if rewrite_may_replace(existing.as_ref(), header_time, &snapshot.reason) {
+            if rewrite_may_replace(existing.as_ref(), header_time, snapshot) {
                 snapshot.rewrite_to(path).is_ok()
             } else {
                 false
@@ -730,11 +736,16 @@ mod tests {
             frames: Vec::new(),
         };
         // Its own header, or nothing left (a caught panic deleted it): replace.
-        assert!(rewrite_may_replace(Some(&info("a", 5)), 5, "a"));
-        assert!(rewrite_may_replace(None, 5, "a"));
+        let own = info("a", 6);
+        assert!(rewrite_may_replace(Some(&info("a", 5)), 5, &own));
+        assert!(rewrite_may_replace(None, 5, &own));
         // Another thread's panic wrote since: keep it.
-        assert!(!rewrite_may_replace(Some(&info("b", 9)), 5, "a"));
-        assert!(!rewrite_may_replace(Some(&info("a", 9)), 5, "a"));
+        assert!(!rewrite_may_replace(Some(&info("b", 9)), 5, &own));
+        assert!(!rewrite_may_replace(Some(&info("a", 9)), 5, &own));
+        // Same message and millisecond, another place in the code.
+        let mut elsewhere = info("a", 5);
+        elsewhere.line = 7;
+        assert!(!rewrite_may_replace(Some(&elsewhere), 5, &own));
     }
 
     #[test]
@@ -857,11 +868,18 @@ mod tests {
             }
         }
         let c = collector();
-        let before = matching(&c, "Box<dyn Any>").len();
-        let result = guard(|| std::panic::panic_any(Hostile));
-        assert!(result.is_err());
-        let found = matching(&c, "Box<dyn Any>");
-        assert!(found.len() > before, "the panic was still reported");
+        // A thread of its own name: other tests panic with non-string payloads too.
+        std::thread::Builder::new()
+            .name("hostile-display-payload".into())
+            .spawn(|| assert!(guard(|| std::panic::panic_any(Hostile)).is_err()))
+            .unwrap()
+            .join()
+            .unwrap();
+        let found: Vec<_> = matching(&c, "Box<dyn Any>")
+            .into_iter()
+            .filter(|(_, _, thread)| thread.as_deref() == Some("hostile-display-payload"))
+            .collect();
+        assert_eq!(found.len(), 1, "the panic was reported once: {found:?}");
     }
 
     /// The runtime's notice is skipped only when the hook already ran for a panic
