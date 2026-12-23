@@ -2662,11 +2662,12 @@ mod imp {
         ///   blocked call and resumes, and it expects to run first, with its own
         ///   register edits intact; chaining through us would only add a recorded
         ///   "fault" that is retracted again. So it is skipped, not chained.
-        ///   Android is the exception: its system linker puts the platform's crash
-        ///   dumper on `SIGSYS` (with the fault signals) in every process, so a
-        ///   handler there is the platform's, not a sandbox's, and `SIGSYS` is
-        ///   chained to it like the faults are. (This is also where the app
-        ///   `seccomp` policy raises `SIGSYS`, so skipping would defeat the bit.)
+        ///   Android is the exception for ONE handler: its system linker puts the
+        ///   platform's crash dumper on `SIGSYS` (with the fault signals) in every
+        ///   process, and `SIGSYS` is chained to that like the faults are (this is
+        ///   also where the app `seccomp` policy raises `SIGSYS`, so skipping it
+        ///   would defeat the bit). Any other handler, an app's own `seccomp` trap
+        ///   handler included, is skipped as everywhere else.
         ///
         /// `SIGQUIT` and `SIGPIPE` with a handler are NOT skipped: they are chained
         /// to like the fault signals (the SDK records, calls the handler, and drops
@@ -2678,9 +2679,38 @@ mod imp {
             }
             let h = cur.sa_sigaction;
             h == libc::SIG_IGN
-                || (SIGNALS[i] == libc::SIGSYS
-                    && !cfg!(target_os = "android")
-                    && h != libc::SIG_DFL)
+                || (SIGNALS[i] == libc::SIGSYS && h != libc::SIG_DFL && !is_platform_dumper(h))
+        }
+
+        /// Is `handler` the platform's own crash dumper rather than an app's?
+        ///
+        /// Only Android answers yes: the system linker puts its dumper on `SIGSYS`
+        /// (beside the fault signals) in every process, and the handler lives in the
+        /// linker image. A handler from anywhere else (the app's own `seccomp` trap
+        /// handler, a library) is not the platform's, so it is left alone like a
+        /// sandbox's; if the image cannot be identified the answer is no, which errs
+        /// toward not touching the signal (the platform still writes its own report).
+        fn is_platform_dumper(handler: usize) -> bool {
+            #[cfg(target_os = "android")]
+            {
+                // SAFETY: `dladdr` with a plain address and a zeroed out-struct; this
+                // runs at install, never in a signal handler.
+                unsafe {
+                    let mut info: libc::Dl_info = core::mem::zeroed();
+                    if libc::dladdr(handler as *const libc::c_void, &mut info) == 0
+                        || info.dli_fname.is_null()
+                    {
+                        return false;
+                    }
+                    let name = std::ffi::CStr::from_ptr(info.dli_fname).to_bytes();
+                    name.windows(6).any(|w| w == b"linker")
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = handler;
+                false
+            }
         }
         /// Which entries of [`SIGNALS`] the SDK has taken over and not handed back:
         /// `PREVIOUS` is valid for these. Written under `STATE`; read by the crash path.
