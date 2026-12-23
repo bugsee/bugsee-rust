@@ -48,12 +48,10 @@ runtime by hand afterwards. An application embedding the SDK through the C
 interface launches from wherever its host allows.
 
 The crash handlers are process-wide, so threads that already exist when `launch`
-runs are covered too. A stack overflow on a thread that was not created by Rust's
-standard library (or on any thread, when the SDK is loaded into a non-Rust host)
-also needs an alternate signal stack, whether the thread was created before or
-after `launch`; `bugsee_native::prepare_current_thread` sets one up (from the
-`bugsee-native` crate; it does nothing on Windows). Code that runs before `main`
-(static constructors, the language runtime's own start-up) is not covered today.
+runs are covered too. Stack-overflow coverage on a thread depends on the platform
+and on how the thread was created; the `bugsee-native` crate docs describe it.
+Code that runs before `main` (static constructors, the language runtime's own
+start-up) is not covered today.
 
 Capturing crashes before `launch` (an early-arm call, or an install at library
 load time) is tracked in https://github.com/bugsee/bugsee-rust/issues/101.
