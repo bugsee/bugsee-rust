@@ -64,6 +64,56 @@ struct PartMeta {
     count: u64,
 }
 
+/// Appends framed records to the newest part under a `parts/` directory without
+/// the [`PartStore`] that owns it: for a thread that must write while the store's
+/// owner (the capture worker) is dead and cannot be asked (see `crash_flush`).
+///
+/// It finds the newest part once and keeps one open file per channel, so a drain
+/// of many entries costs one write each. It holds no store state, so it cannot
+/// disturb the owner's bookkeeping, which does not see these records; rotation
+/// is the owner's. Use it only once the owner has stopped writing. Each record is
+/// one `write_all`, so a tear needs a short write by the owner at the instant of
+/// the fault; the reader tolerates a torn record only at the end of a file, so
+/// records appended after one may be lost or misread (rare, and no worse than
+/// losing them).
+pub struct Salvage {
+    newest: PathBuf,
+    files: HashMap<String, File>,
+}
+
+impl Salvage {
+    /// Locate the newest part under `parts_root`.
+    pub fn open(parts_root: &Path) -> std::io::Result<Self> {
+        let newest = std::fs::read_dir(parts_root)?
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_str()?.parse::<u64>().ok()?;
+                Some((n, e.path()))
+            })
+            .max_by_key(|(n, _)| *n)
+            .map(|(_, path)| path)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        Ok(Salvage {
+            newest,
+            files: HashMap::new(),
+        })
+    }
+
+    /// Append a framed `payload` for `channel`, stamped `ts` (epoch ms).
+    pub fn append(&mut self, channel: &str, ts: i64, payload: &[u8]) -> std::io::Result<()> {
+        if !self.files.contains_key(channel) {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.newest.join(format!("{channel}{PART_SUFFIX}")))?;
+            self.files.insert(channel.to_string(), file);
+        }
+        let mut framed = Vec::with_capacity(record::framed_len(payload.len()));
+        record::frame(ts, payload, &mut framed);
+        self.files.get_mut(channel).unwrap().write_all(&framed)
+    }
+}
+
 /// A generation's worth of capture parts.
 pub struct PartStore {
     parts_root: PathBuf,
@@ -108,6 +158,11 @@ impl PartStore {
 
     fn part_dir(&self, num: u64) -> PathBuf {
         self.parts_root.join(layout::part_name(num))
+    }
+
+    /// The `parts/` directory this store writes under.
+    pub fn parts_root(&self) -> &Path {
+        &self.parts_root
     }
 
     /// Append a framed `payload` for `channel`, stamped `ts` (epoch ms).
@@ -316,5 +371,29 @@ mod tests {
             vec![("log".to_string(), 2)]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn salvage_appends_to_the_numerically_newest_part() {
+        let root =
+            std::env::temp_dir().join(format!("bugsee-salvage-{}", crate::util::random_hex(6)));
+        assert!(Salvage::open(&root).is_err(), "no parts directory");
+        for n in [2u64, 10, 9] {
+            std::fs::create_dir_all(root.join(layout::part_name(n))).unwrap();
+        }
+        let mut sv = Salvage::open(&root).unwrap();
+        sv.append("log", 5, b"a").unwrap();
+        sv.append("log", 6, b"b").unwrap();
+        let file = root
+            .join(layout::part_name(10))
+            .join(format!("log{PART_SUFFIX}"));
+        let bytes = std::fs::read(file).unwrap();
+        let got: Vec<_> = record::RecordIter::new(&bytes).collect();
+        assert_eq!(got.len(), 2);
+        assert!(!root
+            .join(layout::part_name(9))
+            .join(format!("log{PART_SUFFIX}"))
+            .exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

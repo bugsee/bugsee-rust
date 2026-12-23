@@ -1678,7 +1678,9 @@ fn spawn_pipeline(
     // session's heartbeat going meanwhile, as the worker loop is not yet running.
     let beat_marker = marker.clone();
     let worker_upload_tx = upload_tx.clone();
-    let crash_flush = store.is_some().then(|| install_crash_flush(&tx)).flatten();
+    let crash_flush = store
+        .as_ref()
+        .and_then(|s| install_crash_flush(shared, &tx, s.parts_root().to_path_buf()));
     // What an abnormal-exit report of this session can say about it (see
     // `context`). Written here, before the worker starts (which may spend a long
     // time recovering earlier sessions first); the worker owns it from then on.
@@ -1691,11 +1693,15 @@ fn spawn_pipeline(
         _ => None,
     };
 
+    let flush_id = crash_flush.as_ref().map(CrashFlush::id);
     let worker = std::thread::Builder::new()
         .name("bugsee-capture".into())
         .spawn(move || {
             // A crash on this thread cannot wait for itself to flush.
             let _pipeline = crate::crash_flush::register_pipeline_thread();
+            if let Some(id) = flush_id {
+                CrashFlush::bind_worker_thread(id);
+            }
             let _beat = bind_heartbeat(beat_marker.clone());
             if let (true, Some(dir)) = (fresh_launch, &worker_data_dir) {
                 crate::claim::warn_if_locks_do_not_exclude(dir);
@@ -1794,12 +1800,77 @@ const CRASH_FLUSH_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Register this pipeline as the process's crash-time flush target. A failure
 /// (no pipe/event available) just forgoes the best-effort flush.
-fn install_crash_flush(tx: &Sender<Msg>) -> Option<CrashFlush> {
+///
+/// The flush asks the worker. When the worker is the thread that faulted it cannot
+/// answer, so the helper salvages instead: it takes the capture entries waiting in
+/// `Shared::tail` and appends them to the newest part itself, in order. It never
+/// waits on the worker: if the worker faulted holding the tail lock, nothing is
+/// salvaged. Lost: the entries the worker had already taken from the tail when it
+/// faulted, and queued messages that are not capture entries (the worker that
+/// would have served them is gone).
+fn install_crash_flush(
+    shared: &Arc<Shared>,
+    tx: &Sender<Msg>,
+    parts_root: PathBuf,
+) -> Option<CrashFlush> {
     let tx = tx.clone();
-    CrashFlush::install(move || {
-        let (ack, done) = channel();
-        tx.send(Msg::Flush(ack)).is_ok() && done.recv_timeout(CRASH_FLUSH_ACK_TIMEOUT).is_ok()
-    })
+    // Weak: the registration is process-wide and must not keep a retired
+    // recorder's state alive.
+    let shared = Arc::downgrade(shared);
+    CrashFlush::install_with_salvage(
+        move || {
+            let (ack, done) = channel();
+            if tx.send(Msg::Flush(ack)).is_err() {
+                return false;
+            }
+            // Poll, so a worker that faults while this waits turns it into a
+            // prompt failure and the helper moves on to the salvage request.
+            let deadline = Instant::now() + CRASH_FLUSH_ACK_TIMEOUT;
+            loop {
+                match done.recv_timeout(Duration::from_millis(5)) {
+                    Ok(()) => return true,
+                    Err(RecvTimeoutError::Disconnected) => return false,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if crate::crash_flush::worker_faulted() || Instant::now() >= deadline {
+                            return false;
+                        }
+                    }
+                }
+            }
+        },
+        move || {
+            let Some(shared) = shared.upgrade() else {
+                return false;
+            };
+            // Never wait: a worker that faulted inside the tail lock leaves it held.
+            let Some(mut tail) = shared.tail.try_lock() else {
+                return false;
+            };
+            let entries = std::mem::take(&mut *tail);
+            drop(tail);
+            let Ok(mut out) = crate::capture::store::Salvage::open(&parts_root) else {
+                return false;
+            };
+            let (mut wrote, mut failed) = (0usize, 0usize);
+            for entry in entries {
+                // Per entry, like the worker: a panic on one must not abandon
+                // the rest of the drain.
+                let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    capture_record(&entry)
+                        .is_some_and(|(channel, ts, bytes)| out.append(channel, ts, &bytes).is_ok())
+                }))
+                .unwrap_or(false);
+                if ok {
+                    wrote += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            // Best effort per entry: one that cannot be encoded or written must
+            // not keep the handler waiting out its budget for the rest.
+            wrote > 0 || failed == 0
+        },
+    )
     .ok()
 }
 

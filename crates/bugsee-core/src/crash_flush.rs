@@ -46,6 +46,24 @@
 //! to a recycled descriptor, and the read end outlives every writer, so a C host
 //! (through `bugsee-ffi`) never sees `SIGPIPE`.
 //!
+//! # A fault on the worker itself
+//!
+//! The worker cannot acknowledge a flush while it is the thread that faulted, so
+//! [`flush_for_crash`] on the worker does not ask it. It asks the helper to
+//! *salvage* instead: the helper (a different, healthy thread) drains the
+//! capture entries waiting in the shared tail itself (taking the tail lock only
+//! if it is free) and appends each to the newest part, through the target's
+//! salvage function ([`CrashFlush::install_with_salvage`]). The handler's
+//! side is unchanged (atomics, one `write`, a bounded wait on the helper's
+//! acknowledgement), so it stays async-signal-safe and never waits on the dead
+//! worker. Salvage is for a fatal fault only: a panic hook's
+//! [`flush_in_flight`] on the worker still skips, since that worker lives on.
+//! What the worker had already taken from the tail when it faulted is lost, and so
+//! is any queued message that is not a capture entry (a report, a snapshot
+//! request): the worker that would have served it is gone. A worker that faulted
+//! holding the tail lock leaves nothing salvageable (the helper never waits). A fault on the helper itself skips the
+//! wait: nothing else can serve it.
+//!
 //! # The dying flag
 //!
 //! [`flush_for_crash`] first raises a process-wide flag. During the (up to
@@ -56,9 +74,12 @@
 //! # Limits (deliberate, documented tradeoffs)
 //!
 //! * Costs nothing on the happy path (no extra copy or serialization on the
-//!   producer) but depends on the worker and allocator being alive. A fault that
-//!   corrupts the heap, or kills the worker thread itself, forfeits the flush.
-//!   A fault on the worker or the helper thread skips the wait entirely.
+//!   producer) but depends on the allocator being alive (and, apart from a fault
+//!   on the worker itself, on the worker). A fault that corrupts the heap forfeits
+//!   the flush.
+//!   A fault on the helper thread skips the wait entirely, and one on the
+//!   registered worker is served by salvage (above), which needs the allocator
+//!   and the filesystem.
 //! * Entries are flushed to the OS page cache like every other append; this
 //!   survives the process dying, not the machine.
 //! * **Last registered wins.** The flush target is process-wide: a second
@@ -89,16 +110,37 @@ static ACKED: AtomicU64 = AtomicU64::new(0);
 /// Raised by a fatal-crash handler: the process is about to die.
 static DYING: AtomicBool = AtomicBool::new(false);
 
-/// Threads whose own crash must not wait for the flush (the worker and helper:
-/// they cannot answer while handling a fault).
+/// The thread id of the registered target's own worker (`0`: none, or the target
+/// cannot salvage). Only a fault on this thread is a salvage: any other pipeline
+/// thread (a memory-mode or retired recorder's worker) belongs to a pipeline whose
+/// worker is alive, and keeps the plain skip.
+static TARGET_WORKER: AtomicUsize = AtomicUsize::new(0);
+/// Sticky once the target's worker has faulted: every request from then on is a
+/// salvage (a flush the dead worker would have to answer can never be confirmed).
+/// Cleared when a target is installed or dropped, and in a fork child. A fatal
+/// event is assumed terminal: if a host handler lets the process survive it, this
+/// stays set (as does `DYING`), and later flushes salvage from a live worker,
+/// taking its queued entries and leaking its queued control messages.
+static WORKER_FAULTED: AtomicBool = AtomicBool::new(false);
+/// The helper thread's id (`0`: none), whose own fault cannot be served.
+static HELPER_THREAD: AtomicUsize = AtomicUsize::new(0);
+
+/// Threads whose own crash must not wait for the flush: they cannot answer while
+/// handling a fault. A fault on the helper skips the wait; one on the registered
+/// target's worker is served by salvage instead (`TARGET_WORKER`).
 const PIPELINE_SLOTS: usize = 8;
 static PIPELINE_THREADS: [AtomicUsize; PIPELINE_SLOTS] =
     [const { AtomicUsize::new(0) }; PIPELINE_SLOTS];
 
-type Target = Arc<dyn Fn() -> bool + Send + Sync>;
+type Func = Box<dyn Fn() -> bool + Send + Sync>;
+
+struct Target {
+    flush: Func,
+    salvage: Option<Func>,
+}
 
 struct State {
-    target: Option<(u64, Target)>,
+    target: Option<(u64, Arc<Target>)>,
     next_id: u64,
     /// Process that created the helper and pipe (`0`: none yet). A different
     /// value means we are in a `fork()` child, where they do not exist.
@@ -126,6 +168,21 @@ impl CrashFlush {
     pub fn install(
         flush: impl Fn() -> bool + Send + Sync + 'static,
     ) -> std::io::Result<CrashFlush> {
+        Self::install_target(Box::new(flush), None)
+    }
+
+    /// [`install`](Self::install), plus a `salvage` function for a fault on the
+    /// worker: called on the helper thread in place of `flush`, it must drain
+    /// whatever the dead worker left queued and return `true` once that is on
+    /// disk. It must not wait on the worker, and must bound its own waiting.
+    pub fn install_with_salvage(
+        flush: impl Fn() -> bool + Send + Sync + 'static,
+        salvage: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> std::io::Result<CrashFlush> {
+        Self::install_target(Box::new(flush), Some(Box::new(salvage)))
+    }
+
+    fn install_target(flush: Func, salvage: Option<Func>) -> std::io::Result<CrashFlush> {
         let mut st = STATE.lock();
         let pid = std::process::id();
         if st.helper_pid != pid {
@@ -134,22 +191,62 @@ impl CrashFlush {
         }
         let id = st.next_id;
         st.next_id += 1;
-        st.target = Some((id, Arc::new(flush)));
+        TARGET_WORKER.store(0, Ordering::Release);
+        WORKER_FAULTED.store(false, Ordering::Release);
+        let old = st.target.replace((id, Arc::new(Target { flush, salvage })));
+        drop(st);
+        // After the lock: the old target can hold a queue's worth of messages.
+        drop(old);
         Ok(CrashFlush { id })
     }
 }
 
-impl Drop for CrashFlush {
-    fn drop(&mut self) {
-        let mut st = STATE.lock();
-        if st.target.as_ref().is_some_and(|(id, _)| *id == self.id) {
-            st.target = None;
+impl CrashFlush {
+    /// This registration's identity, for [`CrashFlush::bind_worker_thread`].
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Called on the capture worker's own thread: declare it the worker of
+    /// registration `id`, so a fatal fault on it is served by salvage. Does
+    /// nothing if `id` is no longer the current target or has no salvage function.
+    pub fn bind_worker_thread(id: u64) {
+        let st = STATE.lock();
+        if let Some((cur, t)) = &st.target {
+            if *cur == id && t.salvage.is_some() {
+                TARGET_WORKER.store(imp::thread_id(), Ordering::Release);
+            }
         }
     }
 }
 
+/// Whether the target's worker has faulted (a fatal-crash handler ran on it). The
+/// target's own flush uses it to stop waiting on a worker that can never answer.
+pub fn worker_faulted() -> bool {
+    WORKER_FAULTED.load(Ordering::Acquire)
+}
+
+impl Drop for CrashFlush {
+    fn drop(&mut self) {
+        // Taken out under the lock and dropped after it: dropping the target
+        // can drop a queue's worth of messages, which is no work for a lock the
+        // helper and every install share.
+        let old = {
+            let mut st = STATE.lock();
+            if st.target.as_ref().is_some_and(|(id, _)| *id == self.id) {
+                TARGET_WORKER.store(0, Ordering::Release);
+                WORKER_FAULTED.store(false, Ordering::Release);
+                st.target.take()
+            } else {
+                None
+            }
+        };
+        drop(old);
+    }
+}
+
 /// The current flush target, for the helper thread.
-fn current_target() -> Option<Target> {
+fn current_target() -> Option<Arc<Target>> {
     STATE.lock().target.as_ref().map(|(_, t)| Arc::clone(t))
 }
 
@@ -181,6 +278,16 @@ impl Drop for PipelineThread {
     }
 }
 
+fn on_helper_thread() -> bool {
+    let h = HELPER_THREAD.load(Ordering::Acquire);
+    h != 0 && h == imp::thread_id()
+}
+
+fn on_target_worker() -> bool {
+    let w = TARGET_WORKER.load(Ordering::Acquire);
+    w != 0 && w == imp::thread_id()
+}
+
 fn on_pipeline_thread() -> bool {
     let me = imp::thread_id();
     PIPELINE_THREADS
@@ -198,6 +305,7 @@ pub fn is_dying() -> bool {
 #[doc(hidden)]
 pub fn reset_dying_for_test() {
     DYING.store(false, Ordering::Release);
+    WORKER_FAULTED.store(false, Ordering::Release);
 }
 
 /// For a fatal-crash handler: declare the process dying, then ask the registered
@@ -208,7 +316,18 @@ pub fn reset_dying_for_test() {
 /// No allocation, no locks, bounded time.
 pub fn flush_for_crash(budget: Duration) -> bool {
     DYING.store(true, Ordering::Release);
-    flush_in_flight(budget)
+    if on_helper_thread() {
+        return false;
+    }
+    if on_target_worker() {
+        // The worker faulted: it cannot answer a flush. Have the helper salvage
+        // its channel instead (see the module docs).
+        WORKER_FAULTED.store(true, Ordering::Release);
+    } else if on_pipeline_thread() {
+        // A worker of some other pipeline: it is alive, and a salvage would race it.
+        return false;
+    }
+    imp::request_and_wait(budget)
 }
 
 /// Like [`flush_for_crash`] without declaring the process dying: for a caller
@@ -233,10 +352,16 @@ fn serve_request() {
     if target <= ACKED.load(Ordering::Acquire) {
         return;
     }
+    let salvage = WORKER_FAULTED.load(Ordering::Acquire);
     let ok = match current_target() {
-        Some(flush) => {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| flush())).unwrap_or(false)
-        }
+        Some(t) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match (salvage, &t.salvage) {
+                (true, Some(f)) => f(),
+                (true, None) => false,
+                (false, _) => (t.flush)(),
+            }
+        }))
+        .unwrap_or(false),
         // Nothing registered: no recorder is accepting entries (a recorder stays
         // registered until its worker has stopped), so there is nothing to drain.
         None => true,
@@ -301,6 +426,9 @@ mod imp {
         for slot in &PIPELINE_THREADS {
             slot.store(0, Ordering::Release);
         }
+        super::HELPER_THREAD.store(0, Ordering::Release);
+        super::TARGET_WORKER.store(0, Ordering::Release);
+        super::WORKER_FAULTED.store(false, Ordering::Release);
         // Tickets of the parent's requests are meaningless here.
         ACKED.store(REQUESTED.load(Ordering::Acquire), Ordering::Release);
 
@@ -309,6 +437,7 @@ mod imp {
             .name("bugsee-crash-flush".into())
             .spawn(move || {
                 let _me = super::register_pipeline_thread();
+                super::HELPER_THREAD.store(thread_id(), Ordering::Release);
                 let mut buf = [0u8; 64];
                 loop {
                     // SAFETY: reads into a valid buffer from a descriptor that is
@@ -446,6 +575,7 @@ mod imp {
             .name("bugsee-crash-flush".into())
             .spawn(move || {
                 let _me = super::register_pipeline_thread();
+                super::HELPER_THREAD.store(thread_id(), Ordering::Release);
                 loop {
                     // SAFETY: waits on an event that is never closed.
                     if unsafe { WaitForSingleObject(wake as Handle, u32::MAX) } != WAIT_OBJECT_0 {
