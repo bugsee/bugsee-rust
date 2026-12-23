@@ -170,7 +170,6 @@ fn run_as_child_if_requested() {
             }
         }
         "abort" => std::process::abort(),
-        // Another way a process ends itself of `SIGABRT` without `abort()`.
         // A sent `SIGSEGV` that the host swallows. Rust's own handler is the host here:
         // it resets the default action and returns, which for a sent signal does not
         // refault, so the process lives (the SDK drops the marker it wrote).
@@ -178,6 +177,7 @@ fn run_as_child_if_requested() {
             libc::raise(libc::SIGSEGV);
             println!("SURVIVED_RAISE");
         },
+        // Another way a process ends itself of `SIGABRT` without `abort()`.
         "raise_abort" => unsafe {
             libc::raise(libc::SIGABRT);
         },

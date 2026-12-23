@@ -3041,7 +3041,8 @@ mod imp {
             }
             #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
             let _ = uc;
-            // Apple without the proof above: Darwin gives `abort()`, `raise`, `kill` and
+            // Apple without the proof above (every x86_64, and an arm64 signal that
+            // did not leave a system call): Darwin gives `abort()`, `raise`, `kill` and
             // a trap the code 0, so this is a guess there, not a proof.
             code <= 0
         }
