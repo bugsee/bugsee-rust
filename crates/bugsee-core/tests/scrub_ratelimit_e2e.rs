@@ -434,7 +434,10 @@ fn recovered_crash_from_a_dead_session_is_scrubbed() {
     assert_eq!(bundles.len(), 1, "the recovered crash");
     let files = unzip_all(&bundles[0]);
     let log = files.iter().find(|f| f.0.ends_with(".log.json")).unwrap();
-    assert!(log.1.contains("[email]"), "{}", log.1);
+    assert!(
+        log.1.contains("[email]"),
+        "recovered log lost its [email] marker"
+    );
     for (name, body) in files.iter().filter(|f| f.0 != ".apptoken") {
         for (i, secret) in secrets().iter().enumerate() {
             assert!(!body.contains(secret), "secrets()[{i}] survived in {name}");
