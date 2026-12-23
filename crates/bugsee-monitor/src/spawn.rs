@@ -1,0 +1,291 @@
+//
+//  spawn.rs
+//  bugsee-monitor
+//
+//  Copyright © 2026 Bugsee. All rights reserved.
+//
+//! Starting the monitor, and holding on to it safely.
+//!
+//! [`spawn_monitor`] reserves the monitor's start-up window on disk, starts the
+//! process under the child-side contract of the design (clean signal mask and
+//! dispositions, no inherited descriptors beyond the two it is given, stdio on the
+//! null device, its own session), and waits a short deadline for the monitor to
+//! confirm it took the role. On any failure it kills and reaps what it started and
+//! gives the reservation back, so a host never has a half-started monitor.
+//!
+//! The returned [`MonitorProcess`] holds a process handle (a `pidfd` where the
+//! kernel gives one, atomically with the spawn), never a bare pid that could be
+//! reused by another process.
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use bugsee_evidence::store;
+
+use crate::locate;
+use crate::role::{self, RoleEnv, Token};
+use crate::sys;
+
+/// How long a started monitor has to confirm that it took the monitor role.
+pub const DEFAULT_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(3);
+
+/// How the monitor process is started.
+#[derive(Clone, Debug)]
+pub enum LaunchModel {
+    /// The separate `bugsee-monitor` executable: at the given path, or located
+    /// next to the host's executable or through `BUGSEE_MONITOR`. The only model
+    /// for hosts that do not own `main`, and the one `Auto` uses.
+    SeparateBinary {
+        /// An explicit path to the executable.
+        helper: Option<PathBuf>,
+    },
+    /// The host's own executable again, with the reserved variable and the hidden
+    /// argument. Only for a host that has opted in because its `main` calls
+    /// [`run_if_monitor`](crate::run_if_monitor) first: a host whose `main` does
+    /// not would start a second copy of the application, which is why the
+    /// handshake deadline kills it.
+    ReExec,
+}
+
+/// What [`spawn_monitor`] needs.
+#[derive(Clone, Debug)]
+pub struct SpawnOptions {
+    /// The crash directory that holds `monitor_start.bgsmeta`. It must exist.
+    pub crash_dir: PathBuf,
+    /// How to start the monitor.
+    pub model: LaunchModel,
+    /// How long to wait for the monitor to confirm it took the role.
+    pub handshake_deadline: Duration,
+    /// Skip the preferred spawn mechanism and use `std::process::Command` (tests).
+    #[doc(hidden)]
+    pub force_fallback: bool,
+}
+
+impl SpawnOptions {
+    /// Options with the default handshake deadline.
+    pub fn new(crash_dir: impl Into<PathBuf>, model: LaunchModel) -> SpawnOptions {
+        SpawnOptions {
+            crash_dir: crash_dir.into(),
+            model,
+            handshake_deadline: DEFAULT_HANDSHAKE_DEADLINE,
+            force_fallback: false,
+        }
+    }
+}
+
+/// The mechanism that actually started the process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnPath {
+    /// Linux `clone3` with `CLONE_PIDFD`: the handle came atomically with the child.
+    PidfdClone,
+    /// macOS `posix_spawn` with explicit attributes.
+    PosixSpawn,
+    /// `std::process::Command` with the same child-side contract applied in
+    /// `pre_exec`: the fallback when the preferred mechanism is unavailable.
+    Command,
+    /// Windows `CreateProcessW` with an explicit handle list.
+    CreateProcess,
+}
+
+/// How a monitor ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitStatus {
+    /// It exited with this code.
+    Code(i32),
+    /// It was ended by this signal (Unix).
+    Signal(i32),
+    /// It is gone but its status was not available (reaped by someone else).
+    Unknown,
+}
+
+/// Why a monitor was not started. None of these is fatal to the host: the facade
+/// falls back to the in-process backend.
+#[derive(Debug)]
+pub enum SpawnError {
+    /// This target cannot run a monitor.
+    Unsupported(&'static str),
+    /// No monitor executable was found.
+    HelperNotFound,
+    /// The start-up reservation could not be written, so nothing was started.
+    Reservation(io::Error),
+    /// The operating system refused to start the process.
+    Spawn(io::Error),
+    /// The process started but never confirmed the monitor role in time (it was
+    /// killed). A re-exec host that does not call `run_if_monitor` ends here.
+    HandshakeTimeout,
+    /// The process ended before it confirmed the role.
+    ExitedEarly(Option<ExitStatus>),
+}
+
+impl fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SpawnError::Unsupported(why) => write!(f, "monitor unsupported: {why}"),
+            SpawnError::HelperNotFound => f.write_str("monitor executable not found"),
+            SpawnError::Reservation(e) => write!(f, "monitor start reservation failed: {e}"),
+            SpawnError::Spawn(e) => write!(f, "monitor spawn failed: {e}"),
+            SpawnError::HandshakeTimeout => f.write_str("monitor did not confirm its role in time"),
+            SpawnError::ExitedEarly(s) => write!(f, "monitor exited before its handshake: {s:?}"),
+        }
+    }
+}
+
+impl std::error::Error for SpawnError {}
+
+/// The result of waiting for the monitor's confirmation.
+pub(crate) enum Ready {
+    Confirmed,
+    Closed,
+    TimedOut,
+}
+
+/// A running monitor.
+pub struct MonitorProcess {
+    child: sys::Child,
+    session: String,
+    token: Token,
+}
+
+impl fmt::Debug for MonitorProcess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MonitorProcess")
+            .field("pid", &self.child.pid())
+            .field("session", &self.session)
+            .field("path", &self.child.path())
+            .finish()
+    }
+}
+
+impl MonitorProcess {
+    /// The monitor's process id. Informational: every operation here goes through
+    /// the process handle, never this number.
+    pub fn pid(&self) -> u32 {
+        self.child.pid()
+    }
+
+    /// The session id.
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    /// The session's secret, for the endpoint authentication added later.
+    pub fn token(&self) -> &Token {
+        &self.token
+    }
+
+    /// The mechanism that started the process.
+    pub fn spawn_path(&self) -> SpawnPath {
+        self.child.path()
+    }
+
+    /// Its exit status, once it has ended, without waiting. Reaps it.
+    pub fn try_wait(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait()
+    }
+
+    /// Whether it is still running.
+    pub fn is_running(&mut self) -> bool {
+        self.child.try_wait().is_none()
+    }
+
+    /// Wait up to `timeout` for it to end.
+    pub fn wait_timeout(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        self.child.wait_timeout(timeout)
+    }
+
+    /// End it now. Safe on a monitor that already ended or was reaped.
+    pub fn kill(&mut self) {
+        self.child.kill();
+    }
+
+    /// Tell the monitor to finish (the host is done with it), give it `grace` to
+    /// do so, and end it if it has not. Returns how it ended.
+    pub fn shutdown(mut self, grace: Duration) -> Option<ExitStatus> {
+        self.child.close_lifeline();
+        if let Some(s) = self.child.wait_timeout(grace) {
+            return Some(s);
+        }
+        self.child.kill();
+        self.child.wait_timeout(Duration::from_secs(2))
+    }
+}
+
+/// Start the monitor, or say why it was not started.
+///
+/// Writes `monitor_start.bgsmeta` first and removes it again on any failure.
+pub fn spawn_monitor(opts: &SpawnOptions) -> Result<MonitorProcess, SpawnError> {
+    if let crate::Support::Unsupported(why) = crate::support() {
+        return Err(SpawnError::Unsupported(why));
+    }
+    let (exe, extra) = match &opts.model {
+        LaunchModel::SeparateBinary { helper } => (
+            locate::locate_helper(helper.as_deref()).ok_or(SpawnError::HelperNotFound)?,
+            Vec::new(),
+        ),
+        LaunchModel::ReExec => (
+            std::env::current_exe().map_err(SpawnError::Spawn)?,
+            Vec::new(),
+        ),
+    };
+    spawn_exe(opts, exe, extra)
+}
+
+fn spawn_exe(
+    opts: &SpawnOptions,
+    exe: PathBuf,
+    extra_args: Vec<std::ffi::OsString>,
+) -> Result<MonitorProcess, SpawnError> {
+    let session = role::random_hex().map_err(SpawnError::Spawn)?;
+    let token = Token::generate().map_err(SpawnError::Spawn)?;
+
+    // The reservation first: recovery reads a monitor that started but never
+    // finished as a failed monitor, and has to be able to tell it from none.
+    store::write_monitor_start(&opts.crash_dir).map_err(SpawnError::Reservation)?;
+
+    let plan = sys::SpawnPlan {
+        exe,
+        args: {
+            let mut a = vec![role::role_arg(&session)];
+            a.extend(extra_args);
+            a
+        },
+        env_template: RoleEnv {
+            session: session.clone(),
+            token: 0,
+            ready: 0,
+            host: 0,
+        },
+        frame: role::encode_frame(&session, &token, std::process::id()),
+        force_fallback: opts.force_fallback,
+    };
+
+    let mut child = match sys::spawn(&plan) {
+        Ok(c) => c,
+        Err(e) => {
+            store::remove_monitor_start(&opts.crash_dir);
+            return Err(SpawnError::Spawn(e));
+        }
+    };
+
+    let failure = match child.await_ready(opts.handshake_deadline) {
+        Ready::Confirmed => {
+            return Ok(MonitorProcess {
+                child,
+                session,
+                token,
+            })
+        }
+        Ready::TimedOut => SpawnError::HandshakeTimeout,
+        Ready::Closed => SpawnError::ExitedEarly(child.wait_timeout(Duration::from_secs(1))),
+    };
+    // Whatever it is, it is not a monitor: end it and reap it before returning, so
+    // no second copy of an application outlives the attempt.
+    child.kill();
+    let _ = child.wait_timeout(Duration::from_secs(2));
+    store::remove_monitor_start(&opts.crash_dir);
+    Err(failure)
+}

@@ -6,10 +6,40 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Out-of-process crash monitor for the Bugsee SDK: the engine contract, budgets and platform support."
+description = "Out-of-process crash monitor for the Bugsee SDK: spawn and reap, the engine contract, budgets and platform support."
 
-# Only the dependency-free contract crate (for `DumpLevel`). Spawn, endpoint and
-# engine dependencies arrive with the pieces that need them, each one reviewed
-# against the `deny.toml` gate.
+[lib]
+name = "bugsee_monitor"
+
+# The separate monitor binary: what a host that cannot divert its own `main` (an
+# FFI host) starts.
+[[bin]]
+name = "bugsee-monitor"
+path = "src/bin/bugsee-monitor.rs"
+doc = false
+
 [dependencies]
 bugsee-native-api = { workspace = true }
+bugsee-evidence = { workspace = true }
+getrandom = "0.4"
+
+# The spawn and reap code, which needs raw system calls, exists only where a
+# monitor can run (the `sys` modules). Other targets compile a stub.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+# The spawn tests run the test binary itself as the host and as the child, so they
+# need their own `main`.
+[[test]]
+name = "spawn"
+harness = false
