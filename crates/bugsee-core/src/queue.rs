@@ -58,32 +58,52 @@ pub fn repeats(report: &QueuedReport) -> u64 {
 /// per repeat (`O_APPEND`), so concurrent processes sharing the data directory
 /// cannot lose each other's increments the way a read-modify-write would.
 ///
-/// Returns whether the report is still queued. The count is approximate: a
-/// session recovered again after a crash between the append and the discard of
-/// its evidence is counted twice (bounded by the recovery attempt cap).
-fn note_repeat(report: &QueuedReport) -> bool {
+/// Returns whether the repeat was recorded against a report that is still queued.
+/// `false` means the caller must not treat its crash as collapsed: either the
+/// report is gone, or the sidecar could not be written (a scanner or peer briefly
+/// holding a newly created file on Windows, a full or read-only disk), in which
+/// case the crash keeps its evidence rather than vanish uncounted. The open is
+/// retried up to `attempts` times first, since such holds are transient. The count is
+/// approximate: a session recovered again after a crash between the append and
+/// the discard of its evidence is counted twice (bounded by the recovery attempt
+/// cap).
+fn note_repeat(report: &QueuedReport, attempts: u32) -> bool {
     use std::io::Write;
     let path = report.repeats_path();
     if std::fs::metadata(&path).is_ok_and(|m| m.len() >= MAX_REPEATS) {
         return report.bundle.exists();
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&path)
-    {
-        let _ = f.write_all(b".");
+    let mut recorded = false;
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            std::thread::sleep(REPEAT_WRITE_RETRY_DELAY);
+        }
+        let written = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(b"."));
+        if written.is_ok() {
+            recorded = true;
+            break;
+        }
     }
     // The report can have been delivered or retired since it was listed; then the
     // append has recreated a sidecar for nothing, and it is no copy to collapse
     // into. Say so, so the caller keeps its own evidence.
     if report.bundle.exists() {
-        true
+        recorded
     } else {
         let _ = std::fs::remove_file(&path);
         false
     }
 }
+
+/// Opens of the `.repeats` sidecar [`note_repeat`] makes before giving up on the
+/// first matching copy; later copies get one, since sidecars fail per file.
+const REPEAT_WRITE_ATTEMPTS: u32 = 3;
+/// Pause between those opens.
+const REPEAT_WRITE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Claim a queued report for delivery, so that of several processes draining one
 /// shared queue exactly one uploads it. Released when the guard drops.
@@ -160,7 +180,8 @@ pub const MAX_QUEUED_BYTES: u64 = 64 << 20;
 pub enum Admission {
     Admit,
     /// A queued report already carries exactly this signature set. The repeat has
-    /// been counted against it, if its sidecar is writable (see [`repeats`]); the caller drops its own copy.
+    /// been counted against it (see [`repeats`]); the caller drops its own copy. A
+    /// repeat that could not be counted is not reported as this: it is `Admit` (`Full` at the cap).
     Duplicate,
     /// The queue is at its entry or byte cap.
     Full,
@@ -182,6 +203,9 @@ pub enum Admission {
 pub fn admit_recovered(data_dir: &Path, signatures: &[String]) -> Admission {
     let wanted: BTreeSet<&String> = signatures.iter().collect();
     let mut count = 0usize;
+    // Sidecars fail per file, so every matching copy is tried; but the retry pause is
+    // paid on the first only, not once per copy.
+    let mut attempts = REPEAT_WRITE_ATTEMPTS;
     let mut bytes = 0u64;
     let mut full = false;
     for report in list_pending(data_dir) {
@@ -209,10 +233,12 @@ pub fn admit_recovered(data_dir: &Path, signatures: &[String]) -> Admission {
             })
             .unwrap_or_default();
         if queued.len() == wanted.len() && wanted.iter().all(|s| queued.contains(*s)) {
-            if note_repeat(&report) {
+            if note_repeat(&report, attempts) {
                 return Admission::Duplicate;
             }
-            // Gone since it was listed: not a copy to collapse into.
+            attempts = 1;
+            // Gone since it was listed, or its count could not be recorded: not a
+            // copy to collapse into, so the caller keeps its own evidence.
             continue;
         }
     }
@@ -505,8 +531,40 @@ mod tests {
         let gone = QueuedReport {
             bundle: queue_dir(&data).join("x.bundle.zip"),
         };
-        assert!(!note_repeat(&gone));
+        assert!(!note_repeat(&gone, 1));
         assert!(!gone.repeats_path().exists());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_repeat_that_cannot_be_counted_is_not_collapsed() {
+        let data =
+            std::env::temp_dir().join(format!("bugsee-qnocount-{}", crate::util::random_hex(8)));
+        let sig = vec!["a".to_string()];
+        queue_report(&data, &["a"]);
+        let kept = list_pending(&data).pop().unwrap();
+        // A directory where the sidecar belongs: it can never be opened for append.
+        std::fs::create_dir(kept.repeats_path()).unwrap();
+        assert!(!note_repeat(&kept, 1));
+        // The crash keeps its evidence (queued again) instead of being dropped uncounted.
+        assert_eq!(admit_recovered(&data, &sig), Admission::Admit);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_later_copy_with_a_writable_sidecar_still_takes_the_count() {
+        let data =
+            std::env::temp_dir().join(format!("bugsee-qlater-{}", crate::util::random_hex(8)));
+        let sig = vec!["a".to_string()];
+        queue_report(&data, &["a"]);
+        queue_report(&data, &["a"]);
+        let copies = list_pending(&data);
+        assert_eq!(copies.len(), 2);
+        // Whichever the scan reaches first, one copy's sidecar is unusable and the
+        // other's is not: the repeat is counted against the usable one.
+        std::fs::create_dir(copies[0].repeats_path()).unwrap();
+        assert_eq!(admit_recovered(&data, &sig), Admission::Duplicate);
+        assert_eq!(repeats(&copies[1]), 1);
         let _ = std::fs::remove_dir_all(&data);
     }
 
