@@ -3352,8 +3352,11 @@ mod imp {
                         if libc::sigaction(*sig, &sa, &mut old) == 0 {
                             // Something took the signal between the read above and
                             // this call (a sandbox starting on another thread):
-                            // put it back, and stay out of it.
+                            // put it back, and stay out of it. The slot holds the owner
+                            // first, so a signal that reaches us in the meantime chains
+                            // to it instead of ending the process.
                             if !same_disposition(&old, &cur) && yields_to_owner(i, &old) {
+                                *prev.add(i) = old;
                                 libc::sigaction(*sig, &old, core::ptr::null_mut());
                                 SELECTED_MASK.fetch_and(!bit, Ordering::AcqRel);
                                 continue;
