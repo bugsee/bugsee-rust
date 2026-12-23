@@ -9,8 +9,9 @@
 //!
 //! A single chained global hook captures the panic message, location, and a
 //! pre-unwind backtrace into a thread-local slot and persists a snapshot file
-//! (it does no other I/O unless it reports, because a worker thread died or the
-//! host opted in, or drains the capture worker before a likely-fatal panic). Boundary guards
+//! (and reads it back before rewriting it; it does no other I/O unless it
+//! reports, because a worker thread died or the host opted in, or drains the
+//! capture worker before a likely-fatal panic). Boundary guards
 //! then read that context after `catch_unwind` and hand a [`PanicReport`] to the
 //! registered [`PanicReporter`], which decides recovery and delivery.
 //!
@@ -212,7 +213,7 @@ pub fn install(reporter: Arc<dyn PanicReporter>) {
                 &reason,
                 file.as_deref(),
                 panicked_before_on_this_thread(),
-                snapshot_file_exists(),
+                snapshot_file_exists,
             ) {
                 previous(info);
                 return;
@@ -330,9 +331,12 @@ fn should_skip_notice(
     reason: &str,
     file: Option<&str>,
     panicked_before: bool,
-    snapshot_exists: bool,
+    snapshot_exists: impl FnOnce() -> bool,
 ) -> bool {
-    is_unwind_cut_short_notice(reason, file) && panicked_before && snapshot_exists
+    // The snapshot check takes the path lock and stats the file: only the notice
+    // itself pays for it, so another thread's header write is never made to lose
+    // the lock to an ordinary panic.
+    is_unwind_cut_short_notice(reason, file) && panicked_before && snapshot_exists()
 }
 
 /// Whether this is the runtime's own "an unwind was cut short" notice rather than
@@ -788,13 +792,18 @@ mod tests {
     fn the_notice_is_recorded_unless_all_three_conditions_hold() {
         let r = "panic in a destructor during cleanup";
         let core = Some("/rustc/x/library/core/src/panicking.rs");
-        assert!(should_skip_notice(r, core, true, true));
+        assert!(should_skip_notice(r, core, true, || true));
         assert!(
-            !should_skip_notice(r, core, false, true),
+            !should_skip_notice(r, core, false, || true),
             "foreign exception"
         );
-        assert!(!should_skip_notice(r, core, true, false), "snapshot gone");
-        assert!(!should_skip_notice(r, Some("src/lib.rs"), true, true));
+        assert!(
+            !should_skip_notice(r, core, true, || false),
+            "snapshot gone"
+        );
+        assert!(!should_skip_notice(r, Some("src/lib.rs"), true, || true));
+        // An ordinary panic never looks for the snapshot.
+        assert!(!should_skip_notice("boom", core, true, || unreachable!()));
     }
 
     #[test]
