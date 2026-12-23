@@ -171,7 +171,7 @@ Global base scope behind `RwLock`; `with_scope` pushes a thread-local overlay. *
 <data>/capture/generations/<ms>-<pid>/                one directory per SDK run (the id is the start time in ms and the pid)
 <data>/capture/generations/<id>/parts/<n>/<channel>.bgsfile   live capture, buffered append streams (<n> is 14 digits, zero padded)
 <data>/capture/generations/<id>/scope.bgsfile         this session's scope (email, labels, attributes); scope.bgsfile.<n>.tmp is a write in flight
-<data>/capture/generations/<id>/context.bgsfile       this session's last-known context (start time, app version/build, last handled errors) for an abnormal-exit report
+<data>/capture/generations/<id>/context.bgsfile       this session's last-known context (start time, app version/build, last handled errors) for recovered reports (app identity for every kind; start time and errors for an abnormal exit)
 <data>/capture/generations/<id>/crash/                everything about the run that is not captured data: alive.bgsmeta (liveness marker), alive.bgslock, alive_beat.bgsmeta (heartbeat, lock-less filesystems), recover.bgslock, recover_attempts.bgsmeta, crash_info.bgsfile, crash_modules.bgsfile, minidump.bgsfile, panic_info.bgsfile, panic_unwinding.bgsmeta
 <data>/reports/<id>/                         per-report snapshot (hard links) + state
 <data>/queue/                                finished *.bundle.zip awaiting upload
