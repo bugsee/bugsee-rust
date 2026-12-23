@@ -176,32 +176,48 @@ pub struct Role {
     pub(crate) env: RoleEnv,
 }
 
-/// Decide whether this process was started as a monitor.
-pub(crate) fn claim_with(args: &[OsString], env_value: Option<&str>) -> Option<Role> {
-    let env = RoleEnv::parse(env_value?)?;
-    // (1) The command line has to agree with the environment.
-    if session_from_args(args)? != env.session {
-        return None;
-    }
-    // (2) The one-shot frame.
-    let bytes = sys::read_token_frame(&env)?;
-    let frame = decode_frame(&bytes)?;
-    if frame.session != env.session {
-        return None;
-    }
-    // (3) Started by the host the frame names.
-    if !sys::parent_is(frame.host_pid, &env) {
-        return None;
-    }
-    Some(Role {
-        session: frame.session,
-        token: frame.token,
-        host_pid: frame.host_pid,
-        env,
-    })
+/// The outcome of looking for the monitor role.
+pub(crate) enum Claim {
+    /// Not started as a monitor: carry on as the program this is.
+    No,
+    /// Started as a monitor (the argument, the variable and the frame all agree)
+    /// but the host is already gone. This is a monitor with nothing to monitor, and
+    /// it must end rather than run on as a second copy of the application, which
+    /// nobody is left to kill.
+    Orphaned,
+    /// Started as a monitor by a live host.
+    Yes(Role),
 }
 
-fn claim_this_process() -> Option<Role> {
+/// Decide whether this process was started as a monitor.
+pub(crate) fn claim_with(args: &[OsString], env_value: Option<&str>) -> Claim {
+    fn inner(args: &[OsString], env_value: Option<&str>) -> Option<Claim> {
+        let env = RoleEnv::parse(env_value?)?;
+        // (1) The command line has to agree with the environment.
+        if session_from_args(args)? != env.session {
+            return None;
+        }
+        // (2) The one-shot frame.
+        let bytes = sys::read_token_frame(&env)?;
+        let frame = decode_frame(&bytes)?;
+        if frame.session != env.session {
+            return None;
+        }
+        // (3) Started by the host the frame names, which is still its parent.
+        if !sys::parent_is(frame.host_pid, &env) {
+            return Some(Claim::Orphaned);
+        }
+        Some(Claim::Yes(Role {
+            session: frame.session,
+            token: frame.token,
+            host_pid: frame.host_pid,
+            env,
+        }))
+    }
+    inner(args, env_value).unwrap_or(Claim::No)
+}
+
+fn claim_this_process() -> Claim {
     let args: Vec<OsString> = std::env::args_os().collect();
     let value = std::env::var(ROLE_ENV).ok();
     claim_with(&args, value.as_deref())
@@ -225,8 +241,10 @@ fn serve(role: Role) -> i32 {
 /// returns at once and does nothing, including a process whose environment merely
 /// contains the reserved variable.
 pub fn run_if_monitor() {
-    if let Some(role) = claim_this_process() {
-        std::process::exit(serve(role));
+    match claim_this_process() {
+        Claim::No => {}
+        Claim::Yes(role) => std::process::exit(serve(role)),
+        Claim::Orphaned => std::process::exit(1),
     }
 }
 
@@ -234,8 +252,9 @@ pub fn run_if_monitor() {
 /// session) it explains itself and exits with status 2.
 pub fn run_monitor_executable() -> i32 {
     match claim_this_process() {
-        Some(role) => serve(role),
-        None => {
+        Claim::Yes(role) => serve(role),
+        Claim::Orphaned => 1,
+        Claim::No => {
             eprintln!(
                 "bugsee-monitor is started by the Bugsee SDK of a host application; \
                  it is not meant to be run by hand."
@@ -346,9 +365,13 @@ mod tests {
             host: 0,
         }
         .render();
-        assert!(claim_with(&["prog".into()], Some(&env)).is_none());
-        assert!(claim_with(&["prog".into(), role_arg(T)], Some(&env)).is_none());
-        assert!(claim_with(&["prog".into(), role_arg(S)], None).is_none());
-        assert!(claim_with(&["prog".into(), role_arg(S)], Some("nonsense")).is_none());
+        let no = |c: Claim| matches!(c, Claim::No);
+        assert!(no(claim_with(&["prog".into()], Some(&env))));
+        assert!(no(claim_with(&["prog".into(), role_arg(T)], Some(&env))));
+        assert!(no(claim_with(&["prog".into(), role_arg(S)], None)));
+        assert!(no(claim_with(
+            &["prog".into(), role_arg(S)],
+            Some("nonsense")
+        )));
     }
 }

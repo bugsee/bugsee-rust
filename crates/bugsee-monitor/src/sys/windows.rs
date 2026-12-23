@@ -450,6 +450,13 @@ impl Child {
         }
     }
 
+    /// Windows has no process-group kill here: only the child is ended. A job
+    /// object (and `CREATE_BREAKAWAY_FROM_JOB`) are decided with the Windows
+    /// observer work.
+    pub(crate) fn kill_tree(&mut self) {
+        self.kill();
+    }
+
     pub(crate) fn close_lifeline(&mut self) {
         self.lifeline = None;
     }

@@ -21,8 +21,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use bugsee_monitor::{
-    run_if_monitor, spawn_monitor, ExitStatus, LaunchModel, SpawnError, SpawnOptions, ROLE_ARG,
-    ROLE_ENV,
+    run_if_monitor, spawn_monitor, ExitStatus, LaunchModel, SpawnError, SpawnOptions, SpawnPath,
+    ROLE_ARG, ROLE_ENV,
 };
 
 const MONITOR_BIN: &str = env!("CARGO_BIN_EXE_bugsee-monitor");
@@ -137,6 +137,13 @@ fn helper_main() {
             std::thread::sleep(Duration::from_secs(60));
         }
         "exit" => std::process::exit(3),
+        // A non-diverting application that has started a worker of its own.
+        "workers" => {
+            #[allow(clippy::zombie_processes)]
+            let worker = Command::new("sleep").arg("60").spawn().expect("sleep");
+            write_marker_text(&format!("{} {}", std::process::id(), worker.id()));
+            std::thread::sleep(Duration::from_secs(60));
+        }
         // A re-exec child that did not divert and runs the host's start-up again,
         // which reaches `spawn_monitor`: it must refuse, never start a grandchild.
         "nested" => {
@@ -227,6 +234,34 @@ fn binary_opts(dir: &Path) -> SpawnOptions {
     o
 }
 
+/// Whether this kernel and its seccomp profile let `clone3` through (a container
+/// with an old profile does not, and the spawn then correctly falls back).
+#[cfg(target_os = "linux")]
+fn clone3_allowed() -> bool {
+    // SAFETY: `clone3` with a null argument block is rejected by the kernel with
+    // `EFAULT` or `EINVAL` before it does anything, when it is allowed at all.
+    let r = unsafe { libc::syscall(435, std::ptr::null::<u8>(), 0usize) };
+    r < 0
+        && !matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOSYS) | Some(libc::EPERM)
+        )
+}
+
+/// The default spawn must use the preferred mechanism wherever it is available,
+/// otherwise a broken raw spawn would hide behind the fallback.
+fn assert_preferred(path: SpawnPath) {
+    #[cfg(target_os = "macos")]
+    assert_eq!(path, SpawnPath::PosixSpawn);
+    #[cfg(target_os = "linux")]
+    if clone3_allowed() {
+        assert_eq!(path, SpawnPath::PidfdClone);
+    }
+    #[cfg(windows)]
+    assert_eq!(path, SpawnPath::CreateProcess);
+    println!("    spawn path: {path:?}");
+}
+
 fn wait_until(what: &str, limit: Duration, mut f: impl FnMut() -> bool) {
     let end = Instant::now() + limit;
     while Instant::now() < end {
@@ -244,7 +279,8 @@ fn process_alive(pid: u32) -> bool {
     if unsafe { libc::kill(pid as i32, 0) } != 0 {
         return false;
     }
-    // A zombie nobody reaped (a container without an init) is not alive.
+    // A zombie nobody reaped (a container without an init, or the host's own child
+    // that it has not waited for) is not alive.
     #[cfg(target_os = "linux")]
     if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
         if stat
@@ -252,6 +288,18 @@ fn process_alive(pid: u32) -> bool {
             .next()
             .map(|r| r.trim_start().starts_with('Z'))
             == Some(true)
+        {
+            return false;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Ok(out) = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+    {
+        if String::from_utf8_lossy(&out.stdout)
+            .trim_start()
+            .starts_with('Z')
         {
             return false;
         }
@@ -288,7 +336,7 @@ fn separate_binary_confirms_and_ends_with_the_host() {
     );
     assert!(m.is_running());
     assert!(process_alive(m.pid()));
-    println!("    spawn path: {:?}", m.spawn_path());
+    assert_preferred(m.spawn_path());
     // The host is done: the monitor finishes by itself, cleanly.
     let status = m.shutdown(Duration::from_secs(10));
     assert_eq!(status, Some(ExitStatus::Code(0)));
@@ -314,7 +362,7 @@ fn reexec_host_that_does_not_divert_is_killed_at_the_deadline() {
     set_mode("nodivert");
     std::env::set_var("BGS_TEST_MARKER", &marker);
     let started = Instant::now();
-    let r = spawn_monitor(&reexec_opts(&dir, Duration::from_millis(600)));
+    let r = spawn_monitor(&reexec_opts(&dir, Duration::from_secs(2)));
     std::env::remove_var("BGS_TEST_MARKER");
     assert!(matches!(r, Err(SpawnError::HandshakeTimeout)), "{r:?}");
     assert!(started.elapsed() < Duration::from_secs(10));
@@ -334,7 +382,7 @@ fn a_non_diverting_child_cannot_start_a_grandchild() {
     set_mode("nested");
     std::env::set_var("BGS_TEST_MARKER", &marker);
     std::env::set_var("BGS_TEST_DIR", &dir);
-    let r = spawn_monitor(&reexec_opts(&dir, Duration::from_millis(1500)));
+    let r = spawn_monitor(&reexec_opts(&dir, Duration::from_secs(3)));
     std::env::remove_var("BGS_TEST_MARKER");
     std::env::remove_var("BGS_TEST_DIR");
     assert!(matches!(r, Err(SpawnError::HandshakeTimeout)), "{r:?}");
@@ -342,12 +390,33 @@ fn a_non_diverting_child_cannot_start_a_grandchild() {
     assert!(text.contains("NestedMonitor"), "the child spawned: {text}");
 }
 
+/// The deadline ends the whole second instance, workers included.
+#[cfg(unix)]
+fn the_deadline_also_ends_what_the_second_instance_started() {
+    let dir = tmp("workers");
+    let marker = dir.join("pids");
+    set_mode("workers");
+    std::env::set_var("BGS_TEST_MARKER", &marker);
+    let r = spawn_monitor(&reexec_opts(&dir, Duration::from_secs(2)));
+    std::env::remove_var("BGS_TEST_MARKER");
+    assert!(matches!(r, Err(SpawnError::HandshakeTimeout)), "{r:?}");
+    let text = fs::read_to_string(&marker).expect("child ran");
+    for pid in text.split_whitespace() {
+        let pid: u32 = pid.parse().unwrap();
+        wait_until(
+            "the second instance's process to end",
+            Duration::from_secs(10),
+            || !process_alive(pid),
+        );
+    }
+}
+
 fn a_stopped_monitor_is_killed_at_the_deadline() {
     let dir = tmp("stopped");
     let marker = dir.join("pid");
     set_mode("stop");
     std::env::set_var("BGS_TEST_MARKER", &marker);
-    let r = spawn_monitor(&reexec_opts(&dir, Duration::from_millis(800)));
+    let r = spawn_monitor(&reexec_opts(&dir, Duration::from_secs(2)));
     std::env::remove_var("BGS_TEST_MARKER");
     assert!(matches!(r, Err(SpawnError::HandshakeTimeout)), "{r:?}");
     let pid: u32 = fs::read_to_string(&marker)
@@ -459,6 +528,24 @@ fn a_spoofed_role_never_diverts() {
         assert!(
             String::from_utf8_lossy(&out.stdout).contains("app ran"),
             "{label}: diverted"
+        );
+    }
+    // A real descriptor 3 that is not a pipe (here /dev/null), with everything else
+    // valid: never read as a token, so the process carries on.
+    #[cfg(unix)]
+    {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg("exec \"$0\" \"$1\" 3</dev/null")
+            .arg(std::env::current_exe().unwrap())
+            .arg(format!("{ROLE_ARG}=0123456789abcdef0123456789abcdef"))
+            .env("BGS_TEST_MODE", "app")
+            .env(ROLE_ENV, v)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("app ran"),
+            "fd 3 /dev/null"
         );
     }
     // Another session's argument with the right variable: no divert either.
@@ -619,9 +706,10 @@ fn the_monitor_does_not_hold_the_hosts_inheritable_pipe() {
 #[cfg(unix)]
 mod hostile {
     use super::*;
-    use bugsee_monitor::SpawnPath;
 
     extern "C" fn noop(_: i32) {}
+
+    const HOST_BLOCKED: [i32; 4] = [libc::SIGUSR1, libc::SIGTERM, libc::SIGWINCH, libc::SIGINT];
 
     /// A host that ignores `SIGCHLD` has its children reaped by the kernel; the
     /// monitor's end is still reported (as gone, status unknown), never an error,
@@ -645,7 +733,13 @@ mod hostile {
         });
         // SAFETY: restores the saved disposition.
         unsafe { libc::sigaction(libc::SIGCHLD, &prev, std::ptr::null_mut()) };
-        assert!(matches!(outcome, Ok(Some(_))), "{outcome:?}");
+        assert!(
+            matches!(
+                outcome,
+                Ok(Some(ExitStatus::Unknown)) | Ok(Some(ExitStatus::Signal(9)))
+            ),
+            "{outcome:?}"
+        );
     }
 
     /// Spawn from a host in the worst state: every signal blocked, several ignored
@@ -664,10 +758,15 @@ mod hostile {
         // SAFETY: changes this single-threaded test process's signal state and
         // descriptor table, all restored or closed below.
         let (old_mask, saved, extra) = unsafe {
-            let mut all: libc::sigset_t = std::mem::zeroed();
-            libc::sigfillset(&mut all);
+            // A partial set, so that a mask the spawn forgot to restore (it blocks
+            // everything while it works) is told apart from the host's own.
+            let mut mine: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut mine);
+            for sig in HOST_BLOCKED {
+                libc::sigaddset(&mut mine, sig);
+            }
             let mut old: libc::sigset_t = std::mem::zeroed();
-            libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut old);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &mine, &mut old);
             let mut saved = Vec::new();
             for (sig, handler) in [
                 (libc::SIGTERM, libc::SIG_IGN),
@@ -711,12 +810,16 @@ mod hostile {
         unsafe {
             let mut cur: libc::sigset_t = std::mem::zeroed();
             libc::sigprocmask(libc::SIG_BLOCK, std::ptr::null(), &mut cur);
-            let mut all: libc::sigset_t = std::mem::zeroed();
-            libc::sigfillset(&mut all);
             for sig in 1..32 {
-                if sig != libc::SIGKILL && sig != libc::SIGSTOP {
-                    assert_eq!(libc::sigismember(&cur, sig), 1, "mask not restored ({sig})");
+                if sig == libc::SIGKILL || sig == libc::SIGSTOP {
+                    continue;
                 }
+                let want = i32::from(HOST_BLOCKED.contains(&sig));
+                assert_eq!(
+                    libc::sigismember(&cur, sig),
+                    want,
+                    "mask not restored ({sig})"
+                );
             }
             for (sig, prev) in &saved {
                 libc::sigaction(*sig, prev, std::ptr::null_mut());
@@ -731,7 +834,7 @@ mod hostile {
         if force_fallback {
             assert_eq!(m.spawn_path(), SpawnPath::Command);
         } else {
-            println!("    spawn path: {:?}", m.spawn_path());
+            assert_preferred(m.spawn_path());
         }
         let text = fs::read_to_string(&report).expect("the monitor reported its start state");
         assert!(text.contains("blocked=[]"), "mask not cleared: {text}");
@@ -824,6 +927,10 @@ fn main() {
     ];
     #[cfg(unix)]
     {
+        tests.push((
+            "the_deadline_also_ends_what_the_second_instance_started",
+            the_deadline_also_ends_what_the_second_instance_started,
+        ));
         tests.push((
             "a_monitor_reaped_by_the_kernel_is_reported_gone",
             hostile::reaped_by_the_kernel,

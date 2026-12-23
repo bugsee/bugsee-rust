@@ -70,6 +70,10 @@ fn cvt(ret: c_int) -> io::Result<c_int> {
     }
 }
 
+/// A close-on-exec pipe. On macOS the flag is set after the call, so a `fork` and
+/// `exec` on another thread of the host in that gap can inherit an end; the monitor
+/// does not depend on the lifeline alone for that reason (it also watches its
+/// parent).
 fn pipe_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0 as c_int; 2];
     #[cfg(target_os = "linux")]
@@ -722,8 +726,10 @@ impl Child {
             }
             // `ESRCH` is "gone" (a host that ignores `SIGCHLD` or reaps with
             // `waitpid(-1)` can have it reaped already): never fall back to the
-            // pid then. Only a kernel without the call (`ENOSYS`) does.
-            if io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS) {
+            // pid then. Any other refusal (a seccomp profile that allows `clone3`
+            // but not this call, a kernel without it) falls back to the pid, which
+            // is still ours: `try_wait` above just showed the child unreaped.
+            if io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
                 self.status.get_or_insert(ExitStatus::Unknown);
                 return;
             }
@@ -733,6 +739,18 @@ impl Child {
         // design records for macOS and the fallback.
         // SAFETY: plain `kill`.
         unsafe { libc::kill(self.pid, libc::SIGKILL) };
+    }
+
+    /// End the child and everything it started in its own session: it is a session
+    /// and process-group leader, and while it is unreaped the group id cannot be
+    /// reused. For a child that turned out not to be a monitor (a re-exec host
+    /// that never diverted) and may already have started workers of its own.
+    pub(crate) fn kill_tree(&mut self) {
+        if self.try_wait().is_none() {
+            // SAFETY: a negative pid addresses the group led by our unreaped child.
+            unsafe { libc::kill(-self.pid, libc::SIGKILL) };
+        }
+        self.kill();
     }
 
     pub(crate) fn close_lifeline(&mut self) {
@@ -746,7 +764,7 @@ impl Drop for Child {
         // bounded wait reaps it in the usual case; one that is slow is left to end on
         // its own (its zombie goes with the host).
         self.lifeline = None;
-        let _ = self.wait_timeout(Duration::from_millis(100));
+        let _ = self.wait_timeout(Duration::from_millis(500));
     }
 }
 

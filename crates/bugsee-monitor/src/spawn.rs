@@ -286,7 +286,7 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
     };
     // Whatever it is, it is not a monitor: end it and reap it before returning, so
     // no second copy of an application outlives the attempt.
-    child.kill();
+    child.kill_tree();
     let _ = child.wait_timeout(Duration::from_secs(2));
     store::remove_monitor_start(&opts.crash_dir);
     Err(failure)

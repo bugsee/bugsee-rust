@@ -52,6 +52,9 @@ impl Child {
     pub(crate) fn kill(&mut self) {
         match self.0 {}
     }
+    pub(crate) fn kill_tree(&mut self) {
+        match self.0 {}
+    }
     pub(crate) fn close_lifeline(&mut self) {
         match self.0 {}
     }
