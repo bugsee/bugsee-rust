@@ -39,7 +39,7 @@ fn run_child(kind: &str, dir: &str) -> ! {
         .crash_signals(bugsee::CrashSignals::NONE)
         // Report from the hook itself: what the host sees is the panic's
         // classification, which is all this test is about.
-        .report_panics_from_hook(true)
+        .report_panics_from_hook(kind != "main_panic_default")
         .with_transport(mock.clone());
     // A host may launch the SDK from any thread; the main thread is still main.
     let guard = if kind == "launch_from_thread_main_panic" {
@@ -58,7 +58,7 @@ fn run_child(kind: &str, dir: &str) -> ! {
     }
     // A panic nothing of the SDK's catches, contained by the host itself.
     match kind {
-        "main_panic" | "launch_from_thread_main_panic" => {
+        "main_panic" | "main_panic_default" | "launch_from_thread_main_panic" => {
             let _ = std::panic::catch_unwind(|| panic!("{PANIC_TEXT}"));
         }
         "thread_panic" => {
@@ -134,6 +134,18 @@ fn check_main_panic(kind: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Default options: a main-thread panic the host catches is not a non-fatal
+/// worker error, and nothing is reported inline (the process survives).
+fn check_main_panic_default() -> Result<(), String> {
+    let reports = reports_for("main_panic_default")?;
+    if !reports.is_empty() {
+        return Err(format!(
+            "no inline report expected by default, got {reports:?}"
+        ));
+    }
+    Ok(())
+}
+
 fn check_thread_panic() -> Result<(), String> {
     let reports = reports_for("thread_panic")?;
     let non_fatal: Vec<_> = reports.iter().filter(|r| r["handled"] == true).collect();
@@ -160,6 +172,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
     let mut failed = false;
     for (name, result) in [
         ("main_panic", check_main_panic("main_panic")),
+        ("main_panic_default", check_main_panic_default()),
         (
             "launch_from_thread_main_panic",
             check_main_panic("launch_from_thread_main_panic"),
