@@ -255,6 +255,37 @@ fn an_unreadable_address_is_not_a_null_dereference() {
 }
 
 #[test]
+fn a_windows_access_violation_without_an_address_is_not_a_null_dereference() {
+    // The marker's header holds a placeholder 0 and a later line says no address
+    // was recorded; a real address of 0 is still a null dereference.
+    let (s, _) = recover_native(
+        "signal=11\ncode=0\naddress=0x0\ntime=5\nexception=0xc0000005\ntid=3\naddress=unknown\n",
+    );
+    assert_eq!(s["code_name"], json!("EXCEPTION_ACCESS_VIOLATION"));
+    assert_eq!(s["cause"], json!("invalid memory access"));
+    assert_eq!(s["addr"], json!("0x0"));
+    let (s, _) =
+        recover_native("signal=11\ncode=0\naddress=0x0\ntime=5\nexception=0xc0000005\ntid=3\n");
+    assert_eq!(s["cause"], json!("null pointer dereference"));
+    let (s, _) = recover_native(
+        "signal=7\ncode=0\naddress=0x0\ntime=5\nexception=0xc0000006\ntid=3\naddress=unknown\n",
+    );
+    assert_eq!(s["code_name"], json!("EXCEPTION_IN_PAGE_ERROR"));
+    assert_eq!(s["cause"], json!("failed read of a mapped file"));
+    assert_eq!(s["addr"], json!("0x0"));
+    // With an address, a page-in error reports it.
+    let (s, _) =
+        recover_native("signal=7\ncode=0\naddress=0x5678\ntime=5\nexception=0xc0000006\ntid=3\n");
+    assert_eq!(s["addr"], json!("0x5678"));
+    // A cut-short `address=unknown` is still no address.
+    let (s, _) = recover_native(
+        "signal=11\ncode=0\naddress=0x0\ntime=5\nexception=0xc0000005\ntid=3\naddress=unkn\n",
+    );
+    assert_eq!(s["cause"], json!("invalid memory access"));
+    assert_eq!(s["addr"], json!("0x0"));
+}
+
+#[test]
 fn native_signal_names_the_code_and_the_cause() {
     // A null dereference with a field offset, a stack overflow (the fault is at
     // the stack pointer), a bad pointer elsewhere and a protection fault.

@@ -141,6 +141,21 @@ fn fault_address(info: &SignalInfo) -> usize {
     usize::from_str_radix(hex, 16).unwrap_or(0)
 }
 
+/// The marker's address is not a number: empty or cut short, or `unknown`.
+fn address_unreadable(info: &SignalInfo) -> bool {
+    usize::from_str_radix(info.addr.trim_start_matches("0x"), 16).is_err()
+}
+
+/// The `addr` of the report: the marker's, except that a Windows fault that named no
+/// address (the marker says `unknown`) is `0x0`, the one spelling the format has.
+fn report_addr(info: &SignalInfo) -> String {
+    if info.exception != 0 && address_unreadable(info) {
+        "0x0".into()
+    } else {
+        info.addr.clone()
+    }
+}
+
 /// The symbolic `si_code` (or, on Windows, the exception code name) of a recovered
 /// fault. `None` when the marker says nothing about it.
 fn code_name(info: &SignalInfo) -> Option<&'static str> {
@@ -176,7 +191,7 @@ fn cause(info: &SignalInfo) -> Option<&'static str> {
     } else {
         info.number
     };
-    let unreadable = usize::from_str_radix(info.addr.trim_start_matches("0x"), 16).is_err();
+    let unreadable = address_unreadable(info);
     if info.exception == 0 && unreadable && matches!(real, 7 | 10 | 11) {
         return None;
     }
@@ -185,6 +200,8 @@ fn cause(info: &SignalInfo) -> Option<&'static str> {
         code: info.code,
         native_signal: info.native_signal,
         addr: fault_address(info),
+        // Only a Windows marker says so, with an address that is not a number.
+        addr_unknown: info.exception != 0 && unreadable,
         sp: info.sp,
         exception: info.exception,
         pc: info.frames.first().copied().unwrap_or(0),
@@ -499,7 +516,7 @@ fn build_native(
         "number": number,
         "name": signal_name(number),
         "code": signal.as_ref().map(|s| s.code).unwrap_or(0),
-        "addr": signal.as_ref().map(|s| s.addr.clone()).unwrap_or_else(|| "0x0".into()),
+        "addr": signal.as_ref().map(report_addr).unwrap_or_else(|| "0x0".into()),
         "code_name": signal.as_ref().and_then(code_name),
         "abort_message": signal
             .as_ref()

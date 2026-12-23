@@ -9,7 +9,7 @@
 //! stack), a wedged handler (the watchdog must end the process), and the abort
 //! paths: the CRT `abort()` (observable) versus Rust's fast-fail `abort()` (not). It
 //! also pins the fault address of an access violation raised with fewer than two
-//! parameters (recorded as 0).
+//! parameters (recorded as 0, marked unknown) and the address of a page-in error.
 //!
 //! Each case runs in a child process that re-enters the same test function.
 
@@ -40,12 +40,18 @@ fn fault_null() {
 /// Raise an access violation carrying `params` as its `ExceptionInformation`.
 #[inline(never)]
 fn raise_av(params: &[usize]) {
+    raise(0xC000_0005, params)
+}
+
+/// Raise exception `code` carrying `params` as its `ExceptionInformation`.
+#[inline(never)]
+fn raise(code: u32, params: &[usize]) {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn RaiseException(code: u32, flags: u32, nargs: u32, args: *const usize);
     }
     // SAFETY: deliberately raising; `params` outlives the call.
-    unsafe { RaiseException(0xC000_0005, 0, params.len() as u32, params.as_ptr()) }
+    unsafe { RaiseException(code, 0, params.len() as u32, params.as_ptr()) }
 }
 
 /// Raise an access violation with `n` parameters through `RtlRaiseException`, from a
@@ -116,6 +122,9 @@ fn run_as_child_if_requested() {
         "av_params_0" => raise_av(&[]),
         "av_params_1" => raise_av(&[1]),
         "av_params_2" => raise_av(&[1, 0x1234]),
+        // A page-in error: [0] is the access type, [1] the address, [2] the status.
+        "pf_params_3" => raise(0xC000_0006, &[0, 0x5678, 0xC000_009C]),
+        "pf_params_0" => raise(0xC000_0006, &[]),
         "av_stale_0" => raise_av_record(0),
         "av_stale_1" => raise_av_record(1),
         "wedged_handler" => {
@@ -237,10 +246,14 @@ fn windows_crashes() {
     // An access violation raised with fewer than two parameters has no fault
     // address: it is recorded as 0, not as the unset slot's contents. With both
     // parameters the address is reported.
-    for (kind, address) in [
-        ("av_params_0", "address=0x0\n"),
-        ("av_params_1", "address=0x0\n"),
-        ("av_params_2", "address=0x1234\n"),
+    // The marker then says so (`address=unknown`), so recovery does not call the
+    // placeholder 0 a null pointer. A page-in error reports its address the same way.
+    for (kind, address, unknown) in [
+        ("av_params_0", "address=0x0\n", true),
+        ("av_params_1", "address=0x0\n", true),
+        ("av_params_2", "address=0x1234\n", false),
+        ("pf_params_0", "address=0x0\n", true),
+        ("pf_params_3", "address=0x5678\n", false),
     ] {
         let (output, marker, _) = spawn_child(kind);
         assert!(!output.status.success(), "[{kind}] child must die");
@@ -248,6 +261,32 @@ fn windows_crashes() {
             marker.contains(address),
             "[{kind}] wrong address: {marker:?}"
         );
+        assert_eq!(
+            marker.contains("address=unknown\n"),
+            unknown,
+            "[{kind}] {marker:?}"
+        );
+        let info = bugsee_evidence::parse::parse_crash_info(&marker);
+        if kind.starts_with("pf_") {
+            assert_eq!(info.exception, 0xC000_0006, "[{kind}] {marker:?}");
+        }
+        // What recovery will say: no null dereference for a missing address.
+        if matches!(kind, "av_params_0" | "av_params_1" | "pf_params_0") {
+            assert_eq!(info.addr, "unknown", "[{kind}] {marker:?}");
+            let facts = bugsee_evidence::signal::FaultFacts {
+                exception: info.exception,
+                addr_unknown: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                bugsee_evidence::signal::crash_cause(&facts),
+                Some(if kind == "pf_params_0" {
+                    "failed read of a mapped file"
+                } else {
+                    "invalid memory access"
+                })
+            );
+        }
     }
 
     // The same with stale slots in the record: still 0, never the stale value.
@@ -255,7 +294,7 @@ fn windows_crashes() {
         let (output, marker, _) = spawn_child(kind);
         assert!(!output.status.success(), "[{kind}] child must die");
         assert!(
-            marker.contains("address=0x0\n"),
+            marker.contains("address=0x0\n") && marker.contains("address=unknown\n"),
             "[{kind}] stale slot reported as the address: {marker:?}"
         );
     }

@@ -1391,34 +1391,48 @@ mod imp {
         }
     }
 
-    /// The faulting ADDRESS for an access violation, or 0.
+    /// The faulting ADDRESS for an access violation or a page-in error, or 0.
     ///
-    /// Deliberately not `ExceptionAddress`, which is the instruction that faulted —
+    /// Deliberately not `ExceptionAddress`, which is the instruction that faulted:
     /// the unix `si_addr` this field mirrors is the address that was *accessed*,
-    /// and for an access violation Windows puts that in `ExceptionInformation[1]`.
+    /// and for these two exceptions Windows puts that in `ExceptionInformation[1]`.
     /// Reporting the instruction pointer instead would look plausible and be wrong.
     #[cfg(windows)]
     unsafe fn fault_address(cc: &CrashContext) -> usize {
-        const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
+        unsafe { fault_address_of(cc.exception_pointers) }.unwrap_or(0)
+    }
 
-        if cc.exception_pointers.is_null() {
-            return 0;
+    /// The address an exception record names, or `None` when it names none: not an
+    /// access violation or a page-in error, or one raised with too few parameters.
+    #[cfg(windows)]
+    unsafe fn fault_address_of(
+        ptrs: *const crate::windows_hooks::ExceptionPointers,
+    ) -> Option<usize> {
+        const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
+        const EXCEPTION_IN_PAGE_ERROR: u32 = 0xC000_0006;
+
+        if ptrs.is_null() {
+            return None;
         }
-        let record = unsafe { (*cc.exception_pointers).ExceptionRecord };
+        let record = unsafe { (*ptrs).ExceptionRecord };
         if record.is_null() {
-            return 0;
+            return None;
         }
         let record = unsafe { &*record };
-        if record.ExceptionCode as u32 != EXCEPTION_ACCESS_VIOLATION {
-            return 0;
+        if !matches!(
+            record.ExceptionCode as u32,
+            EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR
+        ) {
+            return None;
         }
         // [0] is the access type (read/write/execute), [1] the address touched. A
         // `RaiseException(0xC0000005, ..)` with fewer parameters leaves both slots
-        // unset (whatever the record held), so trust them only when supplied.
+        // unset (whatever the record held), so trust them only when supplied. (An
+        // in-page error also carries the NTSTATUS of the failed read in [2].)
         if record.NumberParameters < 2 {
-            return 0;
+            return None;
         }
-        record.ExceptionInformation[1]
+        Some(record.ExceptionInformation[1])
     }
 
     /// How many of the innermost frames of the walk the sink set added. The walk
@@ -1680,6 +1694,16 @@ mod imp {
         let mut b = ByteWriter::new();
         // The unix `sp=` has no counterpart here: the context is not read.
         crash_info::identity(&mut b, ev.tid, 0, ev.native_code as u32, 0);
+        // An access violation or page-in error that names no address has recorded 0
+        // in the header; say so, so that recovery does not read it as a null pointer.
+        // (Only those two exceptions can name an address; `ev.address == 0` keeps this in
+        // step with the header's value.)
+        if matches!(ev.native_code as u32, 0xC000_0005 | 0xC000_0006)
+            && ev.address == 0
+            && unsafe { fault_address_of(ev.ctx.cast()) }.is_none()
+        {
+            crash_info::address_unknown(&mut b);
+        }
         let mut name = ThreadName {
             length: 0,
             maximum_length: 0,
