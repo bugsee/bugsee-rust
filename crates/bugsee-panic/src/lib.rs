@@ -9,7 +9,8 @@
 //!
 //! A single chained global hook captures the panic message, location, and a
 //! pre-unwind backtrace into a thread-local slot and persists a snapshot file
-//! (and reads it back before rewriting it; it does no other I/O unless it
+//! (and reads it back before rewriting it, and checks that it exists when
+//! the runtime's cut-short notice arrives; it does no other I/O unless it
 //! reports, because a worker thread died or the host opted in, or drains the
 //! capture worker before a likely-fatal panic). Boundary guards
 //! then read that context after `catch_unwind` and hand a [`PanicReport`] to the
