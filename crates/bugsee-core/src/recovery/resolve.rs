@@ -99,8 +99,12 @@ fn exists_opt(p: PathBuf) -> Option<PathBuf> {
 
 /// Whether the crash-info file at `path` carries at least one `frame=` line.
 fn has_frames(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .map(|t| t.lines().any(|l| l.starts_with("frame=")))
+    std::fs::read(path)
+        .map(|b| {
+            String::from_utf8_lossy(&b)
+                .lines()
+                .any(|l| l.starts_with("frame="))
+        })
         .unwrap_or(false)
 }
 

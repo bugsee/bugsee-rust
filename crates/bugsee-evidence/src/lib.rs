@@ -8,6 +8,7 @@
 //! - [`parse`]: the readers of `crash_info.bgsfile` and `crash_modules.bgsfile`;
 //! - [`format`]: their renderers, `core`-only and allocation-free so the crash
 //!   handler can use them;
+//! - [`cxx`]: the names of C++ exception types, as the Windows runtime spells them;
 //! - [`signal`]: the signal vocabulary, including the Windows exception mapping;
 //! - [`lock`]: the cross-process claim primitive (OS byte-range locks);
 //! - [`bootclock`]: a clock a wall-clock step cannot move, for the stall caps;
@@ -22,6 +23,7 @@
 // `unsafe` for the clock calls only.
 #[allow(unsafe_code)]
 pub mod bootclock;
+pub mod cxx;
 pub mod format;
 pub mod layout;
 // The one `unsafe` module: OS lock FFI and the fork-safe registry. Every `unsafe`
