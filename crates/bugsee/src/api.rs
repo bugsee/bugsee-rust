@@ -108,7 +108,7 @@ impl Bugsee {
     ///
     /// No crash handler is installed before this runs, so a crash earlier in the
     /// process is not reported: call it as early as the host allows, ideally the
-    /// first statement of `main`. Anything that runs before `main` cannot be
+    /// first statement of `main`. Anything that runs before `main` is not
     /// covered.
     pub fn launch_with(options: LaunchOptions) -> io::Result<LaunchGuard> {
         bugsee_core::fork::install_fork_hook();
