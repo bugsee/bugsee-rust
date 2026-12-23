@@ -309,11 +309,19 @@ pub(crate) fn spawn(plan: &SpawnPlan) -> io::Result<Child> {
         foreign: open_fds_to_drop(),
     };
 
+    // Everything the raw child needs is built before any signal is blocked: the
+    // allocation and the environment walk must not run with a synchronous fault
+    // unable to reach the host's crash handler.
+    let c_args = if plan.force_fallback {
+        None
+    } else {
+        build_c_args(plan, &role_value).ok()
+    };
     let _signals = SignalsBlocked::new();
     let spawned = {
         let mut first = Err(io::Error::from(io::ErrorKind::Unsupported));
-        if !plan.force_fallback {
-            first = spawn_preferred(plan, &role_value, &child_plan);
+        if let Some(c) = &c_args {
+            first = spawn_preferred(c, &child_plan);
         }
         match first {
             Ok(s) => s,
@@ -337,8 +345,11 @@ pub(crate) fn spawn(plan: &SpawnPlan) -> io::Result<Child> {
 /// argv and envp as C strings, the way `execve` wants them.
 struct CArgs {
     path: CString,
-    argv: Vec<CString>,
-    envp: Vec<CString>,
+    /// Owners of the strings the two pointer arrays below point into.
+    _argv: Vec<CString>,
+    _envp: Vec<CString>,
+    argv: Vec<*const libc::c_char>,
+    envp: Vec<*const libc::c_char>,
 }
 
 fn build_c_args(plan: &SpawnPlan, role_value: &str) -> io::Result<CArgs> {
@@ -359,7 +370,14 @@ fn build_c_args(plan: &SpawnPlan, role_value: &str) -> io::Result<CArgs> {
         envp.push(CString::new(kv).map_err(nul)?);
     }
     envp.push(CString::new(format!("{ROLE_ENV}={role_value}")).map_err(nul)?);
-    Ok(CArgs { path, argv, envp })
+    let (argv_p, envp_p) = (ptrs(&argv), ptrs(&envp));
+    Ok(CArgs {
+        path,
+        _argv: argv,
+        _envp: envp,
+        argv: argv_p,
+        envp: envp_p,
+    })
 }
 
 fn ptrs(v: &[CString]) -> Vec<*const libc::c_char> {
@@ -385,12 +403,10 @@ struct CloneArgs {
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_preferred(plan: &SpawnPlan, role_value: &str, cp: &ChildPlan) -> io::Result<Spawned> {
+fn spawn_preferred(c: &CArgs, cp: &ChildPlan) -> io::Result<Spawned> {
     const SYS_CLONE3: libc::c_long = 435;
     const CLONE_PIDFD: u64 = 0x1000;
-    let c = build_c_args(plan, role_value)?;
-    let argv = ptrs(&c.argv);
-    let envp = ptrs(&c.envp);
+    let (argv, envp) = (&c.argv, &c.envp);
     let mut pidfd: c_int = -1;
     let mut args = CloneArgs {
         flags: CLONE_PIDFD,
@@ -436,12 +452,10 @@ fn spawn_preferred(plan: &SpawnPlan, role_value: &str, cp: &ChildPlan) -> io::Re
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_preferred(plan: &SpawnPlan, role_value: &str, cp: &ChildPlan) -> io::Result<Spawned> {
+fn spawn_preferred(c: &CArgs, cp: &ChildPlan) -> io::Result<Spawned> {
     // `POSIX_SPAWN_SETSID`, which the `libc` crate does not name.
     const POSIX_SPAWN_SETSID: libc::c_short = 0x0400;
-    let c = build_c_args(plan, role_value)?;
-    let argv = ptrs(&c.argv);
-    let envp = ptrs(&c.envp);
+    let (argv, envp) = (&c.argv, &c.envp);
     // SAFETY: every call below is given valid, initialised out-parameters; the
     // attribute and file-action objects are destroyed on every path.
     unsafe {
@@ -742,12 +756,15 @@ impl Child {
     }
 
     /// End the child and everything it started in its own session: it is a session
-    /// and process-group leader, and while it is unreaped the group id cannot be
-    /// reused. For a child that turned out not to be a monitor (a re-exec host
+    /// and process-group leader, and while it or any member remains the group id
+    /// cannot be reused. For a child that turned out not to be a monitor (a re-exec host
     /// that never diverted) and may already have started workers of its own.
     pub(crate) fn kill_tree(&mut self) {
-        if self.try_wait().is_none() {
-            // SAFETY: a negative pid addresses the group led by our unreaped child.
+        // Before any reap by us. Once members of the group remain, its id stays
+        // reserved even after the leader is gone, so this is also right when the
+        // leader has already exited and left workers behind.
+        if self.status.is_none() {
+            // SAFETY: a negative pid addresses the group our child leads.
             unsafe { libc::kill(-self.pid, libc::SIGKILL) };
         }
         self.kill();
@@ -778,6 +795,11 @@ fn fd_of(n: u64) -> Option<c_int> {
 
 /// Read the one-shot frame, only from a pipe.
 pub(crate) fn read_token_frame(env: &RoleEnv) -> Option<Vec<u8>> {
+    // The spawner always uses these two numbers; a claim that names any other
+    // descriptor (the application's own stdin, say) is not ours and is not read.
+    if env.token != TOKEN_FD as u64 || env.ready != READY_FD as u64 {
+        return None;
+    }
     let fd = fd_of(env.token)?;
     // SAFETY: `fstat`, `poll` and `read` on a descriptor number; every out-
     // parameter is valid and a bad descriptor is an error return, not UB.

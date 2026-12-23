@@ -6,6 +6,8 @@
 //
 //! The stub for targets that cannot run a monitor (Android, iOS, others).
 
+#![allow(dead_code)]
+
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;

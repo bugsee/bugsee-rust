@@ -15,6 +15,9 @@
 //! a monitor that outlives the host. `std::process::Command` cannot do this and is
 //! not used here.
 //!
+//! The ready pipe's write end is in the list too, which the design's list does not
+//! name: it carries the monitor's confirmation until the endpoint exists to do so.
+//!
 //! The handles the child needs are inheritable and are closed in the parent as soon
 //! as `CreateProcessW` returns. Until then, another thread of the host that starts
 //! a process with `bInheritHandles` and no handle list of its own could inherit

@@ -145,6 +145,10 @@ impl fmt::Display for SpawnError {
 impl std::error::Error for SpawnError {}
 
 /// The result of waiting for the monitor's confirmation.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    allow(dead_code)
+)]
 pub(crate) enum Ready {
     Confirmed,
     Closed,
@@ -282,12 +286,17 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
             })
         }
         Ready::TimedOut => SpawnError::HandshakeTimeout,
-        Ready::Closed => SpawnError::ExitedEarly(child.wait_timeout(Duration::from_secs(1))),
+        Ready::Closed => SpawnError::ExitedEarly(None),
     };
-    // Whatever it is, it is not a monitor: end it and reap it before returning, so
-    // no second copy of an application outlives the attempt.
+    // Whatever it is, it is not a monitor: end it, and what it started, before
+    // anything reaps it, then reap it, so no second copy of an application outlives
+    // the attempt.
     child.kill_tree();
-    let _ = child.wait_timeout(Duration::from_secs(2));
+    let status = child.wait_timeout(Duration::from_secs(2));
+    let failure = match failure {
+        SpawnError::ExitedEarly(_) => SpawnError::ExitedEarly(status),
+        other => other,
+    };
     store::remove_monitor_start(&opts.crash_dir);
     Err(failure)
 }

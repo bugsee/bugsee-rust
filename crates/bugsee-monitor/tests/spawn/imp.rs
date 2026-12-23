@@ -137,6 +137,14 @@ fn helper_main() {
             std::thread::sleep(Duration::from_secs(60));
         }
         "exit" => std::process::exit(3),
+        // A non-diverting application whose main process leaves at once, with a
+        // worker of its own still running (and holding the inherited descriptors).
+        "leader_exits" => {
+            #[allow(clippy::zombie_processes)]
+            let worker = Command::new("sleep").arg("60").spawn().expect("sleep");
+            write_marker_text(&worker.id().to_string());
+            std::process::exit(0);
+        }
         // A non-diverting application that has started a worker of its own.
         "workers" => {
             #[allow(clippy::zombie_processes)]
@@ -409,6 +417,35 @@ fn the_deadline_also_ends_what_the_second_instance_started() {
             || !process_alive(pid),
         );
     }
+}
+
+/// Even when the second instance's main process is already gone, a worker it left
+/// behind in the same group is ended.
+#[cfg(unix)]
+fn a_worker_left_by_an_exited_second_instance_is_ended() {
+    let dir = tmp("leader-exits");
+    let marker = dir.join("pid");
+    set_mode("leader_exits");
+    std::env::set_var("BGS_TEST_MARKER", &marker);
+    let r = spawn_monitor(&reexec_opts(&dir, Duration::from_secs(2)));
+    std::env::remove_var("BGS_TEST_MARKER");
+    assert!(
+        matches!(
+            r,
+            Err(SpawnError::HandshakeTimeout) | Err(SpawnError::ExitedEarly(_))
+        ),
+        "{r:?}"
+    );
+    let pid: u32 = fs::read_to_string(&marker)
+        .expect("child ran")
+        .trim()
+        .parse()
+        .unwrap();
+    wait_until(
+        "the left-behind worker to end",
+        Duration::from_secs(10),
+        || !process_alive(pid),
+    );
 }
 
 fn a_stopped_monitor_is_killed_at_the_deadline() {
@@ -854,7 +891,7 @@ mod hostile {
     }
 }
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a.starts_with(ROLE_ARG)) {
         helper_main();
@@ -930,6 +967,10 @@ fn main() {
         tests.push((
             "the_deadline_also_ends_what_the_second_instance_started",
             the_deadline_also_ends_what_the_second_instance_started,
+        ));
+        tests.push((
+            "a_worker_left_by_an_exited_second_instance_is_ended",
+            a_worker_left_by_an_exited_second_instance_is_ended,
         ));
         tests.push((
             "a_monitor_reaped_by_the_kernel_is_reported_gone",

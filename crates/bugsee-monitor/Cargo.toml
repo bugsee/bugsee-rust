@@ -42,4 +42,5 @@ windows-sys = { version = "0.61", features = [
 # need their own `main`.
 [[test]]
 name = "spawn"
+path = "tests/spawn/main.rs"
 harness = false

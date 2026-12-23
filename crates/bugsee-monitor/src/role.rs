@@ -78,6 +78,10 @@ pub(crate) struct RoleEnv {
 }
 
 impl RoleEnv {
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
     pub(crate) fn render(&self) -> String {
         format!(
             "v1:{}:{}:{}:{}",
