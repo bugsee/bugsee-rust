@@ -8,8 +8,11 @@
 //! The Rust panic observer and `catch_unwind` boundary guards.
 //!
 //! A single chained global hook captures the panic message, location, and a
-//! pre-unwind backtrace into a thread-local slot (the hook does no reporting or
-//! I/O — it just snapshots context before the stack unwinds). Boundary guards
+//! pre-unwind backtrace into a thread-local slot and persists a snapshot file
+//! (and reads it back before rewriting it, and checks that it exists when
+//! the runtime's cut-short notice arrives; it does no other I/O unless it
+//! reports, because a worker thread died or the host opted in, or drains the
+//! capture worker before a likely-fatal panic). Boundary guards
 //! then read that context after `catch_unwind` and hand a [`PanicReport`] to the
 //! registered [`PanicReporter`], which decides recovery and delivery.
 //!
@@ -60,6 +63,13 @@ struct CapturedContext {
 
 thread_local! {
     static LAST_PANIC: RefCell<Option<CapturedContext>> = const { RefCell::new(None) };
+}
+
+thread_local! {
+    /// Whether the hook has run on this thread since a [`guard`] last consumed its
+    /// context. A plain `Cell` with no destructor, so it can still be read while
+    /// thread-locals with destructors (such as `LAST_PANIC`) are being torn down.
+    static HOOK_RAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 static REPORTER: OnceLock<Arc<dyn PanicReporter>> = OnceLock::new();
@@ -136,7 +146,8 @@ thread_local! {
 /// Whether a [`guard`] boundary is active on the current thread (and will
 /// therefore catch and report this panic itself).
 fn guard_active() -> bool {
-    GUARD_DEPTH.with(|d| d.get() > 0)
+    // `try_with`: called from the panic hook, which must not panic.
+    GUARD_DEPTH.try_with(|d| d.get() > 0).unwrap_or(false)
 }
 
 /// The current thread's name when it is a **worker** thread, else `None`.
@@ -181,30 +192,50 @@ pub fn install(reporter: Arc<dyn PanicReporter>) {
         bugsee_core::main_thread::init();
         let previous = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
-            // Minimal pre-unwind capture into thread-local storage.
             let (file, line, column) = match info.location() {
                 Some(loc) => (Some(loc.file().to_string()), loc.line(), loc.column()),
                 None => (None, 0, 0),
             };
             let reason = payload_message(info.payload());
-            let frames = capture_frames();
 
-            // Persist a snapshot so an aborting panic can be correlated with its
-            // SIGABRT on the next launch. try_lock avoids any deadlock if the
-            // panic happened while the path was being set.
-            if let Some(guard) = SNAPSHOT_PATH.try_lock() {
-                if let Some(path) = current_snapshot_path(&guard) {
-                    let snapshot = PanicInfo {
-                        reason: reason.clone(),
-                        file: file.clone(),
-                        line,
-                        column,
-                        timestamp: epoch_ms(),
-                        frames: frames.clone(),
-                    };
-                    let _ = snapshot.write_to(path);
-                }
+            // The runtime's own notice that an unwind was cut short ("panic in a
+            // destructor during cleanup", "panic in a function that cannot
+            // unwind") is raised AFTER the hook already ran for the panic that
+            // started the unwind, and is followed by an immediate abort. Recording
+            // it would overwrite the snapshot of the real panic with a message
+            // that names nothing the user wrote. Leave what is there. Only when
+            // a panic was seen on this thread: a foreign (C++, Objective-C)
+            // exception that reaches such a frame raises the same notice with no
+            // Rust panic before it, and then the notice is all there is to record.
+            // ...and only while a snapshot is still there to keep: another
+            // thread's caught panic deletes it, and then the notice is the only
+            // evidence left.
+            if should_skip_notice(
+                &reason,
+                file.as_deref(),
+                panicked_before_on_this_thread(),
+                snapshot_file_exists,
+            ) {
+                previous(info);
+                return;
             }
+
+            // Everything below runs inside the runtime's panic-hook region, where
+            // ANY panic aborts the process on the spot, even one wrapped in
+            // `catch_unwind`. So the hook cannot be made panic-safe by catching:
+            // it is made so by persisting the evidence FIRST (reason, location,
+            // time: nothing here can fail but the write itself) and only then
+            // doing the work that has more ways to go wrong. A hook that dies
+            // later (frame capture, the reporter, a chained hook) still leaves a
+            // snapshot naming the panic for next-launch recovery.
+            let frames = persist_snapshot(
+                &reason,
+                file.as_deref(),
+                line,
+                column,
+                capture_frames,
+                &write_snapshot,
+            );
 
             // Decide whether to report right here, or leave it to a `guard`
             // boundary / next-launch recovery.
@@ -256,14 +287,21 @@ pub fn install(reporter: Arc<dyn PanicReporter>) {
                 }
             }
 
-            LAST_PANIC.with(|slot| {
-                *slot.borrow_mut() = Some(CapturedContext {
-                    reason,
-                    file,
-                    line,
-                    column,
-                    frames,
-                });
+            // `try_with`: a panic on a thread whose thread-locals are already torn
+            // down (one raised from another thread-local's destructor) must not
+            // turn into a panic here, which would abort the process. (The header
+            // is on disk by now, so that would not lose the panic anyway.)
+            let _ = HOOK_RAN.try_with(|ran| ran.set(true));
+            let _ = LAST_PANIC.try_with(|slot| {
+                if let Ok(mut slot) = slot.try_borrow_mut() {
+                    *slot = Some(CapturedContext {
+                        reason,
+                        file,
+                        line,
+                        column,
+                        frames,
+                    });
+                }
             });
             if likely_fatal {
                 // Runs AFTER the inline report above (when `report_panics_from_hook`
@@ -279,6 +317,129 @@ pub fn install(reporter: Arc<dyn PanicReporter>) {
             previous(info);
         }));
     });
+}
+
+/// Whether the hook ran on this thread since a [`guard`] last consumed a panic's
+/// context.
+fn panicked_before_on_this_thread() -> bool {
+    HOOK_RAN.try_with(|ran| ran.get()).unwrap_or(false)
+}
+
+/// Whether the hook leaves the snapshot alone for this panic: it is the runtime's
+/// own notice, the hook already ran for a panic on this thread, and a snapshot is
+/// still on disk to keep.
+fn should_skip_notice(
+    reason: &str,
+    file: Option<&str>,
+    panicked_before: bool,
+    snapshot_exists: impl FnOnce() -> bool,
+) -> bool {
+    // The snapshot check takes the path lock and stats the file: only the notice
+    // itself pays for it, so another thread's header write is never made to lose
+    // the lock to an ordinary panic.
+    is_unwind_cut_short_notice(reason, file) && panicked_before && snapshot_exists()
+}
+
+/// Whether this is the runtime's own "an unwind was cut short" notice rather than
+/// a panic raised by code. See the call site.
+fn is_unwind_cut_short_notice(reason: &str, file: Option<&str>) -> bool {
+    const NOTICES: [&str; 2] = [
+        "panic in a destructor during cleanup",
+        "panic in a function that cannot unwind",
+    ];
+    NOTICES.contains(&reason)
+        && file.is_some_and(|f| f.replace('\\', "/").ends_with("/core/src/panicking.rs"))
+}
+
+/// Persist the snapshot of a panic that is being raised, header first.
+///
+/// Step one writes only what is already in hand (reason, location, time), so it
+/// cannot be lost to a failure in step two, the backtrace capture (`capture`,
+/// which allocates, walks the stack and resolves symbols). Step two rewrites the
+/// snapshot with the frames. Returns the captured frames.
+///
+/// `sink` stores one snapshot; for the rewrite it is given the time of this
+/// panic's header, so it can leave a snapshot another thread's panic has written
+/// meanwhile alone. The hook passes [`write_snapshot`].
+fn persist_snapshot(
+    reason: &str,
+    file: Option<&str>,
+    line: u32,
+    column: u32,
+    capture: impl FnOnce() -> Vec<Frame>,
+    sink: &dyn Fn(&PanicInfo, Option<i64>) -> bool,
+) -> Vec<Frame> {
+    let mut snapshot = PanicInfo {
+        reason: reason.to_string(),
+        file: file.map(str::to_string),
+        line,
+        column,
+        timestamp: epoch_ms(),
+        frames: Vec::new(),
+    };
+    let header_time = snapshot.timestamp;
+    // A header that did not land (the path lock was busy, the write failed) is not
+    // there for the rewrite to check: then the rewrite is a plain write.
+    let landed = sink(&snapshot, None);
+    let frames = capture();
+    if !frames.is_empty() {
+        // Stamped again: recovery reads the age of the panic from it, and the
+        // capture above can take a while.
+        snapshot.timestamp = epoch_ms();
+        snapshot.frames = frames.clone();
+        sink(&snapshot, landed.then_some(header_time));
+    }
+    frames
+}
+
+/// Whether `existing` (what is on disk) is still the header written at
+/// `header_time` for the same panic (`own`: reason and location), or is gone: only then may the rewrite with frames
+/// replace it. Another panic's snapshot, written while this one captured its
+/// frames, is left alone.
+fn rewrite_may_replace(existing: Option<&PanicInfo>, header_time: i64, own: &PanicInfo) -> bool {
+    existing.is_none_or(|e| {
+        e.timestamp == header_time
+            && e.reason == own.reason
+            && e.file == own.file
+            && e.line == own.line
+            && e.column == own.column
+    })
+}
+
+/// Whether a snapshot file is on disk at the current snapshot path. A busy lock
+/// counts as "yes": another thread is writing one.
+fn snapshot_file_exists() -> bool {
+    match SNAPSHOT_PATH.try_lock() {
+        None => true,
+        Some(guard) => current_snapshot_path(&guard).is_some_and(|p| p.exists()),
+    }
+}
+
+/// Write `snapshot` to the snapshot path, if one is set in this fork epoch.
+/// `rewrite` is `Some(header time)` for the rewrite with frames. Returns whether it
+/// is stored. Best effort, and `try_lock` so a panic raised while the path is being
+/// set cannot deadlock the hook.
+fn write_snapshot(snapshot: &PanicInfo, rewrite: Option<i64>) -> bool {
+    match SNAPSHOT_PATH.try_lock() {
+        Some(guard) => current_snapshot_path(&guard)
+            .is_some_and(|path| write_snapshot_at(path, snapshot, rewrite)),
+        None => false,
+    }
+}
+
+/// [`write_snapshot`] to a known `path`.
+fn write_snapshot_at(path: &std::path::Path, snapshot: &PanicInfo, rewrite: Option<i64>) -> bool {
+    match rewrite {
+        Some(header_time) => {
+            let existing = PanicInfo::read_from(path);
+            if rewrite_may_replace(existing.as_ref(), header_time, snapshot) {
+                snapshot.rewrite_to(path).is_ok()
+            } else {
+                false
+            }
+        }
+        None => snapshot.write_to(path).is_ok(),
+    }
 }
 
 /// Run `f` inside a panic boundary. On a Rust panic the pre-unwind context is
@@ -315,6 +476,7 @@ where
 }
 
 fn report_caught(payload: &(dyn std::any::Any + Send)) {
+    HOOK_RAN.with(|ran| ran.set(false));
     let ctx = LAST_PANIC.with(|slot| slot.borrow_mut().take());
 
     // The observer persists a snapshot for EVERY panic (it can't know at hook
@@ -516,5 +678,251 @@ mod tests {
         assert!(!guard_active());
         let _ = guard(|| panic!("unwind through the guard"));
         assert!(!guard_active(), "depth restored on the panicking path");
+    }
+
+    #[test]
+    fn the_header_is_persisted_before_the_backtrace_is_captured() {
+        let writes = std::cell::RefCell::new(Vec::<(String, usize, bool)>::new());
+        let sink = |s: &PanicInfo, rewrite: Option<i64>| {
+            writes
+                .borrow_mut()
+                .push((s.reason.clone(), s.frames.len(), rewrite.is_some()));
+            true
+        };
+        let frames = persist_snapshot(
+            "header first",
+            Some("a.rs"),
+            7,
+            3,
+            || {
+                // A capture that dies here (it allocates and resolves symbols)
+                // must find the evidence already stored.
+                assert_eq!(
+                    *writes.borrow(),
+                    vec![("header first".to_string(), 0, false)]
+                );
+                vec![Frame {
+                    trace: "f".into(),
+                    hidden: false,
+                    data: FrameData {
+                        source: None,
+                        member_class: None,
+                        member: Some("f".into()),
+                        line: -1,
+                    },
+                }]
+            },
+            &sink,
+        );
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            *writes.borrow(),
+            vec![
+                ("header first".to_string(), 0, false),
+                ("header first".to_string(), 1, true)
+            ],
+            "the snapshot is then rewritten with the frames"
+        );
+    }
+
+    #[test]
+    fn a_rewrite_leaves_another_panics_snapshot_alone() {
+        let info = |reason: &str, timestamp| PanicInfo {
+            reason: reason.into(),
+            file: None,
+            line: 0,
+            column: 0,
+            timestamp,
+            frames: Vec::new(),
+        };
+        // Its own header, or nothing left (a caught panic deleted it): replace.
+        let own = info("a", 6);
+        assert!(rewrite_may_replace(Some(&info("a", 5)), 5, &own));
+        assert!(rewrite_may_replace(None, 5, &own));
+        // Another thread's panic wrote since: keep it.
+        assert!(!rewrite_may_replace(Some(&info("b", 9)), 5, &own));
+        assert!(!rewrite_may_replace(Some(&info("a", 9)), 5, &own));
+        // Same message and millisecond, another place in the code.
+        let mut elsewhere = info("a", 5);
+        elsewhere.line = 7;
+        assert!(!rewrite_may_replace(Some(&elsewhere), 5, &own));
+    }
+
+    #[test]
+    fn a_header_that_did_not_land_is_followed_by_a_plain_write() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let sink = |_: &PanicInfo, rewrite: Option<i64>| {
+            seen.borrow_mut().push(rewrite.is_some());
+            false
+        };
+        let frame = Frame {
+            trace: "f".into(),
+            hidden: false,
+            data: FrameData {
+                source: None,
+                member_class: None,
+                member: Some("f".into()),
+                line: -1,
+            },
+        };
+        persist_snapshot("x", None, 0, 0, || vec![frame], &sink);
+        assert_eq!(*seen.borrow(), vec![false, false]);
+    }
+
+    #[test]
+    fn write_snapshot_at_keeps_another_panics_snapshot_and_recreates_a_deleted_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "bugsee-panic-write-{}",
+            bugsee_core::util::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("panic_info.bgsfile");
+        let info = |reason: &str, timestamp| PanicInfo {
+            reason: reason.into(),
+            file: None,
+            line: 0,
+            column: 0,
+            timestamp,
+            frames: Vec::new(),
+        };
+        // Own header, then the rewrite replaces it.
+        assert!(write_snapshot_at(&path, &info("mine", 5), None));
+        assert!(write_snapshot_at(&path, &info("mine", 6), Some(5)));
+        assert_eq!(PanicInfo::read_from(&path).unwrap().timestamp, 6);
+        // Another panic wrote meanwhile: the rewrite leaves it.
+        assert!(write_snapshot_at(&path, &info("theirs", 9), None));
+        assert!(!write_snapshot_at(&path, &info("mine", 10), Some(5)));
+        assert_eq!(PanicInfo::read_from(&path).unwrap().reason, "theirs");
+        // A caught panic deleted it: the rewrite recreates it.
+        std::fs::remove_file(&path).unwrap();
+        assert!(write_snapshot_at(&path, &info("mine", 11), Some(5)));
+        assert_eq!(PanicInfo::read_from(&path).unwrap().reason, "mine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_notice_is_recorded_unless_all_three_conditions_hold() {
+        let r = "panic in a destructor during cleanup";
+        let core = Some("/rustc/x/library/core/src/panicking.rs");
+        assert!(should_skip_notice(r, core, true, || true));
+        assert!(
+            !should_skip_notice(r, core, false, || true),
+            "foreign exception"
+        );
+        assert!(
+            !should_skip_notice(r, core, true, || false),
+            "snapshot gone"
+        );
+        assert!(!should_skip_notice(r, Some("src/lib.rs"), true, || true));
+        // An ordinary panic never looks for the snapshot.
+        assert!(!should_skip_notice("boom", core, true, || unreachable!()));
+    }
+
+    #[test]
+    fn no_frames_means_one_write() {
+        let writes = std::cell::Cell::new(0);
+        let sink = |_: &PanicInfo, _: Option<i64>| {
+            writes.set(writes.get() + 1);
+            true
+        };
+        persist_snapshot("x", None, 0, 0, Vec::new, &sink);
+        assert_eq!(writes.get(), 1);
+    }
+
+    #[test]
+    fn only_the_runtimes_own_cut_short_notice_is_skipped() {
+        let core = Some("/rustc/abc/library/core/src/panicking.rs");
+        assert!(is_unwind_cut_short_notice(
+            "panic in a destructor during cleanup",
+            core
+        ));
+        assert!(is_unwind_cut_short_notice(
+            "panic in a function that cannot unwind",
+            Some(r"C:\rustc\library\core\src\panicking.rs")
+        ));
+        // The same words from user code are an ordinary panic.
+        assert!(!is_unwind_cut_short_notice(
+            "panic in a destructor during cleanup",
+            Some("src/main.rs")
+        ));
+        assert!(!is_unwind_cut_short_notice("boom", core));
+        assert!(!is_unwind_cut_short_notice(
+            "panic in a destructor during cleanup",
+            Some("x/mycore/src/panicking.rs")
+        ));
+        assert!(!is_unwind_cut_short_notice(
+            "panic in a destructor during cleanup",
+            None
+        ));
+    }
+
+    /// Pins that `payload_message` only downcasts (`&str` / `String`) and names
+    /// anything else. The panicking-`Display` scenarios themselves are the
+    /// `double_panic_display` and `panic_message_display_panics` end-to-end cases.
+    #[test]
+    fn a_payload_type_whose_display_panics_is_never_formatted() {
+        struct Hostile;
+        impl std::fmt::Display for Hostile {
+            fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                panic!("display of the payload panics")
+            }
+        }
+        let c = collector();
+        // A thread of its own name: other tests panic with non-string payloads too.
+        std::thread::Builder::new()
+            .name("hostile-display-payload".into())
+            // Not guarded: a worker thread that dies is reported with its name.
+            .spawn(|| std::panic::panic_any(Hostile))
+            .unwrap()
+            .join()
+            .expect_err("the thread panicked");
+        let found: Vec<_> = matching(&c, "Box<dyn Any>")
+            .into_iter()
+            .filter(|(_, _, thread)| thread.as_deref() == Some("hostile-display-payload"))
+            .collect();
+        assert_eq!(found.len(), 1, "the panic was reported once: {found:?}");
+    }
+
+    /// The runtime's notice is skipped only when the hook already ran for a panic
+    /// on this thread; one raised by a foreign exception has nothing before it.
+    #[test]
+    fn a_cut_short_notice_is_only_skippable_after_a_panic_on_this_thread() {
+        let _ = collector();
+        std::thread::spawn(|| {
+            assert!(!panicked_before_on_this_thread(), "fresh thread");
+            let _ = panic::catch_unwind(|| panic!("seen by the hook"));
+            assert!(panicked_before_on_this_thread(), "the hook ran here");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The check must still work while thread-locals with destructors (such as
+    /// `LAST_PANIC`) are being torn down, and a `guard` must clear it.
+    #[test]
+    fn the_prior_panic_check_survives_teardown_and_a_guard_clears_it() {
+        struct Probe(std::sync::mpsc::Sender<bool>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let _ = self.0.send(panicked_before_on_this_thread());
+            }
+        }
+        thread_local! {
+            static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };
+        }
+        let _ = collector();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Registered before `LAST_PANIC` (which the hook first uses), so it is
+            // destroyed after it: thread-locals go in reverse order of registration.
+            PROBE.with(|p| *p.borrow_mut() = Some(Probe(tx)));
+            let _ = guard(|| panic!("consumed by a guard"));
+            assert!(!panicked_before_on_this_thread(), "a guard clears it");
+            let _ = panic::catch_unwind(|| panic!("left set"));
+            assert!(panicked_before_on_this_thread());
+        })
+        .join()
+        .unwrap();
+        assert!(rx.recv().unwrap(), "readable during thread-local teardown");
     }
 }

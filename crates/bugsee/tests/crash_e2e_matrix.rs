@@ -91,7 +91,49 @@ fn fault_breakpoint() {
     }
 }
 
+/// Panics from its destructor: a second panic while the first is unwinding.
+struct PanicOnDrop(&'static str);
+impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+        panic!("{}", self.0);
+    }
+}
+
+/// A value whose `Display` panics, so formatting a panic message built from it
+/// panics too.
+struct PanicOnDisplay;
+impl std::fmt::Display for PanicOnDisplay {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        panic!("display of the panic message panics")
+    }
+}
+
+/// Panics from its destructor with a message whose formatting panics.
+struct PanicOnDropDisplay;
+impl Drop for PanicOnDropDisplay {
+    fn drop(&mut self) {
+        panic!("{}", PanicOnDisplay);
+    }
+}
+
+/// An unwinding panic that reaches a frame that cannot unwind, which makes the
+/// runtime raise its own "cannot unwind" panic and abort.
+#[inline(never)]
+extern "C-unwind" fn panics_unwinding() {
+    panic!("{PANIC_TEXT}-through-ffi");
+}
+#[inline(never)]
+extern "C" fn cannot_unwind() {
+    panics_unwinding();
+}
+
 fn run_child(kind: &str, dir: &str) -> ! {
+    // A hook another component installed BEFORE the SDK, which the SDK chains to
+    // and which itself panics (a panic inside the hook chain aborts the process).
+    // Pins that the snapshot is persisted before the chained hook runs.
+    if kind == "panic_in_chained_hook" {
+        std::panic::set_hook(Box::new(|_| panic!("a chained hook panics too")));
+    }
     let guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(dir)
@@ -165,6 +207,27 @@ fn run_child(kind: &str, dir: &str) -> ! {
             }));
             let _ = std::thread::spawn(|| panic!("{PANIC_TEXT}")).join();
         }
+        // A second panic while the first is unwinding (a destructor that panics):
+        // the runtime aborts. The snapshot must name a panic the user wrote, not
+        // the runtime's "panic in a destructor during cleanup" notice.
+        "double_panic" => {
+            let _destructor = PanicOnDrop("bugsee-e2e-second-panic");
+            panic!("{PANIC_TEXT}");
+        }
+        // The same, where formatting the second panic's message itself panics.
+        "double_panic_display" => {
+            let _destructor = PanicOnDropDisplay;
+            panic!("{PANIC_TEXT}");
+        }
+        // The runtime's own "cannot unwind" notice must not replace the panic
+        // that was unwinding.
+        "panic_through_nounwind_frame" => cannot_unwind(),
+        // Another component's hook, chained after ours, panics.
+        "panic_in_chained_hook" => panic!("{PANIC_TEXT}"),
+        // The panic MESSAGE cannot be formatted: the runtime formats it inside
+        // its hook region and aborts before any hook runs, so nothing in-process
+        // can name this panic.
+        "panic_message_display_panics" => panic!("{PANIC_TEXT} {}", PanicOnDisplay),
         // Dies without running any destructor: no clean shutdown, no signal.
         "exit_without_shutdown" => std::process::exit(3),
         other => panic!("unknown crash kind {other}"),
@@ -186,6 +249,8 @@ enum Expect {
     Native(&'static str),
     /// Managed panic event carrying [`PANIC_TEXT`].
     Panic,
+    /// Managed panic event whose reason contains this text.
+    PanicNamed(&'static str),
     /// "Application terminated abnormally" — a session that just stopped.
     AbnormalExit,
     /// Platform-dependent: any of these is an acceptable, honest report.
@@ -197,6 +262,42 @@ enum Expect {
 struct Case {
     kind: &'static str,
     expect: Expect,
+}
+
+/// A case whose process dies by the runtime's abort after a panic hook ran, and
+/// whose report must name the panic containing `text`.
+fn abort_case(kind: &'static str, text: &'static str) -> Case {
+    Case {
+        kind,
+        expect: Expect::PanicNamed(text),
+    }
+}
+
+/// The text the panic snapshot the dying child leaves must contain, when `expect`
+/// calls for a panic report.
+fn snapshot_text(expect: Expect) -> Option<&'static str> {
+    match expect {
+        Expect::Panic => Some(PANIC_TEXT),
+        Expect::PanicNamed(text) => Some(text),
+        Expect::OneOf(options) => options.iter().find_map(|o| snapshot_text(*o)),
+        _ => None,
+    }
+}
+
+/// The reason of the panic snapshot under `dir`, if the child left one.
+fn snapshot_reason(dir: &std::path::Path) -> Option<String> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = snapshot_reason(&path) {
+                return Some(found);
+            }
+        } else if path.file_name().is_some_and(|n| n == "panic_info.bgsfile") {
+            let value: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+            return value["reason"].as_str().map(str::to_string);
+        }
+    }
+    None
 }
 
 fn cases() -> Vec<Case> {
@@ -269,6 +370,28 @@ fn cases() -> Vec<Case> {
     v.push(Case {
         kind: "aborting_panic_slow",
         expect: Expect::Panic,
+    });
+
+    // A panic raised while the SDK's own hook is already handling one, or while
+    // another is unwinding. Each kills the process through the runtime's abort, and
+    // each must still leave a report that names the panic.
+    v.push(abort_case("double_panic", "bugsee-e2e-second-panic"));
+    // The second panic's message cannot be formatted, so no hook runs for it; the
+    // first panic's snapshot is what remains (a pin: the old hook behaved alike).
+    v.push(abort_case("double_panic_display", PANIC_TEXT));
+    v.push(abort_case("panic_through_nounwind_frame", "-through-ffi"));
+    v.push(abort_case("panic_in_chained_hook", PANIC_TEXT));
+    // Known limit, pinned: a panic whose message cannot be formatted aborts
+    // before any hook runs, so the honest report is the abort itself.
+    #[cfg(unix)]
+    v.push(Case {
+        kind: "panic_message_display_panics",
+        expect: Expect::Native("SIGABRT"),
+    });
+    #[cfg(windows)]
+    v.push(Case {
+        kind: "panic_message_display_panics",
+        expect: Expect::OneOf(&[Expect::Native("SIGABRT"), Expect::AbnormalExit]),
     });
     v
 }
@@ -343,7 +466,11 @@ fn check(expect: Expect, crash: &Value) -> Result<(), String> {
             }
             Ok(())
         }
-        Expect::Panic => {
+        Expect::Panic | Expect::PanicNamed(_) => {
+            let text = match expect {
+                Expect::PanicNamed(t) => t,
+                _ => PANIC_TEXT,
+            };
             if crash["exception_type"] != "exception" {
                 return Err(format!("not a managed event: {crash}"));
             }
@@ -351,7 +478,7 @@ fn check(expect: Expect, crash: &Value) -> Result<(), String> {
                 return Err(format!("not a panic: {}", crash["exception"]));
             }
             let reason = crash["exception"]["reason"].as_str().unwrap_or_default();
-            if !reason.contains(PANIC_TEXT) {
+            if !reason.contains(text) {
                 return Err(format!("panic message lost: {reason:?}"));
             }
             Ok(())
@@ -390,6 +517,39 @@ fn crash_info_files(dir: &std::path::Path) -> String {
     }
 }
 
+/// Every file under `dir` with its size, and the panic snapshot's text if there is
+/// one (diagnostics only: says what the dying child left for recovery to find).
+fn evidence_listing(dir: &std::path::Path) -> String {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out);
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if path.file_name().is_some_and(|n| n == "panic_info.bgsfile") {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let head: String = text.chars().take(160).collect();
+                out.push(format!("{rel} ({len} bytes): {head}"));
+            } else {
+                out.push(format!("{rel} ({len} bytes)"));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(dir, dir, &mut found);
+    found.join("\n      ")
+}
+
 fn run_case(case: &Case) -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!(
         "bugsee-crash-e2e-{}-{}",
@@ -415,7 +575,25 @@ fn run_case(case: &Case) -> Result<(), String> {
         // What the dying child left on disk, kept for the failure message:
         // recovery consumes it, and "no frames" alone does not say whether the
         // handler never ran, ran without unwinding, or was killed mid-write.
-        let left_behind = crash_info_files(&dir);
+        let left_behind = format!(
+            "{}\n    files the child left:\n      {}",
+            crash_info_files(&dir),
+            evidence_listing(&dir)
+        );
+
+        // The panic's evidence is on disk the moment the child dies, whatever
+        // recovery later makes of it.
+        if let Some(text) = snapshot_text(case.expect) {
+            match snapshot_reason(&dir) {
+                Some(reason) if reason.contains(text) => {}
+                other => {
+                    return Err(format!(
+                        "the panic snapshot does not name {text:?}: {other:?}\n    files the child left:\n      {}",
+                        evidence_listing(&dir)
+                    ))
+                }
+            }
+        }
 
         // --- relaunch: exactly one usable report ---------------------------
         let mut bundles = relaunch_and_collect(&dir);
