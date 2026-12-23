@@ -1,0 +1,53 @@
+# cargo-deny policy. CI runs `bans licenses sources` as a blocking job and
+# `advisories` as a separate, non-blocking one (the advisory database is live).
+#
+# The SDK ships inside other people's binaries, so what it depends on is part of
+# what it promises: licences must be redistributable with attribution, known
+# advisories must not ship silently, and every crate must come from crates.io.
+
+[graph]
+# No `targets` list: every target is checked, not just the host. The crash path
+# has per-OS dependencies, and a licence or advisory in a Windows-only crate
+# still ships. All features on, for the same reason.
+all-features = true
+# Dev-dependencies (test helpers, for example the symbolication check) are not
+# in a host binary, so they are not gated here.
+exclude-dev = true
+
+[licenses]
+# Permissive licences only. MIT and Apache-2.0 are the posture for the whole
+# dependency tree (the repository itself is MIT); anything else is a deliberate
+# addition to this list, with a reason in the commit that adds it.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+
+[advisories]
+# Vulnerabilities and yanked crates fail the check. Unmaintained and unsound
+# notices fail only for crates this workspace depends on directly (the
+# cargo-deny default); for transitive crates they are not reported.
+yanked = "deny"
+unmaintained = "workspace"
+unsound = "workspace"
+
+[bans]
+# Duplicate versions are reported so they stay visible; the platform crates
+# (`windows-sys`, `getrandom`, `syn`) legitimately appear more than once.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

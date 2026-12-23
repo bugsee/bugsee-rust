@@ -12,7 +12,7 @@ built in **Bugsee mobile-SDK style**, producing **backend-compatible report bund
 that ingest into the existing appserver/viewer unchanged. Design + decision log live
 in [`DESIGN.md`](./DESIGN.md); the wire contract is `bugsee/specs` (`sdk/reporting/`).
 
-## Crates (9)
+## Crates (10)
 
 | Crate | Role |
 |---|---|
@@ -21,6 +21,7 @@ in [`DESIGN.md`](./DESIGN.md); the wire contract is `bugsee/specs` (`sdk/reporti
 | `bugsee-panic` | Chained global panic observer + `catch_unwind` boundary guards. |
 | `bugsee-native-api` | Dependency-free contract for native fatal-crash backends (`CrashBackend`, `BackendGuard`, `BackendConfig`). Backend crates — in-process, and planned PLCrashReporter (Apple mobile) and Crashpad (Android) — depend on this, not on the SDK or each other. |
 | `bugsee-native` | Native fatal-crash handler (POSIX signal on Linux/Android/macOS, own exception filter + CRT hooks on Windows) → allocation-free marker + frame capture + code-id-bearing module map (Mach-O `LC_UUID`, GNU build-id, PE CodeView) for next-launch recovery. |
+| `bugsee-monitor` | Out-of-process crash monitor (under construction): the dump engine contract with its per-dump size cap, and the platform support probe. Opt-in `out-of-process` feature of `bugsee`; Android and iOS compile it as an unsupported stub. |
 | `bugsee` | Public facade + default `ureq` HTTP transport + APM. |
 | `bugsee-reqwest` | `reqwest` network-capture middleware (sanitized). |
 | `bugsee-tracing` | `tracing` `Layer`. |

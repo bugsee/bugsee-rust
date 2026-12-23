@@ -174,6 +174,7 @@ dependencies = [
  "backtrace",
  "bugsee-core",
  "bugsee-evidence",
+ "bugsee-monitor",
  "bugsee-native",
  "bugsee-native-api",
  "bugsee-panic",
@@ -225,6 +226,13 @@ dependencies = [
  "log",
  "serde_json",
  "zip 9.9.0",
+]
+
+[[package]]
+name = "bugsee-monitor"
+version = "0.1.0"
+dependencies = [
+ "bugsee-native-api",
 ]
 
 [[package]]

@@ -68,6 +68,11 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # The out-of-process monitor is an opt-in feature of the facade: build and lint
+      # it with the feature on, on every OS (it is a stub where it cannot run).
+      - name: Lint with the out-of-process feature
+        run: cargo clippy -p bugsee -p bugsee-monitor --features bugsee/out-of-process --all-targets -- -D warnings
+
       # Shipped builds are optimised, and the handler's stack footprint is what
       # decides whether a small alternate stack is enough; debug needs about twice
       # as much. Run the signal-handler suite in release too.
@@ -99,6 +104,31 @@ jobs:
       - name: Check C header / exported symbols
         if: matrix.os == 'ubuntu-latest'
         run: scripts/ffi-header.sh check
+
+  # Licences, bans and sources of everything that ships in a host binary (policy
+  # in deny.toml). Blocking: these only change when the dependency graph does.
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check bans licenses sources
+
+  # Advisories come from a live database, so a new advisory can turn this red on a
+  # PR that changed nothing. Reported, never blocking.
+  deny-advisories:
+    name: cargo deny advisories (non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
 
   # What ships to Mac App Store / sandboxed apps is the C ABI library, so check
   # THAT binary's imports rather than inferring from tests: no `dlsym` (the way
@@ -208,8 +238,13 @@ jobs:
           echo "AR_aarch64_linux_android=$BIN/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
 
-      - name: Clippy (core, native, ffi)
-        run: cargo clippy --target "$TARGET" -p bugsee-evidence -p bugsee-core -p bugsee-native -p bugsee-ffi --all-targets -- -D warnings
+      - name: Clippy (core, native, monitor, ffi)
+        run: cargo clippy --target "$TARGET" -p bugsee-evidence -p bugsee-core -p bugsee-native -p bugsee-monitor -p bugsee-ffi --all-targets -- -D warnings
+
+      # The monitor does not run on Android: with the feature on it must still
+      # compile, as the unsupported stub.
+      - name: Check with the out-of-process feature
+        run: cargo check --target "$TARGET" -p bugsee --features out-of-process
 
       # Linking the cdylib proves the whole dependency graph (including the C
       # code in zstd-sys) cross-compiles, which clippy alone does not.
@@ -239,8 +274,11 @@ jobs:
         with:
           key: ios-${{ matrix.target }}
 
-      - name: Clippy (core, native, ffi)
-        run: cargo clippy --target ${{ matrix.target }} -p bugsee-evidence -p bugsee-core -p bugsee-native -p bugsee-ffi --all-targets -- -D warnings
+      - name: Clippy (core, native, monitor, ffi)
+        run: cargo clippy --target ${{ matrix.target }} -p bugsee-evidence -p bugsee-core -p bugsee-native -p bugsee-monitor -p bugsee-ffi --all-targets -- -D warnings
+
+      - name: Check with the out-of-process feature
+        run: cargo check --target ${{ matrix.target }} -p bugsee --features out-of-process
 
       - name: Build C ABI (staticlib)
         run: cargo build --release --target ${{ matrix.target }} -p bugsee-ffi
