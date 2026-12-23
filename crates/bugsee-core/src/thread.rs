@@ -16,7 +16,8 @@
 //!
 //! A thread started once per process takes the hook as it stands then: the crash
 //! flush helper, for one, is prepared only if the first launch had native capture
-//! on.
+//! on. (The termination watcher is the one exception: it can start before any
+//! launch, so it prepares itself directly.)
 
 use std::io;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -82,6 +83,10 @@ mod tests {
     #[test]
     fn library_code_spawns_only_through_the_helper() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        // Only meaningful in the workspace (a published copy sits among unrelated crates).
+        if !crates.join("bugsee-core/src/thread.rs").is_file() {
+            return;
+        }
         let mut stray = Vec::new();
         for entry in std::fs::read_dir(&crates).unwrap().flatten() {
             let src = entry.path().join("src");

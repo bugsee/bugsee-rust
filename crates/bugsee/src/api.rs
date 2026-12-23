@@ -1131,6 +1131,10 @@ fn revive_after_fork(epoch: u64) {
                 *NATIVE.lock() = Some(handler);
             }
         }
+        // The inherited hook only makes sense while a handler is installed.
+        if NATIVE.lock().is_none() {
+            bugsee_core::thread::set_prepare_hook(None);
+        }
     }
     #[cfg(feature = "panic")]
     if recorder.storage_mode() == StorageMode::Disk {

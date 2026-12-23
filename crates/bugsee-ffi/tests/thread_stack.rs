@@ -14,7 +14,7 @@
 
 use bugsee_ffi::*;
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 mod unix {
     use super::*;
     use std::ffi::CString;

@@ -637,7 +637,7 @@ BugseeStatus bugsee_shutdown(uint32_t timeout_ms);
    host-made stack smaller than the SDK's own gives no guarantee of capture,
    and the call cannot tell).
    `UNSUPPORTED` when there is nothing to set up on this platform (Windows,
-   iOS and any other target without native capture, or a build without it);
+   iOS and any other target without native capture);
    the call is then a harmless no-op, so treat it as success.
    `INTERNAL_ERROR` (with `bugsee_last_error`) when the stack could not be
    set up (out of memory or address space, or refused by the kernel).
