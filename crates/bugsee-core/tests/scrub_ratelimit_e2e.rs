@@ -213,7 +213,10 @@ fn scrubbing_can_be_switched_off() {
     r.report(dirty_meta(IssueType::Bug), None);
     assert!(r.flush(Duration::from_secs(10)));
     let body = String::from_utf8_lossy(&transport.created_requests.lock().unwrap()[0]).into_owned();
-    assert!(body.contains("alice.smith@corp-example.com"));
+    assert!(
+        body.contains("alice.smith@corp-example.com"),
+        "the seeded email should be kept with scrubbing off"
+    );
 }
 
 #[test]
@@ -277,7 +280,7 @@ fn error_storm_is_bounded_crashes_survive_and_drops_are_summarised() {
             (Some("error"), Some("hot")) => hot_admitted += 1,
             (Some("error"), Some("other")) => other += 1,
             (Some("crash"), _) => crashes += 1,
-            _ => panic!("unexpected report {req}"),
+            (kind, sig) => panic!("unexpected report: type {kind:?}, signature {sig:?}"),
         }
     }
     // (Fewer than 256 reports are in flight, so nothing is dropped unreported.)
