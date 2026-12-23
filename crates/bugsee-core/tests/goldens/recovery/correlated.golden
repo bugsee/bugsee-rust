@@ -63,4 +63,23 @@ ReportMeta {
 type=minidump filename=<RANDOM>.minidump data=4d444d5000676f6c64656e2d6d696e6964756d702d6279746573
 
 == session_app ==
-None
+Some(
+    App {
+        package_id: Some(
+            "golden-app",
+        ),
+        version: Some(
+            "1.2.3",
+        ),
+        build: Some(
+            "456",
+        ),
+        uptime_s: None,
+        debugger_attached: None,
+        debug: None,
+        extension: None,
+        locale: None,
+        dt_xcode: None,
+        dt_sdk_name: None,
+    },
+)

@@ -340,6 +340,7 @@ fn native() {
             crash_info: Some(SEGV_INFO),
             modules: Some(MODULES),
             minidump: Some(MINIDUMP),
+            context: true,
             ..Default::default()
         },
     );
@@ -402,6 +403,7 @@ fn correlated() {
             crash_info: Some(ABRT_INFO),
             minidump: Some(MINIDUMP),
             panic: Some(panic_snapshot()),
+            context: true,
             ..Default::default()
         },
     );
@@ -414,6 +416,7 @@ fn fatal_panic() {
         Evidence {
             panic: Some(panic_snapshot()),
             unwinding: true,
+            context: true,
             ..Default::default()
         },
     );

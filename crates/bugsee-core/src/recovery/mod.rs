@@ -82,8 +82,8 @@ pub struct RecoveredReport {
     pub crash_json: Vec<u8>,
     /// Native artifacts (e.g. minidump) to bundle alongside.
     pub extra_files: Vec<ExtraFile>,
-    /// The application identity of the session that died, when the report is an
-    /// abnormal exit and the session left one. The caller reports the release
+    /// The application identity of the session that died, when the session
+    /// left one, whatever way it died. The caller reports the release
     /// that actually ended, not the one now running.
     pub session_app: Option<crate::model::environment::App>,
 }

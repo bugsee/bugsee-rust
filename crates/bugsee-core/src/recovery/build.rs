@@ -101,7 +101,7 @@ pub fn build_report_with(
         // ...unless the session kept capturing long after the snapshot, in
         // which case the panic was survived and something else ended it.
         (false, Some(info)) if panic_is_recent(evidence, &info) => {
-            build_fatal_panic(info, timestamp)
+            build_fatal_panic(evidence, info, timestamp)
         }
         (false, Some(_)) | (false, None) => build_abnormal_exit(evidence, timestamp),
     }
@@ -111,8 +111,12 @@ pub fn build_report_with(
 /// managed shape as the aborting-panic path ([`build_correlated`]) — the two
 /// differ only in how the process died, which the contract does not encode for
 /// a managed variant.
-fn build_fatal_panic(info: PanicInfo, timestamp: i64) -> RecoveredReport {
-    build_managed_panic(info, timestamp, Vec::new())
+fn build_fatal_panic(
+    evidence: &ResolvedEvidence,
+    info: PanicInfo,
+    timestamp: i64,
+) -> RecoveredReport {
+    build_managed_panic(evidence, info, timestamp, Vec::new())
 }
 
 fn read_modules_of(evidence: &ResolvedEvidence) -> Vec<ModuleEntry> {
@@ -197,7 +201,7 @@ fn build_correlated(
     info: PanicInfo,
     timestamp: i64,
 ) -> RecoveredReport {
-    build_managed_panic(info, timestamp, read_minidump(evidence, options))
+    build_managed_panic(evidence, info, timestamp, read_minidump(evidence, options))
 }
 
 /// The managed panic report both panic branches build: one crash event carrying
@@ -205,6 +209,7 @@ fn build_correlated(
 /// (matches the live `build_panic` path and the contract; the SIGABRT of an
 /// aborting panic is implied).
 fn build_managed_panic(
+    evidence: &ResolvedEvidence,
     info: PanicInfo,
     timestamp: i64,
     extra_files: Vec<ExtraFile>,
@@ -239,7 +244,9 @@ fn build_managed_panic(
         meta: crash_meta(vec![signature], TriggerType::Crash),
         crash_json: crash.to_bytes().unwrap_or_default(),
         extra_files,
-        session_app: None,
+        session_app: saved_app(crate::context::SessionContext::read(
+            &evidence.generation_dir,
+        )),
     }
 }
 
@@ -300,6 +307,18 @@ pub fn reported_exit_domain(class: ExitClass) -> String {
         }
         other => other.domain(),
     }
+}
+
+/// The application identity the dead session saved, for every kind of report: a
+/// recovered crash belongs to the release that died, which after an update is not
+/// the one now running. An identity with neither a version nor a build says
+/// nothing.
+fn saved_app(
+    context: Option<crate::context::SessionContext>,
+) -> Option<crate::model::environment::App> {
+    context
+        .map(|c| c.app)
+        .filter(|a| a.version.is_some() || a.build.is_some())
 }
 
 /// An abnormal termination: the process just stopped. The crash document and its
@@ -391,10 +410,7 @@ fn build_abnormal_exit(evidence: &ResolvedEvidence, timestamp: i64) -> Recovered
         meta,
         crash_json: crash.to_bytes().unwrap_or_default(),
         extra_files: Vec::new(),
-        // An identity with neither a version nor a build says nothing.
-        session_app: context
-            .map(|c| c.app)
-            .filter(|a| a.version.is_some() || a.build.is_some()),
+        session_app: saved_app(context),
     }
 }
 
@@ -498,7 +514,9 @@ fn build_native(
         meta,
         crash_json,
         extra_files: read_minidump(evidence, options),
-        session_app: None,
+        session_app: saved_app(crate::context::SessionContext::read(
+            &evidence.generation_dir,
+        )),
     }
 }
 
