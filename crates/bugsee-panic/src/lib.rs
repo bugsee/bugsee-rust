@@ -481,13 +481,27 @@ impl OuterPanic {
     fn capture() -> OuterPanic {
         // Blocking lock, as in `report_caught`: nothing on this path runs inside
         // the panic hook.
-        let snapshot = current_snapshot_path(&SNAPSHOT_PATH.lock())
+        let on_disk = current_snapshot_path(&SNAPSHOT_PATH.lock())
             .and_then(|path| PanicInfo::read_from(path));
+        // The file is one per process: keep it only when it is THIS thread's
+        // panic (the context its hook stored), not another thread's.
+        let snapshot = LAST_PANIC
+            .try_with(|slot| {
+                slot.try_borrow()
+                    .ok()
+                    .and_then(|last| owned_snapshot(on_disk, last.as_ref()))
+            })
+            .unwrap_or(None);
         OuterPanic {
             snapshot,
             hook_ran: panicked_before_on_this_thread(),
         }
     }
+}
+
+/// `on_disk`, when it is the snapshot of the panic whose context is `last`.
+fn owned_snapshot(on_disk: Option<PanicInfo>, last: Option<&CapturedContext>) -> Option<PanicInfo> {
+    on_disk.filter(|d| last.is_some_and(|c| is_snapshot_of(d, c)))
 }
 
 /// Whether the outer panic's snapshot may be written back over what is on disk
@@ -548,7 +562,12 @@ fn report_caught(payload: &(dyn std::any::Any + Send), outer: Option<OuterPanic>
         match outer.as_ref().and_then(|o| o.snapshot.as_ref()) {
             Some(kept) => {
                 if may_restore_outer(PanicInfo::read_from(path).as_ref(), ctx.as_ref()) {
-                    let _ = kept.write_to(path);
+                    // Neither write landing leaves the nested panic's snapshot, which
+                    // would name a panic that was caught: delete it, as without an
+                    // outer panic.
+                    if kept.write_to(path).is_err() {
+                        let _ = std::fs::remove_file(path);
+                    }
                 }
             }
             None => {
@@ -912,6 +931,29 @@ mod tests {
         on_disk.reason = "outer".into();
         assert!(!is_snapshot_of(&on_disk, &ctx), "another panic");
         assert!(!may_restore_outer(Some(&on_disk), Some(&ctx)));
+    }
+
+    #[test]
+    fn only_this_threads_own_snapshot_is_kept_as_the_outer_one() {
+        let ctx = CapturedContext {
+            reason: "outer".into(),
+            file: Some("a.rs".into()),
+            line: 1,
+            column: 2,
+            frames: Vec::new(),
+        };
+        let snap = |reason: &str| PanicInfo {
+            reason: reason.into(),
+            file: Some("a.rs".into()),
+            line: 1,
+            column: 2,
+            timestamp: 1,
+            frames: Vec::new(),
+        };
+        assert!(owned_snapshot(Some(snap("outer")), Some(&ctx)).is_some());
+        assert!(owned_snapshot(Some(snap("other thread")), Some(&ctx)).is_none());
+        assert!(owned_snapshot(Some(snap("outer")), None).is_none());
+        assert!(owned_snapshot(None, Some(&ctx)).is_none());
     }
 
     #[test]
