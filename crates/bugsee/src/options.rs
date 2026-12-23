@@ -157,9 +157,12 @@ impl LaunchOptions {
     /// native crash capture off, for a host that owns it; the SDK logs a warning.
     ///
     /// `DEFAULT` counts only when it is the sole bit set, bits for kinds the SDK
-    /// does not support yet are dropped (so `ALL` means every kind supported today,
-    /// and more as they are added), and a non-zero value with no supported bit
-    /// means every supported kind. See [`CrashSignals::resolve`]. The set is fixed once the handler is installed
+    /// does not support yet are dropped (so `ALL` means every default kind supported
+    /// today, and more as they are added; it leaves out the opt-in `QUIT` and
+    /// `PIPE`), and a non-zero value with no supported bit means every default
+    /// kind. A value that names only kinds with no meaning on the platform (`SYS`
+    /// alone on Windows) selects nothing there, like `NONE`. See
+    /// [`CrashSignals::resolve`]. The set is fixed once the handler is installed
     /// and it cannot be changed while the SDK is running; a new set takes effect
     /// only on a launch after the SDK was stopped.
     ///
@@ -181,8 +184,10 @@ impl LaunchOptions {
     /// restores the default action (a C or C++ program, or an interpreter embedding
     /// the SDK through the C ABI). For all three, a signal whose disposition is
     /// `SIG_IGN` when the SDK installs is left ignored, and a handler already
-    /// installed for `QUIT` or `PIPE` is chained to. The three have no effect on
-    /// Windows. There is no `SIGHUP` kind.
+    /// installed for `QUIT` or `PIPE` is chained to: that costs a small crash-marker
+    /// write and delete for every such signal, so an opt-in `PIPE` in a server that
+    /// takes many broken-pipe signals pays it each time. The three have no effect
+    /// on Windows. There is no `SIGHUP` kind.
     ///
     /// Leaving out `ABRT` also means the `abort()` that ends a stack overflow
     /// handled by Rust's own handler is not seen. On Unix that overflow report can

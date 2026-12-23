@@ -223,31 +223,13 @@ mod imp {
         ) -> std::io::Result<Box<dyn bugsee_native_api::BackendGuard>> {
             // `NONE` installs nothing at all (the facade does not even ask), so the
             // configured sinks and observers are never called.
-            let signals = effective_signals(config.crash_signals.resolve());
+            let signals = crate::effective_signals(config.crash_signals.resolve());
             if signals == CrashSignals::NONE {
                 return Ok(Box::new(NoopGuard));
             }
             let guard = install_in_process(config, signals)?;
             Ok(Box::new(guard))
         }
-    }
-
-    /// The part of a resolved selection that means something on this target.
-    ///
-    /// `SYS`, `QUIT` and `PIPE` are POSIX signals: on Windows they are dropped (the
-    /// six fault kinds keep their meaning). `QUIT` is dropped on Android too, where
-    /// the runtime (ART) owns `SIGQUIT` for thread dumps and a handler of ours would
-    /// compete with it. A selection that is left with nothing installs nothing, as
-    /// `NONE` does; it is not widened to every kind the way a value with no
-    /// supported bit is.
-    fn effective_signals(resolved: CrashSignals) -> CrashSignals {
-        #[cfg(windows)]
-        let bits = resolved.bits() & 0x3F;
-        #[cfg(target_os = "android")]
-        let bits = resolved.bits() & !CrashSignals::QUIT.bits();
-        #[cfg(not(any(windows, target_os = "android")))]
-        let bits = resolved.bits();
-        CrashSignals::from_bits(bits)
     }
 
     /// The marker path the handler writes to, behind an atomic so [`rebind`] can
@@ -2679,6 +2661,11 @@ mod imp {
         ///   blocked call and resumes, and it expects to run first, with its own
         ///   register edits intact; chaining through us would only add a recorded
         ///   "fault" that is retracted again. So it is skipped, not chained.
+        ///   Android is the exception: its system linker puts the platform's crash
+        ///   dumper on `SIGSYS` (with the fault signals) in every process, so a
+        ///   handler there is the platform's, not a sandbox's, and `SIGSYS` is
+        ///   chained to it like the faults are. (This is also where the app
+        ///   `seccomp` policy raises `SIGSYS`, so skipping would defeat the bit.)
         ///
         /// `SIGQUIT` and `SIGPIPE` with a handler are NOT skipped: they are chained
         /// to like the fault signals (the SDK records, calls the handler, and drops
@@ -2689,7 +2676,10 @@ mod imp {
                 return false;
             }
             let h = cur.sa_sigaction;
-            h == libc::SIG_IGN || (SIGNALS[i] == libc::SIGSYS && h != libc::SIG_DFL)
+            h == libc::SIG_IGN
+                || (SIGNALS[i] == libc::SIGSYS
+                    && !cfg!(target_os = "android")
+                    && h != libc::SIG_DFL)
         }
         /// Which entries of [`SIGNALS`] the SDK has taken over and not handed back:
         /// `PREVIOUS` is valid for these. Written under `STATE`; read by the crash path.
@@ -2911,6 +2901,15 @@ mod imp {
         unsafe fn is_sent(info: *const libc::siginfo_t, uc: *const libc::c_void) -> bool {
             // SAFETY: per the contract.
             let code = unsafe { (*info).si_code };
+            // `SIGQUIT` and `SIGPIPE` are never a fault of the interrupted
+            // instruction: a terminal's Ctrl-\ arrives with a kernel code (`SI_KERNEL`
+            // on Linux) and a broken pipe with whatever the kernel gives it, so the
+            // code says nothing. They count as sent: the host's handler returning
+            // is the end of them, never a retry that faults again.
+            // SAFETY: per the contract.
+            if matches!(unsafe { (*info).si_signo }, libc::SIGQUIT | libc::SIGPIPE) {
+                return true;
+            }
             #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
             {
                 // SAFETY: per the contract.
@@ -3210,6 +3209,7 @@ mod imp {
                 libc::sigemptyset(&mut sa.sa_mask);
                 sa.sa_sigaction = handler as *const () as usize;
                 sa.sa_flags = libc::SA_ONSTACK | libc::SA_SIGINFO;
+                let base_flags = sa.sa_flags;
                 let before = ARMED_MASK.load(Ordering::Acquire);
                 let selected_before = SELECTED_MASK.load(Ordering::Acquire);
                 let mut now = before;
@@ -3242,6 +3242,16 @@ mod imp {
                     // signal until the call below installs it, and from then on a
                     // fault must be recorded, not passed on. (Rolled back on failure.)
                     SELECTED_MASK.fetch_or(bit, Ordering::AcqRel);
+                    // The optional signals arrive asynchronously and interrupt
+                    // blocking calls, so the chained host's `SA_RESTART` is kept:
+                    // without it a `read` or `accept` its handler would have
+                    // restarted fails with `EINTR` once we sit in front of it.
+                    sa.sa_flags = base_flags
+                        | if i >= FIRST_OPTIONAL {
+                            cur.sa_flags & libc::SA_RESTART
+                        } else {
+                            0
+                        };
                     if ours {
                         // Already ours (a host that sat on top put it back): keep
                         // the saved disposition, or the handler would chain to
@@ -4617,6 +4627,24 @@ pub use bugsee_native_api::{
 };
 
 use std::path::PathBuf;
+
+/// The part of a resolved selection that means something on this target.
+///
+/// `SYS`, `QUIT` and `PIPE` are POSIX signals: on Windows they are dropped (the
+/// six fault kinds keep their meaning). `QUIT` is dropped on Android too, where
+/// the runtime (ART) owns `SIGQUIT` for thread dumps and a handler of ours would
+/// compete with it. A selection that is left with nothing installs nothing, as
+/// `NONE` does; it is not widened to every kind the way a value with no
+/// supported bit is. The facade uses this to warn about such a selection.
+pub fn effective_signals(resolved: CrashSignals) -> CrashSignals {
+    #[cfg(windows)]
+    let bits = resolved.bits() & 0x3F;
+    #[cfg(target_os = "android")]
+    let bits = resolved.bits() & !CrashSignals::QUIT.bits();
+    #[cfg(not(any(windows, target_os = "android")))]
+    let bits = resolved.bits();
+    CrashSignals::from_bits(bits)
+}
 
 /// Keeps the native crash handler installed for its lifetime.
 pub struct NativeHandler {

@@ -99,6 +99,8 @@ fn fault(kind: &str) {
             "quit" => {
                 libc::raise(libc::SIGQUIT);
             }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            "quit_kernel" => fault_kernel_quit(),
             #[cfg(unix)]
             "pipe" => fault_broken_pipe(),
             other => panic!("unknown kind {other}"),
@@ -166,6 +168,29 @@ unsafe fn fault_bad_syscall() {
             "seccomp filter"
         );
         libc::syscall(libc::SYS_getppid);
+    }
+}
+
+/// `SIGQUIT` the way a terminal's Ctrl-\\ delivers it: with a kernel `si_code`
+/// (`SI_KERNEL`, positive) that no `kill` could carry. Sent to this thread so the
+/// same thread takes every one, four times from one call site: a handler that
+/// mistook it for a repeating fault would end the process at the third.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+unsafe fn fault_kernel_quit() {
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        info.si_signo = libc::SIGQUIT;
+        info.si_code = 0x80;
+        for _ in 0..4 {
+            let r = libc::syscall(
+                libc::SYS_rt_tgsigqueueinfo,
+                libc::getpid(),
+                libc::syscall(libc::SYS_gettid),
+                libc::SIGQUIT,
+                &info as *const libc::siginfo_t,
+            );
+            assert_eq!(r, 0, "rt_tgsigqueueinfo");
+        }
     }
 }
 
@@ -296,7 +321,7 @@ fn signal_of(kind: &str) -> libc::c_int {
         "fpe" => libc::SIGFPE,
         "trap" => libc::SIGTRAP,
         "sys" | "sys_raise" | "sys_call" => libc::SIGSYS,
-        "quit" => libc::SIGQUIT,
+        "quit" | "quit_kernel" => libc::SIGQUIT,
         "pipe" => libc::SIGPIPE,
         other => panic!("unknown kind {other}"),
     }
@@ -423,6 +448,8 @@ fn run_as_child_if_requested() {
         #[cfg(unix)]
         "relaunch" => check_relaunch(&marker),
         #[cfg(unix)]
+        "restart" => check_restart(&marker),
+        #[cfg(unix)]
         "refill" => refill(&marker),
         #[cfg(unix)]
         "left_behind" => left_behind(&std::env::var(KIND_ENV).expect("stage"), &marker),
@@ -477,6 +504,45 @@ fn check_dispositions(set: u16, marker: &str) {
     }
     drop(handler);
     assert_eq!(all_dispositions(), before, "uninstall restores everything");
+}
+
+/// A chained host's `SA_RESTART` survives our handler sitting in front of it, for
+/// the signals that interrupt blocking calls; without the flag, it is not added.
+#[cfg(unix)]
+fn check_restart(marker: &str) {
+    let flags = |sig| disposition_flags(sig) & libc::SA_RESTART;
+    for (sig, restart) in [(libc::SIGQUIT, true), (libc::SIGPIPE, false)] {
+        // SAFETY: plain sigaction.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = sentinel as *const () as usize;
+            sa.sa_flags = if restart { libc::SA_RESTART } else { 0 };
+            libc::sigemptyset(&mut sa.sa_mask);
+            assert_eq!(libc::sigaction(sig, &sa, std::ptr::null_mut()), 0);
+        }
+    }
+    let handler = install(
+        CrashSignals::QUIT.bits() | CrashSignals::PIPE.bits(),
+        marker,
+    );
+    assert_eq!(flags(libc::SIGQUIT), libc::SA_RESTART, "QUIT keeps it");
+    assert_eq!(flags(libc::SIGPIPE), 0, "PIPE had none");
+    drop(handler);
+    assert_eq!(
+        flags(libc::SIGQUIT),
+        libc::SA_RESTART,
+        "handed back as it was"
+    );
+}
+
+#[cfg(unix)]
+fn disposition_flags(sig: libc::c_int) -> libc::c_int {
+    // SAFETY: reads the current disposition.
+    unsafe {
+        let mut cur: libc::sigaction = std::mem::zeroed();
+        assert_eq!(libc::sigaction(sig, std::ptr::null(), &mut cur), 0);
+        cur.sa_flags
+    }
 }
 
 /// A second install while the first is live (what a relaunch does) makes its set
@@ -824,6 +890,30 @@ fn unselected_kind_goes_to_the_previous_owner() {
     }
 }
 
+/// A chained host keeps `SA_RESTART`.
+#[cfg(unix)]
+#[test]
+fn a_chained_host_keeps_sa_restart() {
+    let o = run_child("restart", "", 0, false);
+    assert!(o.status.success(), "{:?}; {}", o.status, o.output);
+}
+
+/// A terminal's Ctrl-\\ (a kernel `si_code`) is not a fault that repeats: a host
+/// handler that returns every time keeps the process alive however often it comes.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_kernel_quit_is_never_mistaken_for_a_repeating_fault() {
+    let o = run_child_pre(
+        "crash",
+        "quit_kernel",
+        CrashSignals::QUIT.bits(),
+        false,
+        "survive:quit",
+    );
+    assert_eq!(o.status.code(), Some(0), "{:?}; {}", o.status, o.output);
+    assert_not_recorded(&o, "quit", "the host handled it");
+}
+
 /// See `refill`.
 #[cfg(unix)]
 #[test]
@@ -1024,8 +1114,9 @@ fn rust_ignored_sigpipe_stays_ignored() {
 }
 
 /// `SIGSYS` owned by another handler (a sandbox) is not taken, not chained:
-/// the owner runs alone and nothing is recorded.
-#[cfg(unix)]
+/// the owner runs alone and nothing is recorded. (Android always has the
+/// platform's own crash dumper there, which is chained to instead.)
+#[cfg(all(unix, not(target_os = "android")))]
 #[test]
 fn sigsys_with_an_existing_handler_is_left_to_it() {
     for kind in SYS_KINDS {

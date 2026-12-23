@@ -244,7 +244,7 @@ impl BitAnd for CrashSignals {
 ///
 /// Subtracting every supported kind leaves only the reserved bits, which
 /// [`CrashSignals::resolve`] treats as "no supported bit" and so as every
-/// supported kind; to select nothing, use [`CrashSignals::NONE`].
+/// default kind; to select nothing, use [`CrashSignals::NONE`].
 impl Sub for CrashSignals {
     type Output = Self;
     fn sub(self, rhs: Self) -> Self {
