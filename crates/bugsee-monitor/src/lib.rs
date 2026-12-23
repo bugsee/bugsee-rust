@@ -20,20 +20,38 @@
 //! * [`platform`]: which targets can run a monitor at all. Every other target
 //!   compiles as an unsupported stub.
 //!
-//! `unsafe` is confined to a small, named set of `sys` modules that arrive with
-//! the spawn and endpoint code. Until then the whole crate is
-//! `forbid(unsafe_code)`; a crate-level `forbid` cannot be relaxed per module, so
-//! when the first `sys` module lands the attribute moves onto every other module,
-//! which is what keeps the `unsafe` confined.
+//! * [`spawn`]: starting the monitor and holding its process handle: the
+//!   child-side contract (clean signal state, no stray descriptors, the null
+//!   device for stdio), the start-up reservation, the handshake deadline and the
+//!   reap;
+//! * [`locate`]: finding the separate monitor executable;
+//! * [`role`]: how a process decides it was started as a monitor, and refuses to
+//!   when it was not ([`run_if_monitor`], [`run_monitor_executable`]).
+//!
+//! `unsafe` is confined to the `sys` module (the spawn and reap code, one file per
+//! operating system family) and more such modules will arrive with the endpoint
+//! code. A crate-level `forbid` cannot be relaxed for one module, so every other
+//! module carries its own `#![forbid(unsafe_code)]` and the crate-level lint is
+//! `deny`, which only `sys` overrides.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod engine;
+pub mod locate;
 pub mod platform;
+pub mod role;
+pub mod spawn;
+#[allow(unsafe_code)]
+mod sys;
 
 pub use engine::{
     run_capped, CappedFile, DumpDest, DumpOutcome, DumpRequest, DumpSizeCap, EngineError,
     NoProgress, NoopEngine, OopEngine, Progress, DEFAULT_DUMP_SIZE_CAP,
 };
 pub use platform::{support, Support};
+pub use role::{run_if_monitor, run_monitor_executable, Role, Token, ROLE_ARG, ROLE_ENV};
+pub use spawn::{
+    spawn_monitor, ExitStatus, LaunchModel, MonitorProcess, SpawnError, SpawnOptions, SpawnPath,
+    DEFAULT_HANDSHAKE_DEADLINE,
+};

@@ -10,6 +10,8 @@
 //! this crate as an unsupported stub: the SDK there uses the platform's own
 //! crash handler, and a host asking for the monitor is told so, never failed.
 
+#![forbid(unsafe_code)]
+
 /// Whether this target can run the monitor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Support {

@@ -27,6 +27,8 @@
 //!   caller discards the file. The header evidence the host wrote is never
 //!   touched by any of this, so an over-cap dump costs only the dump.
 
+#![forbid(unsafe_code)]
+
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
