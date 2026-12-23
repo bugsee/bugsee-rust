@@ -1043,6 +1043,19 @@ fn a_fatal_unwinding_panic_carries_the_release_that_died() {
 }
 
 #[test]
+fn a_native_crash_without_a_saved_app_reports_the_current_release() {
+    let dir = TempDir::new();
+    seed_native_crash(&dir.path, 1);
+    std::fs::write(
+        common::gen_dir(&dir.path, 1).join("context.bgsfile"),
+        br#"{"v":1,"started_at":5,"app":{}}"#,
+    )
+    .unwrap();
+    let (req, _) = recover_dir(app_config(&dir.path, "2.0.0", "99"));
+    assert_eq!(req["environment"]["app"]["version"], "2.0.0");
+}
+
+#[test]
 fn a_panic_without_a_saved_app_reports_the_current_release() {
     let dir = TempDir::new();
     seed_aborting_panic(&dir.path, 1);
