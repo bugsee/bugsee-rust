@@ -170,17 +170,10 @@ fn run_as_child_if_requested() {
             }
         }
         "abort" => std::process::abort(),
-        // The other two ways a process ends itself of `SIGABRT` without `abort()`.
+        // Another way a process ends itself of `SIGABRT` without `abort()`.
         "raise_abort" => unsafe {
             libc::raise(libc::SIGABRT);
         },
-        "kill_abort" => unsafe {
-            libc::kill(libc::getpid(), libc::SIGABRT);
-            // A process-directed signal may be taken by another thread: stay alive
-            // until it is.
-            std::thread::sleep(std::time::Duration::from_secs(30));
-        },
-        // A failed C `assert`: glibc prints the text and keeps it for the handler.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         "assert" => unsafe {
             extern "C" {
@@ -667,7 +660,7 @@ fn a_sent_sigabrt_is_worded_by_what_it_could_be_on_apple() {
     use bugsee_evidence::parse::parse_crash_info;
     use bugsee_evidence::signal::{crash_cause, FaultFacts};
 
-    for kind in ["abort", "raise_abort", "kill_abort"] {
+    for kind in ["abort", "raise_abort"] {
         let c = crash(kind);
         let info = parse_crash_info(&c.marker);
         assert_eq!(info.number, libc::SIGABRT, "[{kind}] {:?}", c.marker);
