@@ -43,6 +43,9 @@ pub enum BugseeStatus {
     /// The ABI version the caller was built against is not the one this
     /// library implements.
     AbiMismatch = 6,
+    /// The call does nothing on this platform (see
+    /// `bugsee_prepare_current_thread`).
+    Unsupported = 7,
 }
 
 /// The ABI version this library implements: a monotonic integer bumped on any
@@ -248,6 +251,7 @@ pub extern "C" fn bugsee_status_string(status: i32) -> *const c_char {
         4 => "SDK not launched\0",
         5 => "timed out\0",
         6 => "ABI version mismatch\0",
+        7 => "not supported on this platform\0",
         _ => "unknown status\0",
     };
     s.as_ptr().cast()
@@ -1115,6 +1119,42 @@ pub extern "C" fn bugsee_shutdown(timeout_ms: u32) -> BugseeStatus {
     })
 }
 
+/// Give the **calling thread** an alternate signal stack, so a stack overflow on
+/// it still reaches the crash handler. Call it early in every thread that the
+/// host (not the SDK) creates and that may overflow its stack: interpreter
+/// threads, C or C++ worker threads. Threads the SDK starts itself are prepared
+/// automatically.
+///
+/// * Returns `OK` when the thread has an alternate stack on return: made by this
+///   call, made by an earlier one, or already present (one the thread already
+///   had is never replaced, and may be too small to unwind on).
+///   `UNSUPPORTED` when there is nothing to set up on this platform (Windows,
+///   iOS, a build without native capture); the call is then a harmless no-op, so
+///   treat it as success. `INTERNAL_ERROR` (with `bugsee_last_error`) when the
+///   stack could not be set up (out of memory or address space).
+/// * Valid before `bugsee_launch*`, after it, and after `bugsee_stop`; it does
+///   not need the SDK to be launched and never returns `NOT_LAUNCHED`.
+/// * Idempotent and cheap to repeat. Acts only on the calling thread, so call it
+///   from each thread that needs it. Thread-safe.
+/// * The SDK owns the 128 KiB stack and releases it when the thread exits. There
+///   is no release function, and the host must not free or replace it. A host
+///   that sets its own alternate stack on the thread should do so before this
+///   call (it is then kept) or not at all: replacing ours afterwards leaks it.
+/// * Allocates, so never call it from a signal handler.
+#[no_mangle]
+pub extern "C" fn bugsee_prepare_current_thread() -> BugseeStatus {
+    guarded(|| match Bugsee::prepare_current_thread() {
+        bugsee::ThreadStack::Ready => BugseeStatus::Ok,
+        bugsee::ThreadStack::Unsupported => BugseeStatus::Unsupported,
+        bugsee::ThreadStack::Failed => fail(
+            BugseeStatus::InternalError,
+            "could not set up an alternate signal stack for this thread",
+        ),
+        // `ThreadStack` is non-exhaustive.
+        _ => BugseeStatus::InternalError,
+    })
+}
+
 /// Opt in to a flush on `SIGTERM` / `SIGINT` (unix) or console control events
 /// (Windows), waiting up to `timeout_ms`. Never on by default and it never
 /// takes the signal from the host: the previous handler still runs. Idempotent
@@ -1528,11 +1568,12 @@ mod tests {
             (4, "SDK not launched"),
             (5, "timed out"),
             (6, "ABI version mismatch"),
+            (7, "not supported on this platform"),
         ] {
             let s = unsafe { CStr::from_ptr(bugsee_status_string(code)) };
             assert_eq!(s.to_str().unwrap(), text);
         }
-        for code in [-1, 7, i32::MAX] {
+        for code in [-1, 8, i32::MAX] {
             let s = unsafe { CStr::from_ptr(bugsee_status_string(code)) };
             assert_eq!(s.to_str().unwrap(), "unknown status");
         }

@@ -441,27 +441,25 @@ mod imp {
         ACKED.store(REQUESTED.load(Ordering::Acquire), Ordering::Release);
 
         let (r, w) = make_pipe()?;
-        let spawned = std::thread::Builder::new()
-            .name("bugsee-crash-flush".into())
-            .spawn(move || {
-                let _me = super::register_pipeline_thread();
-                super::HELPER_THREAD.store(thread_id(), Ordering::Release);
-                let mut buf = [0u8; 64];
-                loop {
-                    // SAFETY: reads into a valid buffer from a descriptor that is
-                    // never closed while this thread runs.
-                    let n = unsafe { libc::read(r, buf.as_mut_ptr().cast(), buf.len()) };
-                    if n > 0 {
-                        serve_request();
-                    } else if n < 0
-                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-                    {
-                        continue;
-                    } else {
-                        break;
-                    }
+        let spawned = crate::thread::spawn_sdk_thread("bugsee-crash-flush", move || {
+            let _me = super::register_pipeline_thread();
+            super::HELPER_THREAD.store(thread_id(), Ordering::Release);
+            let mut buf = [0u8; 64];
+            loop {
+                // SAFETY: reads into a valid buffer from a descriptor that is
+                // never closed while this thread runs.
+                let n = unsafe { libc::read(r, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    serve_request();
+                } else if n < 0
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                    continue;
+                } else {
+                    break;
                 }
-            });
+            }
+        });
         if let Err(e) = spawned {
             // SAFETY: closing descriptors made above and shared with nobody.
             unsafe {

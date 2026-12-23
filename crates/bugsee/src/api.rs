@@ -97,6 +97,21 @@ impl Drop for LaunchGuard {
     }
 }
 
+/// The outcome of [`Bugsee::prepare_current_thread`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ThreadStack {
+    /// The thread has an alternate signal stack now (made by this call or kept
+    /// from before; a stack the thread already had may be too small to unwind on).
+    Ready,
+    /// Nothing to set up on this target: Windows, iOS, or a build without native
+    /// capture.
+    Unsupported,
+    /// The target supports it but the stack could not be set up (out of memory or
+    /// address space, or the kernel refused it).
+    Failed,
+}
+
 impl Bugsee {
     /// Launch with default options for `app_token`; see [`Bugsee::launch_with`]
     /// for where to call it.
@@ -124,6 +139,13 @@ impl Bugsee {
         #[cfg(feature = "native")]
         NATIVE.ensure_registered();
         check_fork();
+        // Threads the SDK starts below (and later, and in a fork child) prepare
+        // themselves for stack-overflow capture; see `Bugsee::prepare_current_thread`.
+        #[cfg(feature = "native")]
+        bugsee_core::thread::set_prepare_hook(
+            (options.crash_signals.resolve() != crate::CrashSignals::NONE)
+                .then_some(bugsee_native::prepare_current_thread as fn() -> bool),
+        );
         // No writable directory is not an error: the recorder runs in memory so
         // handled errors still go out (see `DataDirSource`).
         let DataDirResolution {
@@ -489,6 +511,44 @@ impl Bugsee {
     /// at least the ~4 s stop bounds.
     pub fn install_termination_flush(timeout: Duration) -> io::Result<()> {
         crate::termination::install(timeout)
+    }
+
+    /// Give the calling thread an alternate signal stack, so a stack overflow on
+    /// it still reaches the native crash handler. See [`ThreadStack`] for the
+    /// outcomes.
+    ///
+    /// Threads the SDK starts itself are prepared automatically. Call this from a
+    /// thread created by anything else (C or C++ code, an interpreter or another
+    /// runtime embedding the SDK) early in that thread's life: without it, a
+    /// stack overflow there kills the process and leaves only an abnormal exit
+    /// for the next launch.
+    ///
+    /// * Valid before [`Bugsee::launch`], after it, and after [`Bugsee::stop`]; it
+    ///   does not depend on the crash handler being installed.
+    /// * Idempotent and cheap on repeat calls. A stack the thread already has
+    ///   (its own, the runtime's, or an earlier call's) is never replaced.
+    /// * Thread-safe; it acts only on the calling thread, so it must be called
+    ///   on each thread that needs it.
+    /// * The 128 KiB stack is released automatically when the thread exits.
+    ///   There is no release call.
+    /// * Allocates: not async-signal-safe.
+    /// * Windows, and targets without native capture (iOS), are no-ops returning
+    ///   [`ThreadStack::Unsupported`]. So does a build without the `native` feature.
+    pub fn prepare_current_thread() -> ThreadStack {
+        #[cfg(feature = "native")]
+        {
+            if !bugsee_native::THREAD_PREPARE_SUPPORTED {
+                ThreadStack::Unsupported
+            } else if bugsee_native::prepare_current_thread() {
+                ThreadStack::Ready
+            } else {
+                ThreadStack::Failed
+            }
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            ThreadStack::Unsupported
+        }
     }
 
     /// Whether the SDK is launched and not paused.

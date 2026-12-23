@@ -39,6 +39,7 @@ pub mod runtime;
 pub mod scrub;
 pub mod session;
 pub mod signature;
+pub mod thread;
 pub mod transport;
 pub mod util;
 #[cfg(windows)]

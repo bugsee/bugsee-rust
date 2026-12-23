@@ -191,6 +191,11 @@ enum BugseeStatus
    library implements.
    */
   BUGSEE_STATUS_ABI_MISMATCH = 6,
+  /*
+   The call does nothing on this platform (see
+   `bugsee_prepare_current_thread`).
+   */
+  BUGSEE_STATUS_UNSUPPORTED = 7,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -618,6 +623,32 @@ BugseeStatus bugsee_flush(uint32_t timeout_ms);
  Worst-case blocking time is `timeout_ms` plus about 4 seconds.
  */
 BugseeStatus bugsee_shutdown(uint32_t timeout_ms);
+
+/*
+ Give the **calling thread** an alternate signal stack, so a stack overflow on
+ it still reaches the crash handler. Call it early in every thread that the
+ host (not the SDK) creates and that may overflow its stack: interpreter
+ threads, C or C++ worker threads. Threads the SDK starts itself are prepared
+ automatically.
+
+ * Returns `OK` when the thread has an alternate stack on return: made by this
+   call, made by an earlier one, or already present (one the thread already
+   had is never replaced, and may be too small to unwind on).
+   `UNSUPPORTED` when there is nothing to set up on this platform (Windows,
+   iOS, a build without native capture); the call is then a harmless no-op, so
+   treat it as success. `INTERNAL_ERROR` (with `bugsee_last_error`) when the
+   stack could not be set up (out of memory or address space).
+ * Valid before `bugsee_launch*`, after it, and after `bugsee_stop`; it does
+   not need the SDK to be launched and never returns `NOT_LAUNCHED`.
+ * Idempotent and cheap to repeat. Acts only on the calling thread, so call it
+   from each thread that needs it. Thread-safe.
+ * The SDK owns the 128 KiB stack and releases it when the thread exits. There
+   is no release function, and the host must not free or replace it. A host
+   that sets its own alternate stack on the thread should do so before this
+   call (it is then kept) or not at all: replacing ours afterwards leaks it.
+ * Allocates, so never call it from a signal handler.
+ */
+BugseeStatus bugsee_prepare_current_thread(void);
 
 /*
  Opt in to a flush on `SIGTERM` / `SIGINT` (unix) or console control events

@@ -1,0 +1,61 @@
+//
+//  thread_prepare.rs
+//  bugsee
+//
+//  Copyright © 2026 Bugsee. All rights reserved.
+//
+//! The facade's thread-preparation surface: `Bugsee::prepare_current_thread` and
+//! the hook a launch registers so the SDK's own threads are prepared too.
+
+#![cfg(feature = "native")]
+
+use std::sync::Arc;
+
+use bugsee::core::MockTransport;
+use bugsee::{Bugsee, CrashSignals, LaunchOptions, ThreadStack};
+
+fn expected() -> ThreadStack {
+    if cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos"
+    )) {
+        ThreadStack::Ready
+    } else {
+        ThreadStack::Unsupported
+    }
+}
+
+#[test]
+fn prepare_current_thread_outcomes_and_launch_hook() {
+    // Valid before any launch, idempotent, on a thread Rust did not prepare.
+    std::thread::spawn(|| {
+        for _ in 0..3 {
+            assert_eq!(Bugsee::prepare_current_thread(), expected());
+        }
+    })
+    .join()
+    .unwrap();
+
+    let dir = std::env::temp_dir().join(format!("bugsee-prep-{}", std::process::id()));
+    let launch = |signals: Option<CrashSignals>| {
+        let mut o = LaunchOptions::new("T")
+            .data_dir(&dir)
+            .with_transport(Arc::new(MockTransport::default()));
+        if let Some(s) = signals {
+            o = o.crash_signals(s);
+        }
+        Bugsee::launch_with(o).unwrap()
+    };
+
+    assert!(!bugsee::core::thread::has_prepare_hook());
+    // Native capture off: the SDK's threads are left as they are.
+    drop(launch(Some(CrashSignals::NONE)));
+    assert!(!bugsee::core::thread::has_prepare_hook());
+    // On (the default): every SDK-owned thread prepares itself.
+    let guard = launch(None);
+    assert!(bugsee::core::thread::has_prepare_hook());
+    assert_eq!(Bugsee::prepare_current_thread(), expected());
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}

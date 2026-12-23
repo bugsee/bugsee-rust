@@ -39,7 +39,9 @@
 //!   is loaded into a C, C++ or other host, even Rust threads have none, and so
 //!   do threads that host creates. An overflow on such a thread kills the process
 //!   without a marker (the next launch sees only an abnormal exit). A thread
-//!   calls [`prepare_current_thread`] early in its life to be covered. (Android's
+//!   calls [`prepare_current_thread`] early in its life to be covered (the `bugsee`
+//!   facade and the C ABI expose it, and the threads the SDK starts itself make the
+//!   call). (Android's
 //!   C library already gives every thread a small one, which the handler then
 //!   works within.) Windows has no equivalent yet.
 //!
@@ -781,6 +783,11 @@ mod imp {
             false
         }
     }
+
+    /// Whether [`prepare_current_thread`] does anything on this target: `false`
+    /// means every call is a no-op that returns `false` (Windows), `true` means
+    /// a `false` return is a failure to set the stack up.
+    pub const THREAD_PREPARE_SUPPORTED: bool = cfg!(unix);
 
     /// The loaded-module map, exposed for tests only.
     ///
@@ -4937,6 +4944,9 @@ mod unsupported {
             ))
         }
     }
+
+    /// Whether [`prepare_current_thread`] does anything: never on this target.
+    pub const THREAD_PREPARE_SUPPORTED: bool = false;
 
     /// No native capture on this target: nothing to prepare.
     pub fn prepare_current_thread() -> bool {
