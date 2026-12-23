@@ -60,7 +60,7 @@ telemetry = ["dep:sysinfo"]
 [[test]]
 name = "crash_e2e_matrix"
 harness = false
-required-features = ["native"]
+required-features = ["native", "panic"]
 
 # A host that owns the process entry point (the C API case): `#![no_main]`, so the
 # main thread carries no Rust name, which is the whole point of the test.

@@ -127,6 +127,28 @@ extern "C" fn cannot_unwind() {
     panics_unwinding();
 }
 
+/// A destructor that contains a panic of its own with a guard. It runs while the
+/// panic that is unwinding through its frame is still on its way.
+struct GuardsANestedPanic;
+impl Drop for GuardsANestedPanic {
+    fn drop(&mut self) {
+        let _ = bugsee::guard(|| panic!("bugsee-e2e-nested-caught"));
+    }
+}
+
+/// The unwinding panic that the nested guard must not cost its evidence.
+#[inline(never)]
+extern "C-unwind" fn panics_past_a_nested_guard() {
+    // Two, one after the other: the second must find what the first left.
+    let _first = GuardsANestedPanic;
+    let _second = GuardsANestedPanic;
+    panic!("{PANIC_TEXT}-outer");
+}
+#[inline(never)]
+extern "C" fn cannot_unwind_past_a_nested_guard() {
+    panics_past_a_nested_guard();
+}
+
 fn run_child(kind: &str, dir: &str) -> ! {
     // A hook another component installed BEFORE the SDK, which the SDK chains to
     // and which itself panics (a panic inside the hook chain aborts the process).
@@ -222,6 +244,9 @@ fn run_child(kind: &str, dir: &str) -> ! {
         // The runtime's own "cannot unwind" notice must not replace the panic
         // that was unwinding.
         "panic_through_nounwind_frame" => cannot_unwind(),
+        // A guard in a destructor catches a panic while the outer one unwinds; the
+        // outer one then aborts the process. The guard must leave its evidence.
+        "nested_guard_then_abort" => cannot_unwind_past_a_nested_guard(),
         // Another component's hook, chained after ours, panics.
         "panic_in_chained_hook" => panic!("{PANIC_TEXT}"),
         // The panic MESSAGE cannot be formatted: the runtime formats it inside
@@ -380,6 +405,9 @@ fn cases() -> Vec<Case> {
     // first panic's snapshot is what remains (a pin: the old hook behaved alike).
     v.push(abort_case("double_panic_display", PANIC_TEXT));
     v.push(abort_case("panic_through_nounwind_frame", "-through-ffi"));
+    // A guard that catches a panic in a destructor, during an outer panic that
+    // then aborts the process, must not take the outer panic's snapshot with it.
+    v.push(abort_case("nested_guard_then_abort", "-outer"));
     v.push(abort_case("panic_in_chained_hook", PANIC_TEXT));
     // Known limit, pinned: a panic whose message cannot be formatted aborts
     // before any hook runs, so the honest report is the abort itself.
@@ -600,7 +628,9 @@ fn run_case(case: &Case) -> Result<(), String> {
         // A worker-thread panic is also reported inline as a handled error, and
         // the crash-time flush (#13) now lets that report survive the abort. It
         // is a separate, non-fatal issue; the crash is the unhandled one.
-        if case.kind == "aborting_panic_thread" {
+        // The nested panic the guard caught is a handled error of its own; the
+        // abort is the unhandled one.
+        if case.kind == "aborting_panic_thread" || case.kind == "nested_guard_then_abort" {
             bundles.retain(|b| crash_json_from(b)["handled"] != true);
         }
         if bundles.len() != 1 {
