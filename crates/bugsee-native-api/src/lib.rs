@@ -53,8 +53,9 @@ pub const fn ack_budget(reserve: Duration) -> Duration {
 
 /// Which native crash kinds the SDK intercepts: a 16-bit flag set.
 ///
-/// The signal bits (`ABRT` to `TRAP`, bits 0-5) match the Bugsee mobile SDKs;
-/// `DEFAULT` and `ALL` are defined differently here (see below). Combine kinds
+/// The six fault bits (`ABRT` to `TRAP`, bits 0-5) match the Bugsee mobile SDKs;
+/// `SYS`, `QUIT` and `PIPE` are this SDK's own, and `DEFAULT` and `ALL` are
+/// defined differently here (see below). Combine kinds
 /// with `|`:
 ///
 /// ```
@@ -118,6 +119,11 @@ pub const fn ack_budget(reserve: Duration) -> Duration {
 /// host that keeps or restores the default action (a C or C++ program, or an
 /// interpreter embedding the SDK through the C ABI), where a write to a closed
 /// pipe or socket would otherwise end the process silently.
+///
+/// The "not over a sandbox's handler" rule is checked when the SDK installs. A host
+/// that starts a `seccomp` trap sandbox after launching the SDK should leave `SYS`
+/// out: the sandbox's own `sigaction` replaces ours, but one that expects the
+/// default disposition may complain.
 ///
 /// `SIGHUP` has no bit: it is a terminal hang-up or a reload request, not a
 /// crash.
