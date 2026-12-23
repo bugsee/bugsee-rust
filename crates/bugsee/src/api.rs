@@ -141,13 +141,11 @@ impl Bugsee {
         check_fork();
         // Threads the SDK starts below (and later, and in a fork child) prepare
         // themselves for stack-overflow capture; see `Bugsee::prepare_current_thread`.
-        // (Turned off only once this launch has succeeded and knows whether a handler
-        // is installed; a launch that fails leaves what it set here, which costs
-        // later SDK threads an unused stack at worst.)
+        // (Turned off below, once the launch knows whether a handler is installed; a
+        // launch that fails leaves what it set here, which costs later SDK threads
+        // an unused stack at worst.)
         #[cfg(feature = "native")]
-        let capture_on = options.crash_signals.resolve() != crate::CrashSignals::NONE;
-        #[cfg(feature = "native")]
-        if capture_on {
+        if options.crash_signals.resolve() != crate::CrashSignals::NONE {
             bugsee_core::thread::set_prepare_hook(Some(bugsee_native::prepare_current_thread));
         }
         // No writable directory is not an error: the recorder runs in memory so
@@ -258,10 +256,6 @@ impl Bugsee {
         }
 
         let recorder = Recorder::launch(config, transport)?;
-        #[cfg(feature = "native")]
-        if !capture_on {
-            bugsee_core::thread::set_prepare_hook(None);
-        }
         // Nothing can be recovered without a disk, so crash markers and panic
         // snapshots have nowhere to go.
         let persistent = recorder.storage_mode() == StorageMode::Disk;
@@ -303,8 +297,9 @@ impl Bugsee {
                 {
                     let old = NATIVE.lock().replace(handler);
                     drop(old);
-                } else {
-                    // No handler to reach: SDK threads need no alternate stack.
+                } else if NATIVE.lock().is_none() {
+                    // No handler to reach (an earlier launch's, if any, is still
+                    // armed and keeps the hook): SDK threads need no alternate stack.
                     bugsee_core::thread::set_prepare_hook(None);
                 }
             } else {
@@ -453,6 +448,8 @@ impl Bugsee {
         {
             let handler = NATIVE.lock().take();
             drop(handler);
+            // No handler to reach any more.
+            bugsee_core::thread::set_prepare_hook(None);
         }
         // Take the recorder out and RELEASE the lock before dropping it — its
         // Drop joins the worker/uploader threads and must never run while the

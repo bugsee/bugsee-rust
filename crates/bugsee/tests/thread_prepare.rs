@@ -59,6 +59,8 @@ fn prepare_current_thread_outcomes_and_launch_hook() {
     assert!(bugsee::core::thread::has_prepare_hook());
     assert_eq!(Bugsee::prepare_current_thread(), expected());
     drop(guard);
+    // Stopping removes the handler, and the hook with it.
+    assert!(!bugsee::core::thread::has_prepare_hook());
     // A later launch with capture off takes the hook away again.
     drop(launch(Some(CrashSignals::NONE)));
     assert!(!bugsee::core::thread::has_prepare_hook());
