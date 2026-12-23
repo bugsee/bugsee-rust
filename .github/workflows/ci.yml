@@ -4,6 +4,7 @@ on:
   push:
     branches: [master, main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -31,7 +32,9 @@ jobs:
       # it is platform-specific.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS is verified locally (scripts/ci-macos.sh) because hosted macOS
+        # capacity is scarce; it only runs here on a manual workflow_dispatch.
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest","windows-latest"]') }}
     steps:
       - uses: actions/checkout@v7
 
@@ -103,6 +106,8 @@ jobs:
   # beyond the public `libproc.h` functions `sysinfo` uses.
   macos-no-private-api:
     name: macOS binary has no private API imports
+    # Local-first (scripts/ci-macos.sh); hosted run is manual only.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -213,6 +218,8 @@ jobs:
 
   ios:
     name: build · lint (ios aarch64)
+    # Local-first (scripts/ci-macos.sh); hosted run is manual only.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     strategy:
       fail-fast: false
