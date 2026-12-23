@@ -141,8 +141,9 @@ impl Bugsee {
         check_fork();
         // Threads the SDK starts below (and later, and in a fork child) prepare
         // themselves for stack-overflow capture; see `Bugsee::prepare_current_thread`.
-        // (Cleared only once this launch has succeeded: a failed relaunch keeps the
-        // previous one's handler, recorder and hook.)
+        // (Turned off only once this launch has succeeded and knows whether a handler
+        // is installed; a launch that fails leaves what it set here, which costs
+        // later SDK threads an unused stack at worst.)
         #[cfg(feature = "native")]
         let capture_on = options.crash_signals.resolve() != crate::CrashSignals::NONE;
         #[cfg(feature = "native")]
