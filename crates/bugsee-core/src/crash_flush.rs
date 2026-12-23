@@ -9,9 +9,9 @@
 //!
 //! # What is lost without this
 //!
-//! A producer thread never writes to disk: it pushes the entry into the capture
-//! worker's channel and returns. The worker serializes and appends it to the
-//! part file a little later. Anything still in the channel (or in the worker's
+//! A producer thread never writes to disk: it pushes the entry onto the capture
+//! worker's tail queue and returns. The worker serializes and appends it to the
+//! part file a little later. Anything still in the tail (or in the worker's
 //! hands) when the process dies is gone, and those are exactly the last
 //! breadcrumbs, log lines and network events before the fault. The window is
 //! microseconds when idle, but grows to many milliseconds under a burst or when
@@ -115,13 +115,15 @@ static DYING: AtomicBool = AtomicBool::new(false);
 /// thread (a memory-mode or retired recorder's worker) belongs to a pipeline whose
 /// worker is alive, and keeps the plain skip.
 static TARGET_WORKER: AtomicUsize = AtomicUsize::new(0);
+/// The id of the thread that faulted, counted only while it is still
+/// `TARGET_WORKER` (a stale binding that races a re-install then marks nothing).
 /// Sticky once the target's worker has faulted: every request from then on is a
 /// salvage (a flush the dead worker would have to answer can never be confirmed).
 /// Cleared when a target is installed or dropped, and in a fork child. A fatal
 /// event is assumed terminal: if a host handler lets the process survive it, this
 /// stays set (as does `DYING`), and later flushes salvage from a live worker,
-/// taking its queued entries and leaking its queued control messages.
-static WORKER_FAULTED: AtomicBool = AtomicBool::new(false);
+/// taking its queued entries.
+static WORKER_FAULTED: AtomicUsize = AtomicUsize::new(0);
 /// The helper thread's id (`0`: none), whose own fault cannot be served.
 static HELPER_THREAD: AtomicUsize = AtomicUsize::new(0);
 
@@ -192,7 +194,7 @@ impl CrashFlush {
         let id = st.next_id;
         st.next_id += 1;
         TARGET_WORKER.store(0, Ordering::Release);
-        WORKER_FAULTED.store(false, Ordering::Release);
+        WORKER_FAULTED.store(0, Ordering::Release);
         let old = st.target.replace((id, Arc::new(Target { flush, salvage })));
         drop(st);
         // After the lock: the old target can hold a queue's worth of messages.
@@ -223,7 +225,8 @@ impl CrashFlush {
 /// Whether the target's worker has faulted (a fatal-crash handler ran on it). The
 /// target's own flush uses it to stop waiting on a worker that can never answer.
 pub fn worker_faulted() -> bool {
-    WORKER_FAULTED.load(Ordering::Acquire)
+    let f = WORKER_FAULTED.load(Ordering::Acquire);
+    f != 0 && f == TARGET_WORKER.load(Ordering::Acquire)
 }
 
 impl Drop for CrashFlush {
@@ -235,7 +238,7 @@ impl Drop for CrashFlush {
             let mut st = STATE.lock();
             if st.target.as_ref().is_some_and(|(id, _)| *id == self.id) {
                 TARGET_WORKER.store(0, Ordering::Release);
-                WORKER_FAULTED.store(false, Ordering::Release);
+                WORKER_FAULTED.store(0, Ordering::Release);
                 st.target.take()
             } else {
                 None
@@ -305,7 +308,7 @@ pub fn is_dying() -> bool {
 #[doc(hidden)]
 pub fn reset_dying_for_test() {
     DYING.store(false, Ordering::Release);
-    WORKER_FAULTED.store(false, Ordering::Release);
+    WORKER_FAULTED.store(0, Ordering::Release);
 }
 
 /// For a fatal-crash handler: declare the process dying, then ask the registered
@@ -322,7 +325,7 @@ pub fn flush_for_crash(budget: Duration) -> bool {
     if on_target_worker() {
         // The worker faulted: it cannot answer a flush. Have the helper salvage
         // its channel instead (see the module docs).
-        WORKER_FAULTED.store(true, Ordering::Release);
+        WORKER_FAULTED.store(imp::thread_id(), Ordering::Release);
     } else if on_pipeline_thread() {
         // A worker of some other pipeline: it is alive, and a salvage would race it.
         return false;
@@ -352,7 +355,7 @@ fn serve_request() {
     if target <= ACKED.load(Ordering::Acquire) {
         return;
     }
-    let salvage = WORKER_FAULTED.load(Ordering::Acquire);
+    let salvage = worker_faulted();
     let ok = match current_target() {
         Some(t) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             match (salvage, &t.salvage) {
@@ -362,8 +365,9 @@ fn serve_request() {
             }
         }))
         .unwrap_or(false),
-        // Nothing registered: no recorder is accepting entries (a recorder stays
-        // registered until its worker has stopped), so there is nothing to drain.
+        // Nothing registered: no recorder is accepting entries, so there is
+        // nothing to drain. (A recorder whose worker is gone and was detached at
+        // shutdown deregisters too, past any crash budget.)
         None => true,
     };
     if ok {
@@ -428,7 +432,7 @@ mod imp {
         }
         super::HELPER_THREAD.store(0, Ordering::Release);
         super::TARGET_WORKER.store(0, Ordering::Release);
-        super::WORKER_FAULTED.store(false, Ordering::Release);
+        super::WORKER_FAULTED.store(0, Ordering::Release);
         // Tickets of the parent's requests are meaningless here.
         ACKED.store(REQUESTED.load(Ordering::Acquire), Ordering::Release);
 

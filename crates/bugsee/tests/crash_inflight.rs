@@ -54,6 +54,8 @@ const LONG_BUDGET: Duration = Duration::from_secs(5);
 /// Budget used by the wedged case: long enough to measure, short enough to run.
 const WEDGE_BUDGET: Duration = Duration::from_millis(300);
 
+/// Raised by the worker once it is inside `before_send`.
+static WORKER_ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Raised by the main thread once its burst is queued: the worker then faults.
 static FAULT_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -110,6 +112,7 @@ fn run_child(kind: &str, dir: &str) -> ! {
                     }
                 }
                 if fault_worker {
+                    WORKER_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
                     // Wait for the main thread to queue its burst behind us.
                     while !FAULT_NOW.load(std::sync::atomic::Ordering::SeqCst) {
                         std::thread::sleep(Duration::from_millis(1));
@@ -148,7 +151,9 @@ fn run_child(kind: &str, dir: &str) -> ! {
             // The worker takes this report, runs `before_send`, and faults there;
             // the burst queues up behind it.
             Bugsee::capture_message(LogLevel::Error, "fault the worker");
-            std::thread::sleep(Duration::from_millis(100));
+            while !WORKER_ENTERED.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             emit_burst("queued", SMALL_BURST);
             println!("FAULTING");
             let _ = std::io::stdout().flush();

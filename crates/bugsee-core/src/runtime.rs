@@ -1842,12 +1842,20 @@ fn install_crash_flush(
             let Some(shared) = shared.upgrade() else {
                 return false;
             };
-            // Never wait: a worker that faulted inside the tail lock leaves it held.
-            let Some(mut tail) = shared.tail.try_lock() else {
-                return false;
+            // Never wait on the worker: one that faulted inside the tail lock
+            // leaves it held for good. Producers on other threads hold it for an
+            // instant, so a short bounded retry tells the two apart.
+            let deadline = Instant::now() + Duration::from_millis(5);
+            let entries = loop {
+                if let Some(mut tail) = shared.tail.try_lock() {
+                    break std::mem::take(&mut *tail);
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::yield_now();
             };
-            let entries = std::mem::take(&mut *tail);
-            drop(tail);
+            shared.queued.fetch_sub(entries.len(), Ordering::Relaxed);
             let Ok(mut out) = crate::capture::store::Salvage::open(&parts_root) else {
                 return false;
             };
