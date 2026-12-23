@@ -1171,7 +1171,12 @@ mod imp {
         if record.ExceptionCode as u32 != EXCEPTION_ACCESS_VIOLATION {
             return 0;
         }
-        // [0] is the access type (read/write/execute), [1] the address touched.
+        // [0] is the access type (read/write/execute), [1] the address touched. A
+        // `RaiseException(0xC0000005, ..)` with fewer parameters leaves both slots
+        // unset (whatever the record held), so trust them only when supplied.
+        if record.NumberParameters < 2 {
+            return 0;
+        }
         record.ExceptionInformation[1]
     }
 
