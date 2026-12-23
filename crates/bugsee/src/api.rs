@@ -98,16 +98,18 @@ impl Drop for LaunchGuard {
 }
 
 impl Bugsee {
-    /// Launch with default options for `app_token`.
+    /// Launch with default options for `app_token`; see [`Bugsee::launch_with`]
+    /// for where to call it.
     pub fn launch(app_token: &str) -> io::Result<LaunchGuard> {
         Self::launch_with(LaunchOptions::new(app_token))
     }
 
     /// Launch with explicit [`LaunchOptions`].
     ///
-    /// Nothing is installed before this runs, so a crash earlier in the process is
-    /// not reported: call it as the first statement of `main`. Anything that runs
-    /// before `main` cannot be covered.
+    /// No crash handler is installed before this runs, so a crash earlier in the
+    /// process is not reported: call it as early as the host allows, ideally the
+    /// first statement of `main`. Anything that runs before `main` cannot be
+    /// covered.
     pub fn launch_with(options: LaunchOptions) -> io::Result<LaunchGuard> {
         bugsee_core::fork::install_fork_hook();
         // Nested globals register now, not on first use under another lock: a
