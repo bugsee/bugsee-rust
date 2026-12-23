@@ -565,6 +565,11 @@ where
 
 fn report_caught(payload: &(dyn std::any::Any + Send), outer: Option<OuterPanic>) {
     HOOK_RAN.with(|ran| ran.set(outer.as_ref().is_some_and(|o| o.hook_ran)));
+    // The caught panic's identity, read before the outer one is put back below.
+    // Unlike `ctx` it is still there when an inner guard consumed that.
+    let caught_key = LAST_PANIC_KEY
+        .try_with(|slot| slot.try_borrow().ok().and_then(|k| k.clone()))
+        .unwrap_or(None);
     if let Some(o) = &outer {
         // The nested panic's hook replaced the outer panic's identity; a later
         // guard in the same unwind needs it.
@@ -590,7 +595,8 @@ fn report_caught(payload: &(dyn std::any::Any + Send), outer: Option<OuterPanic>
     if let Some(path) = current_snapshot_path(&SNAPSHOT_PATH.lock()) {
         match outer.as_ref().and_then(|o| o.snapshot.as_ref()) {
             Some(kept) => {
-                if may_restore_outer(PanicInfo::read_from(path).as_ref(), ctx.as_ref()) {
+                let caught = caught_key.as_ref().or(ctx.as_ref());
+                if may_restore_outer(PanicInfo::read_from(path).as_ref(), caught) {
                     // Neither write landing leaves the nested panic's snapshot, which
                     // would name a panic that was caught: delete it, as without an
                     // outer panic.
