@@ -69,11 +69,12 @@ fn default_scrubs_and_opt_out_does_not() {
         let bundles = mock.uploaded_bundles.lock().unwrap();
         assert_eq!(bundles.len(), 1);
         let text = all_text(&bundles[0]);
-        for secret in ["carol@corp-example.com", "hunter2", "/home/carol/"] {
+        let secrets = ["carol@corp-example.com", "hunter2", "/home/carol/"];
+        for (i, secret) in secrets.iter().enumerate() {
             assert_eq!(
                 text.contains(secret),
                 expect_leak,
-                "{secret} (disable={disable})"
+                "secret #{i} (disable={disable})"
             );
         }
     }

@@ -185,11 +185,8 @@ fn seeded_secrets_in_every_report_section_do_not_survive_by_default() {
             if name == ".apptoken" {
                 continue;
             }
-            for secret in secrets() {
-                assert!(
-                    !body.contains(&secret),
-                    "{secret:?} survived in {name}: {body}"
-                );
+            for (i, secret) in secrets().iter().enumerate() {
+                assert!(!body.contains(secret), "secrets()[{i}] survived in {name}");
             }
         }
         // Markers are present and the document still parses.
@@ -216,7 +213,10 @@ fn scrubbing_can_be_switched_off() {
     r.report(dirty_meta(IssueType::Bug), None);
     assert!(r.flush(Duration::from_secs(10)));
     let body = String::from_utf8_lossy(&transport.created_requests.lock().unwrap()[0]).into_owned();
-    assert!(body.contains("alice.smith@corp-example.com"));
+    assert!(
+        body.contains("alice.smith@corp-example.com"),
+        "the seeded email should be kept with scrubbing off"
+    );
 }
 
 #[test]
@@ -280,7 +280,7 @@ fn error_storm_is_bounded_crashes_survive_and_drops_are_summarised() {
             (Some("error"), Some("hot")) => hot_admitted += 1,
             (Some("error"), Some("other")) => other += 1,
             (Some("crash"), _) => crashes += 1,
-            _ => panic!("unexpected report {req}"),
+            (kind, sig) => panic!("unexpected report: type {kind:?}, signature {sig:?}"),
         }
     }
     // (Fewer than 256 reports are in flight, so nothing is dropped unreported.)
@@ -356,15 +356,15 @@ fn in_memory_mode_reports_are_scrubbed_too() {
             if name == ".apptoken" {
                 continue;
             }
-            for secret in secrets() {
-                assert!(!body.contains(&secret), "{secret:?} survived in {name}");
+            for (i, secret) in secrets().iter().enumerate() {
+                assert!(!body.contains(secret), "secrets()[{i}] survived in {name}");
             }
         }
     }
     for req in transport.created_requests.lock().unwrap().iter() {
         let body = String::from_utf8_lossy(req);
-        for secret in secrets() {
-            assert!(!body.contains(&secret), "{secret:?} in request.json");
+        for (i, secret) in secrets().iter().enumerate() {
+            assert!(!body.contains(secret), "secrets()[{i}] in request.json");
         }
     }
 }
@@ -437,10 +437,13 @@ fn recovered_crash_from_a_dead_session_is_scrubbed() {
     assert_eq!(bundles.len(), 1, "the recovered crash");
     let files = unzip_all(&bundles[0]);
     let log = files.iter().find(|f| f.0.ends_with(".log.json")).unwrap();
-    assert!(log.1.contains("[email]"), "{}", log.1);
+    assert!(
+        log.1.contains("[email]"),
+        "recovered log lost its [email] marker"
+    );
     for (name, body) in files.iter().filter(|f| f.0 != ".apptoken") {
-        for secret in secrets() {
-            assert!(!body.contains(&secret), "{secret:?} survived in {name}");
+        for (i, secret) in secrets().iter().enumerate() {
+            assert!(!body.contains(secret), "secrets()[{i}] survived in {name}");
         }
     }
 }
