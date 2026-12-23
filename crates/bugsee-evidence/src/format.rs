@@ -259,6 +259,13 @@ pub mod crash_info {
         }
     }
 
+    /// `sent=1\n`: the handler proved the signal was sent (`kill`, `raise`,
+    /// `abort()`), not raised by a fault. Apple arm64 only, where `si_code` cannot
+    /// say. Absent means "not proven", never "a fault".
+    pub fn sent(w: &mut ByteWriter) {
+        w.s(b"sent=1\n");
+    }
+
     /// `address=unknown\n`: the header's address is a placeholder, because the
     /// fault named none (a Windows access violation or page-in error raised
     /// with too few parameters). It supersedes the header's `address=` line, and parses as an

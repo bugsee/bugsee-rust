@@ -170,6 +170,16 @@ fn run_as_child_if_requested() {
             }
         }
         "abort" => std::process::abort(),
+        // The other two ways a process ends itself of `SIGABRT` without `abort()`.
+        "raise_abort" => unsafe {
+            libc::raise(libc::SIGABRT);
+        },
+        "kill_abort" => unsafe {
+            libc::kill(libc::getpid(), libc::SIGABRT);
+            // A process-directed signal may be taken by another thread: stay alive
+            // until it is.
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        },
         // A failed C `assert`: glibc prints the text and keeps it for the handler.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         "assert" => unsafe {
@@ -478,6 +488,7 @@ fn assert_identity_and_names(kind: &str, marker: &str) {
         sp: info.sp,
         exception: info.exception,
         pc: info.frames.first().copied().unwrap_or(0),
+        sent: info.sent,
     };
     let real = if info.native_signal != 0 {
         info.native_signal
@@ -510,6 +521,16 @@ fn assert_identity_and_names(kind: &str, marker: &str) {
         "stack_overflow" | "stack_overflow_thread" => Some("stack overflow"),
         "ill" => Some("illegal instruction"),
         "fpe" => Some("integer divide by zero"),
+        // Darwin gives `abort()`, `raise` and `kill` one code: arm64 proves the signal
+        // was sent from the exception state, x86_64 cannot say.
+        "abort" | "assert" | "assert_long"
+            if cfg!(all(target_vendor = "apple", target_arch = "aarch64")) =>
+        {
+            Some("SIGABRT sent by syscall (abort, raise or kill)")
+        }
+        "abort" | "assert" | "assert_long" if cfg!(target_vendor = "apple") => {
+            Some("SIGABRT (abort, raise or kill)")
+        }
         "abort" | "assert" | "assert_long" => Some("abort() or raise(SIGABRT) called"),
         _ => None,
     };
@@ -632,6 +653,42 @@ fn crash_matrix() {
         common::check_golden(
             &format!("{kind}.crash.modules"),
             &common::mask_modules(&c.modules, &common::test_binary_stem()),
+        );
+    }
+}
+
+/// What a report says of a `SIGABRT` that no fault raised, on Apple: `abort()`,
+/// `raise` and `kill` all arrive with code 0, so the wording must not claim one of
+/// them. arm64 proves from the exception state that the signal was sent (`sent=1`);
+/// x86_64 cannot, and says what it could be.
+#[test]
+#[cfg(target_vendor = "apple")]
+fn a_sent_sigabrt_is_worded_by_what_it_could_be_on_apple() {
+    use bugsee_evidence::parse::parse_crash_info;
+    use bugsee_evidence::signal::{crash_cause, FaultFacts};
+
+    for kind in ["abort", "raise_abort", "kill_abort"] {
+        let c = crash(kind);
+        let info = parse_crash_info(&c.marker);
+        assert_eq!(info.number, libc::SIGABRT, "[{kind}] {:?}", c.marker);
+        assert_eq!(info.code, 0, "[{kind}] {:?}", c.marker);
+        let proven = cfg!(target_arch = "aarch64");
+        assert_eq!(info.sent, proven, "[{kind}] {:?}", c.marker);
+        let cause = crash_cause(&FaultFacts {
+            number: info.number,
+            code: info.code,
+            sent: info.sent,
+            ..FaultFacts::default()
+        });
+        assert_eq!(
+            cause,
+            Some(if proven {
+                "SIGABRT sent by syscall (abort, raise or kill)"
+            } else {
+                "SIGABRT (abort, raise or kill)"
+            }),
+            "[{kind}] {:?}",
+            c.marker
         );
     }
 }

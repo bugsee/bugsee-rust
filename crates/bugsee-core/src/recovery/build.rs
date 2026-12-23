@@ -205,6 +205,7 @@ fn cause(info: &SignalInfo) -> Option<&'static str> {
         sp: info.sp,
         exception: info.exception,
         pc: info.frames.first().copied().unwrap_or(0),
+        sent: info.sent,
     })
 }
 
