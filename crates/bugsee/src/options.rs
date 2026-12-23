@@ -218,11 +218,38 @@ impl LaunchOptions {
     /// launch guard already stops cleanly.
     ///
     /// It registers a libc `atexit` handler, so it does not run on `abort`, a
-    /// fatal signal or `_exit` — those stay abnormal terminations, as they
-    /// should — nor in a `fork` child (which must stop for itself). **Unix
-    /// only**: on Windows `process::exit` never runs CRT `atexit` handlers, so
-    /// the option is ignored there; call [`crate::Bugsee::shutdown`] before
-    /// exiting. Caveat: a panic that unwinds out of `main` while the launch
+    /// fatal signal or (on unix) `_exit` — those stay abnormal terminations,
+    /// as they should — nor in a `fork` child (which must stop for itself).
+    ///
+    /// **Windows.** `exit()` and a return from `main` run the CRT handlers,
+    /// so the flush is the same bounded one as on unix (a DLL built with the
+    /// static CRT, or for the GNU target, and a host whose C runtime is not
+    /// the shared UCRT, only get the `ExitProcess` behaviour below).
+    /// `process::exit` calls
+    /// `ExitProcess`, which runs no handler: the kernel has already terminated
+    /// every other thread when the SDK is notified (under the loader lock), so
+    /// nothing can be flushed or joined. The SDK then only ends the session
+    /// cleanly, without waiting for anything, and gives up (leaving an abnormal
+    /// exit) if a lock was held by a thread that died, for instance one that
+    /// was reporting at that very moment. `_exit` and a host's own `ExitProcess`
+    /// cannot be told apart from it, so they end cleanly too. Capture entries
+    /// (logs, breadcrumbs, events, traces) the worker had not written yet are
+    /// written straight to disk, best effort and bounded; a report still queued
+    /// for the worker cannot be built from there, so the session is then left
+    /// as an abnormal exit and the next launch reports it with that window.
+    /// Call [`crate::Bugsee::flush`] first when a report must go out as itself.
+    /// That final step
+    /// allocates and does file I/O on the exiting thread, so a host with a
+    /// custom `#[global_allocator]` whose locks are user-mode spin locks could
+    /// hang the exit if a thread was killed inside it (the default process
+    /// heap makes Windows end the process instead). Such a host should call
+    /// [`crate::Bugsee::shutdown`] before `process::exit` rather than rely on
+    /// the option for that path; the `exit()` path is bounded and unaffected. A recorded fatal
+    /// crash is never turned into a clean exit. Launching with the option
+    /// pins the module that contains the SDK (the C API library, for C hosts)
+    /// so it is never unloaded. Anything else that ends in `ExitProcess`
+    /// counts as a deliberate exit too, including the default Ctrl+C and
+    /// close-window handling of a console process. Caveat: a panic that unwinds out of `main` while the launch
     /// guard has been leaked (`mem::forget`, a `static`) would be treated as a
     /// deliberate exit; keep the guard as a local in `main`.
     ///

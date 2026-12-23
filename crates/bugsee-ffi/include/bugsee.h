@@ -357,8 +357,15 @@ BugseeStatus bugsee_options_set_launch_recovery_budget_ms(BugseeOptions *options
 
 /*
  Flush pending reports for up to `timeout_ms` when the process exits through
- the normal runtime exit path (unix only; on Windows call `bugsee_shutdown`
- yourself). 0 = off, which is the default.
+ the normal runtime exit path, then end the session cleanly. On Windows this
+ covers `exit()` and `ExitProcess` (which `std::process::exit` calls); under
+ `ExitProcess` the SDK writes the capture entries not yet on disk and ends the session
+ (a report still queued stays an abnormal exit, reported next launch)
+ (`_exit` ends the same way; a host on a different C runtime than the shared UCRT
+ also gets only that). Launching with it set pins the library in memory. The
+ `ExitProcess` step allocates, so a host with a custom allocator that uses user-mode
+ spin locks should call `bugsee_shutdown` before exiting instead.
+ 0 = off, which is the default.
 
  # Safety
  `options` must be a live handle from `bugsee_options_new` that no other

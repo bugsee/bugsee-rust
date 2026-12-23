@@ -314,6 +314,11 @@ struct Shared {
     sample_rate: f64,
     scrubber: Option<crate::scrub::Scrubber>,
     limiter: crate::ratelimit::RateLimiter,
+    /// Capture entries handed to the worker but not yet written. They wait here,
+    /// not in the channel, so a process that ends under the loader lock with the
+    /// worker already terminated can still write them
+    /// ([`Recorder::end_after_threads_terminated`]).
+    tail: ForkLock<std::collections::VecDeque<CaptureEntry>>,
     /// In-flight capture entries queued to the worker (back-pressure counter).
     queued: AtomicUsize,
     max_queued: usize,
@@ -321,6 +326,11 @@ struct Shared {
     /// bounded separately; drop-newest non-crash reports over the cap).
     report_queued: AtomicUsize,
     max_report_queued: usize,
+    /// Reports (and deferred snapshots) handed to the worker and not yet fully
+    /// handled, the one being built included. Unlike `report_queued` it drops
+    /// only after the work is done, so a process that ends under the loader lock
+    /// can tell whether a report was in flight.
+    reports_in_flight: AtomicUsize,
     /// Whether telemetry sampling is paused (mirrors the facade's pause state).
     paused: AtomicBool,
     /// Set when the recorder is being stopped: a flush in progress gives up at
@@ -578,10 +588,12 @@ impl ForkLockable for Shared {
         self.launch_attempted.fork_lock();
         self.writers_deferred.fork_lock();
         self.health.fork_lock();
+        self.tail.fork_lock();
         self.limiter.fork_lock();
     }
     fn fork_unlock(&self) {
         self.limiter.fork_unlock();
+        self.tail.fork_unlock();
         self.health.fork_unlock();
         self.writers_deferred.fork_unlock();
         self.launch_attempted.fork_unlock();
@@ -597,7 +609,8 @@ impl ForkLockable for Shared {
 }
 
 enum Msg {
-    Capture(CaptureEntry),
+    /// Capture entries are waiting in `Shared::tail`.
+    Wake,
     Report {
         meta: ReportMeta,
         window_end: i64,
@@ -748,10 +761,12 @@ impl Recorder {
             sample_rate: config.sample_rate,
             scrubber,
             limiter: crate::ratelimit::RateLimiter::new(config.rate_limit),
+            tail: ForkLock::new(std::collections::VecDeque::new()),
             queued: AtomicUsize::new(0),
             max_queued: config.max_queued_entries.max(1),
             report_queued: AtomicUsize::new(0),
             max_report_queued: DEFAULT_MAX_REPORT_QUEUED,
+            reports_in_flight: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             mem_queue: ForkLock::new(Vec::new()),
@@ -926,8 +941,11 @@ impl Recorder {
         // Entries queued to the dead worker will never be processed, so the
         // back-pressure counters they incremented would stay high forever and
         // eventually drop everything.
+        // The parent's entries not yet written belong to the parent's session.
+        self.shared.tail.lock().clear();
         self.shared.queued.store(0, Ordering::SeqCst);
         self.shared.report_queued.store(0, Ordering::SeqCst);
+        self.shared.reports_in_flight.store(0, Ordering::SeqCst);
 
         // The parent's unsent in-memory reports are the PARENT's to send; the child
         // inheriting them would deliver every one a second time.
@@ -1023,7 +1041,7 @@ impl Recorder {
         self.handle().recover_on_launch_path();
     }
 
-    /// Enqueue an entry. Never blocks; drops (newest) under back-pressure or if
+    /// Enqueue an entry. Never waits on the worker (only a brief queue lock); drops (newest) under back-pressure or if
     /// the worker is gone.
     pub fn capture(&self, entry: CaptureEntry) {
         capture_into(&self.shared, &self.tx, entry);
@@ -1159,6 +1177,121 @@ impl Recorder {
     /// Configured window caps.
     pub fn caps(&self) -> WindowCaps {
         self.caps
+    }
+}
+
+impl Recorder {
+    /// Whether a native crash handler has already left evidence of a fault for
+    /// this session (a crash record or a minidump). A host's own handler may end
+    /// the process after that with a plain exit, and a clean end then would
+    /// remove the marker that makes recovery report it.
+    #[doc(hidden)]
+    pub fn has_crash_evidence(&self) -> bool {
+        let dir = self.crash_dir();
+        [recovery::CRASH_INFO_NAME, layout::MINIDUMP_NAME]
+            .iter()
+            .any(|name| dir.join(name).exists())
+    }
+
+    /// Write the capture entries still waiting for the worker straight into the
+    /// session's newest part, for the next launch (a recovered session's report
+    /// window, or a queued report's). Best effort and bounded: `try_lock`,
+    /// one `write` per channel (never a partial record unless the process dies
+    /// in it, which readers already tolerate), a time and size budget, and
+    /// nothing at all if the part cannot be found. Returns `false` if the queue's
+    /// lock was held (by a thread that died), so the caller keeps the session
+    /// an abnormal exit.
+    fn write_tail_after_threads_terminated(&self) -> bool {
+        const BUDGET: Duration = Duration::from_millis(250);
+        let start = Instant::now();
+        let Some(session) = &self.session else {
+            return true;
+        };
+        let entries = match self.shared.tail.try_lock() {
+            Some(mut tail) => std::mem::take(&mut *tail),
+            // Held by a thread that died: the entries cannot be had.
+            None => return false,
+        };
+        if entries.is_empty() {
+            return true;
+        }
+        let parts = layout::parts_dir(&session.generation_dir());
+        // The part the worker was appending to: the highest numbered.
+        let Some(current) = std::fs::read_dir(&parts)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<u64>().ok())
+            .max()
+        else {
+            return true;
+        };
+        let dir = layout::part_dir(&session.generation_dir(), current);
+        let mut by_channel: std::collections::BTreeMap<&'static str, Vec<u8>> = Default::default();
+        for (n, entry) in entries.iter().enumerate() {
+            if n % 64 == 0 && start.elapsed() > BUDGET {
+                break;
+            }
+            if let Some((channel, ts, bytes)) = capture_record(entry) {
+                crate::capture::record::frame(ts, &bytes, by_channel.entry(channel).or_default());
+            }
+        }
+        for (channel, buf) in by_channel {
+            let path = dir.join(format!("{channel}{}", layout::PART_SUFFIX));
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = std::io::Write::write_all(&mut file, &buf);
+            }
+        }
+        true
+    }
+
+    /// End the session cleanly from a process that is already being torn down
+    /// (Windows `DLL_PROCESS_DETACH` after `ExitProcess`): every other thread,
+    /// the capture worker and uploader included, has been terminated, and the
+    /// loader lock is held. Nothing may wait on a thread, join one or spawn one,
+    /// so this does none of what `Drop` does; it only finishes the health record
+    /// and removes the liveness marker, with `try_lock` on every lock a
+    /// terminated thread could have died holding.
+    ///
+    /// Writes the capture entries still waiting for the worker (best effort, see
+    /// `write_tail_after_threads_terminated`). Returns `false` and leaves the
+    /// marker, so the session stays an abnormal exit that the next launch
+    /// reports with that window, if a report was still in flight (it cannot be
+    /// built from here: that runs host callbacks) or the health lock was
+    /// unavailable. The caller must forget the recorder rather than drop it (its
+    /// `Drop` waits for the dead worker), and must never call this on a live
+    /// recorder.
+    #[doc(hidden)]
+    pub fn end_after_threads_terminated(&self) -> bool {
+        self.shared.launch_done.store(true, Ordering::SeqCst);
+        self.shared.stopping.store(true, Ordering::SeqCst);
+        // The captured entries the worker had not written yet, written here.
+        if !self.write_tail_after_threads_terminated() {
+            return false;
+        }
+        // A report still queued for the worker cannot be built from here (that
+        // runs host callbacks); the session stays an abnormal exit, whose
+        // recovery report carries the window written above.
+        if self.shared.reports_in_flight.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        match self.shared.health.try_lock() {
+            Some(mut health) => {
+                if let Some(health) = health.take() {
+                    health.finish_clean(self.shared.health_errors.load(Ordering::SeqCst));
+                }
+            }
+            None => return false,
+        }
+        if let Some(session) = &self.session {
+            session.end();
+        }
+        true
     }
 }
 
@@ -1369,7 +1502,10 @@ impl RecorderHandle {
 
     /// Deliver a report from a pre-taken snapshot.
     pub fn upload_snapshot(&self, handle: SnapshotHandle, meta: ReportMeta) {
-        let _ = self.tx.send(Msg::UploadSnapshot { handle, meta });
+        self.shared.reports_in_flight.fetch_add(1, Ordering::SeqCst);
+        if self.tx.send(Msg::UploadSnapshot { handle, meta }).is_err() {
+            self.shared.reports_in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     /// Block until captured work is persisted and the queue drains, or `timeout`.
@@ -1409,7 +1545,10 @@ fn capture_into(shared: &Arc<Shared>, tx: &Sender<Msg>, entry: CaptureEntry) {
         shared.queued.fetch_sub(1, Ordering::Relaxed);
         return;
     }
-    if tx.send(Msg::Capture(entry)).is_err() {
+    shared.tail.lock().push_back(entry);
+    if tx.send(Msg::Wake).is_err() {
+        // The worker is gone, so nothing will ever write the entry.
+        shared.tail.lock().pop_back();
         shared.queued.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -1440,6 +1579,7 @@ fn report_into(
         shared.report_queued.fetch_sub(1, Ordering::Relaxed);
         return;
     }
+    shared.reports_in_flight.fetch_add(1, Ordering::SeqCst);
     if tx
         .send(Msg::Report {
             meta,
@@ -1449,6 +1589,7 @@ fn report_into(
         .is_err()
     {
         shared.report_queued.fetch_sub(1, Ordering::Relaxed);
+        shared.reports_in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -2084,6 +2225,34 @@ fn apply_scope(scope: &Scope, meta: &mut ReportMeta) {
     }
 }
 
+/// The channel and the on-disk record of one capture entry: its channel name,
+/// timestamp and JSON payload.
+fn capture_record(entry: &CaptureEntry) -> Option<(&'static str, i64, Vec<u8>)> {
+    let value = entry.to_json().ok()?;
+    let bytes = serde_json::to_vec(&value).ok()?;
+    Some((entry.wire_type(), entry.timestamp(), bytes))
+}
+
+/// Write the entries waiting in `Shared::tail` into the part store.
+fn write_tail(mut store: Option<&mut PartStore>, shared: &Shared) {
+    let entries = std::mem::take(&mut *shared.tail.lock());
+    for entry in entries {
+        shared.queued.fetch_sub(1, Ordering::Relaxed);
+        // A panic while serializing/appending must not kill the worker.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Memory mode has no capture window: the entry is dropped.
+            let Some(store) = store.as_deref_mut() else {
+                return;
+            };
+            if let Some((channel, ts, bytes)) = capture_record(&entry) {
+                if store.append(channel, ts, &bytes).is_err() {
+                    shared.degraded.store(true, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
     rx: Receiver<Msg>,
@@ -2113,25 +2282,12 @@ fn worker_loop(
         let timeout = next_rotate
             .saturating_duration_since(Instant::now())
             .min(HEARTBEAT_EVERY);
-        match rx.recv_timeout(timeout) {
-            Ok(Msg::Capture(entry)) => {
-                shared.queued.fetch_sub(1, Ordering::Relaxed);
-                // A panic while serializing/appending must not kill the worker.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    // Memory mode has no capture window: the entry is dropped.
-                    let Some(store) = store.as_mut() else { return };
-                    if let Ok(value) = entry.to_json() {
-                        if let Ok(bytes) = serde_json::to_vec(&value) {
-                            if store
-                                .append(entry.wire_type(), entry.timestamp(), &bytes)
-                                .is_err()
-                            {
-                                shared.degraded.store(true, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }));
-            }
+        let received = rx.recv_timeout(timeout);
+        // Entries first, so everything handed over before this message (a
+        // report, a flush, a stop) is written before it is handled.
+        write_tail(store.as_mut(), &shared);
+        match received {
+            Ok(Msg::Wake) => {}
             Ok(Msg::Report {
                 meta,
                 window_end,
@@ -2152,6 +2308,7 @@ fn worker_loop(
                     .is_ok()
                 }))
                 .unwrap_or(false);
+                shared.reports_in_flight.fetch_sub(1, Ordering::SeqCst);
                 if ok {
                     let _ = upload_tx.send(UploadMsg::Wake);
                 }
@@ -2169,6 +2326,7 @@ fn worker_loop(
                     deliver_snapshot(&shared, data_dir.as_deref(), handle, meta)
                 }))
                 .unwrap_or(false);
+                shared.reports_in_flight.fetch_sub(1, Ordering::SeqCst);
                 if ok {
                     let _ = upload_tx.send(UploadMsg::Wake);
                 }
@@ -3300,6 +3458,47 @@ mod tests {
         // A kept breadcrumb carries the hook's mutation.
         let kept = recorder.before_breadcrumb(crumb("keep")).expect("kept");
         assert_eq!(kept.category.as_deref(), Some("mutated"));
+
+        drop(recorder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_tail_the_worker_never_wrote_is_written_for_the_next_launch() {
+        use crate::model::entry::LogEntry;
+        use crate::model::enums::{LogLevel, LogSource};
+        let dir = tmp_dir();
+        let transport = Arc::new(MockTransport::default());
+        let mut config = RecorderConfig::new(&dir, "T");
+        // No tick before the test is done: the entry stays in the tail.
+        config.rotate_interval = Duration::from_secs(3600);
+        let recorder = Recorder::launch(config, transport).unwrap();
+        recorder
+            .shared
+            .tail
+            .lock()
+            .push_back(CaptureEntry::Log(LogEntry {
+                timestamp: epoch_ms(),
+                level: LogLevel::Info,
+                source: LogSource::Custom,
+                tag: None,
+                message: Some("tail-marker".into()),
+                custom: Default::default(),
+            }));
+
+        recorder.write_tail_after_threads_terminated();
+
+        let session = recorder.session.as_ref().unwrap();
+        let parts = layout::parts_dir(&session.generation_dir());
+        let mut found = false;
+        for part in std::fs::read_dir(&parts).unwrap().flatten() {
+            let file = part.path().join(format!("log{}", layout::PART_SUFFIX));
+            if let Ok(bytes) = std::fs::read(file) {
+                found |= String::from_utf8_lossy(&bytes).contains("tail-marker");
+            }
+        }
+        assert!(found, "the entry reached the newest part");
+        assert!(recorder.shared.tail.lock().is_empty(), "taken, not copied");
 
         drop(recorder);
         let _ = std::fs::remove_dir_all(&dir);

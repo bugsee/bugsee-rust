@@ -78,7 +78,6 @@ fn run_child(kind: &str, dir: &str) -> ! {
         unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) };
     }
     let guard = launch_with(dir, kind != "health_off", |o| {
-        #[cfg(unix)]
         if kind == "exit_with_flush" {
             return o.flush_at_exit(Duration::from_secs(2));
         }
@@ -137,7 +136,6 @@ fn run_child(kind: &str, dir: &str) -> ! {
         "exit_without_shutdown" => std::process::exit(3),
         // A deliberate exit that runs the SDK's exit hook ends the session
         // cleanly (DESIGN section 10, release health limits).
-        #[cfg(unix)]
         "exit_with_flush" => {
             let _keep = &guard;
             std::process::exit(0);
@@ -221,7 +219,6 @@ fn cases() -> Vec<Case> {
             status: SessionStatus::Abnormal,
             min_errors: 0,
         },
-        #[cfg(unix)]
         Case {
             kind: "exit_with_flush",
             dies: false,
