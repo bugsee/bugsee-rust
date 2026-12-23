@@ -384,18 +384,17 @@ impl Child {
     }
 
     pub(crate) fn await_ready(&mut self, deadline: Duration) -> Ready {
-        let Some(ready) = self.ready.as_ref() else {
+        let Some(ready) = self.ready.as_ref().map(Handle::raw) else {
             return Ready::Closed;
         };
         let end = Instant::now() + deadline.min(MAX_WAIT);
         let result = loop {
-            match pipe_available(ready.raw()) {
+            match pipe_available(ready) {
                 Some(n) if n > 0 => {
                     let mut b = [0u8; 1];
                     let mut got = 0u32;
                     // SAFETY: one byte is available; valid buffer and out-pointer.
-                    let ok =
-                        unsafe { ReadFile(ready.raw(), b.as_mut_ptr(), 1, &mut got, null_mut()) };
+                    let ok = unsafe { ReadFile(ready, b.as_mut_ptr(), 1, &mut got, null_mut()) };
                     break if ok != 0 && got == 1 && b[0] == b'R' {
                         Ready::Confirmed
                     } else {
