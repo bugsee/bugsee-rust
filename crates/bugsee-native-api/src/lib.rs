@@ -99,11 +99,12 @@ pub const fn ack_budget(reserve: Duration) -> Duration {
 ///
 /// `SYS` (`SIGSYS`) is part of `DEFAULT`. It is raised for a system call a
 /// `seccomp` filter answers with `SECCOMP_RET_TRAP`, and on Apple platforms for
-/// a system call that does not exist. The `SECCOMP_RET_KILL_THREAD` and
-/// `SECCOMP_RET_KILL_PROCESS` actions are different: the kernel ends the
-/// process of `SIGSYS` without running any handler, so no in-process code, this
-/// SDK included, can see it; such a death is visible only to a parent process
-/// as an exit status (or, on Android, as the next launch's exit-reason record).
+/// a system call that does not exist. The `SECCOMP_RET_KILL_PROCESS` and
+/// `SECCOMP_RET_KILL_THREAD` actions are different: the kernel ends the process
+/// (or the calling thread, and the process only if it was the last) of `SIGSYS`
+/// without running any handler, so no in-process code, this SDK included, can see
+/// it; such a death is visible only to a parent process as an exit status (or, on
+/// Android, as the next launch's exit-reason record).
 ///
 /// `QUIT` (`SIGQUIT`) is opt-in and is NOT part of `DEFAULT` or `ALL`. Runtimes
 /// use it for thread dumps (the JVM, Android's ART, Mono, CoreCLR, Go), and
@@ -156,7 +157,7 @@ impl CrashSignals {
     /// traps, or one that does not exist (Apple). Not installed over a
     /// non-default handler, which means a sandbox owns the signal (except on
     /// Android, where it is chained to the platform's crash dumper). Cannot see
-    /// `SECCOMP_RET_KILL_*`, which end the process with no handler run.
+    /// `SECCOMP_RET_KILL_*`, which end the process (or thread) with no handler run.
     pub const SYS: Self = Self(1 << 6);
     /// `SIGQUIT` (Unix only, **opt-in**: not in `DEFAULT` or `ALL`). Ignored on
     /// Android, where the runtime owns it; elsewhere a host handler is chained to.

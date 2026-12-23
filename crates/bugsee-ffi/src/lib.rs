@@ -92,7 +92,8 @@ pub const BUGSEE_CRASH_SIGNAL_TRAP: u32 = 1 << 5;
 /// seccomp filter traps, or a call that does not exist (Apple). Not installed over
 /// another handler for the signal (a sandbox owns it), or when it is ignored;
 /// Android is the exception, where the platform's crash dumper is chained to.
-/// `SECCOMP_RET_KILL_*` ends the process with no handler run and cannot be seen.
+/// `SECCOMP_RET_KILL_*` ends the process (or thread) with no handler run and
+/// cannot be seen.
 pub const BUGSEE_CRASH_SIGNAL_SYS: u32 = 1 << 6;
 /// Crash kind: `SIGQUIT` (Unix only; OPT IN: not part of the default set or of
 /// `BUGSEE_CRASH_SIGNAL_ALL`). Runtimes use it for thread dumps: a handler already

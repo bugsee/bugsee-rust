@@ -132,7 +132,8 @@
  seccomp filter traps, or a call that does not exist (Apple). Not installed over
  another handler for the signal (a sandbox owns it), or when it is ignored;
  Android is the exception, where the platform's crash dumper is chained to.
- `SECCOMP_RET_KILL_*` ends the process with no handler run and cannot be seen.
+ `SECCOMP_RET_KILL_*` ends the process (or thread) with no handler run and
+ cannot be seen.
  */
 #define BUGSEE_CRASH_SIGNAL_SYS (1 << 6)
 
