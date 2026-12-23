@@ -16,7 +16,9 @@
 //!
 //! Only what legitimately differs between two runs of the same crash:
 //!
-//! * `crash_info.bgsfile`: the value of `time=`, the value of `address=`, and every
+//! * `crash_info.bgsfile`: the value of `time=`, the value of `address=`, the
+//!   value of `sp=`, `tid=` and `thread=` (the thread names are asserted by the
+//!   tests that spawn them), and every
 //!   `frame=` address (consecutive frame lines collapse into one, because the
 //!   depth depends on the build profile and the toolchain's own frames).
 //!   Everything else, including the key order, the `signal=` and `code=`
@@ -100,6 +102,7 @@ pub fn check_golden(name: &str, actual: &str) {
 /// Mask the run-dependent parts of a `crash_info.bgsfile` (see the module docs).
 pub fn mask_crash_info(text: &str) -> String {
     let mut out: Vec<String> = Vec::new();
+    let mut framed = false;
     for line in text.split('\n') {
         let masked = if let Some(v) = line.strip_prefix("time=") {
             if is_canonical_decimal(v) {
@@ -111,14 +114,41 @@ pub fn mask_crash_info(text: &str) -> String {
             mask_hex(line, v, "address=0x<ADDR>")
         } else if let Some(v) = line.strip_prefix("frame=0x") {
             mask_hex(line, v, "frame=0x<ADDR>")
+        } else if let Some(v) = line.strip_prefix("sp=0x") {
+            mask_hex(line, v, "sp=0x<ADDR>")
+        } else if let Some(v) = line.strip_prefix("tid=") {
+            if is_canonical_decimal(v) {
+                "tid=<TID>".to_string()
+            } else {
+                line.to_string()
+            }
+        } else if line.starts_with("abort_message=") {
+            // Starts with the program's own name.
+            "abort_message=<MESSAGE>".to_string()
+        } else if line.starts_with("thread=") {
+            // The main thread is named after the test binary, hash and all.
+            "thread=<NAME>".to_string()
         } else {
             line.to_string()
         };
-        // Collapse a run of frames into one line.
-        if masked == "frame=0x<ADDR>" && out.last().is_some_and(|l| *l == masked) {
+        // Every frame line, wherever it sits, becomes ONE line after the other
+        // keys: the writer appends identity lines between the header's frame and
+        // the unwound ones, and how many frames unwinding finds depends on the
+        // build profile, the toolchain and the platform.
+        if masked == "frame=0x<ADDR>" {
+            framed = true;
             continue;
         }
         out.push(masked);
+    }
+    if framed {
+        // Before the empty piece after the final newline, if there is one.
+        let at = if out.last().is_some_and(|l| l.is_empty()) {
+            out.len() - 1
+        } else {
+            out.len()
+        };
+        out.insert(at, "frame=0x<ADDR>".to_string());
     }
     out.join("\n")
 }

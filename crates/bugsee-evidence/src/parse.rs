@@ -82,6 +82,20 @@ pub struct SignalInfo {
     pub cxx_type: Option<String>,
     /// The `what()` text of an uncaught C++ exception (`cxx_what=`).
     pub cxx_what: Option<String>,
+    /// The crashing thread's id (`tid=`); `0` if the handler recorded none.
+    pub tid: u32,
+    /// The crashing thread's name (`thread=`), if it had one the handler could
+    /// read.
+    pub thread_name: Option<String>,
+    /// The stack pointer at the fault (`sp=`); `0` if unknown.
+    pub sp: usize,
+    /// The Windows exception code (`exception=`); `0` for a signal.
+    pub exception: u32,
+    /// The real signal number (`native_signal=`) when the marker recorded the
+    /// fault as another one (Apple `SIGBUS` as `SIGSEGV`); `0` otherwise.
+    pub native_signal: i32,
+    /// The message that led to an abort (`abort_message=`), if one was found.
+    pub abort_message: Option<String>,
 }
 
 /// Parse the async-signal-safe `key=value` crash-info marker.
@@ -93,6 +107,12 @@ pub fn parse_crash_info(text: &str) -> SignalInfo {
     let mut frames = Vec::new();
     let mut cxx_type = None;
     let mut cxx_what = None;
+    let mut tid = 0;
+    let mut thread_name = None;
+    let mut sp = 0;
+    let mut exception = 0;
+    let mut native_signal = 0;
+    let mut abort_message = None;
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else {
             continue;
@@ -100,6 +120,19 @@ pub fn parse_crash_info(text: &str) -> SignalInfo {
         match k.trim() {
             "cxx_type" => cxx_type = Some(v.trim().to_string()).filter(|v| !v.is_empty()),
             "cxx_what" => cxx_what = Some(v.trim().to_string()).filter(|v| !v.is_empty()),
+            "tid" => tid = v.trim().parse().unwrap_or(0),
+            // The value is text: only the line ending is dropped, so a name or
+            // a message keeps its inner spacing.
+            "thread" => {
+                thread_name = Some(v.trim_end_matches('\r').to_string()).filter(|n| !n.is_empty())
+            }
+            "abort_message" => {
+                abort_message =
+                    Some(v.trim_end_matches('\r').to_string()).filter(|m| !m.is_empty());
+            }
+            "sp" => sp = parse_hex(v),
+            "exception" => exception = u32::try_from(parse_hex(v)).unwrap_or(0),
+            "native_signal" => native_signal = v.trim().parse().unwrap_or(0),
             "signal" => number = v.trim().parse().unwrap_or(0),
             "code" => code = v.trim().parse().unwrap_or(0),
             "address" | "addr" => addr = v.trim().to_string(),
@@ -121,7 +154,23 @@ pub fn parse_crash_info(text: &str) -> SignalInfo {
         frames,
         cxx_type,
         cxx_what,
+        tid,
+        thread_name,
+        sp,
+        exception,
+        native_signal,
+        abort_message,
     }
+}
+
+/// A `0x`-prefixed (or bare) hex value; `0` when it is not one.
+fn parse_hex(v: &str) -> usize {
+    let v = v.trim();
+    let hex = v
+        .strip_prefix("0x")
+        .or_else(|| v.strip_prefix("0X"))
+        .unwrap_or(v);
+    usize::from_str_radix(hex, 16).unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -540,6 +589,12 @@ mod tests {
                 frames: vec![0x1000, 0x2abc],
                 cxx_type: None,
                 cxx_what: None,
+                tid: 0,
+                thread_name: None,
+                sp: 0,
+                exception: 0,
+                native_signal: 0,
+                abort_message: None,
             }
         );
     }
@@ -557,6 +612,27 @@ mod tests {
         assert_eq!((info.cxx_type, info.cxx_what), (None, None));
         let info = parse_crash_info("signal=11\n");
         assert_eq!((info.cxx_type, info.cxx_what), (None, None));
+    }
+
+    #[test]
+    fn crash_info_identity_lines() {
+        let text = "signal=11\ncode=1\naddress=0x0\ntime=5\nframe=0x10\n\
+                    tid=4242\nsp=0x7ffc0010\nexception=0xc0000005\nnative_signal=10\n\
+                    thread=worker = 3 \nabort_message=boom: x == 0\n";
+        let info = parse_crash_info(text);
+        assert_eq!(info.tid, 4242);
+        assert_eq!(info.sp, 0x7ffc_0010);
+        assert_eq!(info.exception, 0xC000_0005);
+        assert_eq!(info.native_signal, 10);
+        assert_eq!(info.thread_name.as_deref(), Some("worker = 3 "));
+        assert_eq!(info.abort_message.as_deref(), Some("boom: x == 0"));
+        assert_eq!(info.frames, vec![0x10]);
+        // An unreadable value is "unknown", never a failure.
+        // Wider than 32 bits: not an exception code.
+        assert_eq!(parse_crash_info("exception=0x1c0000005\n").exception, 0);
+        let info = parse_crash_info("tid=x\nsp=zz\nexception=\nthread=\nabort_message=\n");
+        assert_eq!((info.tid, info.sp, info.exception), (0, 0, 0));
+        assert_eq!((info.thread_name, info.abort_message), (None, None));
     }
 
     #[test]

@@ -2,4 +2,7 @@ signal=6
 code=0
 address=0x<ADDR>
 time=<TIME>
+tid=<TID>
+sp=0x<ADDR>
+thread=<NAME>
 frame=0x<ADDR>

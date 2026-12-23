@@ -25,6 +25,9 @@ mod common;
 
 const KIND_ENV: &str = "BUGSEE_CRASH_KIND";
 const PATH_ENV: &str = "BUGSEE_CRASH_MARKER";
+/// The name of the worker thread the `*_thread` cases fault on (short enough for
+/// every platform's thread-name limit).
+const WORKER_NAME: &str = "matrix-worker";
 
 /// The function the deliberate fault happens in. Never inlined, so its address
 /// bounds the crash site for the first-frame assertion.
@@ -105,19 +108,66 @@ fn run_as_child_if_requested() {
     match kind.as_str() {
         "segv" => fault_null(),
         "segv_thread" => {
-            std::thread::spawn(fault_null).join().unwrap();
+            std::thread::Builder::new()
+                .name(WORKER_NAME.into())
+                .spawn(fault_null)
+                .unwrap()
+                .join()
+                .unwrap();
         }
         "stack_overflow" => {
             recurse(0);
         }
         "stack_overflow_thread" => {
-            std::thread::spawn(|| {
-                recurse(0);
-            })
-            .join()
-            .unwrap();
+            std::thread::Builder::new()
+                .name(WORKER_NAME.into())
+                .spawn(|| {
+                    recurse(0);
+                })
+                .unwrap()
+                .join()
+                .unwrap();
         }
         "abort" => std::process::abort(),
+        // A failed C `assert`: glibc prints the text and keeps it for the handler.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        "assert" => unsafe {
+            extern "C" {
+                fn __assert_fail(
+                    assertion: *const libc::c_char,
+                    file: *const libc::c_char,
+                    line: libc::c_uint,
+                    function: *const libc::c_char,
+                ) -> !;
+            }
+            __assert_fail(
+                c"matrix_value == 0".as_ptr(),
+                c"matrix.c".as_ptr(),
+                42,
+                c"matrix_fn".as_ptr(),
+            )
+        },
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        "assert_long" => unsafe {
+            // A deep source path, as a build system passes: the message is several
+            // pieces long and the expression comes last.
+            let long_path =
+                std::ffi::CString::new(format!("{}matrix.c", "src/".repeat(80))).unwrap();
+            extern "C" {
+                fn __assert_fail(
+                    assertion: *const libc::c_char,
+                    file: *const libc::c_char,
+                    line: libc::c_uint,
+                    function: *const libc::c_char,
+                ) -> !;
+            }
+            __assert_fail(
+                c"matrix_value == 0".as_ptr(),
+                long_path.as_ptr(),
+                42,
+                c"matrix_fn".as_ptr(),
+            )
+        },
         "fpe" => fault_divide_by_zero(),
         "ill" => fault_illegal_instruction(),
         "bus" => unsafe {
@@ -274,6 +324,93 @@ fn crash_fn_from(stdout: &str) -> Option<usize> {
         .and_then(|h| usize::from_str_radix(h.trim(), 16).ok())
 }
 
+/// What the report will say about the fault, read back the way recovery reads it:
+/// the symbolic `si_code`, the cause, and the crashing thread.
+fn assert_identity_and_names(kind: &str, marker: &str) {
+    use bugsee_evidence::parse::parse_crash_info;
+    use bugsee_evidence::signal::{crash_cause, signal_code_name};
+
+    let info = parse_crash_info(marker);
+    let facts = bugsee_evidence::signal::FaultFacts {
+        number: info.number,
+        code: info.code,
+        native_signal: info.native_signal,
+        addr: usize::from_str_radix(info.addr.trim_start_matches("0x"), 16).unwrap(),
+        sp: info.sp,
+        exception: info.exception,
+        pc: info.frames.first().copied().unwrap_or(0),
+    };
+    let real = if info.native_signal != 0 {
+        info.native_signal
+    } else {
+        info.number
+    };
+    let code_name = signal_code_name(real, info.code);
+    let cause = crash_cause(&facts);
+    let prefix = match kind {
+        "segv" | "segv_thread" | "stack_overflow" | "stack_overflow_thread" => "SEGV_",
+        "ill" => "ILL_",
+        "fpe" => "FPE_",
+        "bus" => "BUS_",
+        "abort" | "assert" | "assert_long" => "SI_",
+        other => panic!("no expectation for {other}"),
+    };
+    // Apple records an EXC_BAD_ACCESS as SIGSEGV with the code of whichever
+    // signal the kernel raised, so a fault may carry a bus code there.
+    let apple_bad_access = cfg!(target_vendor = "apple") && prefix == "SEGV_";
+    // Darwin raises an `abort()` with no code at all, so there is no name to give.
+    let apple_abort = cfg!(target_vendor = "apple") && prefix == "SI_";
+    assert!(
+        code_name
+            .is_some_and(|n| n.starts_with(prefix) || (apple_bad_access && n.starts_with("BUS_")))
+            || (apple_abort && code_name.is_none()),
+        "[{kind}] code name {code_name:?} for {marker:?}"
+    );
+    let want_cause = match kind {
+        "segv" | "segv_thread" => Some("null pointer dereference"),
+        "stack_overflow" | "stack_overflow_thread" => Some("stack overflow"),
+        "ill" => Some("illegal instruction"),
+        "fpe" => Some("integer divide by zero"),
+        "abort" | "assert" | "assert_long" => Some("abort() or raise(SIGABRT) called"),
+        _ => None,
+    };
+    if let Some(want) = want_cause {
+        assert_eq!(cause, Some(want), "[{kind}] cause for {marker:?}");
+    } else {
+        assert!(cause.is_some(), "[{kind}] no cause for {marker:?}");
+    }
+
+    // Who crashed: a thread id, and the name where the thread has one.
+    assert!(info.tid != 0, "[{kind}] no tid in {marker:?}");
+    if kind.ends_with("_thread") {
+        assert_eq!(
+            info.thread_name.as_deref(),
+            Some(WORKER_NAME),
+            "[{kind}] {marker:?}"
+        );
+    } else {
+        assert!(
+            info.thread_name.as_deref().is_some_and(|n| !n.is_empty()),
+            "[{kind}] no thread name in {marker:?}"
+        );
+    }
+    // The fault is on a thread's own stack: the stack pointer is recorded.
+    assert!(info.sp != 0, "[{kind}] no sp in {marker:?}");
+
+    // The text of a failed assert is the abort message; nothing else has one.
+    if kind == "assert" || kind == "assert_long" {
+        let message = info.abort_message.as_deref().unwrap_or_default();
+        assert!(
+            message.ends_with("matrix.c:42: matrix_fn: Assertion `matrix_value == 0' failed."),
+            "[{kind}] abort message {message:?} in {marker:?}"
+        );
+        // The long one is past a piece of the writer's, and arrives whole.
+        assert_eq!(message.len() > 300, kind == "assert_long", "{message:?}");
+    } else {
+        assert_eq!(info.abort_message, None, "[{kind}] {marker:?}");
+    }
+}
+
 /// One test, one table: the child re-enters this same function (see `crash`).
 #[test]
 fn crash_matrix() {
@@ -297,6 +434,11 @@ fn crash_matrix() {
     // bus-error flavour), so the real-SIGBUS case is only meaningful elsewhere.
     #[cfg(not(target_vendor = "apple"))]
     cases.push(("bus", libc::SIGBUS));
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        cases.push(("assert", libc::SIGABRT));
+        cases.push(("assert_long", libc::SIGABRT));
+    }
 
     for (kind, want_signal) in cases {
         let c = crash(kind);
@@ -314,6 +456,8 @@ fn crash_matrix() {
         let fr = frames(&c.marker);
         assert!(!fr.is_empty(), "[{kind}] no frames: {:?}", c.marker);
         assert!(fr.len() <= 64, "[{kind}] frame cap exceeded: {}", fr.len());
+
+        assert_identity_and_names(kind, &c.marker);
 
         // The crash is a fatal signal to the OS too: the handler must let the
         // process die rather than swallow it. (Rust's own stack-overflow handler
