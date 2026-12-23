@@ -67,7 +67,7 @@ thread_local! {
 
 thread_local! {
     /// Whether the hook has run on this thread since a [`guard`] last consumed its
-    /// context. A plain `Cell` with no destructor, so it can still be read while
+    /// context (a guard nested in an unwind puts the flag back as it found it). A plain `Cell` with no destructor, so it can still be read while
     /// thread-locals with destructors (such as `LAST_PANIC`) are being torn down.
     static HOOK_RAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
