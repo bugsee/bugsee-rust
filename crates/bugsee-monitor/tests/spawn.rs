@@ -21,8 +21,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use bugsee_monitor::{
-    run_if_monitor, spawn_monitor, ExitStatus, LaunchModel, SpawnError, SpawnOptions, SpawnPath,
-    ROLE_ARG, ROLE_ENV,
+    run_if_monitor, spawn_monitor, ExitStatus, LaunchModel, SpawnError, SpawnOptions, ROLE_ARG,
+    ROLE_ENV,
 };
 
 const MONITOR_BIN: &str = env!("CARGO_BIN_EXE_bugsee-monitor");
@@ -551,6 +551,7 @@ fn the_monitor_does_not_hold_the_hosts_inheritable_pipe() {
 #[cfg(unix)]
 mod hostile {
     use super::*;
+    use bugsee_monitor::SpawnPath;
 
     extern "C" fn noop(_: i32) {}
 
@@ -668,6 +669,7 @@ fn main() {
         return;
     }
 
+    #[allow(unused_mut)]
     let mut tests: Vec<(&str, fn())> = vec![
         (
             "separate_binary_confirms_and_ends_with_the_host",

@@ -221,24 +221,16 @@ pub fn spawn_monitor(opts: &SpawnOptions) -> Result<MonitorProcess, SpawnError> 
     if let crate::Support::Unsupported(why) = crate::support() {
         return Err(SpawnError::Unsupported(why));
     }
-    let (exe, extra) = match &opts.model {
-        LaunchModel::SeparateBinary { helper } => (
-            locate::locate_helper(helper.as_deref()).ok_or(SpawnError::HelperNotFound)?,
-            Vec::new(),
-        ),
-        LaunchModel::ReExec => (
-            std::env::current_exe().map_err(SpawnError::Spawn)?,
-            Vec::new(),
-        ),
+    let exe = match &opts.model {
+        LaunchModel::SeparateBinary { helper } => {
+            locate::locate_helper(helper.as_deref()).ok_or(SpawnError::HelperNotFound)?
+        }
+        LaunchModel::ReExec => std::env::current_exe().map_err(SpawnError::Spawn)?,
     };
-    spawn_exe(opts, exe, extra)
+    spawn_exe(opts, exe)
 }
 
-fn spawn_exe(
-    opts: &SpawnOptions,
-    exe: PathBuf,
-    extra_args: Vec<std::ffi::OsString>,
-) -> Result<MonitorProcess, SpawnError> {
+fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnError> {
     let session = role::random_hex().map_err(SpawnError::Spawn)?;
     let token = Token::generate().map_err(SpawnError::Spawn)?;
 
@@ -248,11 +240,7 @@ fn spawn_exe(
 
     let plan = sys::SpawnPlan {
         exe,
-        args: {
-            let mut a = vec![role::role_arg(&session)];
-            a.extend(extra_args);
-            a
-        },
+        args: vec![role::role_arg(&session)],
         env_template: RoleEnv {
             session: session.clone(),
             token: 0,
