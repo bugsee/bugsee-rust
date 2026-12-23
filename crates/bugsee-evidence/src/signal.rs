@@ -288,6 +288,10 @@ pub struct FaultFacts {
     pub native_signal: i32,
     /// The fault address (the address accessed, not the instruction).
     pub addr: usize,
+    /// The record names no fault address (`addr` is then only a placeholder): a
+    /// Windows access violation or page-in error raised with too few
+    /// parameters.
+    pub addr_unknown: bool,
     /// The stack pointer at the fault; `0` when unknown.
     pub sp: usize,
     /// The Windows exception code; `0` for a signal.
@@ -427,8 +431,9 @@ pub fn crash_cause(f: &FaultFacts) -> Option<&'static str> {
 
 fn windows_cause(f: &FaultFacts) -> Option<&'static str> {
     Some(match f.exception {
+        // Without an address the cause is the generic one, not a null pointer.
         0xC000_0005 => {
-            if f.addr < NULL_PAGE_END {
+            if !f.addr_unknown && f.addr < NULL_PAGE_END {
                 "null pointer dereference"
             } else {
                 "invalid memory access"
@@ -585,6 +590,7 @@ mod tests {
             code: 1,
             native_signal: 10,
             addr: 0x1_6cfa_7f08,
+            addr_unknown: false,
             sp: 0x1_6cfa_7ef0,
             exception: 0,
             pc: 0,
@@ -631,6 +637,26 @@ mod tests {
             ..FaultFacts::default()
         };
         assert_eq!(crash_cause(&null), Some("null pointer dereference"));
+    }
+
+    #[test]
+    fn a_windows_access_violation_without_an_address_is_not_a_null_dereference() {
+        let av = FaultFacts {
+            exception: 0xC000_0005,
+            ..FaultFacts::default()
+        };
+        assert_eq!(crash_cause(&av), Some("null pointer dereference"));
+        let unknown = FaultFacts {
+            addr_unknown: true,
+            ..av
+        };
+        assert_eq!(crash_cause(&unknown), Some("invalid memory access"));
+        // A page-in error names the same cause with or without an address.
+        let page = FaultFacts {
+            exception: 0xC000_0006,
+            ..unknown
+        };
+        assert_eq!(crash_cause(&page), Some("failed read of a mapped file"));
     }
 
     #[test]

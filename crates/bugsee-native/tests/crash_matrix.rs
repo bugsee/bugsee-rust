@@ -474,6 +474,7 @@ fn assert_identity_and_names(kind: &str, marker: &str) {
         code: info.code,
         native_signal: info.native_signal,
         addr: usize::from_str_radix(info.addr.trim_start_matches("0x"), 16).unwrap(),
+        addr_unknown: false,
         sp: info.sp,
         exception: info.exception,
         pc: info.frames.first().copied().unwrap_or(0),

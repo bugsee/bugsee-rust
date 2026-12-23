@@ -259,6 +259,14 @@ pub mod crash_info {
         }
     }
 
+    /// `address=unknown\n`: the header's address is a placeholder, because the
+    /// fault named none (a Windows access violation or page-in error raised
+    /// with too few parameters). It supersedes the header's `address=` line, and parses as an
+    /// address that is not a number, as a partly written header does.
+    pub fn address_unknown(w: &mut ByteWriter) {
+        w.s(b"address=unknown\n");
+    }
+
     /// Append `value` as a single-line, printable-ASCII-safe field: stops at the
     /// first NUL, cuts at `max`, and turns a control character into `?` so a
     /// value can never forge a line of the marker. Bytes of 0x80 and up become `?`
@@ -591,6 +599,15 @@ mod tests {
         crash_info::cxx_type(&mut w, &[b'y'; 200]);
         assert_eq!(w.as_bytes().len(), CAPACITY);
         assert!(text(&w).ends_with("y\n"));
+    }
+
+    #[test]
+    fn an_unknown_address_supersedes_the_headers() {
+        let mut w = ByteWriter::new();
+        crash_info::header(&mut w, 11, 0, 0, 5, 0);
+        crash_info::address_unknown(&mut w);
+        let info = crate::parse::parse_crash_info(text(&w));
+        assert_eq!(info.addr, "unknown");
     }
 
     #[test]
