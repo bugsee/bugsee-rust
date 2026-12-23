@@ -547,9 +547,11 @@ impl OuterPanic {
         if let Some(kept) = &self.snapshot {
             if let Some(path) = current_snapshot_path(&SNAPSHOT_PATH.lock()) {
                 let on_disk = PanicInfo::read_from(path);
-                // Nothing to do while the file still is the outer panic's own.
+                // Nothing to do while the file still is the outer panic's own: the
+                // same panic, and not a later one raised from the same place (the
+                // time tells them apart).
                 let untouched = match (&on_disk, &self.key) {
-                    (Some(d), Some(k)) => is_snapshot_of(d, k),
+                    (Some(d), Some(k)) => is_snapshot_of(d, k) && d.timestamp == kept.timestamp,
                     _ => false,
                 };
                 if !untouched {
