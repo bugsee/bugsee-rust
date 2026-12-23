@@ -1133,8 +1133,12 @@ pub extern "C" fn bugsee_shutdown(timeout_ms: u32) -> BugseeStatus {
 ///   `UNSUPPORTED` when there is nothing to set up on this platform (Windows,
 ///   iOS and any other target without native capture);
 ///   the call is then a harmless no-op, so treat it as success.
-///   `INTERNAL_ERROR` (with `bugsee_last_error`) when the stack could not be
-///   set up (out of memory or address space, or refused by the kernel).
+///   `INTERNAL_ERROR` when the stack could not be set up (out of memory or
+///   address space, or refused by the kernel). Like every non-OK status, both
+///   record a `bugsee_last_error` message, replacing the thread's previous one
+///   (a pointer from an earlier `bugsee_last_error` call is then invalid), so a
+///   host that calls this on every thread and tolerates `UNSUPPORTED` should not
+///   hold such a pointer across it.
 /// * Valid before `bugsee_launch*`, after it, and after `bugsee_stop`; it does
 ///   not need the SDK to be launched and never returns `NOT_LAUNCHED`.
 /// * Idempotent and cheap to repeat. Acts only on the calling thread, so call it
