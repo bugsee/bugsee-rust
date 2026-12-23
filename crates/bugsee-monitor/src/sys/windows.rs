@@ -16,7 +16,7 @@
 //! not used here.
 //!
 //! The ready pipe's write end is in the list too, which the design's list does not
-//! name: it carries the monitor's confirmation until the endpoint exists to do so.
+//! name: it carries the monitor's confirmation, sent after the endpoint is bound.
 //!
 //! The handles the child needs are inheritable and are closed in the parent as soon
 //! as `CreateProcessW` returns. Until then, another thread of the host that starts
@@ -162,7 +162,7 @@ fn write_all(h: HANDLE, buf: &[u8]) -> io::Result<()> {
 }
 
 /// Bytes waiting in a pipe, or `None` when its other end is closed and it is empty.
-fn pipe_available(h: HANDLE) -> Option<u32> {
+pub(super) fn pipe_available(h: HANDLE) -> Option<u32> {
     let mut avail = 0u32;
     // SAFETY: valid out-pointer; no data is read.
     let ok = unsafe { PeekNamedPipe(h, null_mut(), 0, null_mut(), &mut avail, null_mut()) };
@@ -457,9 +457,10 @@ impl Child {
         }
     }
 
-    /// Windows has no process-group kill here: only the child is ended. A job
-    /// object (and `CREATE_BREAKAWAY_FROM_JOB`) are decided with the Windows
-    /// observer work.
+    /// Windows has no process-group kill here: only the child is ended. The job
+    /// object that ends a non-diverting child's descendants at the handshake
+    /// deadline, and `CREATE_BREAKAWAY_FROM_JOB`, arrive with the Windows exit
+    /// observer (OOP-3 of `docs/design/out-of-process-monitor.md`, section 11).
     pub(crate) fn kill_tree(&mut self) {
         self.kill();
     }
@@ -473,7 +474,7 @@ impl Child {
 // The monitor side
 // ----------------------------------------------------------------------------
 
-fn handle_of(n: u64) -> Option<HANDLE> {
+pub(super) fn handle_of(n: u64) -> Option<HANDLE> {
     let h = usize::try_from(n).ok()? as HANDLE;
     (!h.is_null() && h != INVALID_HANDLE_VALUE).then_some(h)
 }
@@ -515,25 +516,6 @@ pub(crate) fn signal_ready(env: &RoleEnv) -> io::Result<()> {
     // SAFETY: the handle this process was given for this purpose.
     unsafe { CloseHandle(h) };
     r
-}
-
-/// Block until the host process has ended, or the host closed the token pipe.
-pub(crate) fn wait_host_gone(env: &RoleEnv, _host_pid: u32) {
-    let Some(host) = handle_of(env.host) else {
-        return;
-    };
-    let token = handle_of(env.token);
-    loop {
-        // SAFETY: the host handle was validated by `parent_is`.
-        if unsafe { WaitForSingleObject(host, 100) } != WAIT_TIMEOUT {
-            return;
-        }
-        if let Some(t) = token {
-            if pipe_available(t).is_none() {
-                return;
-            }
-        }
-    }
 }
 
 pub(crate) fn lower_priority() {

@@ -71,5 +71,69 @@ pub(crate) fn parent_is(_pid: u32, _env: &RoleEnv) -> bool {
 pub(crate) fn signal_ready(_env: &RoleEnv) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
-pub(crate) fn wait_host_gone(_env: &RoleEnv, _host_pid: u32) {}
+pub(crate) fn host_gone(_env: &RoleEnv, _host_pid: u32) -> bool {
+    true
+}
 pub(crate) fn lower_priority() {}
+
+// ----------------------------------------------------------------------------
+// The endpoint: nothing to connect to on these targets
+// ----------------------------------------------------------------------------
+
+use std::path::Path;
+use std::time::Instant;
+
+fn unsupported<T>() -> io::Result<T> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the out-of-process monitor does not run on this target",
+    ))
+}
+
+pub(crate) struct Listener(Never);
+pub(crate) struct Conn(Never);
+pub(crate) struct Peer {
+    pub pid: Option<u32>,
+    pub same_user: bool,
+}
+
+pub(crate) fn prepare_endpoint(_session: &str) -> io::Result<PathBuf> {
+    unsupported()
+}
+pub(crate) fn check_endpoint_dir(_path: &Path) -> io::Result<()> {
+    unsupported()
+}
+pub(crate) fn bind(_path: &Path) -> io::Result<Listener> {
+    unsupported()
+}
+pub(crate) fn remove_endpoint(_path: &Path) {}
+
+impl Listener {
+    pub(crate) fn accept(&self, _deadline: Instant) -> io::Result<Option<Conn>> {
+        match self.0 {}
+    }
+}
+
+impl Conn {
+    pub(crate) fn leak(&self) {
+        match self.0 {}
+    }
+    pub(crate) fn connect(_path: &Path, _deadline: Instant) -> io::Result<Conn> {
+        unsupported()
+    }
+    pub(crate) fn peer(&self) -> Peer {
+        match self.0 {}
+    }
+    pub(crate) fn try_recv(&self, _buf: &mut [u8]) -> io::Result<Option<usize>> {
+        match self.0 {}
+    }
+    pub(crate) fn try_send(&self, _buf: &[u8]) -> io::Result<Option<usize>> {
+        match self.0 {}
+    }
+    pub(crate) fn wait(&self, _write: bool, _deadline: Instant) -> io::Result<bool> {
+        match self.0 {}
+    }
+    pub(crate) fn neuter(&self) {
+        match self.0 {}
+    }
+}

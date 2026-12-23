@@ -28,27 +28,51 @@
 //! * [`role`]: how a process decides it was started as a monitor, and refuses to
 //!   when it was not ([`run_if_monitor`], [`run_monitor_executable`]).
 //!
-//! `unsafe` is confined to the `sys` module (the spawn and reap code, one file per
-//! operating system family) and more such modules will arrive with the endpoint
-//! code. A crate-level `forbid` cannot be relaxed for one module, so every other
+//! * [`server`], [`link`], [`host`], [`proto`], [`budget`]: the session endpoint.
+//!   The monitor binds a private endpoint and serves two authenticated connections
+//!   (a context channel for heartbeats and the goodbye, and a crash channel for the
+//!   one fatal record and its acknowledgement); the host side is a [`Link`], the
+//!   [`MonitorSink`] that sends a fatal fault through
+//!   `BackendConfig::with_sink`, and a [`MonitorHost`] that starts the monitor and
+//!   restarts it within a [`RespawnBudget`].
+//!
+//! `unsafe` is confined to the `sys` module (the spawn, reap and endpoint code, one
+//! file per operating system family) and the one-line `unsafe impl` of the sink
+//! trait in `sender`, which forwards to safe code. A crate-level `forbid` cannot be relaxed for one module, so every other
 //! module carries its own `#![forbid(unsafe_code)]` and the crate-level lint is
-//! `deny`, which only `sys` overrides.
+//! `deny`, which only `sys` and the one-line `unsafe impl` in `sender` override.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod budget;
 pub mod engine;
+pub mod host;
+mod ipc;
+pub mod link;
 pub mod locate;
 pub mod platform;
+pub mod proto;
 pub mod role;
+#[allow(unsafe_code)]
+mod sender;
+/// The monitor process's side of the endpoint. Monitor process only (the tests run
+/// it in an ordinary process); nothing in it is for a host to call.
+#[doc(hidden)]
+pub mod server;
 pub mod spawn;
 #[allow(unsafe_code)]
 mod sys;
+#[doc(hidden)]
+pub mod testing;
 
+pub use budget::RespawnBudget;
 pub use engine::{
     run_capped, CappedFile, DumpDest, DumpOutcome, DumpRequest, DumpSizeCap, EngineError,
     NoProgress, NoopEngine, OopEngine, Progress, DEFAULT_DUMP_SIZE_CAP,
 };
+pub use host::{MonitorHost, StartError, Tick};
+pub use link::{Link, LinkOptions, MonitorSink};
 pub use platform::{support, Support};
 pub use role::{run_if_monitor, run_monitor_executable, Role, Token, ROLE_ARG, ROLE_ENV};
 pub use spawn::{
