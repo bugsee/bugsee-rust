@@ -16,7 +16,7 @@
 #![cfg(unix)]
 
 use std::io::{Cursor, Read};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -380,6 +380,17 @@ fn run_child(kind: &str, env: &[(&str, &str)], signals: &[libc::c_int]) -> Outco
         .stderr(Stdio::piped());
     for (k, v) in env {
         cmd.env(k, v);
+    }
+    // A runner started with SIGINT or SIGTERM ignored (a CI wrapper, `trap '' INT TERM`,
+    // a background shell job) would pass that on and make the hook stand down:
+    // every child starts from the default action.
+    // SAFETY: only async-signal-safe `signal` calls run between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
     }
     let mut child = cmd.spawn().expect("spawn");
 
