@@ -34,15 +34,21 @@ const PANIC_TEXT: &str = "bugsee-host-main-deliberate-panic";
 
 fn run_child(kind: &str, dir: &str) -> ! {
     let mock = Arc::new(MockTransport::default());
-    let guard = Bugsee::launch_with(
-        LaunchOptions::new("APP_TOKEN")
-            .data_dir(dir)
-            .crash_signals(bugsee::CrashSignals::NONE)
-            // Report from the hook itself: what the host sees is the panic's
-            // classification, which is all this test is about.
-            .report_panics_from_hook(true)
-            .with_transport(mock.clone()),
-    )
+    let options = LaunchOptions::new("APP_TOKEN")
+        .data_dir(dir)
+        .crash_signals(bugsee::CrashSignals::NONE)
+        // Report from the hook itself: what the host sees is the panic's
+        // classification, which is all this test is about.
+        .report_panics_from_hook(true)
+        .with_transport(mock.clone());
+    // A host may launch the SDK from any thread; the main thread is still main.
+    let guard = if kind == "launch_from_thread_main_panic" {
+        std::thread::spawn(move || Bugsee::launch_with(options))
+            .join()
+            .expect("launch thread")
+    } else {
+        Bugsee::launch_with(options)
+    }
     .expect("launch");
 
     // The thread under test must be the host's unnamed main thread.
@@ -52,7 +58,7 @@ fn run_child(kind: &str, dir: &str) -> ! {
     }
     // A panic nothing of the SDK's catches, contained by the host itself.
     match kind {
-        "main_panic" => {
+        "main_panic" | "launch_from_thread_main_panic" => {
             let _ = std::panic::catch_unwind(|| panic!("{PANIC_TEXT}"));
         }
         "thread_panic" => {
@@ -109,8 +115,8 @@ fn reports_for(kind: &str) -> Result<Vec<Value>, String> {
         .collect())
 }
 
-fn check_main_panic() -> Result<(), String> {
-    let reports = reports_for("main_panic")?;
+fn check_main_panic(kind: &str) -> Result<(), String> {
+    let reports = reports_for(kind)?;
     if reports.len() != 1 {
         return Err(format!(
             "expected exactly one report, got {}: {reports:?}",
@@ -153,7 +159,11 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
     }
     let mut failed = false;
     for (name, result) in [
-        ("main_panic", check_main_panic()),
+        ("main_panic", check_main_panic("main_panic")),
+        (
+            "launch_from_thread_main_panic",
+            check_main_panic("launch_from_thread_main_panic"),
+        ),
         ("thread_panic", check_thread_panic()),
     ] {
         match result {

@@ -115,8 +115,10 @@ mod windows {
     ///
     /// Creation times have a coarse resolution, so a loader worker started within
     /// the same tick could tie with the initial thread. The strict comparison
-    /// keeps the first of equals, and Toolhelp has been observed to list a
-    /// process's threads in creation order, so the initial thread wins the tie.
+    /// keeps the first of equals, and Toolhelp has been observed (not documented)
+    /// to list a process's threads in creation order, so the initial thread wins
+    /// the tie. Ties with loader worker threads started during process start-up
+    /// are likely, not just possible: this ordering is what decides them.
     fn initial_thread_id() -> Option<u32> {
         // SAFETY: plain Win32 calls; every handle opened here is closed, and the
         // entry is a correctly sized, initialised `THREADENTRY32`.
@@ -157,10 +159,12 @@ mod windows {
                         }
                     } else {
                         let (mut created, mut a, mut b, mut c) = (0u64, 0u64, 0u64, 0u64);
+                        let mut exit_code = 0u32;
                         if win32::GetThreadTimes(thread, &mut created, &mut a, &mut b, &mut c) == 0
+                            || win32::GetExitCodeThread(thread, &mut exit_code) == 0
                         {
                             incomplete = true;
-                        } else if a != 0 {
+                        } else if exit_code != win32::STILL_ACTIVE {
                             // Already exited: not the live initial thread.
                         } else if best.is_none_or(|(t, _)| created < t) {
                             best = Some((created, entry.thread_id));
@@ -216,6 +220,7 @@ mod tests {
             let pid = unsafe { libc::fork() };
             assert!(pid >= 0, "fork failed");
             if pid == 0 {
+                // SAFETY: `_exit` ends the child at once.
                 unsafe { libc::_exit(if is_main_thread() { 0 } else { 1 }) };
             }
             let mut status = 0;

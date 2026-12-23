@@ -39,6 +39,7 @@ extern "system" {
     pub fn QueryPerformanceFrequency(value: *mut i64) -> i32;
     pub fn GetCurrentProcessId() -> u32;
     pub fn GetLastError() -> u32;
+    pub fn GetExitCodeThread(thread: Handle, code: *mut u32) -> i32;
     pub fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
     pub fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
     pub fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
@@ -52,6 +53,7 @@ extern "system" {
     ) -> i32;
 }
 
+pub const STILL_ACTIVE: u32 = 259;
 pub const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
 pub const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
 
