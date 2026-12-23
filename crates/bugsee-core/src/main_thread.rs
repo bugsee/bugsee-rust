@@ -25,7 +25,8 @@
 //! when the SDK's fork hook was installed before the fork; otherwise the thread
 //! name decides, as before). The Windows rule assumes the initial thread is still
 //! alive: if a host has ended it, the earliest-created surviving thread is taken
-//! as main, and its panics follow the main-thread path (not reported inline).
+//! as main, and its panics follow the main-thread path (reported inline only
+//! with `report_panics_from_hook`).
 //! If the creation time of any thread of the process cannot be read, the Windows
 //! answer is unknown and the name-based heuristic applies.
 //!
