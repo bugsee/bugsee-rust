@@ -469,8 +469,9 @@ fn host_scenario(drop_it: bool) {
         .trim()
         .parse()
         .unwrap();
-    assert!(process_alive(pid));
     if !drop_it {
+        // (A dropped monitor may already be gone by now.)
+        assert!(process_alive(pid));
         host.kill().unwrap();
         let _ = host.wait();
     }
