@@ -460,6 +460,8 @@ fn run_as_child_if_requested() {
         #[cfg(unix)]
         "restart" => check_restart(&marker),
         #[cfg(unix)]
+        "default_set" => check_default_set(&marker),
+        #[cfg(unix)]
         "refill" => refill(&marker),
         #[cfg(unix)]
         "left_behind" => left_behind(&std::env::var(KIND_ENV).expect("stage"), &marker),
@@ -514,6 +516,21 @@ fn check_dispositions(set: u16, marker: &str) {
     }
     drop(handler);
     assert_eq!(all_dispositions(), before, "uninstall restores everything");
+}
+
+/// `DEFAULT` takes over `SIGSYS` (and not `SIGQUIT`; `SIGPIPE` is `SIG_IGN` under
+/// Rust, so it is untouched either way) and gives it back.
+#[cfg(unix)]
+fn check_default_set(marker: &str) {
+    let sys = disposition(libc::SIGSYS);
+    let quit = disposition(libc::SIGQUIT);
+    let pipe = disposition(libc::SIGPIPE);
+    let handler = install(CrashSignals::DEFAULT.bits(), marker);
+    assert_ne!(disposition(libc::SIGSYS), sys, "DEFAULT must arm SIGSYS");
+    assert_eq!(disposition(libc::SIGQUIT), quit, "QUIT is opt-in");
+    assert_eq!(disposition(libc::SIGPIPE), pipe, "PIPE is opt-in");
+    drop(handler);
+    assert_eq!(disposition(libc::SIGSYS), sys, "given back");
 }
 
 /// A chained host's `SA_RESTART` survives our handler sitting in front of it, for
@@ -898,6 +915,14 @@ fn unselected_kind_goes_to_the_previous_owner() {
             o.output
         );
     }
+}
+
+/// The default set arms `SIGSYS` on Unix.
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn the_default_set_arms_sigsys() {
+    let o = run_child("default_set", "", 0, false);
+    assert!(o.status.success(), "{:?}; {}", o.status, o.output);
 }
 
 /// A chained host keeps `SA_RESTART`.

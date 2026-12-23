@@ -439,6 +439,11 @@ mod tests {
         assert!(supported.contains(CrashSignals::SYS));
         assert!(!supported.contains(CrashSignals::QUIT));
         assert!(!supported.contains(CrashSignals::PIPE));
+        // The default set contains SYS (and not the opt-in kinds): SIGSYS is armed
+        // by default on every Unix target.
+        assert!(CrashSignals::DEFAULT.resolve().contains(CrashSignals::SYS));
+        assert!(CrashSignals::ALL.resolve().contains(CrashSignals::SYS));
+        assert_eq!(CrashSignals::DEFAULT.resolve().bits(), 0x7F);
         // An explicit 0 is NONE.
         assert_eq!(r(0), CrashSignals::NONE);
         // DEFAULT alone, and ALL, are every default kind.
