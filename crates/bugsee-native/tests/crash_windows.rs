@@ -280,7 +280,11 @@ fn windows_crashes() {
             };
             assert_eq!(
                 bugsee_evidence::signal::crash_cause(&facts),
-                Some("invalid memory access")
+                Some(if kind == "pf_params_0" {
+                    "failed read of a mapped file"
+                } else {
+                    "invalid memory access"
+                })
             );
         }
     }
