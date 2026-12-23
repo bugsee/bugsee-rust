@@ -481,9 +481,10 @@ pub fn guard<R>(f: impl FnOnce() -> R) -> std::thread::Result<R> {
     match result {
         Ok(value) => {
             // A nested panic the closure caught itself (a plain `catch_unwind`)
-            // left its own context behind: the outer panic's is put back.
+            // left its own context and snapshot behind: the outer panic's are put
+            // back.
             if let Some(mut outer) = outer {
-                outer.restore_in_memory();
+                outer.restore_after_return();
             }
             Ok(value)
         }
@@ -537,6 +538,28 @@ impl OuterPanic {
 }
 
 impl OuterPanic {
+    /// Put the outer panic back after the guarded closure returned normally: the
+    /// snapshot too, when a nested panic that the closure caught itself replaced it.
+    fn restore_after_return(&mut self) {
+        let caught_key = LAST_PANIC_KEY
+            .try_with(|slot| slot.try_borrow().ok().and_then(|k| k.clone()))
+            .unwrap_or(None);
+        if let Some(kept) = &self.snapshot {
+            if let Some(path) = current_snapshot_path(&SNAPSHOT_PATH.lock()) {
+                let on_disk = PanicInfo::read_from(path);
+                // Nothing to do while the file still is the outer panic's own.
+                let untouched = match (&on_disk, &self.key) {
+                    (Some(d), Some(k)) => is_snapshot_of(d, k),
+                    _ => false,
+                };
+                if !untouched {
+                    put_back_snapshot(path, kept, on_disk.as_ref(), caught_key.as_ref());
+                }
+            }
+        }
+        self.restore_in_memory();
+    }
+
     /// Put the outer panic's in-memory identity and context back, over whatever a
     /// nested panic (caught here or inside the guarded closure) left.
     fn restore_in_memory(&mut self) {
@@ -552,6 +575,23 @@ impl OuterPanic {
                 *slot = context;
             }
         });
+    }
+}
+
+/// Write the outer panic's snapshot `kept` back to `path` when [`may_restore_outer`]
+/// allows it over `on_disk` (`caught`: the nested panic's identity).
+fn put_back_snapshot(
+    path: &std::path::Path,
+    kept: &PanicInfo,
+    on_disk: Option<&PanicInfo>,
+    caught: Option<&CapturedContext>,
+) {
+    if may_restore_outer(on_disk, caught) {
+        // Neither write landing leaves the nested panic's snapshot, which would
+        // name a panic that was caught: delete it, as without an outer panic.
+        if kept.write_to(path).is_err() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -629,14 +669,7 @@ fn report_caught(payload: &(dyn std::any::Any + Send), mut outer: Option<OuterPa
         match outer.as_ref().and_then(|o| o.snapshot.as_ref()) {
             Some(kept) => {
                 let caught = caught_key.as_ref().or(ctx.as_ref());
-                if may_restore_outer(PanicInfo::read_from(path).as_ref(), caught) {
-                    // Neither write landing leaves the nested panic's snapshot, which
-                    // would name a panic that was caught: delete it, as without an
-                    // outer panic.
-                    if kept.write_to(path).is_err() {
-                        let _ = std::fs::remove_file(path);
-                    }
-                }
+                put_back_snapshot(path, kept, PanicInfo::read_from(path).as_ref(), caught);
             }
             None => {
                 let _ = std::fs::remove_file(path);

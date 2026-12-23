@@ -149,6 +149,29 @@ extern "C" fn cannot_unwind_past_a_nested_guard() {
     panics_past_a_nested_guard();
 }
 
+/// A destructor whose guard returns normally, having caught a panic of its own
+/// with a plain `catch_unwind` (not a guard): that panic still wrote a snapshot.
+struct GuardsAPlainlyCaughtPanic;
+impl Drop for GuardsAPlainlyCaughtPanic {
+    fn drop(&mut self) {
+        let _ = bugsee::guard(|| {
+            let _ = std::panic::catch_unwind(|| panic!("bugsee-e2e-plainly-caught"));
+        });
+    }
+}
+
+#[inline(never)]
+extern "C-unwind" fn panics_past_a_plain_catch_then_a_guard() {
+    // Dropped in reverse order: the plain catch first, then a guard that catches.
+    let _later = GuardsANestedPanic;
+    let _first = GuardsAPlainlyCaughtPanic;
+    panic!("{PANIC_TEXT}-after-plain");
+}
+#[inline(never)]
+extern "C" fn cannot_unwind_past_a_plain_catch_then_a_guard() {
+    panics_past_a_plain_catch_then_a_guard();
+}
+
 /// A destructor whose guard contains a panic, during which another destructor
 /// holding a guard contains one more: a guard nested in a guard, in an unwind.
 struct GuardsAGuard;
@@ -270,6 +293,7 @@ fn run_child(kind: &str, dir: &str) -> ! {
         // outer one then aborts the process. The guard must leave its evidence.
         "nested_guard_then_abort" => cannot_unwind_past_a_nested_guard(),
         "guard_in_guard_then_abort" => cannot_unwind_past_a_guard_in_a_guard(),
+        "plain_catch_then_guard_then_abort" => cannot_unwind_past_a_plain_catch_then_a_guard(),
         // Another component's hook, chained after ours, panics.
         "panic_in_chained_hook" => panic!("{PANIC_TEXT}"),
         // The panic MESSAGE cannot be formatted: the runtime formats it inside
@@ -433,6 +457,12 @@ fn cases() -> Vec<Case> {
     v.push(abort_case("nested_guard_then_abort", "-outer"));
     // The same with a guard nested inside another guard during the unwind.
     v.push(abort_case("guard_in_guard_then_abort", "-deepest-outer"));
+    // A guard returning after a plain catch of a nested panic, then a guard that
+    // catches one: the outer panic's snapshot must still be the one on disk.
+    v.push(abort_case(
+        "plain_catch_then_guard_then_abort",
+        "-after-plain",
+    ));
     v.push(abort_case("panic_in_chained_hook", PANIC_TEXT));
     // Known limit, pinned: a panic whose message cannot be formatted aborts
     // before any hook runs, so the honest report is the abort itself.
@@ -658,6 +688,7 @@ fn run_case(case: &Case) -> Result<(), String> {
         if case.kind == "aborting_panic_thread"
             || case.kind == "nested_guard_then_abort"
             || case.kind == "guard_in_guard_then_abort"
+            || case.kind == "plain_catch_then_guard_then_abort"
         {
             bundles.retain(|b| crash_json_from(b)["handled"] != true);
         }
