@@ -871,10 +871,11 @@ mod tests {
         // A thread of its own name: other tests panic with non-string payloads too.
         std::thread::Builder::new()
             .name("hostile-display-payload".into())
-            .spawn(|| assert!(guard(|| std::panic::panic_any(Hostile)).is_err()))
+            // Not guarded: a worker thread that dies is reported with its name.
+            .spawn(|| std::panic::panic_any(Hostile))
             .unwrap()
             .join()
-            .unwrap();
+            .expect_err("the thread panicked");
         let found: Vec<_> = matching(&c, "Box<dyn Any>")
             .into_iter()
             .filter(|(_, _, thread)| thread.as_deref() == Some("hostile-display-payload"))
