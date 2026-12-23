@@ -2235,7 +2235,7 @@ fn recover_one(
     }
 
     let window = TimeWindow { start, end };
-    // An abnormal exit reports the release that died, which after an update is
+    // A recovered report names the release that died, which after an update is
     // not the one now running.
     // Not re-sampled: what this process reads now describes the new run, and
     // `for_recovered_session` clears the instantaneous facts anyway.

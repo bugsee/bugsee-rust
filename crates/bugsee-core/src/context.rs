@@ -5,7 +5,7 @@
 //  Copyright © 2026 Bugsee. All rights reserved.
 //
 
-//! The last-known context of a session, persisted for its abnormal-exit report.
+//! The last-known context of a session, persisted for its recovered report.
 //!
 //! A session that ends with no crash evidence (SIGKILL, an out-of-memory kill,
 //! power loss, a Windows fast-fail abort) leaves nothing but its capture window.
@@ -20,7 +20,7 @@
 //! capture worker owns it and rewrites it each time a handled error is going
 //! out. Never on the crash path. It is temp-file-and-rename (not fsynced), so a
 //! reader sees a whole file or the previous one, and after power loss possibly
-//! an unreadable one, which counts as none. Best-effort: when it cannot be written the abnormal-exit report is just
+//! an unreadable one, which counts as none. Best-effort: when it cannot be written the recovered report is just
 //! thinner. The generation directory is discarded with the session, and so is this.
 
 use std::path::{Path, PathBuf};
