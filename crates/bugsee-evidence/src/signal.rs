@@ -106,6 +106,9 @@ pub fn signal_name(number: i32) -> &'static str {
 /// (`SIGBUS` is `7`).
 pub fn signal_name_for(number: i32, bsd: bool) -> &'static str {
     match number {
+        // `SIGQUIT` and `SIGPIPE` have one number everywhere; `SIGSYS` is 12 on
+        // Apple/BSD (where 31 is `SIGUSR2`) and 31 on Linux (where 12 is `SIGUSR2`).
+        3 => "SIGQUIT",
         4 => "SIGILL",
         5 => "SIGTRAP",
         6 => "SIGABRT",
@@ -113,6 +116,9 @@ pub fn signal_name_for(number: i32, bsd: bool) -> &'static str {
         8 => "SIGFPE",
         10 if bsd => "SIGBUS",
         11 => "SIGSEGV",
+        12 if bsd => "SIGSYS",
+        13 => "SIGPIPE",
+        31 if !bsd => "SIGSYS",
         _ => "UNKNOWN",
     }
 }
@@ -264,6 +270,12 @@ pub fn signal_code_name_for(number: i32, code: i32, apple: bool) -> Option<&'sta
             8 => Some("FPE_FLTSUB"),
             _ => None,
         },
+        // `SIGSYS` (12 on Apple/BSD, 31 on Linux/Android, where 12 is `SIGUSR2`).
+        31 if !apple => match code {
+            1 => Some("SYS_SECCOMP"),
+            2 => Some("SYS_USER_DISPATCH"),
+            _ => None,
+        },
         5 => match code {
             1 => Some("TRAP_BRKPT"),
             2 => Some("TRAP_TRACE"),
@@ -364,6 +376,28 @@ pub fn crash_cause(f: &FaultFacts) -> Option<&'static str> {
     // with `SI_KERNEL` and no address: a real fault, not a sent signal.
     if !apple && code == 0x80 && (number == 11 || number == bus) {
         return Some("invalid memory access");
+    }
+    // `SIGPIPE` and `SIGQUIT` mean the same whoever sent them: the kernel itself
+    // delivers `SIGPIPE` for a write to a closed pipe or socket (as `SI_USER` on
+    // Linux), so the sender code says nothing about it.
+    if number == 13 {
+        return Some("write to a closed pipe or socket");
+    }
+    if number == 3 {
+        return Some("quit signal received");
+    }
+    let sys = if apple { 12 } else { 31 };
+    if number == sys {
+        // A `seccomp` filter's trap says so by its code. Elsewhere a `SIGSYS` that
+        // was not sent is a system call the kernel rejected (Darwin gives a missing
+        // one code 0, the same as `raise`, so a sent one cannot be told apart there).
+        return match (apple, code) {
+            (false, 1) => Some("system call blocked by a seccomp filter"),
+            (false, 2) => Some("system call intercepted by user dispatch"),
+            (false, _) if sent => None,
+            (true, c) if c >= 0x1_0001 => None,
+            _ => Some("bad system call"),
+        };
     }
     if sent {
         return None;
@@ -580,6 +614,58 @@ mod tests {
             assert_eq!(cause(&f(11, 0, 0, 0)), None);
         }
         assert_eq!(cause(&f(0, 0, 0, 0)), None);
+    }
+
+    #[test]
+    fn the_optional_signals_are_named_in_both_numbering_families() {
+        for bsd in [false, true] {
+            assert_eq!(signal_name_for(3, bsd), "SIGQUIT");
+            assert_eq!(signal_name_for(13, bsd), "SIGPIPE");
+        }
+        // 12 and 31 swap meaning between the families: never confuse them.
+        assert_eq!(signal_name_for(31, false), "SIGSYS");
+        assert_eq!(signal_name_for(12, true), "SIGSYS");
+        assert_eq!(signal_name_for(12, false), "UNKNOWN");
+        assert_eq!(signal_name_for(31, true), "UNKNOWN");
+        assert_eq!(signal_code_name_for(31, 1, false), Some("SYS_SECCOMP"));
+        assert_eq!(
+            signal_code_name_for(31, 2, false),
+            Some("SYS_USER_DISPATCH")
+        );
+        assert_eq!(signal_code_name_for(31, 0, false), Some("SI_USER"));
+        assert_eq!(signal_code_name_for(12, 0, true), None);
+        assert_eq!(signal_code_name_for(12, 1, false), None);
+    }
+
+    #[test]
+    fn optional_signal_causes() {
+        let f = |number, code| FaultFacts {
+            number,
+            code,
+            ..FaultFacts::default()
+        };
+        // The kernel delivers SIGPIPE as `SI_USER` on Linux: still a broken pipe.
+        assert_eq!(
+            crash_cause(&f(13, 0)),
+            Some("write to a closed pipe or socket")
+        );
+        assert_eq!(crash_cause(&f(3, 0)), Some("quit signal received"));
+        if cfg!(target_vendor = "apple") {
+            assert_eq!(crash_cause(&f(12, 0)), Some("bad system call"));
+            assert_eq!(crash_cause(&f(12, 0x1_0001)), None);
+        } else {
+            assert_eq!(
+                crash_cause(&f(31, 1)),
+                Some("system call blocked by a seccomp filter")
+            );
+            assert_eq!(
+                crash_cause(&f(31, 2)),
+                Some("system call intercepted by user dispatch")
+            );
+            // Sent with `kill` or `tkill`: nothing to say about a syscall.
+            assert_eq!(crash_cause(&f(31, 0)), None);
+            assert_eq!(crash_cause(&f(31, -6)), None);
+        }
     }
 
     #[test]

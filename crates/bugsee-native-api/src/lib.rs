@@ -64,6 +64,9 @@ pub const fn ack_budget(reserve: Duration) -> Duration {
 /// // Everything except what a managed runtime uses itself:
 /// let set = CrashSignals::ALL - CrashSignals::SEGV - CrashSignals::BUS;
 /// assert!(!set.contains(CrashSignals::SEGV));
+/// // The default kinds plus an opt-in one:
+/// let set = CrashSignals::ALL | CrashSignals::PIPE;
+/// assert!(set.contains(CrashSignals::PIPE));
 /// ```
 ///
 /// On Unix each kind is a signal the SDK does or does not install a handler for.
@@ -71,17 +74,60 @@ pub const fn ack_budget(reserve: Duration) -> Duration {
 /// overflow and array bounds; `BUS` datatype misalignment (and a failed page-in);
 /// `ILL` illegal or privileged instruction; `FPE` integer and floating-point
 /// arithmetic faults; `TRAP` breakpoint; `ABRT` CRT `abort()`, invalid parameter,
-/// purecall and heap corruption (and the other fail-fast codes).
+/// purecall and heap corruption (and the other fail-fast codes). `SYS`, `QUIT`
+/// and `PIPE` have no Windows counterpart and are ignored there.
 ///
 /// On Apple platforms the kernel reports memory-protection faults (a stack
 /// overflow, a write to read-only memory) as `SIGBUS`, so select `SEGV | BUS`
 /// together there to cover null dereferences and those alike.
 ///
-/// Bits 6-14 are reserved for future kinds, and those kinds are part of
-/// [`ALL`](Self::ALL) by definition: `ALL` is every bit except `DEFAULT`
-/// (`0x7FFF`), so it covers new kinds as the SDK learns them, while only the
-/// kinds the SDK supports today take effect. The set is fixed once a backend is
-/// installed.
+/// # Optional signals: `SYS`, `QUIT`, `PIPE`
+///
+/// These three are not faults of the program's own instructions, and a host
+/// often owns them, so the SDK treats them more carefully than the six above:
+///
+/// * the SDK never installs a handler for one whose disposition is `SIG_IGN`
+///   when the SDK installs (an application or runtime that ignores a signal
+///   keeps ignoring it, and the process is never reported dead of it);
+/// * a handler that is already installed is chained to: the SDK records the
+///   signal, calls it, and discards the record again if the process survives.
+///   `SYS` is the exception: a non-default handler for `SIGSYS` means a sandbox
+///   or a runtime owns the signal (a `seccomp` trap handler emulates or
+///   diagnoses the blocked call), so the SDK leaves it alone.
+///
+/// `SYS` (`SIGSYS`) is part of `DEFAULT`. It is raised for a system call a
+/// `seccomp` filter answers with `SECCOMP_RET_TRAP`, and on Apple platforms for
+/// a system call that does not exist. The `SECCOMP_RET_KILL_THREAD` and
+/// `SECCOMP_RET_KILL_PROCESS` actions are different: the kernel ends the
+/// process of `SIGSYS` without running any handler, so no in-process code, this
+/// SDK included, can see it; such a death is visible only to a parent process
+/// as an exit status (or, on Android, as the next launch's exit-reason record).
+///
+/// `QUIT` (`SIGQUIT`) is opt-in and is NOT part of `DEFAULT` or `ALL`. Runtimes
+/// use it for thread dumps (the JVM, Android's ART, Mono, CoreCLR, Go), and
+/// `kill -QUIT` is a developer's way of asking for one, so the default is to
+/// leave it alone. Where a host runtime has a handler the SDK chains to it.
+/// It is ignored on Android, where ART owns the signal.
+///
+/// `PIPE` (`SIGPIPE`) is opt-in and is NOT part of `DEFAULT` or `ALL`. Rust's
+/// standard library sets `SIGPIPE` to `SIG_IGN` before `main`, so in a Rust
+/// program the SDK finds it ignored and installs nothing; the bit matters in a
+/// host that keeps or restores the default action (a C or C++ program, or an
+/// interpreter embedding the SDK through the C ABI), where a write to a closed
+/// pipe or socket would otherwise end the process silently.
+///
+/// `SIGHUP` has no bit: it is a terminal hang-up or a reload request, not a
+/// crash.
+///
+/// # Reserved bits
+///
+/// Bits 7 and 10-14 are reserved for future kinds (bit 7 is the numeric value of
+/// the mobile SDKs' `Default`, which this SDK treats as an unknown bit). Reserved
+/// kinds are part of [`ALL`](Self::ALL) by definition, so `ALL` covers new
+/// default kinds as the SDK learns them, while only the kinds the SDK supports
+/// today take effect. `ALL` is every bit except [`DEFAULT`](Self::DEFAULT) and
+/// the opt-in kinds (`QUIT`, `PIPE`): `0x7CFF`. The set is fixed once a backend
+/// is installed.
 ///
 /// Raw values are interpreted by [`resolve`](Self::resolve); a backend and the
 /// facade both call it, so a raw `u16` that came from a host is always safe to
@@ -104,15 +150,32 @@ impl CrashSignals {
     pub const FPE: Self = Self(1 << 4);
     /// `SIGTRAP`.
     pub const TRAP: Self = Self(1 << 5);
-    /// Every kind: all bits except [`DEFAULT`](Self::DEFAULT), including the bits
-    /// reserved for kinds added later. [`resolve`](Self::resolve) narrows it to the
-    /// kinds supported today.
-    pub const ALL: Self = Self(0x7FFF);
-    /// "The SDK chooses". Counts only when it is the sole bit set; resolves to every
-    /// kind the SDK supports today.
+    /// `SIGSYS` (Unix only; in `DEFAULT`): a system call a `seccomp` filter
+    /// traps, or one that does not exist (Apple). Not installed over a
+    /// non-default handler, which means a sandbox owns the signal. Cannot see
+    /// `SECCOMP_RET_KILL_*`, which end the process with no handler run.
+    pub const SYS: Self = Self(1 << 6);
+    /// `SIGQUIT` (Unix only, **opt-in**: not in `DEFAULT` or `ALL`). Ignored on
+    /// Android, where the runtime owns it; elsewhere a host handler is chained to.
+    pub const QUIT: Self = Self(1 << 8);
+    /// `SIGPIPE` (Unix only, **opt-in**: not in `DEFAULT` or `ALL`). Installed only
+    /// where the disposition is not `SIG_IGN`, which Rust's standard library sets
+    /// before `main`, so it takes effect in hosts that keep or restore the default.
+    pub const PIPE: Self = Self(1 << 9);
+    /// Every default kind: all bits except [`DEFAULT`](Self::DEFAULT) and the
+    /// opt-in kinds ([`QUIT`](Self::QUIT), [`PIPE`](Self::PIPE)), including the
+    /// bits reserved for kinds added later. [`resolve`](Self::resolve) narrows it
+    /// to the kinds supported today.
+    pub const ALL: Self = Self(0x7FFF & !Self::OPT_IN.0);
+    /// "The SDK chooses". Counts only when it is the sole bit set; resolves to
+    /// every default kind the SDK supports today (not the opt-in ones).
     pub const DEFAULT: Self = Self(1 << 15);
+    /// The kinds that are never selected unless named: `QUIT` and `PIPE`.
+    const OPT_IN: Self = Self((1 << 8) | (1 << 9));
+    /// The kinds the SDK acts on by default (`ABRT` to `TRAP`, and `SYS`).
+    const DEFAULT_KINDS: Self = Self(0x7F);
     /// The kinds the SDK can intercept today (internal, not part of the public set).
-    const SUPPORTED: Self = Self(0x3F);
+    const SUPPORTED: Self = Self(Self::DEFAULT_KINDS.0 | Self::OPT_IN.0);
 
     /// The set with exactly these raw bits, whatever they are (unknown bits are
     /// kept here and dropped by [`resolve`](Self::resolve)).
@@ -133,18 +196,23 @@ impl CrashSignals {
     /// The set the SDK acts on: only kinds supported today, or [`NONE`](Self::NONE).
     ///
     /// * an explicit `0` is `NONE`;
-    /// * `DEFAULT` alone is every supported kind;
+    /// * `DEFAULT` alone is every default kind (`ABRT` to `TRAP` and `SYS`);
     /// * otherwise `DEFAULT` and the bits not supported yet are dropped and the rest
-    ///   applies, so `ALL` is every supported kind (and more as they are added);
-    /// * a non-zero value left with no supported bit is every supported kind, so a
+    ///   applies, so `ALL` is every default kind (and more as they are added);
+    ///   `QUIT` and `PIPE` are in the result only if named;
+    /// * a non-zero value left with no supported bit is every default kind, so a
     ///   typo cannot silently turn crash reporting off.
+    ///
+    /// Platform filtering (`QUIT` on Android, everything outside `ABRT` to `TRAP`
+    /// on Windows) happens at install, not here, so the result is the same on every
+    /// target.
     pub const fn resolve(self) -> Self {
         if self.0 == 0 {
             return Self::NONE;
         }
         let valid = self.0 & Self::SUPPORTED.0;
         if valid == 0 {
-            Self::SUPPORTED
+            Self::DEFAULT_KINDS
         } else {
             Self(valid)
         }
@@ -326,14 +394,23 @@ mod tests {
         assert_eq!(CrashSignals::ILL.bits(), 8);
         assert_eq!(CrashSignals::FPE.bits(), 16);
         assert_eq!(CrashSignals::TRAP.bits(), 32);
-        assert_eq!(CrashSignals::ALL.bits(), 0x7FFF);
+        assert_eq!(CrashSignals::SYS.bits(), 0x40);
+        // Bit 7 stays free: it is the numeric value of the mobile SDKs' `Default`.
+        assert_eq!(CrashSignals::QUIT.bits(), 0x100);
+        assert_eq!(CrashSignals::PIPE.bits(), 0x200);
+        assert_eq!(CrashSignals::ALL.bits(), 0x7CFF);
         assert_eq!(CrashSignals::DEFAULT.bits(), 0x8000);
-        // ALL is everything but DEFAULT.
+        // ALL is everything but DEFAULT and the opt-in kinds.
         assert_eq!(
-            CrashSignals::ALL.bits() | CrashSignals::DEFAULT.bits(),
+            CrashSignals::ALL.bits()
+                | CrashSignals::DEFAULT.bits()
+                | CrashSignals::QUIT.bits()
+                | CrashSignals::PIPE.bits(),
             0xFFFF
         );
         assert_eq!(CrashSignals::ALL.bits() & CrashSignals::DEFAULT.bits(), 0);
+        assert_eq!(CrashSignals::ALL & CrashSignals::QUIT, CrashSignals::NONE);
+        assert_eq!(CrashSignals::ALL & CrashSignals::PIPE, CrashSignals::NONE);
         let six = CrashSignals::ABRT
             | CrashSignals::SEGV
             | CrashSignals::BUS
@@ -345,7 +422,7 @@ mod tests {
             (CrashSignals::ALL - CrashSignals::SEGV - CrashSignals::BUS)
                 .resolve()
                 .bits(),
-            0x39
+            0x79
         );
         assert_eq!(CrashSignals::ALL & CrashSignals::TRAP, CrashSignals::TRAP);
         assert_eq!(CrashSignals::default(), CrashSignals::DEFAULT);
@@ -354,10 +431,14 @@ mod tests {
     #[test]
     fn resolution_rules() {
         let r = |b: u16| CrashSignals::from_bits(b).resolve();
-        let supported = CrashSignals::from_bits(0x3F);
+        // The default kinds: the six faults and SYS, never the opt-in ones.
+        let supported = CrashSignals::from_bits(0x7F);
+        assert!(supported.contains(CrashSignals::SYS));
+        assert!(!supported.contains(CrashSignals::QUIT));
+        assert!(!supported.contains(CrashSignals::PIPE));
         // An explicit 0 is NONE.
         assert_eq!(r(0), CrashSignals::NONE);
-        // DEFAULT alone, and ALL, are every supported kind.
+        // DEFAULT alone, and ALL, are every default kind.
         assert_eq!(r(0x8000), supported);
         assert_eq!(r(CrashSignals::DEFAULT.bits()), supported);
         assert_eq!(r(CrashSignals::ALL.bits()), supported);
@@ -366,22 +447,38 @@ mod tests {
         assert_eq!(r(128), supported);
         // DEFAULT beside other bits is ignored.
         assert_eq!(r(0x8000 | 0x02), CrashSignals::SEGV);
-        assert_eq!(r(0x8000 | 0x3F), supported);
-        assert_eq!(r(0x8000 | 0x40 | 0x10), CrashSignals::FPE);
+        assert_eq!(r(0x8000 | 0x3F), CrashSignals::from_bits(0x3F));
+        assert_eq!(r(0x8000 | 0x80 | 0x10), CrashSignals::FPE);
         // Bits not supported yet are dropped.
-        assert_eq!(r(0x0100 | 0x01), CrashSignals::ABRT);
-        assert_eq!(r(0x4000 | 0x40 | 0x10), CrashSignals::FPE);
-        // Non-zero with no supported bit is every supported kind, never NONE.
-        for b in [0x40u16, 0x80, 0x0100, 0x4000, 0xFFC0, 0x8000 | 0x40] {
+        assert_eq!(r(0x0400 | 0x01), CrashSignals::ABRT);
+        assert_eq!(r(0x4000 | 0x80 | 0x10), CrashSignals::FPE);
+        // Opt-in kinds are in the result only when named, beside others or alone.
+        assert_eq!(
+            r(CrashSignals::ALL.bits() | CrashSignals::QUIT.bits()).bits(),
+            0x17F
+        );
+        assert_eq!(
+            r(CrashSignals::ALL.bits() | CrashSignals::PIPE.bits()).bits(),
+            0x27F
+        );
+        assert_eq!(r(CrashSignals::QUIT.bits()), CrashSignals::QUIT);
+        assert_eq!(r(CrashSignals::PIPE.bits() | 0x8000), CrashSignals::PIPE);
+        assert_eq!(
+            r(CrashSignals::SYS.bits() | CrashSignals::PIPE.bits()).bits(),
+            0x240
+        );
+        // Non-zero with no supported bit is every default kind, never NONE.
+        for b in [0x80u16, 0x0400, 0x4000, 0xFC80, 0x8000 | 0x80] {
             assert_eq!(r(b), supported, "{b:#x}");
         }
-        assert_eq!(r(0xFFFF), supported);
+        // 0xFFFF names everything, opt-in kinds included.
+        assert_eq!(r(0xFFFF).bits(), 0x37F);
         // A valid set resolves to itself.
-        for b in 1..=0x3F {
+        for b in 1..=0x7F {
             assert_eq!(r(b).bits(), b);
         }
         // Idempotent.
-        for b in [0u16, 1, 0x40, 0x80, 0x81, 0x7FFF, 0x8000, 0xFFFF] {
+        for b in [0u16, 1, 0x40, 0x80, 0x81, 0x100, 0x7FFF, 0x8000, 0xFFFF] {
             assert_eq!(r(b).resolve(), r(b));
         }
     }

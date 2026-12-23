@@ -13,6 +13,11 @@
 //! Unix the SDK must also never call `sigaction` for a clear bit, which the
 //! `dispositions` cases check directly; on Windows an unselected `ABRT` means the
 //! CRT hooks are not installed at all.
+//!
+//! The optional signals (`SYS`, in the default set, and the opt-in `QUIT` and
+//! `PIPE`) are Unix only and follow extra rules, tested below: never installed
+//! over `SIG_IGN`, `SIGSYS` never installed over another handler, the other two
+//! chained to one.
 
 #![cfg(any(unix, windows))]
 
@@ -25,6 +30,9 @@ const KIND_ENV: &str = "BUGSEE_SIGNALS_KIND";
 const SET_ENV: &str = "BUGSEE_SIGNALS_SET";
 const HOST_ENV: &str = "BUGSEE_SIGNALS_HOST";
 const PATH_ENV: &str = "BUGSEE_SIGNALS_MARKER";
+/// What a child does to the optional signals before it installs the SDK
+/// (`ign:pipe`, `dfl:pipe`, `host:sys`, `survive:quit`, comma separated).
+const PRE_ENV: &str = "BUGSEE_SIGNALS_PRE";
 
 /// Exit status of a child whose pre-installed "host" handler ended it.
 #[cfg(unix)]
@@ -37,6 +45,15 @@ const KINDS: [(&str, CrashSignals); 6] = [
     ("ill", CrashSignals::ILL),
     ("fpe", CrashSignals::FPE),
     ("trap", CrashSignals::TRAP),
+];
+
+/// The optional signals (Unix only): `SIGSYS` is in the default set, the other
+/// two are opt-in.
+#[cfg(unix)]
+const OPTIONAL: [(&str, CrashSignals); 3] = [
+    ("sys", CrashSignals::SYS),
+    ("quit", CrashSignals::QUIT),
+    ("pipe", CrashSignals::PIPE),
 ];
 
 fn kind_bit(kind: &str) -> CrashSignals {
@@ -72,11 +89,102 @@ fn fault(kind: &str) {
             "abrt" => crt_abort(),
             "fpe" => fault_fpe(),
             "bus" => fault_bus(),
+            #[cfg(unix)]
+            "sys_raise" => {
+                libc::raise(libc::SIGSYS);
+            }
+            #[cfg(unix)]
+            "sys_call" => fault_bad_syscall(),
+            #[cfg(unix)]
+            "quit" => {
+                libc::raise(libc::SIGQUIT);
+            }
+            #[cfg(unix)]
+            "pipe" => fault_broken_pipe(),
             other => panic!("unknown kind {other}"),
         }
     }
 }
 
+/// A system call the kernel refuses with `SIGSYS`. Apple raises it for a call
+/// that does not exist. Linux answers that with `ENOSYS`, so a `seccomp` filter
+/// is installed that traps one call (`getppid`) instead, which is the way a real
+/// process meets `SIGSYS` there.
+#[cfg(unix)]
+unsafe fn fault_bad_syscall() {
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        libc::syscall(9999);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        const BPF_LD_W_ABS: u16 = 0x20;
+        const BPF_JEQ_K: u16 = 0x15;
+        const BPF_RET_K: u16 = 0x06;
+        const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
+        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+        const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
+        let mut filter = [
+            // `seccomp_data.nr` is the first word.
+            libc::sock_filter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            libc::sock_filter {
+                code: BPF_JEQ_K,
+                jt: 0,
+                jf: 1,
+                k: libc::SYS_getppid as u32,
+            },
+            libc::sock_filter {
+                code: BPF_RET_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_TRAP,
+            },
+            libc::sock_filter {
+                code: BPF_RET_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+        ];
+        let prog = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+        assert_eq!(
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                SECCOMP_MODE_FILTER,
+                &prog as *const libc::sock_fprog
+            ),
+            0,
+            "seccomp filter"
+        );
+        libc::syscall(libc::SYS_getppid);
+    }
+}
+
+/// A write to a pipe with no reader: the kernel sends `SIGPIPE`.
+#[cfg(unix)]
+unsafe fn fault_broken_pipe() {
+    unsafe {
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+        libc::close(fds[0]);
+        let n = libc::write(fds[1], b"x".as_ptr().cast(), 1);
+        // Survived (`SIGPIPE` ignored or handled): the write fails with `EPIPE`.
+        assert_eq!(n, -1);
+        // Darwin posts the signal to the process, not the writing thread, so it can
+        // reach whichever thread takes it a moment later (the test harness's own
+        // main thread): give it time to arrive before the caller judges the outcome.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
 #[cfg(unix)]
 unsafe fn crt_abort() {
     unsafe { libc::abort() }
@@ -168,6 +276,12 @@ fn recorded_signal(kind: &str) -> i32 {
         #[cfg(unix)]
         "bus" => libc::SIGBUS,
         "segv" => 11,
+        #[cfg(unix)]
+        "sys_raise" | "sys_call" => libc::SIGSYS,
+        #[cfg(unix)]
+        "quit" => libc::SIGQUIT,
+        #[cfg(unix)]
+        "pipe" => libc::SIGPIPE,
         other => panic!("unknown kind {other}"),
     }
 }
@@ -181,6 +295,9 @@ fn signal_of(kind: &str) -> libc::c_int {
         "ill" => libc::SIGILL,
         "fpe" => libc::SIGFPE,
         "trap" => libc::SIGTRAP,
+        "sys" | "sys_raise" | "sys_call" => libc::SIGSYS,
+        "quit" => libc::SIGQUIT,
+        "pipe" => libc::SIGPIPE,
         other => panic!("unknown kind {other}"),
     }
 }
@@ -205,12 +322,51 @@ fn disposition(sig: libc::c_int) -> (usize, libc::c_int) {
     }
 }
 
+/// The six faults, then the optional signals: the order of [`unix_kinds`].
 #[cfg(unix)]
 fn all_dispositions() -> Vec<(usize, libc::c_int)> {
-    KINDS
+    unix_kinds()
         .iter()
         .map(|(k, _)| disposition(signal_of(k)))
         .collect()
+}
+
+#[cfg(unix)]
+fn unix_kinds() -> Vec<(&'static str, CrashSignals)> {
+    KINDS.iter().chain(OPTIONAL.iter()).copied().collect()
+}
+
+/// Set by [`survivor`]: the host handler ran and returned.
+#[cfg(unix)]
+static SURVIVOR_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A host handler that returns, so the process lives (a runtime's thread-dump or
+/// broken-pipe handler).
+#[cfg(unix)]
+extern "C" fn survivor(_: libc::c_int) {
+    SURVIVOR_RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Put the optional signals into the state a child's `PRE_ENV` asks for.
+#[cfg(unix)]
+fn apply_pre(pre: &str) {
+    for step in pre.split(',').filter(|s| !s.is_empty()) {
+        let (what, kind) = step.split_once(':').expect("pre step");
+        let sig = signal_of(kind);
+        // SAFETY: plain sigaction.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_sigaction = match what {
+                "ign" => libc::SIG_IGN,
+                "dfl" => libc::SIG_DFL,
+                "host" => sentinel as *const () as usize,
+                "survive" => survivor as *const () as usize,
+                other => panic!("unknown pre step {other}"),
+            };
+            assert_eq!(libc::sigaction(sig, &sa, std::ptr::null_mut()), 0);
+        }
+    }
 }
 
 fn install(set: u16, marker: &str) -> bugsee_native::NativeHandler {
@@ -231,6 +387,10 @@ fn run_as_child_if_requested() {
         "crash" => {
             let kind = std::env::var(KIND_ENV).expect("kind");
             #[cfg(unix)]
+            if let Ok(pre) = std::env::var(PRE_ENV) {
+                apply_pre(&pre);
+            }
+            #[cfg(unix)]
             if std::env::var(HOST_ENV).is_ok() {
                 // A previous owner for every kind, installed before the SDK.
                 for (k, _) in KINDS {
@@ -243,9 +403,19 @@ fn run_as_child_if_requested() {
                     }
                 }
             }
+            #[cfg(unix)]
+            let before = all_dispositions();
             let _handler = install(set, &marker);
             fault(&kind);
-            // A fault that did not end the process.
+            // A fault that did not end the process: a host handler ran, or the
+            // signal was ignored. The SDK must not have recorded it, and an
+            // optional signal it skipped must still be as it was.
+            #[cfg(unix)]
+            if std::env::var(PRE_ENV).is_ok() {
+                if let Some(code) = survivor_verdict(&kind, &before) {
+                    std::process::exit(code);
+                }
+            }
             std::process::exit(0);
         }
         #[cfg(unix)]
@@ -263,15 +433,40 @@ fn run_as_child_if_requested() {
     std::process::exit(0);
 }
 
-/// The SDK takes over exactly the selected signals and gives them back.
+/// Exit code 0 when a child that survived its signal left the optional signals
+/// as the host had them; 44 when it did not.
+#[cfg(unix)]
+fn survivor_verdict(kind: &str, before: &[(usize, libc::c_int)]) -> Option<i32> {
+    let i = unix_kinds()
+        .iter()
+        .position(|(k, _)| signal_of(k) == signal_of(kind))?;
+    let ignored = before[i].0 == libc::SIG_IGN;
+    let ran = SURVIVOR_RAN.load(std::sync::atomic::Ordering::SeqCst);
+    // An ignored signal must still be ignored; a host handler that was chained to
+    // must have run.
+    if ignored && disposition(signal_of(kind)) != before[i] {
+        return Some(44);
+    }
+    if before[i].0 == survivor as *const () as usize && !ran {
+        return Some(45);
+    }
+    Some(0)
+}
+
+/// The SDK takes over exactly the selected signals and gives them back (an
+/// optional signal that was ignored when it installed is left alone).
 #[cfg(unix)]
 fn check_dispositions(set: u16, marker: &str) {
     let resolved = CrashSignals::from_bits(set).resolve();
     let before = all_dispositions();
     let handler = install(set, marker);
     let during = all_dispositions();
-    for (i, (kind, bit)) in KINDS.iter().enumerate() {
-        let taken = resolved.contains(*bit);
+    for (i, (kind, bit)) in unix_kinds().iter().enumerate() {
+        // Rust's runtime ignores `SIGPIPE` before `main`: the SDK keeps out of it.
+        let skipped = i >= KINDS.len() && before[i].0 == libc::SIG_IGN;
+        // `QUIT` means nothing on Android, where the runtime owns it.
+        let android_quit = cfg!(target_os = "android") && *kind == "quit";
+        let taken = resolved.contains(*bit) && !skipped && !android_quit;
         assert_eq!(
             during[i] != before[i],
             taken,
@@ -312,7 +507,8 @@ fn check_relaunch(marker: &str) {
             .zip(&before)
             .filter(|(n, b)| n != b)
             .count(),
-        6
+        // The six faults and `SYS`; `QUIT` and `PIPE` are opt-in.
+        7
     );
     drop(c);
     drop(b);
@@ -432,13 +628,18 @@ struct Outcome {
 }
 
 fn run_child(mode: &str, kind: &str, set: u16, host: bool) -> Outcome {
+    run_child_pre(mode, kind, set, host, "")
+}
+
+fn run_child_pre(mode: &str, kind: &str, set: u16, host: bool, pre: &str) -> Outcome {
     let dir = std::env::temp_dir().join(format!(
-        "bugsee-signals-{}-{}-{}-{}{}",
+        "bugsee-signals-{}-{}-{}-{}{}{}",
         std::process::id(),
         mode,
         kind,
         set,
-        if host { "-host" } else { "" }
+        if host { "-host" } else { "" },
+        pre.replace([':', ','], "_")
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -451,6 +652,9 @@ fn run_child(mode: &str, kind: &str, set: u16, host: bool) -> Outcome {
         .env(PATH_ENV, &marker);
     if host {
         cmd.env(HOST_ENV, "1");
+    }
+    if !pre.is_empty() {
+        cmd.env(PRE_ENV, pre);
     }
     let out = cmd.output().expect("spawn child");
     let outcome = Outcome {
@@ -579,7 +783,7 @@ fn resolution_applies_at_install() {
         "DEFAULT|FPE",
     );
     // An unknown bit is dropped.
-    let segv_unknown = CrashSignals::SEGV.bits() | 0x0100;
+    let segv_unknown = CrashSignals::SEGV.bits() | 0x0400;
     assert_recorded(
         &run_child("crash", "segv", segv_unknown, false),
         "segv",
@@ -591,7 +795,7 @@ fn resolution_applies_at_install() {
         "SEGV|unknown",
     );
     // A typo is every supported kind, never NONE (128 is the mobile SDKs' numeric default).
-    for typo in [0x40u16, 128, 0x0100, 0xFFC0] {
+    for typo in [128u16, 0x0400, 0xFC80] {
         assert_recorded(
             &run_child("crash", "segv", typo, false),
             "segv",
@@ -653,11 +857,14 @@ fn clear_bits_leave_dispositions_untouched() {
         0u16,
         CrashSignals::ALL.bits(),
         CrashSignals::DEFAULT.bits(),
-        0x40,
+        CrashSignals::SYS.bits(),
+        CrashSignals::QUIT.bits(),
+        CrashSignals::PIPE.bits(),
+        CrashSignals::ALL.bits() | CrashSignals::QUIT.bits() | CrashSignals::PIPE.bits(),
         (CrashSignals::SEGV | CrashSignals::BUS).bits(),
         (CrashSignals::ABRT | CrashSignals::ILL | CrashSignals::TRAP).bits(),
     ];
-    sets.extend(KINDS.iter().map(|(_, b)| b.bits()));
+    sets.extend(unix_kinds().iter().map(|(_, b)| b.bits()));
     for set in sets {
         let o = run_child("dispositions", "", set, false);
         assert!(
@@ -697,6 +904,171 @@ fn crt_hooks_follow_abrt() {
     }
 }
 
+#[cfg(unix)]
+const SYS_KINDS: [&str; 2] = ["sys_raise", "sys_call"];
+
+/// What recovery will say about a recorded optional signal: its name, and for
+/// `SIGSYS` the code name and cause that tell a blocked call from a sent signal.
+#[cfg(unix)]
+fn assert_named(o: &Outcome, kind: &str) {
+    use bugsee_evidence::signal::{crash_cause, signal_code_name, signal_name, FaultFacts};
+    let info = bugsee_evidence::parse::parse_crash_info(o.marker.as_deref().unwrap());
+    let name = match kind {
+        "sys_raise" | "sys_call" => "SIGSYS",
+        "quit" => "SIGQUIT",
+        "pipe" => "SIGPIPE",
+        other => panic!("{other}"),
+    };
+    assert_eq!(signal_name(info.number), name, "{kind}");
+    let cause = crash_cause(&FaultFacts {
+        number: info.number,
+        code: info.code,
+        ..FaultFacts::default()
+    });
+    match kind {
+        "quit" => assert_eq!(cause, Some("quit signal received")),
+        "pipe" => assert_eq!(cause, Some("write to a closed pipe or socket")),
+        // A real bad call on Linux is a `seccomp` trap with its own code.
+        "sys_call" if cfg!(any(target_os = "linux", target_os = "android")) => {
+            assert_eq!(
+                signal_code_name(info.number, info.code),
+                Some("SYS_SECCOMP")
+            );
+            assert_eq!(cause, Some("system call blocked by a seccomp filter"));
+        }
+        // Darwin cannot tell a missing call from `raise`: both are a bad call.
+        _ if cfg!(target_vendor = "apple") => assert_eq!(cause, Some("bad system call")),
+        // `raise` on Linux is a sent signal: no claim about a system call.
+        _ => assert_eq!(cause, None, "{kind}"),
+    }
+}
+
+/// `SIGSYS` is in the default set: selected on its own, by `DEFAULT` or by `ALL`,
+/// a sent one and a real bad system call are both recorded, and the process dies
+/// of it. (An unselected one is the default action, with nothing recorded.)
+#[cfg(unix)]
+#[test]
+fn sigsys_is_in_the_default_set() {
+    for kind in SYS_KINDS {
+        for set in [
+            CrashSignals::SYS.bits(),
+            CrashSignals::DEFAULT.bits(),
+            CrashSignals::ALL.bits(),
+        ] {
+            let o = run_child("crash", kind, set, false);
+            assert_recorded(&o, kind, &format!("set {set:#x}"));
+            assert_named(&o, kind);
+        }
+        let others = CrashSignals::ALL.bits() & !CrashSignals::SYS.bits();
+        let o = run_child("crash", kind, others, false);
+        assert_not_recorded(&o, kind, "SYS deselected");
+        assert!(died_of_kind(&o, kind), "{:?}; {}", o.status, o.output);
+    }
+}
+
+/// `QUIT` and `PIPE` are opt-in: not taken by `DEFAULT` or `ALL`, taken when
+/// named (`PIPE` only where the host left its disposition at the default, which
+/// Rust's runtime does not).
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn quit_and_pipe_are_opt_in() {
+    for (kind, bit) in [("quit", CrashSignals::QUIT), ("pipe", CrashSignals::PIPE)] {
+        let pre = "dfl:pipe,dfl:quit";
+        for set in [CrashSignals::DEFAULT.bits(), CrashSignals::ALL.bits()] {
+            let o = run_child_pre("crash", kind, set, false, pre);
+            assert_not_recorded(&o, kind, &format!("opt-in {kind}, set {set:#x}"));
+            assert!(
+                died_of_kind(&o, kind),
+                "{kind}: {:?}; {}",
+                o.status,
+                o.output
+            );
+        }
+        let o = run_child_pre("crash", kind, bit.bits(), false, pre);
+        assert_recorded(&o, kind, &format!("{kind} named"));
+        assert_named(&o, kind);
+        let named = CrashSignals::ALL.bits() | bit.bits();
+        let o = run_child_pre("crash", kind, named, false, pre);
+        assert_recorded(&o, kind, &format!("ALL | {kind}"));
+    }
+}
+
+/// Selected but `SIG_IGN` when the SDK installs: left alone, the process
+/// survives the signal, and the disposition is still `SIG_IGN`.
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn an_ignored_optional_signal_is_not_taken() {
+    for kind in ["sys_raise", "quit", "pipe"] {
+        let name = kind.split('_').next().unwrap();
+        let set = CrashSignals::ALL.bits() | CrashSignals::QUIT.bits() | CrashSignals::PIPE.bits();
+        let o = run_child_pre("crash", kind, set, false, &format!("ign:{name}"));
+        assert_not_recorded(&o, kind, "ignored");
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{kind}: an ignored signal must be survived and left ignored: {:?}; {}",
+            o.status,
+            o.output
+        );
+    }
+}
+
+/// Rust's runtime ignores `SIGPIPE` before `main`: with no help from the test,
+/// naming `PIPE` installs nothing and a broken pipe is just `EPIPE`.
+#[cfg(unix)]
+#[test]
+fn rust_ignored_sigpipe_stays_ignored() {
+    let o = run_child("crash", "pipe", CrashSignals::PIPE.bits(), false);
+    assert_not_recorded(&o, "pipe", "std ignores SIGPIPE");
+    assert_eq!(o.status.code(), Some(0), "{:?}; {}", o.status, o.output);
+}
+
+/// `SIGSYS` owned by another handler (a sandbox) is not taken, not chained:
+/// the owner runs alone and nothing is recorded.
+#[cfg(unix)]
+#[test]
+fn sigsys_with_an_existing_handler_is_left_to_it() {
+    for kind in SYS_KINDS {
+        let o = run_child_pre(
+            "crash",
+            kind,
+            CrashSignals::DEFAULT.bits(),
+            false,
+            "host:sys",
+        );
+        assert_not_recorded(&o, kind, "a sandbox owns SIGSYS");
+        assert_eq!(
+            o.status.code(),
+            Some(HOST_EXIT),
+            "{kind}: the existing handler must run: {:?}; {}",
+            o.status,
+            o.output
+        );
+    }
+}
+
+/// `QUIT` and `PIPE` over an existing handler are chained to: it runs, the
+/// process lives, and the SDK's record of the signal is discarded.
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn quit_and_pipe_chain_to_an_existing_handler() {
+    for kind in ["quit", "pipe"] {
+        let set = CrashSignals::QUIT.bits() | CrashSignals::PIPE.bits();
+        let o = run_child_pre("crash", kind, set, false, &format!("survive:{kind}"));
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{kind}: the handler ran and the process lived: {:?}; {}",
+            o.status,
+            o.output
+        );
+        assert_not_recorded(&o, kind, "the host handled it");
+        // A handler that ends the process itself still runs, after the SDK.
+        let o = run_child_pre("crash", kind, set, false, &format!("host:{kind}"));
+        assert_eq!(o.status.code(), Some(HOST_EXIT), "{kind}: {}", o.output);
+    }
+}
+
 #[test]
 fn kind_table_matches_the_type() {
     let mut all = CrashSignals::NONE;
@@ -704,6 +1076,8 @@ fn kind_table_matches_the_type() {
         assert_eq!(kind_bit(k), bit);
         all |= bit;
     }
-    assert_eq!(all.bits(), 0x3F, "the six kinds supported today");
-    assert_eq!(all, CrashSignals::ALL.resolve());
+    assert_eq!(all.bits(), 0x3F, "the six fault kinds");
+    // The default set adds `SIGSYS` on Unix (and a bit that is a no-op on Windows).
+    assert_eq!(all | CrashSignals::SYS, CrashSignals::ALL.resolve());
+    assert_eq!(all | CrashSignals::SYS, CrashSignals::DEFAULT.resolve());
 }

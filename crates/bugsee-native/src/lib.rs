@@ -78,6 +78,14 @@
 //! nothing recorded, and with `ABRT` clear the CRT hooks are not installed. `NONE`
 //! installs nothing. See [`CrashSignals::resolve`] for the value rules.
 //!
+//! Three more kinds are optional signals on Unix and nothing on Windows: `SYS`
+//! (in the default set) and the opt-in `QUIT` and `PIPE`. None is installed over
+//! `SIG_IGN`; `SYS` is also left alone when any other handler already owns it (a
+//! sandbox), while `QUIT` and `PIPE` are chained to like the fault signals; `QUIT`
+//! is ignored on Android, where the runtime owns it. A `seccomp` kill action ends
+//! the process with `SIGSYS` before any handler runs, which no in-process code can
+//! observe.
+//!
 //! # Supported platforms
 //!
 //! Linux, Android, macOS and Windows. Unix targets use the SDK's own signal
@@ -215,13 +223,31 @@ mod imp {
         ) -> std::io::Result<Box<dyn bugsee_native_api::BackendGuard>> {
             // `NONE` installs nothing at all (the facade does not even ask), so the
             // configured sinks and observers are never called.
-            let signals = config.crash_signals.resolve();
+            let signals = effective_signals(config.crash_signals.resolve());
             if signals == CrashSignals::NONE {
                 return Ok(Box::new(NoopGuard));
             }
             let guard = install_in_process(config, signals)?;
             Ok(Box::new(guard))
         }
+    }
+
+    /// The part of a resolved selection that means something on this target.
+    ///
+    /// `SYS`, `QUIT` and `PIPE` are POSIX signals: on Windows they are dropped (the
+    /// six fault kinds keep their meaning). `QUIT` is dropped on Android too, where
+    /// the runtime (ART) owns `SIGQUIT` for thread dumps and a handler of ours would
+    /// compete with it. A selection that is left with nothing installs nothing, as
+    /// `NONE` does; it is not widened to every kind the way a value with no
+    /// supported bit is.
+    fn effective_signals(resolved: CrashSignals) -> CrashSignals {
+        #[cfg(windows)]
+        let bits = resolved.bits() & 0x3F;
+        #[cfg(target_os = "android")]
+        let bits = resolved.bits() & !CrashSignals::QUIT.bits();
+        #[cfg(not(any(windows, target_os = "android")))]
+        let bits = resolved.bits();
+        CrashSignals::from_bits(bits)
     }
 
     /// The marker path the handler writes to, behind an atomic so [`rebind`] can
@@ -2610,23 +2636,61 @@ mod imp {
             AtomicI32, AtomicPtr, AtomicU16, AtomicU64, AtomicUsize, Ordering,
         };
 
-        const SIGNALS: [libc::c_int; 6] = [
+        /// The signals the SDK can take over. The first six are the faults; the
+        /// last three (`SYS`, `QUIT`, `PIPE`) are the optional ones, which are
+        /// skipped under the rules of [`yields_to_owner`].
+        const SIGNALS: [libc::c_int; 9] = [
             libc::SIGABRT,
             libc::SIGBUS,
             libc::SIGFPE,
             libc::SIGILL,
             libc::SIGSEGV,
             libc::SIGTRAP,
+            libc::SIGSYS,
+            libc::SIGQUIT,
+            libc::SIGPIPE,
         ];
         /// The `CrashSignals` bit that selects each entry of [`SIGNALS`], in order.
-        const SIGNAL_BITS: [u16; 6] = [
+        const SIGNAL_BITS: [u16; 9] = [
             CrashSignals::ABRT.bits(),
             CrashSignals::BUS.bits(),
             CrashSignals::FPE.bits(),
             CrashSignals::ILL.bits(),
             CrashSignals::SEGV.bits(),
             CrashSignals::TRAP.bits(),
+            CrashSignals::SYS.bits(),
+            CrashSignals::QUIT.bits(),
+            CrashSignals::PIPE.bits(),
         ];
+        /// Index of the first optional signal in [`SIGNALS`].
+        const FIRST_OPTIONAL: usize = 6;
+
+        /// Should the SDK leave signal `i` alone, given what owns it now?
+        ///
+        /// Only the optional signals ever yield; a fault signal is always taken
+        /// over and chained to, whatever owns it.
+        ///
+        /// * `SIG_IGN` (any optional signal): the application or its runtime asked
+        ///   for the signal to be ignored, which means the process survives it.
+        ///   Installing a handler would turn that into a recorded, fatal death (Rust
+        ///   sets `SIGPIPE` to `SIG_IGN` before `main` for exactly this reason).
+        /// * `SIGSYS` with any handler other than the default: a sandbox or a
+        ///   runtime owns it. A `seccomp` trap handler emulates or diagnoses the
+        ///   blocked call and resumes, and it expects to run first, with its own
+        ///   register edits intact; chaining through us would only add a recorded
+        ///   "fault" that is retracted again. So it is skipped, not chained.
+        ///
+        /// `SIGQUIT` and `SIGPIPE` with a handler are NOT skipped: they are chained
+        /// to like the fault signals (the SDK records, calls the handler, and drops
+        /// the record if the process lives), so a runtime's thread-dump or
+        /// broken-pipe handler keeps working.
+        fn yields_to_owner(i: usize, cur: &libc::sigaction) -> bool {
+            if i < FIRST_OPTIONAL {
+                return false;
+            }
+            let h = cur.sa_sigaction;
+            h == libc::SIG_IGN || (SIGNALS[i] == libc::SIGSYS && h != libc::SIG_DFL)
+        }
         /// Which entries of [`SIGNALS`] the SDK has taken over and not handed back:
         /// `PREVIOUS` is valid for these. Written under `STATE`; read by the crash path.
         static ARMED_MASK: AtomicU16 = AtomicU16::new(0);
@@ -2657,7 +2721,7 @@ mod imp {
         /// handler we called" rather than a fresh signal on a reused stack.
         const NESTED_WINDOW: usize = 1 << 20;
 
-        struct Previous(UnsafeCell<MaybeUninit<[libc::sigaction; 6]>>);
+        struct Previous(UnsafeCell<MaybeUninit<[libc::sigaction; SIGNALS.len()]>>);
         // SAFETY: each entry is written by `install` (read with `sigaction(NULL)`
         // and stored before the handler is installed for its signal, and rewritten
         // only when the saved disposition really changed), and only read by the
@@ -3158,10 +3222,6 @@ mod imp {
                     if mask & bit == 0 || before & bit != 0 {
                         continue;
                     }
-                    // Selected before it is armed: the handler cannot run for this
-                    // signal until the call below installs it, and from then on a
-                    // fault must be recorded, not passed on. (Rolled back on failure.)
-                    SELECTED_MASK.fetch_or(bit, Ordering::AcqRel);
                     // Save the disposition to chain to BEFORE installing ours: the
                     // kernel installs the new handler before it copies the old one
                     // out, so letting `sigaction` fill the slot leaves a window in
@@ -3172,7 +3232,17 @@ mod imp {
                     let mut cur: libc::sigaction = core::mem::zeroed();
                     libc::sigaction(*sig, core::ptr::null(), &mut cur);
                     let filled = FILLED_MASK.load(Ordering::Acquire) & bit != 0;
-                    if cur.sa_sigaction == handler as *const () as usize && filled {
+                    let ours = cur.sa_sigaction == handler as *const () as usize && filled;
+                    // An optional signal something else already owns is not ours to
+                    // take: never selected, never armed, never touched.
+                    if !ours && yields_to_owner(i, &cur) {
+                        continue;
+                    }
+                    // Selected before it is armed: the handler cannot run for this
+                    // signal until the call below installs it, and from then on a
+                    // fault must be recorded, not passed on. (Rolled back on failure.)
+                    SELECTED_MASK.fetch_or(bit, Ordering::AcqRel);
+                    if ours {
                         // Already ours (a host that sat on top put it back): keep
                         // the saved disposition, or the handler would chain to
                         // itself.
