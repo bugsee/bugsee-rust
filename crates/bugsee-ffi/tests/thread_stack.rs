@@ -36,9 +36,13 @@ mod unix {
     static LAUNCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     extern "C" fn entry_prepared(_: *mut libc::c_void) -> *mut libc::c_void {
-        assert_eq!(bugsee_prepare_current_thread(), BugseeStatus::Ok);
-        // Idempotent.
-        assert_eq!(bugsee_prepare_current_thread(), BugseeStatus::Ok);
+        // A wrong status must not look like a captured crash: end cleanly (the
+        // parent then sees no signal) instead of aborting after launch.
+        if bugsee_prepare_current_thread() != BugseeStatus::Ok
+            || bugsee_prepare_current_thread() != BugseeStatus::Ok
+        {
+            unsafe { libc::_exit(3) };
+        }
         recurse(0);
         std::ptr::null_mut()
     }
@@ -50,7 +54,9 @@ mod unix {
 
     /// Prepares before the SDK is launched, then waits for the launch.
     extern "C" fn entry_before_launch(_: *mut libc::c_void) -> *mut libc::c_void {
-        assert_eq!(bugsee_prepare_current_thread(), BugseeStatus::Ok);
+        if bugsee_prepare_current_thread() != BugseeStatus::Ok {
+            unsafe { libc::_exit(3) };
+        }
         PREPARED.store(true, std::sync::atomic::Ordering::SeqCst);
         while !LAUNCHED.load(std::sync::atomic::Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -123,6 +129,12 @@ mod unix {
         std::process::exit(0);
     }
 
+    /// Killed by the fault itself (SIGSEGV, or SIGBUS where the kernel reports an
+    /// overflow that way), not by an abort or a clean exit.
+    fn is_overflow_signal(status: &std::process::ExitStatus) -> bool {
+        matches!(status.signal(), Some(libc::SIGSEGV | libc::SIGBUS))
+    }
+
     struct Outcome {
         status: std::process::ExitStatus,
         marker_bytes: u64,
@@ -174,14 +186,14 @@ mod unix {
     #[test]
     fn overflow_on_a_foreign_thread_prepared_through_the_c_abi_is_captured() {
         let c = crash("prepared");
-        assert!(c.status.signal().is_some(), "{:?}", c.status);
+        assert!(is_overflow_signal(&c.status), "{:?}", c.status);
         assert!(c.marker_bytes > 0, "no crash marker was written");
     }
 
     #[test]
     fn preparing_before_launch_still_covers_the_thread() {
         let c = crash("prepared_before_launch");
-        assert!(c.status.signal().is_some(), "{:?}", c.status);
+        assert!(is_overflow_signal(&c.status), "{:?}", c.status);
         assert!(c.marker_bytes > 0, "no crash marker was written");
     }
 

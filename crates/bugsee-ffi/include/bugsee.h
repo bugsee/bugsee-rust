@@ -633,9 +633,11 @@ BugseeStatus bugsee_shutdown(uint32_t timeout_ms);
 
  * Returns `OK` when the thread has an alternate stack on return: made by this
    call, made by an earlier one, or already present (one the thread already
-   had is never replaced, and may be too small to unwind on).
+   had is never replaced, and may be too small to unwind on: on macOS a
+   host-made stack smaller than the SDK's own gives no guarantee of capture,
+   and the call cannot tell).
    `UNSUPPORTED` when there is nothing to set up on this platform (Windows,
-   iOS, a build without native capture); the call is then a harmless no-op, so
+   iOS and any other target without native capture, or a build without it); the call is then a harmless no-op, so
    treat it as success. `INTERNAL_ERROR` (with `bugsee_last_error`) when the
    stack could not be set up (out of memory or address space).
  * Valid before `bugsee_launch*`, after it, and after `bugsee_stop`; it does
@@ -643,9 +645,10 @@ BugseeStatus bugsee_shutdown(uint32_t timeout_ms);
  * Idempotent and cheap to repeat. Acts only on the calling thread, so call it
    from each thread that needs it. Thread-safe.
  * The SDK owns the 128 KiB stack and releases it when the thread exits. There
-   is no release function, and the host must not free or replace it. A host
-   that sets its own alternate stack on the thread should do so before this
-   call (it is then kept) or not at all: replacing ours afterwards leaks it.
+   is no release function, and the host must not free it. A host that sets
+   its own alternate stack on the thread should do so before this call (it is
+   then kept); one set afterwards simply replaces ours, which is then given
+   back at thread exit.
  * Allocates, so never call it from a signal handler.
  */
 BugseeStatus bugsee_prepare_current_thread(void);

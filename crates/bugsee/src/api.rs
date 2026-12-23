@@ -302,8 +302,12 @@ impl Bugsee {
                 {
                     let old = NATIVE.lock().replace(handler);
                     drop(old);
+                } else {
+                    // No handler to reach: SDK threads need no alternate stack.
+                    bugsee_core::thread::set_prepare_hook(None);
                 }
             } else {
+                bugsee_core::thread::set_prepare_hook(None);
                 // Native capture is off on this (re)launch (no crash kinds, or no
                 // data directory to write a marker to): uninstall any handler a
                 // prior launch installed, so it stops intercepting fatal signals
@@ -539,6 +543,8 @@ impl Bugsee {
     /// * The 128 KiB stack is released automatically when the thread exits.
     ///   There is no release call.
     /// * Allocates: not async-signal-safe.
+    /// * A stack the thread already had is kept even if it is too small to unwind on
+    ///   (Linux and Android work around a small one at crash time; macOS does not).
     /// * Windows, and targets without native capture (iOS), are no-ops returning
     ///   [`ThreadStack::Unsupported`]. So does a build without the `native` feature.
     pub fn prepare_current_thread() -> ThreadStack {
