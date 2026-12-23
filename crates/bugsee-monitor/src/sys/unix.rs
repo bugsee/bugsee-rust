@@ -621,11 +621,11 @@ impl Child {
                         _ => ExitStatus::Signal(info.si_status()),
                     });
                 }
-                match io::Error::last_os_error().raw_os_error() {
-                    Some(libc::ECHILD) => return Some(ExitStatus::Unknown),
-                    // A kernel without `waitid(P_PIDFD)` (before 5.4): reap by pid.
-                    _ => {}
+                if io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                    return Some(ExitStatus::Unknown);
                 }
+                // Anything else (a kernel without `waitid(P_PIDFD)`, before 5.4):
+                // reap by pid below.
             }
         }
         let mut status: c_int = 0;
