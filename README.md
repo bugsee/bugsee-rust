@@ -36,6 +36,26 @@ Dropping the guard shuts the SDK down. Fatal crashes are recovered and sent on t
 next launch, so give the process a data directory that survives restarts
 (`LaunchOptions::data_dir` or `BUGSEE_DATA_DIR`).
 
+### Where to launch
+
+No crash handler is installed until `Bugsee::launch` (or `launch_with`) runs, so a
+crash before it is not reported. Launch as early as you can: make it the first
+statement of `main`, ahead of any work that can fail, and read the app token and
+data directory from constants, flags or the environment rather than from
+something that needs the application to be up. If you use `#[tokio::main]`, the
+runtime starts before your body does, so launch from a plain `main` and build the
+runtime by hand afterwards. An application embedding the SDK through the C
+interface launches from wherever its host allows.
+
+The crash handlers are process-wide, so threads that already exist when `launch`
+runs are covered too. Stack-overflow coverage on a thread depends on the platform
+and on how the thread was created; the `bugsee-native` crate docs describe it.
+Code that runs before `main` (static constructors, the language runtime's own
+start-up) is not covered today.
+
+Capturing crashes before `launch` (an early-arm call, or an install at library
+load time) is tracked in https://github.com/bugsee/bugsee-rust/issues/101.
+
 ## Crates
 
 | Crate | Role |
