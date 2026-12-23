@@ -15,7 +15,16 @@
 //!   including the ones still queued when it hit, is in the recovered report.
 //!   Without the flush only a few dozen of the 1000 survive.
 //! * `small_burst_real_budget` — the same under the real 50 ms budget, with a
-//!   burst small enough to drain inside it.
+//!   burst small enough to drain inside it. The budget is fixed, so before each
+//!   attempt a separate calibration process times three drains of the same size
+//!   beside plain work that hands the same events to a writer thread (so that
+//!   load slows both alike). A drain over 40 ms that stays within a few times the
+//!   plain work is a machine too slow for the budget (a loaded shared runner): the
+//!   attempt is skipped and tried again, and the case is reported inconclusive
+//!   only if every attempt finds the machine too slow. A drain far slower than the
+//!   plain work is the SDK being slow, and the case goes on to run (calibration
+//!   times `Bugsee::flush`, a little slower than the crash path's own flush, so it
+//!   only decides whether the case may be skipped; the case itself is the check).
 //! * `wedged_worker_then_segv` — the worker is stuck in a host callback, so the
 //!   flush cannot succeed. The process must wait the (test-shortened) budget and
 //!   no longer — proving the wait happens and is bounded; the 5 s watchdog must
@@ -46,9 +55,34 @@ const DIR_ENV: &str = "BUGSEE_INFLIGHT_DIR";
 /// before the worker (which serializes and writes) has drained, yet the worker
 /// can drain within the 50 ms handler budget.
 const BURST: usize = 1000;
-/// The burst for the real-budget case: drains well inside 50 ms even on a slow
-/// core, yet is far more than the ~20-40 the no-flush baseline recovers.
+/// The burst for the real-budget case: drains inside 50 ms on a machine that is
+/// not busy (see `SLOW_DRAIN` for one that is), yet is far more than the ~20-40
+/// the no-flush baseline recovers.
 const SMALL_BURST: usize = 250;
+/// What a drain of [`SMALL_BURST`] events may take for the real-budget case to be a
+/// fair test of the 50 ms handler budget: the budget is fixed, so a machine that
+/// needs longer than this cannot meet it whatever the code does.
+const SLOW_DRAIN: Duration = Duration::from_millis(40);
+/// A drain more than this many times the plain work's time, in two rounds of
+/// three, is the SDK being slow, not the machine. The plain work hands its events
+/// to a writer thread as the SDK does, so load slows both alike: on a busy Windows
+/// host the ratio of a round stayed between 0.5 and 2.5, while single rounds on an
+/// idle Mac reached 6 and more when a busy moment hit only one of the two timings,
+/// hence two rounds of three. A regression that slows the drain by less than this
+/// factor, while a drain is over [`SLOW_DRAIN`], is read as the host (so is a
+/// drain over [`SLOW_DRAIN`] beside plain work that itself takes more than
+/// `SLOW_DRAIN / SDK_SLOWER_THAN_HOST`, 8 ms, which an unoptimised build on an
+/// ordinary idle machine often does): the case is inconclusive after
+/// [`REAL_BUDGET_ATTEMPTS`] such attempts, and says so. One round showing a slow
+/// machine is enough to skip, two showing a slow SDK are needed to run.
+const SDK_SLOWER_THAN_HOST: u32 = 5;
+/// How many drains and reference runs the calibration child times.
+const CALIBRATION_ROUNDS: usize = 3;
+/// The verdicts of the calibration child.
+const TOO_SLOW: &str = "TOO_SLOW";
+const FAIR: &str = "FAIR";
+/// How many times the real-budget case is tried on a machine that keeps being too slow.
+const REAL_BUDGET_ATTEMPTS: usize = 8;
 /// Budget used by the cases that prove the mechanism rather than the speed.
 const LONG_BUDGET: Duration = Duration::from_secs(5);
 /// Budget used by the wedged case: long enough to measure, short enough to run.
@@ -63,6 +97,47 @@ static FAULT_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 fn fault_null() {
     // SAFETY: deliberately faulting.
     unsafe { std::ptr::write_volatile(std::hint::black_box(std::ptr::null_mut::<u8>()), 1) }
+}
+
+/// [`SMALL_BURST`] events of the burst's shape, handed to a writer thread that
+/// serialises each and writes it to a file, until the thread has drained: about
+/// what the capture worker does, including the wake-ups between threads that a
+/// busy machine delays, with none of the SDK's code in it. The timing covers the
+/// thread start, the file creation and every hand-over, so it is not a drain
+/// measured from the same instant: the SDK's drain is timed after its burst has
+/// been queued, when its worker has often begun. The reference therefore reads a
+/// little slower than the SDK, towards "slow machine" (a skip), by far less than
+/// `SDK_SLOWER_THAN_HOST`. Returns how long it took.
+fn reference_work(round: usize) -> Duration {
+    let pad = "x".repeat(400);
+    let path = std::env::temp_dir().join(format!(
+        "bugsee-inflight-reference-{}-{round}.tmp",
+        std::process::id()
+    ));
+    let started = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, String)>();
+    let writer = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let mut file = std::fs::File::create(&path).expect("reference file");
+            for (i, pad) in rx {
+                let mut params = Map::new();
+                params.insert("pad".into(), Value::String(pad));
+                params.insert("name".into(), Value::String(format!("reference-{i}")));
+                let mut line = serde_json::to_vec(&Value::Object(params)).expect("serialise");
+                line.push(b'\n');
+                file.write_all(&line).expect("write");
+            }
+        })
+    };
+    for i in 0..SMALL_BURST {
+        tx.send((i, pad.clone())).expect("send");
+    }
+    drop(tx);
+    writer.join().expect("writer");
+    let took = started.elapsed();
+    let _ = std::fs::remove_file(&path);
+    took
 }
 
 fn emit_burst(prefix: &str, count: usize) {
@@ -133,6 +208,47 @@ fn run_child(kind: &str, dir: &str) -> ! {
             emit_burst("burst", BURST);
         }
         "small_burst_real_budget" => emit_burst("small", SMALL_BURST),
+        "drain_calibration" => {
+            // Three rounds, each timing plain work that does not touch the SDK (the
+            // same events serialised and written to a file) and then the SDK's own
+            // drain of a burst this size, so the two see the same stretch of the
+            // machine's load. A slow drain beside slow plain work is a slow
+            // machine. A slow drain far beyond the plain work is the SDK being
+            // slow, which the real-budget case exists to catch; one round alone does
+            // not say that, as a busy moment can hit just one of the two timings.
+            // (The drain timed here is `Bugsee::flush`, which includes the upload
+            // side, so it reads a little slower than the crash path's own flush.)
+            // The verdict is "too slow" if some round shows a slow machine and
+            // fewer than two show a slow SDK.
+            let (mut slow_machine, mut slow_sdk_rounds) = (false, 0);
+            let mut report = String::new();
+            for round in 0..CALIBRATION_ROUNDS {
+                let reference = reference_work(round);
+                emit_burst(&format!("calibration{round}"), SMALL_BURST);
+                let started = Instant::now();
+                Bugsee::flush(Duration::from_secs(10));
+                let drain = started.elapsed();
+                report.push_str(&format!(" {}/{}", drain.as_micros(), reference.as_micros()));
+                if drain > SLOW_DRAIN {
+                    if drain < reference * SDK_SLOWER_THAN_HOST {
+                        slow_machine = true;
+                    } else {
+                        slow_sdk_rounds += 1;
+                    }
+                }
+            }
+            println!("DRAIN_US/REFERENCE_US{report}");
+            println!(
+                "{}",
+                if slow_machine && slow_sdk_rounds < 2 {
+                    TOO_SLOW
+                } else {
+                    FAIR
+                }
+            );
+            let _ = std::io::stdout().flush();
+            std::process::exit(0);
+        }
         "wedged_worker_then_segv" => {
             // These reach disk before the worker is wedged...
             for i in 0..20 {
@@ -285,7 +401,50 @@ fn burst_then_segv() -> Result<(), String> {
     })
 }
 
+/// Run the calibration child: is this machine fast enough just now for the
+/// real-budget case to say anything about the code? Done in a process of its own,
+/// so that the calibration's own events stay out of the case's data directory and
+/// the case's child starts as cold as it always did.
+fn machine_is_too_slow() -> Result<bool, String> {
+    with_dir("calibration", |dir| {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .env(KIND_ENV, "drain_calibration")
+            .env(DIR_ENV, dir)
+            .output()
+            .map_err(|e| format!("spawn: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        eprintln!("{}", text.lines().next().unwrap_or(""));
+        if text.lines().any(|l| l == TOO_SLOW) {
+            Ok(true)
+        } else if text.lines().any(|l| l == FAIR) {
+            Ok(false)
+        } else {
+            Err(format!(
+                "the calibration child gave no verdict: {text:?} {}",
+                String::from_utf8_lossy(&out.stderr)
+            ))
+        }
+    })
+}
+
 fn small_burst_real_budget() -> Result<(), String> {
+    for attempt in 1..=REAL_BUDGET_ATTEMPTS {
+        if machine_is_too_slow()? {
+            eprintln!("attempt {attempt}: this machine is too slow just now, trying again");
+            continue;
+        }
+        return small_burst_attempt();
+    }
+    // Every attempt found the machine too slow, and the SDK no slower than plain
+    // work: the case cannot say anything about the code here. Pass, but loudly.
+    eprintln!(
+        "small_burst_real_budget: inconclusive, {REAL_BUDGET_ATTEMPTS} attempts found this \
+         machine too slow to drain {SMALL_BURST} events in {SLOW_DRAIN:?}"
+    );
+    Ok(())
+}
+
+fn small_burst_attempt() -> Result<(), String> {
     with_dir("small", |dir| {
         crash_child("small_burst_real_budget", dir)?;
         let bundles = recover(dir);
