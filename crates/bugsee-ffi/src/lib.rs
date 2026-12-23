@@ -90,7 +90,8 @@ pub const BUGSEE_CRASH_SIGNAL_FPE: u32 = 1 << 4;
 pub const BUGSEE_CRASH_SIGNAL_TRAP: u32 = 1 << 5;
 /// Crash kind: `SIGSYS` (Unix only; part of the default set). A system call a
 /// seccomp filter traps, or a call that does not exist (Apple). Not installed over
-/// another handler for the signal (a sandbox owns it), or when it is ignored.
+/// another handler for the signal (a sandbox owns it), or when it is ignored;
+/// Android is the exception, where the platform's crash dumper is chained to.
 /// `SECCOMP_RET_KILL_*` ends the process with no handler run and cannot be seen.
 pub const BUGSEE_CRASH_SIGNAL_SYS: u32 = 1 << 6;
 /// Crash kind: `SIGQUIT` (Unix only; OPT IN: not part of the default set or of
@@ -581,8 +582,9 @@ pub unsafe extern "C" fn bugsee_options_set_native_crash_capture(
 ///   bit means the default set, so a typo never turns capture off.
 /// * Values above 0xFFFF are `INVALID_ARGUMENT`.
 /// * The optional kinds (SYS, QUIT, PIPE) are skipped when the signal is ignored
-///   (`SIG_IGN`) at launch, SYS also when another handler owns it, and QUIT and
-///   PIPE chain to an existing handler. They have no effect on Windows, and QUIT
+///   (`SIG_IGN`) at launch, SYS also when another handler owns it (on Android it
+///   chains to the platform's crash dumper instead), and QUIT and PIPE chain to an
+///   existing handler. They have no effect on Windows, and QUIT
 ///   none on Android.
 ///
 /// The set is fixed once the SDK has launched.

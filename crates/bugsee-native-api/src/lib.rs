@@ -93,7 +93,9 @@ pub const fn ack_budget(reserve: Duration) -> Duration {
 ///   signal, calls it, and discards the record again if the process survives.
 ///   `SYS` is the exception: a non-default handler for `SIGSYS` means a sandbox
 ///   or a runtime owns the signal (a `seccomp` trap handler emulates or
-///   diagnoses the blocked call), so the SDK leaves it alone.
+///   diagnoses the blocked call), so the SDK leaves it alone. On Android the
+///   handler found there is the platform's own crash dumper, not a sandbox's,
+///   and it is chained to like the fault signals.
 ///
 /// `SYS` (`SIGSYS`) is part of `DEFAULT`. It is raised for a system call a
 /// `seccomp` filter answers with `SECCOMP_RET_TRAP`, and on Apple platforms for
@@ -152,7 +154,8 @@ impl CrashSignals {
     pub const TRAP: Self = Self(1 << 5);
     /// `SIGSYS` (Unix only; in `DEFAULT`): a system call a `seccomp` filter
     /// traps, or one that does not exist (Apple). Not installed over a
-    /// non-default handler, which means a sandbox owns the signal. Cannot see
+    /// non-default handler, which means a sandbox owns the signal (except on
+    /// Android, where it is chained to the platform's crash dumper). Cannot see
     /// `SECCOMP_RET_KILL_*`, which end the process with no handler run.
     pub const SYS: Self = Self(1 << 6);
     /// `SIGQUIT` (Unix only, **opt-in**: not in `DEFAULT` or `ALL`). Ignored on

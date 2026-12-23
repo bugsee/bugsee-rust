@@ -172,7 +172,7 @@ impl LaunchOptions {
     /// `SYS` (`SIGSYS`, Unix only) is in the default set. It is raised for a system
     /// call a `seccomp` filter traps (and, on Apple, a call that does not exist); the
     /// SDK does not install over another handler for it, which means a sandbox owns
-    /// the signal. `SECCOMP_RET_KILL_THREAD` and `SECCOMP_RET_KILL_PROCESS` end the
+    /// the signal (on Android it chains to the platform's crash dumper instead). `SECCOMP_RET_KILL_THREAD` and `SECCOMP_RET_KILL_PROCESS` end the
     /// process with `SIGSYS` before any handler runs, so no in-process code can
     /// record those; they are visible only as an exit status to a parent.
     ///

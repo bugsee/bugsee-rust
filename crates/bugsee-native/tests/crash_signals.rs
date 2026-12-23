@@ -16,7 +16,8 @@
 //!
 //! The optional signals (`SYS`, in the default set, and the opt-in `QUIT` and
 //! `PIPE`) are Unix only and follow extra rules, tested below: never installed
-//! over `SIG_IGN`, `SIGSYS` never installed over another handler, the other two
+//! over `SIG_IGN`, `SIGSYS` never installed over another handler (but chained to the
+//! platform's own on Android), the other two
 //! chained to one.
 
 #![cfg(any(unix, windows))]
@@ -207,7 +208,16 @@ unsafe fn fault_broken_pipe() {
         // Darwin posts the signal to the process, not the writing thread, so it can
         // reach whichever thread takes it a moment later (the test harness's own
         // main thread): give it time to arrive before the caller judges the outcome.
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        // Nothing arrives while it is ignored; otherwise a handler that returns sets
+        // the flag, and one that ends the process does so, within the wait.
+        if disposition(libc::SIGPIPE).0 != libc::SIG_IGN {
+            for _ in 0..500 {
+                if SURVIVOR_RAN.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
     }
 }
 #[cfg(unix)]
@@ -900,7 +910,7 @@ fn a_chained_host_keeps_sa_restart() {
 
 /// A terminal's Ctrl-\\ (a kernel `si_code`) is not a fault that repeats: a host
 /// handler that returns every time keeps the process alive however often it comes.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_kernel_quit_is_never_mistaken_for_a_repeating_fault() {
     let o = run_child_pre(

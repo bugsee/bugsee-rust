@@ -81,7 +81,8 @@
 //! Three more kinds are optional signals on Unix and nothing on Windows: `SYS`
 //! (in the default set) and the opt-in `QUIT` and `PIPE`. None is installed over
 //! `SIG_IGN`; `SYS` is also left alone when any other handler already owns it (a
-//! sandbox), while `QUIT` and `PIPE` are chained to like the fault signals; `QUIT`
+//! sandbox; on Android the handler is the platform's crash dumper and is chained
+//! to), while `QUIT` and `PIPE` are chained to like the fault signals; `QUIT`
 //! is ignored on Android, where the runtime owns it. A `seccomp` kill action ends
 //! the process with `SIGSYS` before any handler runs, which no in-process code can
 //! observe.
@@ -3263,6 +3264,14 @@ mod imp {
                         }
                         let mut old: libc::sigaction = core::mem::zeroed();
                         if libc::sigaction(*sig, &sa, &mut old) == 0 {
+                            // Something took the signal between the read above and
+                            // this call (a sandbox starting on another thread):
+                            // put it back, and stay out of it.
+                            if !same_disposition(&old, &cur) && yields_to_owner(i, &old) {
+                                libc::sigaction(*sig, &old, core::ptr::null_mut());
+                                SELECTED_MASK.fetch_and(!bit, Ordering::AcqRel);
+                                continue;
+                            }
                             installed |= bit;
                             if !same_disposition(&old, &*prev.add(i)) {
                                 *prev.add(i) = old;
@@ -4045,7 +4054,11 @@ mod imp {
                 }
                 // A signal that was only sent is swallowed by doing nothing, and a
                 // breakpoint resumes after itself: neither refaults.
-                if is_sent(info, uc) || sig == libc::SIGTRAP || before.len == 0 {
+                // A trapped system call is not retried either: the call just returns.
+                if is_sent(info, uc)
+                    || matches!(sig, libc::SIGTRAP | libc::SIGSYS)
+                    || before.len == 0
+                {
                     return HostOutcome::Unknown;
                 }
                 let after = snapshot(uc);
@@ -4306,9 +4319,18 @@ mod imp {
             };
             // SAFETY (the calls below): async-signal-safe, on kernel-provided
             // `info`/`uc` and leaked, process-lifetime statics.
+            // `SIGQUIT` and `SIGPIPE` are not faults of this thread: a host may
+            // handle them, so wherever we cannot record one they are passed on to
+            // whoever owned them, which ends the process only if that was the
+            // default action.
+            let async_sig = matches!(sig, libc::SIGQUIT | libc::SIGPIPE);
             if ARMED.load(Ordering::Acquire) == 0 {
                 // Uninstalled while a signal was in flight.
-                unsafe { die_of(sig, info) };
+                if async_sig {
+                    unsafe { pass_through(idx, sig, info, uc) };
+                } else {
+                    unsafe { die_of(sig, info) };
+                }
                 return;
             }
             if SELECTED_MASK.load(Ordering::Acquire) & SIGNAL_BITS[idx] == 0 {
@@ -4320,7 +4342,11 @@ mod imp {
             }
             // A fault while WE are writing the marker: nothing more can be done.
             if WRITER.holds_latch(tid) {
-                unsafe { die_of(sig, info) };
+                if async_sig {
+                    unsafe { pass_through(idx, sig, info, uc) };
+                } else {
+                    unsafe { die_of(sig, info) };
+                }
                 return;
             }
             // A SIGABRT inside the host handler we called is, nearly always, that
