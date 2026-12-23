@@ -36,6 +36,18 @@ Dropping the guard shuts the SDK down. Fatal crashes are recovered and sent on t
 next launch, so give the process a data directory that survives restarts
 (`LaunchOptions::data_dir` or `BUGSEE_DATA_DIR`).
 
+### Where to launch
+
+Nothing is installed until `Bugsee::launch` (or `launch_with`) runs, so a crash
+before it is not reported. Launch as early as you can: make it the first
+statement of `main`, ahead of any work that can fail. Read the app token and data
+directory from constants, flags or the environment rather than from something
+that needs the application to be up. The crash handlers are process-wide, so
+threads that already exist when `launch` runs are covered too; what cannot be
+covered is anything that runs before `main` (static constructors, the language
+runtime's own start-up) and anything that runs before the launch line. Capturing crashes before
+`launch` (an early-arm call, or an install at library load time) is tracked in #101.
+
 ## Crates
 
 | Crate | Role |
