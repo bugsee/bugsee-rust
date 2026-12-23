@@ -494,17 +494,14 @@ impl OuterPanic {
 /// after a guard caught a nested panic (`ctx`, `None` when the hook could not
 /// store its context).
 ///
-/// Yes when the file is gone, or is the caught panic's own snapshot, or cannot be
-/// attributed because the context is missing: the outer panic is known to be
-/// unwinding, so it is the likelier fate. No when the file is another panic's
-/// snapshot, or exists but cannot be parsed (a torn write is left as it is).
-fn may_restore_outer(
-    on_disk: Option<&PanicInfo>,
-    exists: bool,
-    ctx: Option<&CapturedContext>,
-) -> bool {
+/// Yes when the file is gone or cannot be parsed (a torn write of the nested
+/// panic's own: the caller holds the path lock, so no other thread is writing it),
+/// or is the caught panic's own snapshot, or cannot be attributed because the
+/// context is missing: the outer panic is known to be unwinding, so it is the
+/// likelier fate. No only when the file is another panic's parseable snapshot.
+fn may_restore_outer(on_disk: Option<&PanicInfo>, ctx: Option<&CapturedContext>) -> bool {
     match (on_disk, ctx) {
-        (None, _) => !exists,
+        (None, _) => true,
         (Some(_), None) => true,
         (Some(d), Some(c)) => is_snapshot_of(d, c),
     }
@@ -550,11 +547,7 @@ fn report_caught(payload: &(dyn std::any::Any + Send), outer: Option<OuterPanic>
     if let Some(path) = current_snapshot_path(&SNAPSHOT_PATH.lock()) {
         match outer.as_ref().and_then(|o| o.snapshot.as_ref()) {
             Some(kept) => {
-                if may_restore_outer(
-                    PanicInfo::read_from(path).as_ref(),
-                    path.exists(),
-                    ctx.as_ref(),
-                ) {
+                if may_restore_outer(PanicInfo::read_from(path).as_ref(), ctx.as_ref()) {
                     let _ = kept.write_to(path);
                 }
             }
@@ -913,13 +906,12 @@ mod tests {
         on_disk.line = 5;
         assert!(!is_snapshot_of(&on_disk, &ctx), "another location");
         on_disk.line = 4;
-        assert!(may_restore_outer(Some(&on_disk), true, Some(&ctx)));
-        assert!(may_restore_outer(None, false, Some(&ctx)), "deleted");
-        assert!(!may_restore_outer(None, true, Some(&ctx)), "unreadable");
-        assert!(may_restore_outer(Some(&on_disk), true, None), "no context");
+        assert!(may_restore_outer(Some(&on_disk), Some(&ctx)));
+        assert!(may_restore_outer(None, Some(&ctx)), "deleted or unreadable");
+        assert!(may_restore_outer(Some(&on_disk), None), "no context");
         on_disk.reason = "outer".into();
         assert!(!is_snapshot_of(&on_disk, &ctx), "another panic");
-        assert!(!may_restore_outer(Some(&on_disk), true, Some(&ctx)));
+        assert!(!may_restore_outer(Some(&on_disk), Some(&ctx)));
     }
 
     #[test]
