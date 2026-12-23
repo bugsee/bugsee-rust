@@ -26,6 +26,8 @@
 //! name decides, as before). The Windows rule assumes the initial thread is still
 //! alive: if a host has ended it, the earliest-created surviving thread is taken
 //! as main, and its panics follow the main-thread path (not reported inline).
+//! If the creation time of any thread of the process cannot be read, the Windows
+//! answer is unknown and the name-based heuristic applies.
 //!
 //! Other platforms report `false`, which leaves the caller on its name-based
 //! heuristic.
@@ -134,6 +136,10 @@ mod windows {
                 flags: 0,
             };
             let mut best: Option<(u64, u32)> = None;
+            // A thread of this process whose creation time could not be read might
+            // be the initial one, so the answer is then unknown, not the minimum of
+            // the rest (which could name a worker as main for good).
+            let mut incomplete = false;
             let mut more = win32::Thread32First(snapshot, &mut entry) != 0;
             while more {
                 if entry.owner_process_id == pid {
@@ -142,11 +148,14 @@ mod windows {
                         0,
                         entry.thread_id,
                     );
-                    if !thread.is_null() {
+                    if thread.is_null() {
+                        incomplete = true;
+                    } else {
                         let (mut created, mut a, mut b, mut c) = (0u64, 0u64, 0u64, 0u64);
-                        if win32::GetThreadTimes(thread, &mut created, &mut a, &mut b, &mut c) != 0
-                            && best.is_none_or(|(t, _)| created < t)
+                        if win32::GetThreadTimes(thread, &mut created, &mut a, &mut b, &mut c) == 0
                         {
+                            incomplete = true;
+                        } else if best.is_none_or(|(t, _)| created < t) {
                             best = Some((created, entry.thread_id));
                         }
                         win32::CloseHandle(thread);
@@ -156,6 +165,9 @@ mod windows {
                 more = win32::Thread32Next(snapshot, &mut entry) != 0;
             }
             win32::CloseHandle(snapshot);
+            if incomplete {
+                return None;
+            }
             best.map(|(_, tid)| tid)
         }
     }
@@ -173,7 +185,7 @@ mod tests {
 
     /// A `fork()` child's only thread is its main thread, even when the parent
     /// forked from a worker thread.
-    #[cfg(unix)]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     #[test]
     fn the_thread_that_survives_a_fork_is_the_main_thread() {
         crate::fork::install_fork_hook();
