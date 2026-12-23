@@ -177,7 +177,7 @@ pub fn signal_code_name_for(number: i32, code: i32, apple: bool) -> Option<&'sta
             // `pthread_kill`: those arrive with code 0 (`SIGABRT`, `SIGTRAP`, `SIGFPE`) or
             // a fault-like code (`SIGSEGV`, `SIGBUS`, `SIGILL`), and `abort()` and a
             // hardware trap with code 0 too. Telling them apart would take the sender's
-            // pid (set for the code-0 signals, 0 for the fault-like ones), which is not
+            // pid (set for a sent `SIGABRT` or `SIGTRAP`, 0 for the rest), which is not
             // recorded.
             0x1_0001 => return Some("SI_USER"),
             0x1_0002 => return Some("SI_QUEUE"),

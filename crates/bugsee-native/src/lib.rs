@@ -2762,8 +2762,8 @@ mod imp {
         }
         /// Per thread: the PC of the last fault a host returned from without doing
         /// anything, and how many times in a row that has happened. One such return
-        /// is normal (a swallowed `raise`, which Apple x86_64 delivers looking exactly
-        /// like a fault); the same fault coming straight back is a loop. Per thread, so
+        /// is normal (a swallowed `raise`, which Apple x86_64, or arm64 when the
+        /// exception state cannot prove it, delivers looking exactly like a fault); the same fault coming straight back is a loop. Per thread, so
         /// a recovery elsewhere cannot cancel another thread's count.
         struct NoopSlot {
             tid: AtomicI32,
@@ -3987,8 +3987,9 @@ mod imp {
                     return false;
                 }
                 // A sent signal the host merely swallowed is over. One it put the
-                // default back for and sent again is pending (blocked while this
-                // handler runs) and ends the process as soon as the handler returns.
+                // default back for and sent again to this thread (`raise`,
+                // `pthread_kill`) is pending (blocked while this handler runs) and
+                // ends the process as soon as the handler returns.
                 if !is_sent(info, uc) {
                     return true;
                 }
