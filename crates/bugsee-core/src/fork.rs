@@ -425,6 +425,7 @@ pub fn install_fork_hook() {
                 // Only atomics and lock releases — all that a multithreaded
                 // process's fork child may safely do.
                 EPOCH.fetch_add(1, Ordering::SeqCst);
+                crate::main_thread::note_fork_child();
                 release();
             }
             // SAFETY: registers plain `extern "C"` functions. A failure (ENOMEM)

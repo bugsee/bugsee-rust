@@ -25,6 +25,8 @@ pub mod errors;
 pub mod fork;
 #[doc(hidden)]
 pub mod health;
+#[doc(hidden)]
+pub mod main_thread;
 pub mod model;
 pub mod origin;
 pub mod panic_info;
