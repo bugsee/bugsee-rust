@@ -15,6 +15,10 @@
 //! when it started, which application version and build it was, and the last
 //! handled errors it reported.
 //!
+//! Every recovered report (native crash, panic or abnormal exit) takes the
+//! application identity from it; the start time and errors serve only the
+//! abnormal-exit report.
+//!
 //! One small JSON file, `<generation>/context.bgsfile`, with a single writer at a
 //! time: the thread that starts the session's pipeline writes it once, then the
 //! capture worker owns it and rewrites it each time a handled error is going
