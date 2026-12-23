@@ -1029,10 +1029,11 @@ fn unix_sink_sequences() {
     {
         let run = run_child("sent_segv_no_host");
         assert!(run.died_of_fault(), "{:?}", run.status);
+        assert_eq!(run.events.len(), 2, "{:?}", run.events);
+        assert!(run.events[0].starts_with("begin "), "{:?}", run.events);
         assert!(
-            run.events
-                .iter()
-                .any(|e| e.starts_with("commit Signal SentSignal ") && e.ends_with("signo=11")),
+            run.events[1].starts_with("commit Signal SentSignal ")
+                && run.events[1].ends_with("signo=11"),
             "{:?}",
             run.events
         );

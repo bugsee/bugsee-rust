@@ -339,8 +339,9 @@ pub fn crash_cause(f: &FaultFacts) -> Option<&'static str> {
         // `abort()` raises through `rt_tgsigqueueinfo`, so on Android `SI_QUEUE` is
         // how an abort looks). `kill` from another process is `SI_USER` on Linux. On
         // Darwin an external `kill` is code 0 as well, so there the first branch
-        // also names a `kill` an abort: only the sender's pid could tell them apart. A timer, a
-        // queue or a message queue that selected `SIGABRT` ran neither: no cause.
+        // also names a `kill` an abort: only the sender's pid could tell them apart.
+        // A timer, a queue or a message queue that selected `SIGABRT` ran neither: no
+        // cause.
         let aborted = if apple {
             code == 0
         } else {

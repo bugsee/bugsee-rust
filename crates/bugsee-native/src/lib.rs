@@ -51,8 +51,9 @@
 //!   `si_code` cannot tell them apart. On Apple arm64 the saved exception state
 //!   proves most sent signals (the thread was in a system call, such as the
 //!   `kill` or `pthread_kill` that sent it); where it does not (a signal that
-//!   lands while the thread runs user code, and every Apple x86_64 target) a host that swallows one by resetting the default action leaves a
-//!   marker (same cleanup).
+//!   lands while the thread runs user code, and every Apple x86_64 target) a host
+//!   that swallows one by resetting the default action leaves a marker (same
+//!   cleanup).
 //! * **Windows** — reporting happens in the unhandled-exception filter, which
 //!   runs only after every structured handler declined, so a fault a host
 //!   recovers from there never reaches it. The hooks (written here, not taken
@@ -2802,10 +2803,11 @@ mod imp {
         /// Darwin does not: it delivers a sent `SIGSEGV`, `SIGBUS` or `SIGILL` with a
         /// fault-like code (`SEGV_ACCERR`) and no sender (`si_pid` is 0), the same
         /// siginfo a real fault has, and a hardware trap, `abort()` and an external
-        /// `kill` of `SIGABRT` or `SIGTRAP` all carry the code 0. So `si_code` alone
+        /// `kill` of `SIGABRT`, `SIGTRAP` or `SIGFPE` all carry the code 0. So `si_code` alone
         /// cannot tell. On arm64 the saved exception state can: a signal sent from
-        /// user code is taken on the way out of the system call that sent it (or of the one the
-        /// target thread was blocked in), whose syndrome is the supervisor call, and no fault ever leaves that one behind.
+        /// user code is taken on the way out of the system call that sent it (or of
+        /// the one the target thread was blocked in), whose syndrome is the
+        /// supervisor call, and no fault ever leaves that one behind.
         /// The converse does not hold (a signal that lands while the thread runs user
         /// code keeps whatever syndrome the thread last took, possibly a stale fault),
         /// so an arm64 Apple signal can be proven sent but never proven raised; on
@@ -2852,7 +2854,8 @@ mod imp {
                 if mc.is_null() {
                     return false;
                 }
-                let esr = core::ptr::read_unaligned((mc as *const u8).add(8) as *const u32);
+                let es = &(*mc).es;
+                let esr = u32::from_ne_bytes([es[8], es[9], es[10], es[11]]);
                 (esr >> 26) & 0x3f == EC_SVC64
             }
         }
