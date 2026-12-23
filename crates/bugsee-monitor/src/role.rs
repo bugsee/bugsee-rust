@@ -214,7 +214,7 @@ fn serve(role: Role) -> i32 {
         // The host is gone or stopped listening: nothing to monitor.
         return 1;
     }
-    sys::wait_host_gone(&role.env);
+    sys::wait_host_gone(&role.env, role.host_pid);
     0
 }
 

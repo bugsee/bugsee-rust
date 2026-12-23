@@ -119,6 +119,11 @@ pub enum SpawnError {
     HandshakeTimeout,
     /// The process ended before it confirmed the role.
     ExitedEarly(Option<ExitStatus>),
+    /// This process carries the reserved role variable, so it was itself started
+    /// as a monitor and never diverted (a re-exec host without the
+    /// `run_if_monitor` call). Spawning from it would start another copy of the
+    /// application that its parent's deadline cannot reach, so it fails closed.
+    NestedMonitor,
 }
 
 impl fmt::Display for SpawnError {
@@ -130,6 +135,9 @@ impl fmt::Display for SpawnError {
             SpawnError::Spawn(e) => write!(f, "monitor spawn failed: {e}"),
             SpawnError::HandshakeTimeout => f.write_str("monitor did not confirm its role in time"),
             SpawnError::ExitedEarly(s) => write!(f, "monitor exited before its handshake: {s:?}"),
+            SpawnError::NestedMonitor => {
+                f.write_str("refusing to start a monitor from a process started as one")
+            }
         }
     }
 }
@@ -220,6 +228,12 @@ impl MonitorProcess {
 pub fn spawn_monitor(opts: &SpawnOptions) -> Result<MonitorProcess, SpawnError> {
     if let crate::Support::Unsupported(why) = crate::support() {
         return Err(SpawnError::Unsupported(why));
+    }
+    // A re-exec child that did not divert runs the host's start-up again, which
+    // would reach this call: its own child would be an application instance that
+    // nobody's deadline kills. The variable is only ever set for such a child.
+    if std::env::var_os(role::ROLE_ENV).is_some() {
+        return Err(SpawnError::NestedMonitor);
     }
     let exe = match &opts.model {
         LaunchModel::SeparateBinary { helper } => {

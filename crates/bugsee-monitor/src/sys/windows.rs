@@ -15,10 +15,13 @@
 //! a monitor that outlives the host. `std::process::Command` cannot do this and is
 //! not used here.
 //!
-//! The handles are created inheritable and closed in the parent as soon as
-//! `CreateProcessW` returns. During that window another thread of the host that
-//! starts a process with `bInheritHandles` and no handle list of its own could
-//! inherit them; closing them at once keeps the window to one call.
+//! The handles the child needs are inheritable and are closed in the parent as soon
+//! as `CreateProcessW` returns. Until then, another thread of the host that starts
+//! a process with `bInheritHandles` and no handle list of its own could inherit
+//! them, so the window is kept short: the parent's own ends (the lifeline and the
+//! ready reader) are never inheritable, and the work between creating the
+//! inheritable handles and the call is only building strings and the attribute
+//! list.
 //!
 //! The host also keeps the write end of the token pipe: when it closes it (or dies)
 //! the monitor sees the pipe break, which is how a monitor is told "finish" without
@@ -32,8 +35,8 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, TRUE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -100,24 +103,28 @@ fn sa_inheritable() -> SECURITY_ATTRIBUTES {
     }
 }
 
-/// A pipe with both ends inheritable; the caller clears the flag on the end the
-/// parent keeps.
+/// A pipe, neither end inheritable.
 fn pipe() -> io::Result<(Handle, Handle)> {
-    let sa = sa_inheritable();
     let (mut r, mut w): (HANDLE, HANDLE) = (null_mut(), null_mut());
-    // SAFETY: valid out-pointers and a valid attributes struct.
-    if unsafe { CreatePipe(&mut r, &mut w, &sa, 0) } == 0 {
+    // SAFETY: valid out-pointers; default attributes make both ends non-inheritable.
+    if unsafe { CreatePipe(&mut r, &mut w, null(), 0) } == 0 {
         return Err(last_error());
     }
     Ok((Handle(r), Handle(w)))
 }
 
-fn not_inheritable(h: &Handle) -> io::Result<()> {
-    // SAFETY: a handle we own.
-    if unsafe { SetHandleInformation(h.raw(), HANDLE_FLAG_INHERIT, 0) } == 0 {
+/// An inheritable duplicate of a handle of ours.
+fn dup_inheritable(h: &Handle) -> io::Result<Handle> {
+    let mut out: HANDLE = null_mut();
+    // SAFETY: duplicating a handle we own within this process.
+    let ok = unsafe {
+        let me = GetCurrentProcess();
+        DuplicateHandle(me, h.raw(), me, &mut out, 0, TRUE, DUPLICATE_SAME_ACCESS)
+    };
+    if ok == 0 {
         return Err(last_error());
     }
-    Ok(())
+    Ok(Handle(out))
 }
 
 fn open_nul() -> io::Result<Handle> {
@@ -186,7 +193,8 @@ fn command_line(exe: &std::path::Path, args: &[OsString]) -> Vec<u16> {
 fn environment_block(role_value: &str) -> Vec<u16> {
     let mut vars: Vec<(String, Vec<u16>)> = Vec::new();
     for (k, v) in std::env::vars_os() {
-        if k == ROLE_ENV {
+        // Windows names are case-insensitive: drop any spelling of ours.
+        if k.to_string_lossy().eq_ignore_ascii_case(ROLE_ENV) {
             continue;
         }
         let mut entry = wide(&k);
@@ -217,10 +225,8 @@ pub(crate) struct Child {
 }
 
 pub(crate) fn spawn(plan: &SpawnPlan) -> io::Result<Child> {
-    let (token_r, token_w) = pipe()?;
-    not_inheritable(&token_w)?;
-    let (ready_r, ready_w) = pipe()?;
-    not_inheritable(&ready_r)?;
+    let (token_r0, token_w) = pipe()?;
+    let (ready_r, ready_w0) = pipe()?;
     write_all(token_w.raw(), &plan.frame)?;
 
     let (nul_in, nul_out, nul_err) = (open_nul()?, open_nul()?, open_nul()?);
@@ -243,6 +249,11 @@ pub(crate) fn spawn(plan: &SpawnPlan) -> io::Result<Child> {
         return Err(last_error());
     }
     let host = Handle(host);
+
+    // Only the child's two ends are made inheritable, and the originals closed.
+    let token_r = dup_inheritable(&token_r0)?;
+    let ready_w = dup_inheritable(&ready_w0)?;
+    drop((token_r0, ready_w0));
 
     let mut env = plan.env_template.clone();
     env.token = token_r.raw() as usize as u64;
@@ -493,7 +504,7 @@ pub(crate) fn signal_ready(env: &RoleEnv) -> io::Result<()> {
 }
 
 /// Block until the host process has ended, or the host closed the token pipe.
-pub(crate) fn wait_host_gone(env: &RoleEnv) {
+pub(crate) fn wait_host_gone(env: &RoleEnv, _host_pid: u32) {
     let Some(host) = handle_of(env.host) else {
         return;
     };

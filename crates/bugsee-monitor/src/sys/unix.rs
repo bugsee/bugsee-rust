@@ -699,7 +699,9 @@ impl Child {
     }
 
     pub(crate) fn kill(&mut self) {
-        if self.status.is_some() {
+        // Learn first whether it is already gone (and perhaps reaped by someone
+        // else), so a signal never goes to a pid that may have been reused.
+        if self.try_wait().is_some() {
             return;
         }
         #[cfg(target_os = "linux")]
@@ -718,8 +720,17 @@ impl Child {
             if r == 0 {
                 return;
             }
+            // `ESRCH` is "gone" (a host that ignores `SIGCHLD` or reaps with
+            // `waitpid(-1)` can have it reaped already): never fall back to the
+            // pid then. Only a kernel without the call (`ENOSYS`) does.
+            if io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS) {
+                self.status.get_or_insert(ExitStatus::Unknown);
+                return;
+            }
         }
-        // The child is unreaped (a zombie at worst), so its pid is still ours.
+        // No pidfd: the child is still unreaped as far as `try_wait` could tell (a
+        // zombie at worst), so its pid is still ours, up to the narrow window the
+        // design records for macOS and the fallback.
         // SAFETY: plain `kill`.
         unsafe { libc::kill(self.pid, libc::SIGKILL) };
     }
@@ -792,8 +803,12 @@ pub(crate) fn signal_ready(env: &RoleEnv) -> io::Result<()> {
     r
 }
 
-/// Block until the host is gone: the lifeline reaches end of file.
-pub(crate) fn wait_host_gone(env: &RoleEnv) {
+/// Block until the host is gone: the lifeline reaches end of file, or the process
+/// that started this one is no longer its parent. The second check covers a
+/// lifeline some other process still holds (a descriptor that leaked into an
+/// unrelated child of the host before it was marked close-on-exec, or a forked
+/// child of the host): the monitor must never linger after its host.
+pub(crate) fn wait_host_gone(env: &RoleEnv, host_pid: u32) {
     let Some(fd) = fd_of(env.token) else { return };
     loop {
         let mut p = libc::pollfd {
@@ -802,12 +817,18 @@ pub(crate) fn wait_host_gone(env: &RoleEnv) {
             revents: 0,
         };
         // SAFETY: one valid `pollfd`.
-        let n = unsafe { libc::poll(&mut p, 1, -1) };
+        let n = unsafe { libc::poll(&mut p, 1, 1000) };
         if n < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return;
+        }
+        if n == 0 {
+            if !parent_is(host_pid, env) {
+                return;
+            }
+            continue;
         }
         if p.revents & libc::POLLIN != 0 {
             let mut buf = [0u8; 64];

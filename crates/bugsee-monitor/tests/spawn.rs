@@ -108,6 +108,12 @@ mod startup_probe {
 // Helper roles
 // ----------------------------------------------------------------------------
 
+fn write_marker_text(text: &str) {
+    if let Ok(p) = std::env::var("BGS_TEST_MARKER") {
+        let _ = fs::write(p, text);
+    }
+}
+
 fn helper_main() {
     let mode = std::env::var("BGS_TEST_MODE").unwrap_or_default();
     let write_marker = || {
@@ -131,6 +137,14 @@ fn helper_main() {
             std::thread::sleep(Duration::from_secs(60));
         }
         "exit" => std::process::exit(3),
+        // A re-exec child that did not divert and runs the host's start-up again,
+        // which reaches `spawn_monitor`: it must refuse, never start a grandchild.
+        "nested" => {
+            let dir = PathBuf::from(std::env::var("BGS_TEST_DIR").unwrap());
+            let r = spawn_monitor(&reexec_opts(&dir, Duration::from_secs(5)));
+            write_marker_text(&format!("{r:?}"));
+            std::thread::sleep(Duration::from_secs(60));
+        }
         "app" => {
             run_if_monitor();
             println!("app ran");
@@ -154,6 +168,19 @@ fn host_main() {
     match spawn_monitor(&opts) {
         Ok(m) => {
             println!("PID {}", m.pid());
+            #[cfg(unix)]
+            if std::env::var("BGS_HOST_FORK").is_ok() {
+                // A forked child inherits the lifeline and keeps it open.
+                // SAFETY: the host is single-threaded here; the child only sleeps
+                // and exits.
+                let pid = unsafe { libc::fork() };
+                if pid == 0 {
+                    std::thread::sleep(Duration::from_secs(40));
+                    // SAFETY: leaves without running the parent's destructors.
+                    unsafe { libc::_exit(0) };
+                }
+                println!("CHILD {pid}");
+            }
             if drop_it {
                 drop(m);
             }
@@ -299,6 +326,20 @@ fn reexec_host_that_does_not_divert_is_killed_at_the_deadline() {
     // ... and none survives the attempt.
     assert!(!process_alive(pid), "second instance still running");
     assert!(!start_file(&dir).exists(), "reservation given back");
+}
+
+fn a_non_diverting_child_cannot_start_a_grandchild() {
+    let dir = tmp("nested");
+    let marker = dir.join("result");
+    set_mode("nested");
+    std::env::set_var("BGS_TEST_MARKER", &marker);
+    std::env::set_var("BGS_TEST_DIR", &dir);
+    let r = spawn_monitor(&reexec_opts(&dir, Duration::from_millis(1500)));
+    std::env::remove_var("BGS_TEST_MARKER");
+    std::env::remove_var("BGS_TEST_DIR");
+    assert!(matches!(r, Err(SpawnError::HandshakeTimeout)), "{r:?}");
+    let text = fs::read_to_string(&marker).expect("child ran");
+    assert!(text.contains("NestedMonitor"), "the child spawned: {text}");
 }
 
 fn a_stopped_monitor_is_killed_at_the_deadline() {
@@ -447,7 +488,18 @@ fn a_host_that_drops_the_monitor_ends_it_cleanly() {
     host_scenario(true);
 }
 
+/// The host dies while a forked child of it still holds the lifeline: the monitor
+/// must still notice the host is gone and finish.
+#[cfg(unix)]
+fn a_lifeline_kept_open_by_a_forked_child_does_not_keep_the_monitor() {
+    host_scenario_with(false, true);
+}
+
 fn host_scenario(drop_it: bool) {
+    host_scenario_with(drop_it, false);
+}
+
+fn host_scenario_with(drop_it: bool, fork: bool) {
     use std::io::{BufRead, BufReader};
     let dir = tmp(if drop_it { "hostdrop" } else { "hostdie" });
     let mut cmd = Command::new(std::env::current_exe().unwrap());
@@ -458,11 +510,20 @@ fn host_scenario(drop_it: bool) {
     if drop_it {
         cmd.env("BGS_HOST_DROP", "1");
     }
+    if fork {
+        cmd.env("BGS_HOST_FORK", "1");
+    }
     let mut host = cmd.spawn().unwrap();
     let mut line = String::new();
-    BufReader::new(host.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    let mut reader = BufReader::new(host.stdout.take().unwrap());
+    reader.read_line(&mut line).unwrap();
+    let mut forked: Option<u32> = None;
+    if fork {
+        let mut l = String::new();
+        reader.read_line(&mut l).unwrap();
+        forked = l.strip_prefix("CHILD ").and_then(|p| p.trim().parse().ok());
+        assert!(forked.is_some(), "host said {l:?}");
+    }
     let pid: u32 = line
         .strip_prefix("PID ")
         .unwrap_or_else(|| panic!("host said {line:?}"))
@@ -480,6 +541,12 @@ fn host_scenario(drop_it: bool) {
     });
     let _ = host.kill();
     let _ = host.wait();
+    #[cfg(unix)]
+    if let Some(pid) = forked {
+        // SAFETY: ends the helper's forked child.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+    let _ = forked;
 }
 
 /// A pipe whose write end this process holds inheritable: the model of a host's
@@ -555,6 +622,31 @@ mod hostile {
     use bugsee_monitor::SpawnPath;
 
     extern "C" fn noop(_: i32) {}
+
+    /// A host that ignores `SIGCHLD` has its children reaped by the kernel; the
+    /// monitor's end is still reported (as gone, status unknown), never an error,
+    /// and a later `kill` touches nothing.
+    pub fn reaped_by_the_kernel() {
+        let dir = tmp("autoreap");
+        // SAFETY: changes this test process's `SIGCHLD` disposition, restored below.
+        let prev = unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = libc::SIG_IGN;
+            let mut prev: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGCHLD, &sa, &mut prev);
+            prev
+        };
+        let result = spawn_monitor(&binary_opts(&dir));
+        let outcome = result.map(|mut m| {
+            m.kill();
+            let s = m.wait_timeout(Duration::from_secs(10));
+            m.kill();
+            s
+        });
+        // SAFETY: restores the saved disposition.
+        unsafe { libc::sigaction(libc::SIGCHLD, &prev, std::ptr::null_mut()) };
+        assert!(matches!(outcome, Ok(Some(_))), "{outcome:?}");
+    }
 
     /// Spawn from a host in the worst state: every signal blocked, several ignored
     /// and one handled, descriptors open without close-on-exec (one far above the
@@ -685,6 +777,10 @@ fn main() {
             reexec_host_that_does_not_divert_is_killed_at_the_deadline,
         ),
         (
+            "a_non_diverting_child_cannot_start_a_grandchild",
+            a_non_diverting_child_cannot_start_a_grandchild,
+        ),
+        (
             "a_stopped_monitor_is_killed_at_the_deadline",
             a_stopped_monitor_is_killed_at_the_deadline,
         ),
@@ -728,6 +824,14 @@ fn main() {
     ];
     #[cfg(unix)]
     {
+        tests.push((
+            "a_monitor_reaped_by_the_kernel_is_reported_gone",
+            hostile::reaped_by_the_kernel,
+        ));
+        tests.push((
+            "a_lifeline_kept_open_by_a_forked_child_does_not_keep_the_monitor",
+            a_lifeline_kept_open_by_a_forked_child_does_not_keep_the_monitor,
+        ));
         tests.push(("clean_child_state_on_the_preferred_path", || {
             hostile::clean_start(false)
         }));

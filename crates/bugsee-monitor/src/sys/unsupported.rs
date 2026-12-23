@@ -66,5 +66,5 @@ pub(crate) fn parent_is(_pid: u32, _env: &RoleEnv) -> bool {
 pub(crate) fn signal_ready(_env: &RoleEnv) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
-pub(crate) fn wait_host_gone(_env: &RoleEnv) {}
+pub(crate) fn wait_host_gone(_env: &RoleEnv, _host_pid: u32) {}
 pub(crate) fn lower_priority() {}
