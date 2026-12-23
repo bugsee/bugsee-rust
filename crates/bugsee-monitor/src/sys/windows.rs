@@ -441,7 +441,7 @@ impl Child {
     }
 
     pub(crate) fn wait_timeout(&mut self, timeout: Duration) -> Option<ExitStatus> {
-        let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+        let ms = timeout.min(MAX_WAIT).as_millis() as u32;
         // SAFETY: a process handle we own.
         let r = unsafe { WaitForSingleObject(self.process.raw(), ms) };
         if r == WAIT_TIMEOUT {

@@ -139,7 +139,11 @@ fn helper_main() {
         "exit" => std::process::exit(3),
         // A monitor that is slow to start.
         "slow" => {
-            std::thread::sleep(Duration::from_millis(1500));
+            let ms = std::env::var("BGS_TEST_SLOW_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1500);
+            std::thread::sleep(Duration::from_millis(ms));
             run_if_monitor();
         }
         // A non-diverting application whose main process leaves at once, with a
@@ -481,13 +485,47 @@ fn the_reservation_is_renewed_while_the_monitor_starts() {
     assert!(m.shutdown(Duration::from_secs(10)).is_some());
 }
 
+/// While the monitor is still starting (not only after it confirms), the
+/// reservation keeps being renewed.
+fn the_reservation_is_renewed_during_a_slow_start() {
+    let dir = tmp("renew-during");
+    set_mode("slow");
+    std::env::set_var("BGS_TEST_SLOW_MS", "3500");
+    let o = reexec_opts(&dir, Duration::from_secs(30));
+    let worker = std::thread::spawn(move || spawn_monitor(&o));
+    let stamp = |dir: &Path| -> Option<u64> {
+        fs::read_to_string(start_file(dir))
+            .ok()?
+            .lines()
+            .find_map(|l| l.strip_prefix("time=")?.parse().ok())
+    };
+    let mut first = None;
+    wait_until("the first reservation", Duration::from_secs(10), || {
+        first = stamp(&dir);
+        first.is_some()
+    });
+    std::thread::sleep(Duration::from_millis(1800));
+    let later = stamp(&dir).expect("still reserved");
+    std::env::remove_var("BGS_TEST_SLOW_MS");
+    let m = worker.join().unwrap().expect("spawn");
+    assert!(
+        later >= first.unwrap() + 1000,
+        "not renewed while waiting: {} then {later}",
+        first.unwrap()
+    );
+    assert!(m.shutdown(Duration::from_secs(10)).is_some());
+}
+
 /// `Duration::MAX` as "no limit" must not panic the host.
 fn an_unbounded_deadline_is_clamped_not_a_panic() {
     let dir = tmp("maxdeadline");
     let mut o = binary_opts(&dir);
     o.handshake_deadline = Duration::MAX;
-    let m = spawn_monitor(&o).expect("spawn");
-    assert!(m.shutdown(Duration::MAX).is_some());
+    let mut m = spawn_monitor(&o).expect("spawn");
+    // Ended first, so a regression cannot hang the run, then waited for with an
+    // unbounded timeout.
+    m.kill();
+    assert!(m.wait_timeout(Duration::MAX).is_some());
 }
 
 fn a_stopped_monitor_is_killed_at_the_deadline() {
@@ -965,6 +1003,10 @@ pub fn main() {
         (
             "the_reservation_is_renewed_while_the_monitor_starts",
             the_reservation_is_renewed_while_the_monitor_starts,
+        ),
+        (
+            "the_reservation_is_renewed_during_a_slow_start",
+            the_reservation_is_renewed_during_a_slow_start,
         ),
         (
             "an_unbounded_deadline_is_clamped_not_a_panic",
