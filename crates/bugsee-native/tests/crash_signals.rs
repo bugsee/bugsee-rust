@@ -17,7 +17,7 @@
 //! The optional signals (`SYS`, in the default set, and the opt-in `QUIT` and
 //! `PIPE`) are Unix only and follow extra rules, tested below: never installed
 //! over `SIG_IGN`, `SIGSYS` never installed over another handler (but chained to the
-//! platform's own on Android), the other two
+//! platform's own crash dumper on Android), the other two
 //! chained to one.
 
 #![cfg(any(unix, windows))]
@@ -918,7 +918,7 @@ fn unselected_kind_goes_to_the_previous_owner() {
 }
 
 /// The default set arms `SIGSYS` on Unix.
-#[cfg(all(unix, not(target_os = "android")))]
+#[cfg(unix)]
 #[test]
 fn the_default_set_arms_sigsys() {
     let o = run_child("default_set", "", 0, false);
@@ -1149,9 +1149,9 @@ fn rust_ignored_sigpipe_stays_ignored() {
 }
 
 /// `SIGSYS` owned by another handler (a sandbox) is not taken, not chained:
-/// the owner runs alone and nothing is recorded. (Android always has the
-/// platform's own crash dumper there, which is chained to instead.)
-#[cfg(all(unix, not(target_os = "android")))]
+/// the owner runs alone and nothing is recorded. (Android's own crash dumper is
+/// the one handler that is chained to; an app's handler there is left alone too.)
+#[cfg(unix)]
 #[test]
 fn sigsys_with_an_existing_handler_is_left_to_it() {
     for kind in SYS_KINDS {

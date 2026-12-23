@@ -2662,9 +2662,9 @@ mod imp {
         ///   blocked call and resumes, and it expects to run first, with its own
         ///   register edits intact; chaining through us would only add a recorded
         ///   "fault" that is retracted again. So it is skipped, not chained.
-        ///   Android is the exception for ONE handler: its system linker puts the
-        ///   platform's crash dumper on `SIGSYS` (with the fault signals) in every
-        ///   process, and `SIGSYS` is chained to that like the faults are (this is
+        ///   Android is the exception for ONE handler: from API 26 its system linker
+        ///   puts the platform's crash dumper on `SIGSYS` (with the fault signals) in
+        ///   every process, and `SIGSYS` is chained to that like the faults are (this is
         ///   also where the app `seccomp` policy raises `SIGSYS`, so skipping it
         ///   would defeat the bit). Any other handler, an app's own `seccomp` trap
         ///   handler included, is skipped as everywhere else.
@@ -2684,26 +2684,81 @@ mod imp {
 
         /// Is `handler` the platform's own crash dumper rather than an app's?
         ///
-        /// Only Android answers yes: the system linker puts its dumper on `SIGSYS`
-        /// (beside the fault signals) in every process, and the handler lives in the
-        /// linker image. A handler from anywhere else (the app's own `seccomp` trap
-        /// handler, a library) is not the platform's, so it is left alone like a
-        /// sandbox's; if the image cannot be identified the answer is no, which errs
-        /// toward not touching the signal (the platform still writes its own report).
+        /// Only Android answers yes: from API 26 the system linker puts its dumper
+        /// on `SIGSYS` (beside the fault signals) in every process, and the handler
+        /// lives in the linker's own image (before API 26 nothing is installed for
+        /// `SIGSYS`, so there is nothing to ask). `SIGSYS` is chained to that like
+        /// the faults are (this is also where the app `seccomp` policy raises
+        /// `SIGSYS`). A handler from anywhere else, an app's own `seccomp` trap
+        /// handler included, is not the platform's and is left alone.
+        ///
+        /// The linker is identified by its load address (`AT_BASE`, the program
+        /// interpreter's base) and the `PT_LOAD` ranges of the ELF image there, not
+        /// by `dladdr`, which knows nothing about the linker's own image. If the
+        /// image cannot be read the answer is no, which errs toward not touching the
+        /// signal (the platform still writes its own report).
         fn is_platform_dumper(handler: usize) -> bool {
             #[cfg(target_os = "android")]
             {
-                // SAFETY: `dladdr` with a plain address and a zeroed out-struct; this
-                // runs at install, never in a signal handler.
+                // The ELF header up to the program-header fields (libc does not export
+                // it for Android).
+                #[cfg(target_pointer_width = "64")]
+                #[repr(C)]
+                struct Ehdr {
+                    e_ident: [u8; 16],
+                    e_type: u16,
+                    e_machine: u16,
+                    e_version: u32,
+                    e_entry: u64,
+                    e_phoff: u64,
+                    e_shoff: u64,
+                    e_flags: u32,
+                    e_ehsize: u16,
+                    e_phentsize: u16,
+                    e_phnum: u16,
+                }
+                #[cfg(target_pointer_width = "32")]
+                #[repr(C)]
+                struct Ehdr {
+                    e_ident: [u8; 16],
+                    e_type: u16,
+                    e_machine: u16,
+                    e_version: u32,
+                    e_entry: u32,
+                    e_phoff: u32,
+                    e_shoff: u32,
+                    e_flags: u32,
+                    e_ehsize: u16,
+                    e_phentsize: u16,
+                    e_phnum: u16,
+                }
+                #[cfg(target_pointer_width = "64")]
+                type Phdr = libc::Elf64_Phdr;
+                #[cfg(target_pointer_width = "32")]
+                type Phdr = libc::Elf32_Phdr;
+                // SAFETY: `AT_BASE` is the address the kernel mapped the interpreter
+                // at, whose first page holds its ELF header and program headers (the
+                // first `PT_LOAD` maps the file from offset 0). Checked for the ELF
+                // magic before anything else is read; runs at install only.
                 unsafe {
-                    let mut info: libc::Dl_info = core::mem::zeroed();
-                    if libc::dladdr(handler as *const libc::c_void, &mut info) == 0
-                        || info.dli_fname.is_null()
+                    let base = libc::getauxval(libc::AT_BASE) as usize;
+                    if base == 0 {
+                        return false;
+                    }
+                    let eh = &*(base as *const Ehdr);
+                    if eh.e_ident[..4] != *b"\x7fELF"
+                        || eh.e_phentsize as usize != core::mem::size_of::<Phdr>()
                     {
                         return false;
                     }
-                    let name = std::ffi::CStr::from_ptr(info.dli_fname).to_bytes();
-                    name.windows(6).any(|w| w == b"linker")
+                    let ph = (base + eh.e_phoff as usize) as *const Phdr;
+                    (0..eh.e_phnum as usize).any(|i| {
+                        let p = &*ph.add(i);
+                        let start = base.wrapping_add(p.p_vaddr as usize);
+                        p.p_type == libc::PT_LOAD
+                            && handler >= start
+                            && handler - start < p.p_memsz as usize
+                    })
                 }
             }
             #[cfg(not(target_os = "android"))]
@@ -2712,6 +2767,7 @@ mod imp {
                 false
             }
         }
+
         /// Which entries of [`SIGNALS`] the SDK has taken over and not handed back:
         /// `PREVIOUS` is valid for these. Written under `STATE`; read by the crash path.
         static ARMED_MASK: AtomicU16 = AtomicU16::new(0);
