@@ -1134,7 +1134,7 @@ pub extern "C" fn bugsee_shutdown(timeout_ms: u32) -> BugseeStatus {
 ///   iOS and any other target without native capture, or a build without it);
 ///   the call is then a harmless no-op, so treat it as success.
 ///   `INTERNAL_ERROR` (with `bugsee_last_error`) when the stack could not be
-///   set up (out of memory or address space).
+///   set up (out of memory or address space, or refused by the kernel).
 /// * Valid before `bugsee_launch*`, after it, and after `bugsee_stop`; it does
 ///   not need the SDK to be launched and never returns `NOT_LAUNCHED`.
 /// * Idempotent and cheap to repeat. Acts only on the calling thread, so call it

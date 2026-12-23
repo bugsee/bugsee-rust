@@ -13,6 +13,10 @@
 //! through [`spawn_sdk_thread`], which runs the hook as the thread's first act.
 //! Spawn SDK-owned threads with this function, never with `std::thread` directly
 //! (a test in this crate fails on a stray spawn).
+//!
+//! A thread started once per process takes the hook as it stands then: the crash
+//! flush helper, for one, is prepared only if the first launch had native capture
+//! on.
 
 use std::io;
 use std::sync::atomic::{AtomicPtr, Ordering};

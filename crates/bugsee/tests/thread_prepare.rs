@@ -61,8 +61,13 @@ fn prepare_current_thread_outcomes_and_launch_hook() {
     drop(guard);
     // Stopping removes the handler, and the hook with it.
     assert!(!bugsee::core::thread::has_prepare_hook());
-    // A later launch with capture off takes the hook away again.
-    drop(launch(Some(CrashSignals::NONE)));
+    // A relaunch with capture off, while the first launch is still live, uninstalls
+    // its handler and takes the hook away with it.
+    let guard = launch(None);
+    assert!(bugsee::core::thread::has_prepare_hook());
+    let relaunched = launch(Some(CrashSignals::NONE));
     assert!(!bugsee::core::thread::has_prepare_hook());
+    drop(relaunched);
+    drop(guard);
     let _ = std::fs::remove_dir_all(&dir);
 }
