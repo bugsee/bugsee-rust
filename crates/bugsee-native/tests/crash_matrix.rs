@@ -174,6 +174,7 @@ fn run_as_child_if_requested() {
         "raise_abort" => unsafe {
             libc::raise(libc::SIGABRT);
         },
+        // A failed C `assert`: glibc prints the text and keeps it for the handler.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         "assert" => unsafe {
             extern "C" {
