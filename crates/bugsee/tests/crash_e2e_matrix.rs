@@ -139,7 +139,9 @@ impl Drop for GuardsANestedPanic {
 /// The unwinding panic that the nested guard must not cost its evidence.
 #[inline(never)]
 extern "C-unwind" fn panics_past_a_nested_guard() {
-    let _destructor = GuardsANestedPanic;
+    // Two, one after the other: the second must find what the first left.
+    let _first = GuardsANestedPanic;
+    let _second = GuardsANestedPanic;
     panic!("{PANIC_TEXT}-outer");
 }
 #[inline(never)]

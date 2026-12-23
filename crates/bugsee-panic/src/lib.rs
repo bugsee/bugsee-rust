@@ -53,6 +53,7 @@ pub trait PanicReporter: Send + Sync {
     fn report_panic(&self, report: PanicReport);
 }
 
+#[derive(Clone)]
 struct CapturedContext {
     reason: String,
     file: Option<String>,
@@ -63,6 +64,14 @@ struct CapturedContext {
 
 thread_local! {
     static LAST_PANIC: RefCell<Option<CapturedContext>> = const { RefCell::new(None) };
+}
+
+thread_local! {
+    /// Which panic this thread's hook ran for last, without the frames. Unlike
+    /// [`LAST_PANIC`] a [`guard`] never consumes it: it is how a guard entered
+    /// during an unwind tells whether the snapshot on disk is this thread's own.
+    /// A guard that catches a nested panic puts the outer panic's identity back.
+    static LAST_PANIC_KEY: RefCell<Option<CapturedContext>> = const { RefCell::new(None) };
 }
 
 thread_local! {
@@ -292,6 +301,17 @@ pub fn install(reporter: Arc<dyn PanicReporter>) {
             // turn into a panic here, which would abort the process. (The header
             // is on disk by now, so that would not lose the panic anyway.)
             let _ = HOOK_RAN.try_with(|ran| ran.set(true));
+            let _ = LAST_PANIC_KEY.try_with(|slot| {
+                if let Ok(mut slot) = slot.try_borrow_mut() {
+                    *slot = Some(CapturedContext {
+                        reason: reason.clone(),
+                        file: file.clone(),
+                        line,
+                        column,
+                        frames: Vec::new(),
+                    });
+                }
+            });
             let _ = LAST_PANIC.try_with(|slot| {
                 if let Ok(mut slot) = slot.try_borrow_mut() {
                     *slot = Some(CapturedContext {
@@ -475,6 +495,8 @@ struct OuterPanic {
     snapshot: Option<PanicInfo>,
     /// Whether the hook had run on this thread (see [`HOOK_RAN`]).
     hook_ran: bool,
+    /// The outer panic's identity (see [`LAST_PANIC_KEY`]), put back afterwards.
+    key: Option<CapturedContext>,
 }
 
 impl OuterPanic {
@@ -485,15 +507,13 @@ impl OuterPanic {
             .and_then(|path| PanicInfo::read_from(path));
         // The file is one per process: keep it only when it is THIS thread's
         // panic (the context its hook stored), not another thread's.
-        let snapshot = LAST_PANIC
-            .try_with(|slot| {
-                slot.try_borrow()
-                    .ok()
-                    .and_then(|last| owned_snapshot(on_disk, last.as_ref()))
-            })
+        let key = LAST_PANIC_KEY
+            .try_with(|slot| slot.try_borrow().ok().and_then(|k| k.clone()))
             .unwrap_or(None);
+        let snapshot = owned_snapshot(on_disk, key.as_ref());
         OuterPanic {
             snapshot,
+            key,
             hook_ran: panicked_before_on_this_thread(),
         }
     }
@@ -545,6 +565,15 @@ where
 
 fn report_caught(payload: &(dyn std::any::Any + Send), outer: Option<OuterPanic>) {
     HOOK_RAN.with(|ran| ran.set(outer.as_ref().is_some_and(|o| o.hook_ran)));
+    if let Some(o) = &outer {
+        // The nested panic's hook replaced the outer panic's identity; a later
+        // guard in the same unwind needs it.
+        let _ = LAST_PANIC_KEY.try_with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                *slot = o.key.clone();
+            }
+        });
+    }
     let ctx = LAST_PANIC.with(|slot| slot.borrow_mut().take());
 
     // The observer persists a snapshot for EVERY panic (it can't know at hook
