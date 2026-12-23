@@ -39,6 +39,13 @@ fn prepare_current_thread_outcomes_and_launch_hook() {
     .join()
     .unwrap();
 
+    // Where no native handler can be installed (iOS) a launch leaves no hook.
+    let handler_installs = cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows
+    ));
     let dir = std::env::temp_dir().join(format!("bugsee-prep-{}", std::process::id()));
     let launch = |signals: Option<CrashSignals>| {
         let mut o = LaunchOptions::new("T")
@@ -56,7 +63,7 @@ fn prepare_current_thread_outcomes_and_launch_hook() {
     assert!(!bugsee::core::thread::has_prepare_hook());
     // On (the default): every SDK-owned thread prepares itself.
     let guard = launch(None);
-    assert!(bugsee::core::thread::has_prepare_hook());
+    assert_eq!(bugsee::core::thread::has_prepare_hook(), handler_installs);
     assert_eq!(Bugsee::prepare_current_thread(), expected());
     drop(guard);
     // Stopping removes the handler, and the hook with it.
@@ -64,7 +71,7 @@ fn prepare_current_thread_outcomes_and_launch_hook() {
     // A relaunch with capture off, while the first launch is still live, uninstalls
     // its handler and takes the hook away with it.
     let guard = launch(None);
-    assert!(bugsee::core::thread::has_prepare_hook());
+    assert_eq!(bugsee::core::thread::has_prepare_hook(), handler_installs);
     let relaunched = launch(Some(CrashSignals::NONE));
     assert!(!bugsee::core::thread::has_prepare_hook());
     drop(relaunched);
