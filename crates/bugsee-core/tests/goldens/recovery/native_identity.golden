@@ -1,0 +1,71 @@
+== meta ==
+ReportMeta {
+    issue_type: Crash,
+    summary: None,
+    description: None,
+    labels: [],
+    severity: High,
+    email: None,
+    signatures: [
+        "e174d9c2d988a9731f465d2f717cfb1413d9e93d",
+    ],
+    source: Source {
+        trigger: Crash,
+        origin: None,
+    },
+    attrs: {},
+    attachments: [],
+}
+
+== crash_json (raw) ==
+{"exception_type":"native","frames":[{"addr":"0x100001040","module":"/app/golden-app","reladdr":4160}],"handled":false,"modules":[{"base_addr":"0x100000000","code_id":"0123456789abcdef0123456789abcdef01234567","end_addr":"0x100010000","filename":"/app/golden-app"},{"base_addr":"0x7ff800000000","end_addr":"0x7ff800004000","filename":"/lib/libgolden.so"}],"ndkCrash":true,"obfuscated":false,"signal":{"abort_message":null,"addr":"0x7ffe00001000","cause":"stack overflow","code":2,"code_name":"SEGV_ACCERR","name":"SIGSEGV","number":11},"signatures":["e174d9c2d988a9731f465d2f717cfb1413d9e93d"],"source_arch":"<ARCH>","source_platform":"<OS>","source_sdk":"rust","timestamp":1700000000000,"uuid":null}
+
+== crash_json (pretty) ==
+{
+  "exception_type": "native",
+  "frames": [
+    {
+      "addr": "0x100001040",
+      "module": "/app/golden-app",
+      "reladdr": 4160
+    }
+  ],
+  "handled": false,
+  "modules": [
+    {
+      "base_addr": "0x100000000",
+      "code_id": "0123456789abcdef0123456789abcdef01234567",
+      "end_addr": "0x100010000",
+      "filename": "/app/golden-app"
+    },
+    {
+      "base_addr": "0x7ff800000000",
+      "end_addr": "0x7ff800004000",
+      "filename": "/lib/libgolden.so"
+    }
+  ],
+  "ndkCrash": true,
+  "obfuscated": false,
+  "signal": {
+    "abort_message": null,
+    "addr": "0x7ffe00001000",
+    "cause": "stack overflow",
+    "code": 2,
+    "code_name": "SEGV_ACCERR",
+    "name": "SIGSEGV",
+    "number": 11
+  },
+  "signatures": [
+    "e174d9c2d988a9731f465d2f717cfb1413d9e93d"
+  ],
+  "source_arch": "<ARCH>",
+  "source_platform": "<OS>",
+  "source_sdk": "rust",
+  "timestamp": 1700000000000,
+  "uuid": null
+}
+
+== extra_files ==
+
+== session_app ==
+None

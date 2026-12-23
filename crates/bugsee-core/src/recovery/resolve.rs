@@ -99,9 +99,11 @@ fn exists_opt(p: PathBuf) -> Option<PathBuf> {
 
 /// Whether the crash-info file at `path` carries at least one `frame=` line.
 fn has_frames(path: &Path) -> bool {
+    // As bytes: a thread name cut mid-character is not valid UTF-8, and must not
+    // make a marker with frames read as frameless.
     std::fs::read(path)
-        .map(|b| {
-            String::from_utf8_lossy(&b)
+        .map(|t| {
+            String::from_utf8_lossy(&t)
                 .lines()
                 .any(|l| l.starts_with("frame="))
         })

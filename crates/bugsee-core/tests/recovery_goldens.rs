@@ -345,6 +345,55 @@ fn native() {
     );
 }
 
+/// A fault on a named thread whose stack pointer is at the fault address: the
+/// handler records who crashed (`tid=`, `thread=`) and where its stack was.
+const IDENTITY_INFO: &str = "signal=11\ncode=2\naddress=0x7ffe00001000\ntime=1699999999000\n\
+                             frame=0x100001040\ntid=4242\nsp=0x7ffe00001010\nthread=worker-3\n";
+/// A Windows access violation: `code` is always 0 there, the exception code
+/// says what it was.
+const WINDOWS_INFO: &str = "signal=11\ncode=0\naddress=0x0\ntime=1699999999000\n\
+                            tid=77\nexception=0xc0000005\nthread=ui\n";
+/// An `abort()` that left a message. Written in the Windows form (a code of 0 is
+/// a Windows marker's fixed value, and Linux and Apple name `abort()`'s code
+/// differently), so the golden is the same on every host.
+const ABORT_MESSAGE_INFO: &str = "signal=6\ncode=0\naddress=0x0\ntime=1699999999000\n\
+                                  tid=9\nexception=0x40000015\n\
+                                  abort_message=prog: a.c:3: main: Assertion `x' failed.\n";
+
+#[test]
+fn native_identity() {
+    run(
+        "native_identity",
+        Evidence {
+            crash_info: Some(IDENTITY_INFO),
+            modules: Some(MODULES),
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn native_windows() {
+    run(
+        "native_windows",
+        Evidence {
+            crash_info: Some(WINDOWS_INFO),
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn native_abort_message() {
+    run(
+        "native_abort_message",
+        Evidence {
+            crash_info: Some(ABORT_MESSAGE_INFO),
+            ..Default::default()
+        },
+    );
+}
+
 #[test]
 fn correlated() {
     run(

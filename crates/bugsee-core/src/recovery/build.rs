@@ -22,7 +22,9 @@ use bugsee_evidence::format::DumpLevel;
 use bugsee_evidence::parse::{
     parse_crash_info, read_exit, read_modules, ExitClass, ModuleEntry, SignalInfo,
 };
-use bugsee_evidence::signal::signal_name;
+use bugsee_evidence::signal::{
+    crash_cause, signal_code_name, signal_name, windows_exception_name, FaultFacts,
+};
 
 use super::liveness::panic_is_recent;
 use super::resolve::{resolve, ResolvedEvidence};
@@ -123,11 +125,66 @@ fn read_modules_of(evidence: &ResolvedEvidence) -> Vec<ModuleEntry> {
 
 fn read_signal_info(evidence: &ResolvedEvidence) -> Option<SignalInfo> {
     let path = evidence.crash_info.as_ref()?;
-    // Lossy: the marker carries text of the crashed host's making (a C++
-    // exception message), and one byte that is not UTF-8 must not cost the
-    // signal, the address and the frames beside it.
+    // Read as bytes: a thread name cut mid-character by the handler is not valid
+    // UTF-8, and that must cost the name, not the whole marker.
     let bytes = std::fs::read(path).ok()?;
     Some(parse_crash_info(&String::from_utf8_lossy(&bytes)))
+}
+
+/// The fault address of a marker (`0x<hex>`), `0` if unreadable.
+fn fault_address(info: &SignalInfo) -> usize {
+    let hex = info.addr.trim_start_matches("0x");
+    usize::from_str_radix(hex, 16).unwrap_or(0)
+}
+
+/// The symbolic `si_code` (or, on Windows, the exception code name) of a recovered
+/// fault. `None` when the marker says nothing about it.
+fn code_name(info: &SignalInfo) -> Option<&'static str> {
+    if info.exception != 0 {
+        return windows_exception_name(info.exception);
+    }
+    if info.number == 0 || is_codeless_windows_marker(info) {
+        return None;
+    }
+    let number = if info.native_signal != 0 {
+        info.native_signal
+    } else {
+        info.number
+    };
+    signal_code_name(number, info.code)
+}
+
+/// A Windows marker that names no exception (written before the SDK recorded it,
+/// or whose identity append failed): its `code=0` is the fixed "no `si_code`" of
+/// Windows, not `SI_USER`, so nothing can be said about the fault.
+fn is_codeless_windows_marker(info: &SignalInfo) -> bool {
+    cfg!(windows) && info.exception == 0 && info.code == 0
+}
+
+/// The short human cause of a recovered fault, if one can honestly be given.
+fn cause(info: &SignalInfo) -> Option<&'static str> {
+    if (info.number == 0 && info.exception == 0) || is_codeless_windows_marker(info) {
+        return None;
+    }
+    // A partial header can leave the address empty: that is not address zero.
+    let real = if info.native_signal != 0 {
+        info.native_signal
+    } else {
+        info.number
+    };
+    let unreadable = usize::from_str_radix(info.addr.trim_start_matches("0x"), 16).is_err();
+    if info.exception == 0 && unreadable && matches!(real, 7 | 10 | 11) {
+        return None;
+    }
+    crash_cause(&FaultFacts {
+        number: info.number,
+        code: info.code,
+        native_signal: info.native_signal,
+        addr: fault_address(info),
+        sp: info.sp,
+        exception: info.exception,
+        pc: info.frames.first().copied().unwrap_or(0),
+    })
 }
 
 /// A Rust panic that aborted into `SIGABRT` — one managed crash event carrying
@@ -427,17 +484,18 @@ fn build_native(
         "name": signal_name(number),
         "code": signal.as_ref().map(|s| s.code).unwrap_or(0),
         "addr": signal.as_ref().map(|s| s.addr.clone()).unwrap_or_else(|| "0x0".into()),
-        "code_name": serde_json::Value::Null,
+        "code_name": signal.as_ref().and_then(code_name),
         "abort_message": signal
             .as_ref()
-            .and_then(cxx_exception_text)
+            .and_then(|s| s.abort_message.clone().or_else(|| cxx_exception_text(s)))
             .map_or(serde_json::Value::Null, serde_json::Value::from),
-        "cause": serde_json::Value::Null,
+        "cause": signal.as_ref().and_then(cause),
     });
     let crash_json = serde_json::to_vec(&crash).unwrap_or_default();
 
+    let meta = crash_meta(signature.into_iter().collect(), TriggerType::Crash);
     RecoveredReport {
-        meta: crash_meta(signature.into_iter().collect(), TriggerType::Crash),
+        meta,
         crash_json,
         extra_files: read_minidump(evidence, options),
         session_app: None,

@@ -218,15 +218,140 @@ fn native_crash_json_matches_contract_4_14() {
     assert_eq!(crash["signal"]["name"], json!("SIGSEGV"));
     assert_eq!(crash["signal"]["code"], json!(1));
     assert_eq!(crash["signal"]["addr"], json!("0xdeadbeef"));
-    assert!(crash["signal"]["code_name"].is_null());
+    assert_eq!(crash["signal"]["code_name"], json!("SEGV_MAPERR"));
+    assert_eq!(crash["signal"]["cause"], json!("access to unmapped memory"));
+    // No abort message: nothing aborted.
     assert!(crash["signal"]["abort_message"].is_null());
-    assert!(crash["signal"]["cause"].is_null());
 
     // The minidump is carried as an extra file.
     assert!(
         report.extra_files.iter().any(|f| f.file_type == "minidump"),
         "minidump bundled as an extra file"
     );
+}
+
+/// The native `signal` object of a recovered marker `text`, and the report's
+/// attributes (the crashing thread is not one of them: the document has no place
+/// for it).
+fn recover_native(text: &str) -> (Value, serde_json::Map<String, Value>) {
+    let dir = TempDir::new();
+    seed_alive_marker(&dir.path, 1);
+    let gen_dir = common::crash_dir(&dir.path, 1);
+    std::fs::create_dir_all(&gen_dir).unwrap();
+    std::fs::write(gen_dir.join("crash_info.bgsfile"), text).unwrap();
+    let pending = find_pending(&dir.path, None);
+    assert_eq!(pending.len(), 1);
+    let report = build_report(&pending[0], 1_720_531_200_000);
+    let crash: Value = serde_json::from_slice(&report.crash_json).expect("parse crash.json");
+    (crash["signal"].clone(), report.meta.attrs)
+}
+
+#[test]
+fn an_unreadable_address_is_not_a_null_dereference() {
+    let (s, _) = recover_native("signal=11\ncode=2\naddress=\n");
+    assert_eq!(s["cause"], json!(null));
+    let (s, _) = recover_native("signal=11\ncode=1\naddress=0x0\n");
+    assert_eq!(s["cause"], json!("null pointer dereference"));
+}
+
+#[test]
+fn native_signal_names_the_code_and_the_cause() {
+    // A null dereference with a field offset, a stack overflow (the fault is at
+    // the stack pointer), a bad pointer elsewhere and a protection fault.
+    let (s, _) = recover_native("signal=11\ncode=1\naddress=0x18\n");
+    assert_eq!(s["code_name"], json!("SEGV_MAPERR"));
+    assert_eq!(s["cause"], json!("null pointer dereference"));
+    let (s, _) = recover_native("signal=11\ncode=2\naddress=0x7ffe00001000\nsp=0x7ffe00001010\n");
+    assert_eq!(s["code_name"], json!("SEGV_ACCERR"));
+    assert_eq!(s["cause"], json!("stack overflow"));
+    let (s, _) = recover_native("signal=11\ncode=2\naddress=0xdead0000\nsp=0x7ffe00001010\n");
+    assert_eq!(s["cause"], json!("memory protection violation"));
+    // `SIGBUS` is 7 on Linux and 10 on Apple, so name it by what the host says.
+    let bus = if cfg!(target_vendor = "apple") { 10 } else { 7 };
+    let (s, _) = recover_native(&format!("signal={bus}\ncode=1\naddress=0xdead0001\n"));
+    assert_eq!(s["code_name"], json!("BUS_ADRALN"));
+    // Darwin gives every bus error that code, so there it says nothing.
+    if cfg!(target_vendor = "apple") {
+        assert_eq!(s["cause"], json!("invalid memory access"));
+    } else {
+        assert_eq!(s["cause"], json!("misaligned memory access"));
+    }
+    // A code with no name stays null rather than guessed.
+    let (s, _) = recover_native("signal=11\ncode=77\naddress=0xdead0000\n");
+    assert!(s["code_name"].is_null());
+}
+
+#[test]
+fn native_apple_sigbus_recorded_as_sigsegv_is_named_by_its_real_signal() {
+    // The marker records the fault as `SIGSEGV` but keeps the real number; the
+    // code is a bus code (2 is `BUS_ADRERR`, not `SEGV_ACCERR`). Only Apple writes
+    // `native_signal=`, and only its host reads one.
+    if !cfg!(target_vendor = "apple") {
+        return;
+    }
+    let (s, _) = recover_native("signal=11\ncode=2\naddress=0xdead0000\nnative_signal=10\n");
+    assert_eq!(s["number"], json!(11));
+    assert_eq!(s["code_name"], json!("BUS_ADRERR"));
+}
+
+#[test]
+fn native_windows_exception_is_named() {
+    let (s, _) = recover_native("signal=11\ncode=0\naddress=0x0\nexception=0xc0000005\ntid=3\n");
+    assert_eq!(s["code_name"], json!("EXCEPTION_ACCESS_VIOLATION"));
+    assert_eq!(s["cause"], json!("null pointer dereference"));
+    let (s, _) = recover_native("signal=11\ncode=0\naddress=0x0\nexception=0xc00000fd\n");
+    assert_eq!(s["code_name"], json!("EXCEPTION_STACK_OVERFLOW"));
+    assert_eq!(s["cause"], json!("stack overflow"));
+    // An exception the SDK does not know has no name and no cause.
+    let (s, _) = recover_native("signal=0\ncode=0\naddress=0x0\nexception=0xdeadbeef\n");
+    assert!(s["code_name"].is_null());
+    assert!(s["cause"].is_null());
+}
+
+#[test]
+fn native_abort_message_and_thread_identity() {
+    // `-6` is Linux's `SI_TKILL`, how `abort()` signals its own thread.
+    // (Darwin delivers it with no code.)
+    let code = if cfg!(target_vendor = "apple") { 0 } else { -6 };
+    let (s, attrs) = recover_native(&format!(
+        "signal=6\ncode={code}\naddress=0x0\ntid=4242\nthread=worker-3\n\
+         abort_message=prog: a.c:3: main: Assertion `x' failed.\n"
+    ));
+    // Darwin has no name for `abort()`'s code; Linux (and a Windows host, which
+    // reads the Linux numbering) does.
+    if cfg!(target_vendor = "apple") {
+        assert!(s["code_name"].is_null());
+    } else {
+        assert_eq!(s["code_name"], json!("SI_TKILL"));
+    }
+    assert_eq!(
+        s["abort_message"],
+        json!("prog: a.c:3: main: Assertion `x' failed.")
+    );
+    assert_eq!(s["cause"], json!("abort() or raise(SIGABRT) called"));
+    assert!(attrs.is_empty(), "{attrs:?}");
+    // No abort message recorded: none reported.
+    let (s, attrs) = recover_native("signal=6\ncode=-6\naddress=0x0\n");
+    assert!(s["abort_message"].is_null());
+    assert!(attrs.is_empty());
+}
+
+#[test]
+fn a_thread_name_that_is_not_utf8_costs_only_the_name() {
+    // A 15-byte kernel name cut inside a multi-byte character.
+    let dir = TempDir::new();
+    seed_alive_marker(&dir.path, 1);
+    let gen_dir = common::crash_dir(&dir.path, 1);
+    std::fs::create_dir_all(&gen_dir).unwrap();
+    let mut bytes = b"signal=11\ncode=1\naddress=0x10\ntid=5\nthread=ab".to_vec();
+    bytes.push(0xE2);
+    bytes.extend_from_slice(b"\n");
+    std::fs::write(gen_dir.join("crash_info.bgsfile"), bytes).unwrap();
+    let pending = find_pending(&dir.path, None);
+    let report = build_report(&pending[0], 1_720_531_200_000);
+    let crash: Value = serde_json::from_slice(&report.crash_json).unwrap();
+    assert_eq!(crash["signal"]["number"], json!(11));
+    assert_eq!(crash["signal"]["code_name"], json!("SEGV_MAPERR"));
 }
 
 #[test]

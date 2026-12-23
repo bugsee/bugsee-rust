@@ -90,11 +90,14 @@ fn run_as_child_if_requested() {
             recurse(0);
         }
         "stack_overflow_thread" => {
-            std::thread::spawn(|| {
-                recurse(0);
-            })
-            .join()
-            .unwrap();
+            std::thread::Builder::new()
+                .name("matrix-worker".into())
+                .spawn(|| {
+                    recurse(0);
+                })
+                .unwrap()
+                .join()
+                .unwrap();
         }
         "crt_abort" => {
             // The CRT's `abort()` (C/C++ code, `std::terminate`): raises SIGABRT,
@@ -208,6 +211,26 @@ fn windows_crashes() {
             marker.contains("frame=0x"),
             "[{kind}] no frames recorded: {marker:?}"
         );
+        // What the report will name: the exception, its cause and the thread.
+        let info = bugsee_evidence::parse::parse_crash_info(&marker);
+        assert_eq!(info.exception, 0xC000_00FD, "[{kind}] {marker:?}");
+        assert_eq!(
+            bugsee_evidence::signal::windows_exception_name(info.exception),
+            Some("EXCEPTION_STACK_OVERFLOW")
+        );
+        assert!(info.tid != 0, "[{kind}] no thread id: {marker:?}");
+        if kind == "stack_overflow_thread" {
+            assert_eq!(
+                info.thread_name.as_deref(),
+                Some("matrix-worker"),
+                "{marker:?}"
+            );
+        } else {
+            assert!(
+                info.thread_name.is_some(),
+                "[{kind}] no thread name: {marker:?}"
+            );
+        }
         check_goldens(kind, &marker, &modules);
     }
 
@@ -251,6 +274,12 @@ fn windows_crashes() {
     assert!(
         marker.contains("signal=6"),
         "[crt_abort] no SIGABRT marker: {marker:?}"
+    );
+    let info = bugsee_evidence::parse::parse_crash_info(&marker);
+    assert_eq!(info.exception, 0x4000_0015, "[crt_abort] {marker:?}");
+    assert_eq!(
+        bugsee_evidence::signal::windows_exception_name(info.exception),
+        Some("STATUS_FATAL_APP_EXIT")
     );
     check_goldens("crt_abort", &marker, &modules);
 

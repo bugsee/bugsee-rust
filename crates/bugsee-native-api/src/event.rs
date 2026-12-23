@@ -91,7 +91,9 @@ pub struct CrashEvent {
     pub signo: i32,
     /// `si_code`; 0 on Windows.
     pub code: i32,
-    /// Exception code or `NTSTATUS`; 0 on Unix.
+    /// Exception code or `NTSTATUS` on Windows. On Unix, the real signal number
+    /// when `signo` records it as another one (Apple records a `SIGBUS` as
+    /// `SIGSEGV`), and 0 otherwise.
     pub native_code: i32,
     /// The fault address.
     pub address: usize,

@@ -275,6 +275,7 @@ mod imp {
 
         #[cfg(unix)]
         {
+            resolve_abort_message_slot();
             posix::install(signals.bits(), sinks)?;
             Ok(InProcessGuard { _private: () })
         }
@@ -452,7 +453,7 @@ mod imp {
             }
             // Header first and independently: it must survive even if the capture
             // after it faults (F29).
-            unsafe { write_marker(path, ev.signo, ev.code, ev.address, ev.time_ms) };
+            unsafe { write_header(path, ev) };
             Ticket::from_raw(path as *const Vec<PathChar> as usize as u64)
         }
 
@@ -476,7 +477,7 @@ mod imp {
             // none (no `begin` ran for this event) the whole report is written.
             if t.is_none() {
                 if let Some(path) = Self::current_path() {
-                    unsafe { write_marker(path, ev.signo, ev.code, ev.address, ev.time_ms) };
+                    unsafe { write_header(path, ev) };
                     if ev.native_code as u32 == cxx_exception::CXX_EXCEPTION_CODE {
                         append_cxx_exception(path, ev);
                     }
@@ -1075,14 +1076,18 @@ mod imp {
     /// `pc` (the interrupted instruction, `0` when unknown) goes in as the first
     /// `frame=` line, so the one frame we know exactly survives even if unwinding
     /// the rest later fails on a small signal stack.
+    ///
+    /// Returns the still-open descriptor (positioned after the header) for
+    /// [`write_header`] to append to, or `-1` when the file could not be opened.
     #[cfg(unix)]
+    #[inline(never)]
     unsafe fn write_marker(
         path_cbytes: &[PathChar],
         signo: i32,
         code: i32,
         addr: usize,
         pc: usize,
-    ) {
+    ) -> libc::c_int {
         let fd = unsafe {
             libc::open(
                 path_cbytes.as_ptr() as *const libc::c_char,
@@ -1091,7 +1096,7 @@ mod imp {
             )
         };
         if fd < 0 {
-            return;
+            return -1;
         }
         // Crash time (epoch ms) via clock_gettime — async-signal-safe, lets
         // next-launch recovery bound panic↔crash correlation by freshness.
@@ -1113,8 +1118,8 @@ mod imp {
         unsafe {
             let bytes = b.as_bytes();
             let _ = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
-            let _ = libc::close(fd);
         }
+        fd
     }
 
     /// Append one `frame=0x<pc>` line per captured absolute PC to an already-written
@@ -1147,6 +1152,190 @@ mod imp {
         }
         unsafe {
             let _ = libc::close(fd);
+        }
+    }
+
+    /// The marker header of `ev`, then who crashed (the thread's id and name, the
+    /// stack pointer) and, for an abort, the message that led to it. Each part is
+    /// its own write, so a fault while reading one of the later ones leaves every
+    /// earlier part on disk.
+    ///
+    /// One open of the file serves all of them (a host that recovers many faults a
+    /// second pays for one `open` and one `close`). Out of line, and each part out
+    /// of line again, so the stack of one is released before the next starts.
+    #[cfg(unix)]
+    #[inline(never)]
+    unsafe fn write_header(path_cbytes: &[PathChar], ev: &CrashEvent) {
+        unsafe {
+            let fd = write_marker(path_cbytes, ev.signo, ev.code, ev.address, ev.pc);
+            if fd < 0 {
+                return;
+            }
+            append_identity(fd, ev);
+            append_abort_message(fd, ev);
+            let _ = libc::close(fd);
+        }
+    }
+
+    /// The calling thread's name into `buf` (at least 16 bytes); the number of bytes
+    /// written, `0` when it has none or cannot be read. Async-signal-safe:
+    /// `PR_GET_NAME` is a plain syscall, and the Darwin `pthread_getname_np` of the
+    /// calling thread copies a string out of the thread's own structure without
+    /// locking.
+    #[cfg(unix)]
+    #[inline(never)]
+    fn thread_name_into(buf: &mut [u8]) -> usize {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        // SAFETY: `PR_GET_NAME` writes at most 16 bytes (NUL included) to `buf`.
+        let ok = unsafe {
+            libc::prctl(
+                libc::PR_GET_NAME,
+                buf.as_mut_ptr() as libc::c_ulong,
+                0,
+                0,
+                0,
+            )
+        } == 0;
+        #[cfg(target_vendor = "apple")]
+        // SAFETY: writes at most `buf.len()` bytes, NUL included.
+        let ok = unsafe {
+            libc::pthread_getname_np(
+                libc::pthread_self(),
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+            )
+        } == 0;
+        if !ok {
+            return 0;
+        }
+        buf.iter().position(|&b| b == 0).unwrap_or(buf.len())
+    }
+
+    /// Append the crashing thread's identity to the marker open on `fd` (see
+    /// [`write_header`]).
+    #[cfg(unix)]
+    #[inline(never)]
+    unsafe fn append_identity(fd: libc::c_int, ev: &CrashEvent) {
+        let mut b = ByteWriter::new();
+        // `native_code` carries the real signal number where the marker records it
+        // as another one (Apple), and is 0 otherwise.
+        crash_info::identity(&mut b, ev.tid, ev.sp, 0, ev.native_code);
+        crash_info::thread_name_with(&mut b, thread_name_into);
+        unsafe {
+            let bytes = b.as_bytes();
+            let _ = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
+        }
+    }
+
+    /// The address of glibc's `__abort_msg` pointer, resolved at install (`dlsym` is
+    /// not async-signal-safe), or 0 where there is none (musl, Apple, Android).
+    /// glibc keeps the text of a failed `assert` and of its own fatal errors
+    /// ("free(): invalid pointer") there, as `struct { unsigned int size; char
+    /// msg[]; }`.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    static ABORT_MSG_SLOT: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+
+    /// Resolve [`ABORT_MSG_SLOT`]. Install time only.
+    #[cfg(unix)]
+    fn resolve_abort_message_slot() {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            // SAFETY: a lookup by a NUL-terminated name.
+            let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"__abort_msg".as_ptr()) };
+            ABORT_MSG_SLOT.store(p as usize, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Append the message that led to this `SIGABRT`, when the C library kept one
+    /// (see [`ABORT_MSG_SLOT`]). Only for an abort: any other signal has no
+    /// message, and the slot may hold the text of an earlier one.
+    #[cfg(unix)]
+    #[inline(never)]
+    // A statically linked glibc may not expose `__abort_msg` to `dlsym`: then the lookup
+    // finds nothing and the message is simply left out.
+    unsafe fn append_abort_message(fd: libc::c_int, ev: &CrashEvent) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            if ev.signo != libc::SIGABRT {
+                return;
+            }
+            let slot = ABORT_MSG_SLOT.load(core::sync::atomic::Ordering::Acquire);
+            if slot == 0 {
+                return;
+            }
+            // SAFETY: `slot` is the address of glibc's own pointer; the message it
+            // points to is NUL-terminated and `size` bytes long, which is checked
+            // against a bound before it is trusted.
+            let msg = unsafe { *(slot as *const *const u8) };
+            if msg.is_null() {
+                return;
+            }
+            // A message past 64 KiB is left out, as is one glibc unmaps under a
+            // second fatal message on another thread (an accepted, rare race).
+            let size = unsafe { *(msg as *const u32) } as usize;
+            if size <= 4 || size > 64 * 1024 {
+                return;
+            }
+            let raw = unsafe { core::slice::from_raw_parts(msg.add(4), size - 4) };
+            let text = crash_info::abort_message_text(raw);
+            // One small buffer, one piece at a time: the text can be long.
+            let mut pieces = text.chunks(crash_info::ABORT_MESSAGE_PIECE);
+            let mut piece = pieces.next().unwrap_or(&[]);
+            let mut first = true;
+            loop {
+                let next = pieces.next();
+                let mut b = ByteWriter::new();
+                crash_info::abort_message_piece(&mut b, piece, first, false);
+                unsafe {
+                    let bytes = b.as_bytes();
+                    let _ = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
+                }
+                let Some(n) = next else { break };
+                piece = n;
+                first = false;
+            }
+            // The line's end in a write of its own: a failed piece must not leave
+            // the line open for the frames appended after it.
+            unsafe {
+                let _ = libc::write(fd, b"\n".as_ptr() as *const libc::c_void, 1);
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let _ = (fd, ev);
+    }
+
+    /// The stack pointer of the interrupted code, from the signal's saved register
+    /// state; `0` where it cannot be read.
+    #[cfg(unix)]
+    unsafe fn context_sp(uc: *const libc::c_void) -> usize {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // SAFETY: `uc` is the kernel-provided `ucontext_t` of the fault.
+            let mc = unsafe { &(*(uc as *const libc::ucontext_t)).uc_mcontext };
+            #[cfg(target_arch = "x86_64")]
+            return mc.gregs[15] as usize; // REG_RSP
+            #[cfg(target_arch = "x86")]
+            return mc.gregs[7] as usize; // REG_ESP
+            #[cfg(target_arch = "aarch64")]
+            return mc.sp as usize;
+            #[cfg(target_arch = "arm")]
+            return mc.arm_sp as usize;
+            #[cfg(not(any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )))]
+            {
+                let _ = mc;
+                0
+            }
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            // SAFETY: as above.
+            unsafe { context_regs(uc as *const DarwinUcontext) }.2
         }
     }
 
@@ -1371,6 +1560,88 @@ mod imp {
             unsafe { write_all(handle, fb.as_bytes()) };
         }
         unsafe { win32::CloseHandle(handle) };
+    }
+
+    /// The marker header of `ev`, then who crashed: its thread's id and name and
+    /// the exception code (see the unix `write_header`).
+    #[cfg(windows)]
+    #[inline(never)]
+    unsafe fn write_header(path_cbytes: &[PathChar], ev: &CrashEvent) {
+        unsafe {
+            write_marker(path_cbytes, ev.signo, ev.code, ev.address, ev.time_ms);
+            append_identity(path_cbytes, ev);
+        }
+    }
+
+    /// A `UNICODE_STRING` (`Length`, `MaximumLength`, `Buffer`) followed in the same
+    /// allocation by the characters it points at: what `ThreadNameInformation`
+    /// fills.
+    #[cfg(windows)]
+    #[repr(C)]
+    struct ThreadName {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+        chars: [u16; 64],
+    }
+
+    /// Read the calling thread's name into `info`; the number of UTF-16 code units
+    /// (`0` when it has none, or it does not fit).
+    ///
+    /// `NtQueryInformationThread` with `ThreadNameInformation` fills a caller
+    /// buffer in one system call. `GetThreadDescription` is the documented route
+    /// but hands back a `LocalAlloc`ed string, which a crash handler may not take.
+    #[cfg(windows)]
+    #[inline(never)]
+    fn read_thread_name(info: &mut ThreadName) -> usize {
+        /// `ThreadNameInformation`.
+        const THREAD_NAME_INFORMATION: u32 = 38;
+        let mut returned = 0u32;
+        // SAFETY: a pseudo-handle of the calling thread, and a buffer of the size passed.
+        let status = unsafe {
+            win32::NtQueryInformationThread(
+                -2isize as *mut core::ffi::c_void,
+                THREAD_NAME_INFORMATION,
+                info as *mut ThreadName as *mut core::ffi::c_void,
+                core::mem::size_of::<ThreadName>() as u32,
+                &mut returned,
+            )
+        };
+        // The kernel points `buffer` at the characters it wrote, after the header
+        // within `info`. Trust it only if it does.
+        if status < 0 || info.buffer != info.chars.as_ptr() {
+            return 0;
+        }
+        (info.length as usize / 2).min(info.chars.len())
+    }
+
+    /// Append the crashing thread's identity to the marker (see [`write_header`]).
+    #[cfg(windows)]
+    #[inline(never)]
+    unsafe fn append_identity(path_cbytes: &[PathChar], ev: &CrashEvent) {
+        const INVALID_HANDLE_VALUE: isize = -1;
+
+        let handle = unsafe { open_marker(path_cbytes, true) };
+        if handle as isize == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut b = ByteWriter::new();
+        // The unix `sp=` has no counterpart here: the context is not read.
+        crash_info::identity(&mut b, ev.tid, 0, ev.native_code as u32, 0);
+        let mut name = ThreadName {
+            length: 0,
+            maximum_length: 0,
+            buffer: core::ptr::null(),
+            chars: [0; 64],
+        };
+        let n = read_thread_name(&mut name);
+        if n > 0 {
+            crash_info::thread_name_utf16(&mut b, &name.chars[..n]);
+        }
+        unsafe {
+            write_all(handle, b.as_bytes());
+            win32::CloseHandle(handle);
+        }
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -1884,6 +2155,17 @@ mod imp {
                 size: u32,
             ) -> u32;
         }
+
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            pub fn NtQueryInformationThread(
+                thread: *mut core::ffi::c_void,
+                class: u32,
+                info: *mut core::ffi::c_void,
+                len: u32,
+                returned: *mut u32,
+            ) -> i32;
+        }
     }
 
     /// Enumerate loaded modules as `(load_base, image_size, code_id, name)`.
@@ -2338,6 +2620,10 @@ mod imp {
             sig: AtomicI32,
             code: AtomicI32,
             addr: AtomicUsize,
+            /// The real signal where `sig` records it as another (Apple), else 0.
+            native: AtomicI32,
+            /// The stack pointer of the interrupted code (`sp` is the handler's).
+            fault_sp: AtomicUsize,
         }
         const CHAIN_SLOTS: usize = 16;
         static CHAIN: [ChainSlot; CHAIN_SLOTS] = [const {
@@ -2351,6 +2637,8 @@ mod imp {
                 sig: AtomicI32::new(0),
                 code: AtomicI32::new(0),
                 addr: AtomicUsize::new(0),
+                native: AtomicI32::new(0),
+                fault_sp: AtomicUsize::new(0),
             }
         }; CHAIN_SLOTS];
 
@@ -2377,17 +2665,21 @@ mod imp {
             /// Remember the fault's own state, `sp` last: it is what says the rest
             /// is valid. Out of line, so that its frame is gone before the host runs.
             #[inline(never)]
+            #[allow(clippy::too_many_arguments)]
             unsafe fn record(
                 &self,
                 sig: libc::c_int,
                 info: *const libc::siginfo_t,
+                uc: *const libc::c_void,
                 regs: Regs,
                 sinks: &'static SinkSet,
                 t: &SetTicket,
                 sp: usize,
             ) {
-                // SAFETY: kernel-provided siginfo.
+                // SAFETY: kernel-provided siginfo and context.
                 unsafe {
+                    self.native.store(native_signal_of(sig), Ordering::Release);
+                    self.fault_sp.store(context_sp(uc), Ordering::Release);
                     self.sig.store(recorded_signal(sig), Ordering::Release);
                     self.code.store((*info).si_code, Ordering::Release);
                     self.addr.store(fault_address(info, sig), Ordering::Release);
@@ -2791,6 +3083,16 @@ mod imp {
             sig
         }
 
+        /// The real signal number where [`recorded_signal`] records it as another
+        /// one (Apple's `SIGBUS`), else 0.
+        fn native_signal_of(sig: libc::c_int) -> libc::c_int {
+            if recorded_signal(sig) == sig {
+                0
+            } else {
+                sig
+            }
+        }
+
         /// Record whether the host did nothing about this fault; `true` once the same
         /// fault on this thread has come back `NOOP_LIMIT` times with the host doing
         /// nothing. (Two threads whose ids collide in the table only restart each
@@ -2907,7 +3209,7 @@ mod imp {
                 if first && !path.is_null() {
                     let watchdog = Watchdog::arm();
                     // SAFETY: the path is a leaked box.
-                    unsafe { write_marker(&*path, ev.signo, ev.code, ev.address, ev.pc) };
+                    unsafe { write_header(&*path, ev) };
                     watchdog.disarm();
                     generation = GEN.fetch_add(1, Ordering::AcqRel) + 1;
                     HEADER_PATH.store(path, Ordering::Release);
@@ -2945,7 +3247,7 @@ mod imp {
                 }
                 let watchdog = Watchdog::arm();
                 // SAFETY: the path is a leaked box.
-                unsafe { write_marker(&*path, ev.signo, ev.code, ev.address, ev.pc) };
+                unsafe { write_header(&*path, ev) };
                 let generation = GEN.fetch_add(1, Ordering::AcqRel) + 1;
                 HEADER_PATH.store(path, Ordering::Release);
                 OWNER.store(generation, Ordering::Release);
@@ -3126,11 +3428,13 @@ mod imp {
                 frames,
                 signo: recorded_signal(sig),
                 code,
-                native_code: 0,
+                // The real signal where it is recorded as another one (Apple).
+                native_code: native_signal_of(sig),
                 address,
                 pc: regs.pc,
                 fp: regs.fp,
-                sp: 0,
+                // SAFETY: `uc` is the kernel's context for `sig`.
+                sp: unsafe { context_sp(uc) },
                 tid: tid as u32,
                 fault_seq: 0,
                 time_ms: 0,
@@ -3381,6 +3685,7 @@ mod imp {
                     slot.record(
                         sig,
                         info,
+                        uc,
                         regs,
                         sinks,
                         t,
@@ -3493,11 +3798,11 @@ mod imp {
                 frames: FrameDemand::Full,
                 signo: slot.sig.load(Ordering::Acquire),
                 code: slot.code.load(Ordering::Acquire),
-                native_code: 0,
+                native_code: slot.native.load(Ordering::Acquire),
                 address: slot.addr.load(Ordering::Acquire),
                 pc: slot.pc.load(Ordering::Acquire),
                 fp: slot.fp.load(Ordering::Acquire),
-                sp: 0,
+                sp: slot.fault_sp.load(Ordering::Acquire),
                 tid: tid as u32,
                 fault_seq: 0,
                 time_ms: 0,

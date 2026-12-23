@@ -117,6 +117,337 @@ pub fn signal_name_for(number: i32, bsd: bool) -> &'static str {
     }
 }
 
+/// The symbolic name of a Windows exception code (`EXCEPTION_*` / `STATUS_*`),
+/// for every code [`windows_exception_signal`] maps.
+///
+/// A code outside the table has no name (`None`): the report says nothing rather
+/// than guessing. No allocation, no locking.
+pub fn windows_exception_name(code: u32) -> Option<&'static str> {
+    Some(match code {
+        0xC000_0005 => "EXCEPTION_ACCESS_VIOLATION",
+        0xC000_00FD => "EXCEPTION_STACK_OVERFLOW",
+        0xC000_001D => "EXCEPTION_ILLEGAL_INSTRUCTION",
+        0xC000_0096 => "EXCEPTION_PRIV_INSTRUCTION",
+        0x8000_0002 => "EXCEPTION_DATATYPE_MISALIGNMENT",
+        0xC000_008C => "EXCEPTION_ARRAY_BOUNDS_EXCEEDED",
+        0xC000_0094 => "EXCEPTION_INT_DIVIDE_BY_ZERO",
+        0xC000_0095 => "EXCEPTION_INT_OVERFLOW",
+        0xC000_008E => "EXCEPTION_FLT_DIVIDE_BY_ZERO",
+        0x8000_0003 => "EXCEPTION_BREAKPOINT",
+        0xC000_0374 => "STATUS_HEAP_CORRUPTION",
+        0x4000_0015 => "STATUS_FATAL_APP_EXIT",
+        0xC000_000D => "STATUS_INVALID_PARAMETER",
+        0xC000_0025 => "EXCEPTION_NONCONTINUABLE_EXCEPTION",
+        0xC000_0409 => "STATUS_STACK_BUFFER_OVERRUN",
+        0xC000_0602 => "STATUS_FAIL_FAST_EXCEPTION",
+        0xC000_0420 => "STATUS_ASSERTION_FAILURE",
+        0xC000_0006 => "EXCEPTION_IN_PAGE_ERROR",
+        0xC000_0090 => "EXCEPTION_FLT_INVALID_OPERATION",
+        0xC000_0091 => "EXCEPTION_FLT_OVERFLOW",
+        0xC000_0093 => "EXCEPTION_FLT_UNDERFLOW",
+        0xC000_008F => "EXCEPTION_FLT_INEXACT_RESULT",
+        0xC000_0092 => "EXCEPTION_FLT_STACK_CHECK",
+        0xC000_02B4 => "STATUS_FLOAT_MULTIPLE_FAULTS",
+        0xC000_02B5 => "STATUS_FLOAT_MULTIPLE_TRAPS",
+        0xC000_008D => "EXCEPTION_FLT_DENORMAL_OPERAND",
+        _ => return None,
+    })
+}
+
+/// The symbolic `si_code` of a fault signal (`SEGV_MAPERR`, `BUS_ADRALN`,
+/// `ILL_ILLOPC`, ...), in the build host's numbering. See
+/// [`signal_code_name_for`].
+pub fn signal_code_name(number: i32, code: i32) -> Option<&'static str> {
+    signal_code_name_for(number, code, cfg!(target_vendor = "apple"))
+}
+
+/// The symbolic `si_code` for `number` (the real signal number of the host that
+/// raised it: Linux/Android numbering when `apple` is `false`, Darwin's when
+/// `true`, where `SIGBUS` is `10`).
+///
+/// The codes of `SIGSEGV` and `SIGBUS` agree between the families; the `SIGILL`
+/// and `SIGFPE` codes do not, which is why the family is explicit. `None` for a
+/// code with no symbolic name. The "sent by" codes (`SI_USER`, `SI_TKILL`, ...)
+/// are named for every signal.
+pub fn signal_code_name_for(number: i32, code: i32, apple: bool) -> Option<&'static str> {
+    // The sender codes first: they do not depend on the signal.
+    if apple {
+        match code {
+            // Not `0`: Darwin raises `abort()` and `pthread_kill` with no code at all.
+            0x1_0001 => return Some("SI_USER"),
+            0x1_0002 => return Some("SI_QUEUE"),
+            0x1_0003 => return Some("SI_TIMER"),
+            0x1_0004 => return Some("SI_ASYNCIO"),
+            0x1_0005 => return Some("SI_MESGQ"),
+            _ => {}
+        }
+    } else {
+        match code {
+            0 => return Some("SI_USER"),
+            -1 => return Some("SI_QUEUE"),
+            -2 => return Some("SI_TIMER"),
+            -3 => return Some("SI_MESGQ"),
+            -4 => return Some("SI_ASYNCIO"),
+            -5 => return Some("SI_SIGIO"),
+            -6 => return Some("SI_TKILL"),
+            0x80 => return Some("SI_KERNEL"),
+            _ => {}
+        }
+    }
+    let bus = if apple { 10 } else { 7 };
+    if number == bus {
+        return match code {
+            1 => Some("BUS_ADRALN"),
+            2 => Some("BUS_ADRERR"),
+            3 => Some("BUS_OBJERR"),
+            4 if !apple => Some("BUS_MCEERR_AR"),
+            5 if !apple => Some("BUS_MCEERR_AO"),
+            _ => None,
+        };
+    }
+    match number {
+        11 => match code {
+            1 => Some("SEGV_MAPERR"),
+            2 => Some("SEGV_ACCERR"),
+            3 if !apple => Some("SEGV_BNDERR"),
+            4 if !apple => Some("SEGV_PKUERR"),
+            8 if !apple => Some("SEGV_MTEAERR"),
+            9 if !apple => Some("SEGV_MTESERR"),
+            _ => None,
+        },
+        4 if apple => match code {
+            1 => Some("ILL_ILLOPC"),
+            2 => Some("ILL_ILLTRP"),
+            3 => Some("ILL_PRVOPC"),
+            4 => Some("ILL_ILLOPN"),
+            5 => Some("ILL_ILLADR"),
+            6 => Some("ILL_PRVREG"),
+            7 => Some("ILL_COPROC"),
+            8 => Some("ILL_BADSTK"),
+            _ => None,
+        },
+        4 => match code {
+            1 => Some("ILL_ILLOPC"),
+            2 => Some("ILL_ILLOPN"),
+            3 => Some("ILL_ILLADR"),
+            4 => Some("ILL_ILLTRP"),
+            5 => Some("ILL_PRVOPC"),
+            6 => Some("ILL_PRVREG"),
+            7 => Some("ILL_COPROC"),
+            8 => Some("ILL_BADSTK"),
+            _ => None,
+        },
+        8 if apple => match code {
+            1 => Some("FPE_FLTDIV"),
+            2 => Some("FPE_FLTOVF"),
+            3 => Some("FPE_FLTUND"),
+            4 => Some("FPE_FLTRES"),
+            5 => Some("FPE_FLTINV"),
+            6 => Some("FPE_FLTSUB"),
+            7 => Some("FPE_INTDIV"),
+            8 => Some("FPE_INTOVF"),
+            _ => None,
+        },
+        8 => match code {
+            1 => Some("FPE_INTDIV"),
+            2 => Some("FPE_INTOVF"),
+            3 => Some("FPE_FLTDIV"),
+            4 => Some("FPE_FLTOVF"),
+            5 => Some("FPE_FLTUND"),
+            6 => Some("FPE_FLTRES"),
+            7 => Some("FPE_FLTINV"),
+            8 => Some("FPE_FLTSUB"),
+            _ => None,
+        },
+        5 => match code {
+            1 => Some("TRAP_BRKPT"),
+            2 => Some("TRAP_TRACE"),
+            3 if !apple => Some("TRAP_BRANCH"),
+            4 if !apple => Some("TRAP_HWBKPT"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// What the recovered fault looked like, for [`crash_cause`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FaultFacts {
+    /// The recorded signal number (the Linux numbering on Windows).
+    pub number: i32,
+    /// `si_code`; `0` on Windows.
+    pub code: i32,
+    /// The real signal number when the marker recorded it as another one (Apple
+    /// reports some faults as `SIGBUS` and the marker says `SIGSEGV`); `0` when
+    /// it is `number`.
+    pub native_signal: i32,
+    /// The fault address (the address accessed, not the instruction).
+    pub addr: usize,
+    /// The stack pointer at the fault; `0` when unknown.
+    pub sp: usize,
+    /// The Windows exception code; `0` for a signal.
+    pub exception: u32,
+    /// The instruction pointer at the fault; `0` when unknown.
+    pub pc: usize,
+}
+
+/// Nothing below this address is ever mapped by default (Linux's
+/// `mmap_min_addr`, the Windows reserved range), so a fault there is a null
+/// pointer with a field offset.
+const NULL_PAGE_END: usize = 0x1_0000;
+/// How far below the stack pointer a faulting access still reads as a stack
+/// overflow (a large frame is probed a page at a time), and how far above.
+const STACK_BELOW: usize = 64 * 1024;
+const STACK_ABOVE: usize = 4 * 1024;
+
+/// A short human cause for a recovered fault, or `None` when nothing honest can
+/// be said ("null pointer dereference", "stack overflow", "illegal
+/// instruction").
+///
+/// Computed at recovery from what the marker recorded, so the crash handler pays
+/// nothing for it. A signal that was merely sent says nothing about a fault.
+pub fn crash_cause(f: &FaultFacts) -> Option<&'static str> {
+    if f.exception != 0 {
+        return windows_cause(f);
+    }
+    let apple = cfg!(target_vendor = "apple");
+    let number = if f.native_signal != 0 {
+        f.native_signal
+    } else {
+        f.number
+    };
+    let code = f.code;
+    let sent = if apple {
+        // Darwin gives a trap (`brk`), `abort()` and even `kill` the code 0, so 0 says
+        // nothing about who sent it: only the `SI_*` values do.
+        code >= 0x1_0001
+    } else {
+        // x86 raises `int3`, a bad opcode or a divide as `SI_KERNEL` too: for the
+        // fault signals that is the kernel faulting, not a process sending.
+        code <= 0 || (code == 0x80 && !matches!(number, 4 | 5 | 8))
+    };
+    let bus = if apple { 10 } else { 7 };
+    if number == 6 {
+        // Only the deliveries that are an abort say so: `abort()` and `raise` signal
+        // their own thread (`SI_TKILL` on Linux, no code on Darwin; bionic's own
+        // `abort()` raises through `rt_tgsigqueueinfo`, so on Android `SI_QUEUE` is
+        // how an abort looks). `kill` from another process is `SI_USER`. A timer, a
+        // queue or a message queue that selected `SIGABRT` ran neither: no cause.
+        let aborted = if apple {
+            code == 0
+        } else {
+            code == -6 || (code == -1 && cfg!(target_os = "android"))
+        };
+        let by_kill = if apple { code == 0x1_0001 } else { code == 0 };
+        return if aborted {
+            Some("abort() or raise(SIGABRT) called")
+        } else if by_kill {
+            Some("SIGABRT sent to the process")
+        } else {
+            None
+        };
+    }
+    // x86 raises a general-protection fault (a non-canonical pointer) as `SIGSEGV`
+    // with `SI_KERNEL` and no address: a real fault, not a sent signal.
+    if !apple && code == 0x80 && (number == 11 || number == bus) {
+        return Some("invalid memory access");
+    }
+    if sent {
+        return None;
+    }
+    // An asynchronous tag-check failure (arm64 MTE) carries no fault address.
+    if !apple && number == 11 && (code == 8 || code == 9) {
+        return Some("memory tag check failure");
+    }
+    // Darwin gives every `SIGBUS` the code `BUS_ADRALN` whatever went wrong (a
+    // stack overflow, a write to read-only memory, a read past the end of a mapped
+    // file), so there the code says nothing.
+    let bus_code = if apple { 0 } else { code };
+    if number == 11 || number == bus {
+        // Checked before the code: Apple reports a stack overflow as a bus error
+        // whose code reads as a misaligned access.
+        // A jump to a non-executable stack buffer faults at the stack too, but the
+        // address is the instruction itself.
+        if f.sp >= NULL_PAGE_END
+            && !(f.pc != 0 && f.addr == f.pc)
+            && !(number == bus && bus_code == 1)
+            && f.addr.saturating_add(STACK_BELOW) >= f.sp
+            && f.addr <= f.sp.saturating_add(STACK_ABOVE)
+        {
+            return Some("stack overflow");
+        }
+        // A misaligned access is its own cause wherever it points.
+        if f.addr < NULL_PAGE_END && !(number == bus && bus_code == 1) {
+            return Some("null pointer dereference");
+        }
+    }
+    if number == 11 {
+        return Some(match code {
+            1 => "access to unmapped memory",
+            2 => "memory protection violation",
+            _ => "invalid memory access",
+        });
+    }
+    if number == bus {
+        return Some(match bus_code {
+            1 => "misaligned memory access",
+            2 => "access to a non-existent address",
+            4 | 5 => "hardware memory error",
+            _ => "invalid memory access",
+        });
+    }
+    match number {
+        4 => {
+            let privileged = matches!(signal_code_name_for(4, code, apple), Some("ILL_PRVOPC"));
+            Some(if privileged {
+                "privileged instruction"
+            } else {
+                "illegal instruction"
+            })
+        }
+        8 => Some(match signal_code_name_for(8, code, apple) {
+            Some("FPE_INTDIV") => "integer divide by zero",
+            Some("FPE_INTOVF") => "integer overflow",
+            Some("FPE_FLTDIV") => "floating-point divide by zero",
+            _ => "floating-point exception",
+        }),
+        5 => Some("breakpoint or trap instruction"),
+        _ => None,
+    }
+}
+
+fn windows_cause(f: &FaultFacts) -> Option<&'static str> {
+    Some(match f.exception {
+        0xC000_0005 => {
+            if f.addr < NULL_PAGE_END {
+                "null pointer dereference"
+            } else {
+                "invalid memory access"
+            }
+        }
+        0xC000_00FD => "stack overflow",
+        0xC000_0374 => "heap corruption",
+        0xC000_001D => "illegal instruction",
+        0xC000_0096 => "privileged instruction",
+        0x8000_0002 => "misaligned memory access",
+        0xC000_008C => "array bounds exceeded",
+        0xC000_0094 => "integer divide by zero",
+        0xC000_0095 => "integer overflow",
+        0xC000_008E => "floating-point divide by zero",
+        0xC000_0090 | 0xC000_0091 | 0xC000_0093 | 0xC000_008F | 0xC000_0092 | 0xC000_02B4
+        | 0xC000_02B5 | 0xC000_008D => "floating-point exception",
+        0x8000_0003 => "breakpoint",
+        0x4000_0015 => "abort() called",
+        0xC000_000D => "invalid parameter passed to a CRT function",
+        // The CRT's pure-virtual-call hook reports through this code.
+        0xC000_0025 => "noncontinuable exception",
+        0xC000_0409 | 0xC000_0602 => "fast-fail termination",
+        0xC000_0420 => "assertion failure",
+        0xC000_0006 => "failed read of a mapped file",
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +478,288 @@ mod tests {
     fn unmapped_codes_report_zero() {
         assert_eq!(windows_exception_signal(0xDEAD_BEEF), 0);
         assert_eq!(windows_exception_signal(0), 0);
+    }
+
+    #[test]
+    fn every_mapped_exception_is_named() {
+        for &(code, _) in WINDOWS_EXCEPTION_SIGNALS {
+            assert!(windows_exception_name(code).is_some(), "code {code:#x}");
+            assert!(
+                crash_cause(&FaultFacts {
+                    exception: code,
+                    addr: 0x10_0000,
+                    ..FaultFacts::default()
+                })
+                .is_some(),
+                "code {code:#x}"
+            );
+        }
+        assert_eq!(windows_exception_name(0xDEAD_BEEF), None);
+    }
+
+    #[test]
+    fn linux_code_names() {
+        assert_eq!(signal_code_name_for(11, 1, false), Some("SEGV_MAPERR"));
+        assert_eq!(signal_code_name_for(11, 2, false), Some("SEGV_ACCERR"));
+        assert_eq!(signal_code_name_for(7, 2, false), Some("BUS_ADRERR"));
+        assert_eq!(signal_code_name_for(7, 1, false), Some("BUS_ADRALN"));
+        assert_eq!(signal_code_name_for(4, 1, false), Some("ILL_ILLOPC"));
+        assert_eq!(signal_code_name_for(4, 2, false), Some("ILL_ILLOPN"));
+        assert_eq!(signal_code_name_for(8, 1, false), Some("FPE_INTDIV"));
+        assert_eq!(signal_code_name_for(6, -6, false), Some("SI_TKILL"));
+        assert_eq!(signal_code_name_for(6, 0, false), Some("SI_USER"));
+        // No code at all is not a sender on Darwin.
+        assert_eq!(signal_code_name_for(6, 0, true), None);
+        assert_eq!(signal_code_name_for(6, 0x1_0001, true), Some("SI_USER"));
+        assert_eq!(signal_code_name_for(11, 99, false), None);
+    }
+
+    #[test]
+    fn apple_code_names_use_the_darwin_numbering() {
+        // Darwin numbers these differently from Linux.
+        assert_eq!(signal_code_name_for(4, 2, true), Some("ILL_ILLTRP"));
+        assert_eq!(signal_code_name_for(8, 7, true), Some("FPE_INTDIV"));
+        assert_eq!(signal_code_name_for(10, 2, true), Some("BUS_ADRERR"));
+        assert_eq!(signal_code_name_for(11, 2, true), Some("SEGV_ACCERR"));
+        // 7 is not SIGBUS on Apple.
+        assert_eq!(signal_code_name_for(7, 2, true), None);
+    }
+
+    #[test]
+    fn causes() {
+        let f = |number, code, addr, sp| FaultFacts {
+            number,
+            code,
+            addr,
+            sp,
+            ..FaultFacts::default()
+        };
+        let cause = crash_cause;
+        assert_eq!(cause(&f(11, 1, 0, 0)), Some("null pointer dereference"));
+        assert_eq!(cause(&f(11, 1, 0x40, 0)), Some("null pointer dereference"));
+        assert_eq!(
+            cause(&f(11, 1, 0x7ffe_0000_0000, 0x7ffe_0000_0010)),
+            Some("stack overflow")
+        );
+        // An address far from the stack pointer is an ordinary bad pointer.
+        assert_eq!(
+            cause(&f(11, 1, 0xdead_0000, 0x7ffe_0000_0010)),
+            Some("access to unmapped memory")
+        );
+        assert_eq!(
+            cause(&f(11, 2, 0xdead_0000, 0)),
+            Some("memory protection violation")
+        );
+        assert_eq!(cause(&f(4, 1, 0x1000, 0)), Some("illegal instruction"));
+        assert_eq!(
+            cause(&f(
+                6,
+                if cfg!(target_vendor = "apple") { 0 } else { -6 },
+                0,
+                0
+            )),
+            Some("abort() or raise(SIGABRT) called")
+        );
+        // A sent SEGV says nothing about a fault (Darwin never delivers one with
+        // code 0).
+        if !cfg!(target_vendor = "apple") {
+            assert_eq!(cause(&f(11, 0, 0, 0)), None);
+        }
+        assert_eq!(cause(&f(0, 0, 0, 0)), None);
+    }
+
+    #[test]
+    fn a_stack_overflow_is_recognised_before_the_code() {
+        // Apple reports it as a bus error whose code reads as a misaligned access.
+        let overflow = FaultFacts {
+            number: 11,
+            code: 1,
+            native_signal: 10,
+            addr: 0x1_6cfa_7f08,
+            sp: 0x1_6cfa_7ef0,
+            exception: 0,
+            pc: 0,
+        };
+        if cfg!(target_vendor = "apple") {
+            assert_eq!(crash_cause(&overflow), Some("stack overflow"));
+        }
+        // A misaligned access near null is still a misaligned access, on Linux; on
+        // Darwin the bus code says nothing, so it is a null access.
+        let bus = if cfg!(target_vendor = "apple") { 10 } else { 7 };
+        let misaligned = FaultFacts {
+            number: bus,
+            code: 1,
+            addr: 0x1001,
+            ..FaultFacts::default()
+        };
+        assert_eq!(
+            crash_cause(&misaligned),
+            Some(if cfg!(target_vendor = "apple") {
+                "null pointer dereference"
+            } else {
+                "misaligned memory access"
+            })
+        );
+        // A bus error elsewhere: Linux names it from the code, Darwin cannot.
+        let elsewhere = FaultFacts {
+            addr: 0xdead_0000,
+            ..misaligned
+        };
+        assert_eq!(
+            crash_cause(&elsewhere),
+            Some(if cfg!(target_vendor = "apple") {
+                "invalid memory access"
+            } else {
+                "misaligned memory access"
+            })
+        );
+        // A zeroed or tiny stack pointer is not a stack to overflow.
+        let null = FaultFacts {
+            number: 11,
+            code: 1,
+            addr: 0,
+            sp: 0x10,
+            ..FaultFacts::default()
+        };
+        assert_eq!(crash_cause(&null), Some("null pointer dereference"));
+    }
+
+    #[test]
+    fn a_general_protection_fault_is_not_a_null_dereference() {
+        if cfg!(target_vendor = "apple") {
+            return;
+        }
+        let gp = FaultFacts {
+            number: 11,
+            code: 0x80,
+            addr: 0,
+            sp: 0x7ffe_0000_0000,
+            ..FaultFacts::default()
+        };
+        assert_eq!(crash_cause(&gp), Some("invalid memory access"));
+        assert_eq!(signal_code_name_for(11, 0x80, false), Some("SI_KERNEL"));
+    }
+
+    #[test]
+    fn queued_abort_mte_and_instruction_fetch_are_not_misnamed() {
+        if cfg!(target_vendor = "apple") {
+            return;
+        }
+        let queued = FaultFacts {
+            number: 6,
+            code: -1,
+            ..FaultFacts::default()
+        };
+        if cfg!(target_os = "android") {
+            assert_eq!(
+                crash_cause(&queued),
+                Some("abort() or raise(SIGABRT) called")
+            );
+        } else {
+            assert_eq!(crash_cause(&queued), None);
+        }
+        let mte = FaultFacts {
+            number: 11,
+            code: 8,
+            sp: 0x7ffe_0000_0000,
+            ..FaultFacts::default()
+        };
+        assert_eq!(crash_cause(&mte), Some("memory tag check failure"));
+        // Jumping into a non-executable stack buffer: the address is the pc.
+        let fetch = FaultFacts {
+            number: 11,
+            code: 2,
+            addr: 0x7ffe_0000_1008,
+            sp: 0x7ffe_0000_1000,
+            pc: 0x7ffe_0000_1008,
+            ..FaultFacts::default()
+        };
+        assert_eq!(crash_cause(&fetch), Some("memory protection violation"));
+        let overflow = FaultFacts {
+            pc: 0x4000,
+            ..fetch
+        };
+        assert_eq!(crash_cause(&overflow), Some("stack overflow"));
+    }
+
+    #[test]
+    fn a_codeless_apple_trap_is_a_fault() {
+        if !cfg!(target_vendor = "apple") {
+            return;
+        }
+        let trap = FaultFacts {
+            number: 5,
+            code: 0,
+            ..FaultFacts::default()
+        };
+        assert_eq!(crash_cause(&trap), Some("breakpoint or trap instruction"));
+    }
+
+    #[test]
+    fn a_kernel_raised_trap_is_a_fault() {
+        if cfg!(target_vendor = "apple") {
+            return;
+        }
+        for (number, cause) in [
+            (5, "breakpoint or trap instruction"),
+            (4, "illegal instruction"),
+            (8, "floating-point exception"),
+        ] {
+            let f = FaultFacts {
+                number,
+                code: 0x80,
+                ..FaultFacts::default()
+            };
+            assert_eq!(crash_cause(&f), Some(cause), "signal {number}");
+        }
+        // A signal sent by a process is still not a fault.
+        let sent = FaultFacts {
+            number: 5,
+            code: 0,
+            ..FaultFacts::default()
+        };
+        assert_eq!(crash_cause(&sent), None);
+    }
+
+    #[test]
+    fn a_timer_abort_and_a_stack_misalignment_are_not_misnamed() {
+        if cfg!(target_vendor = "apple") {
+            return;
+        }
+        let timer = FaultFacts {
+            number: 6,
+            code: -2,
+            ..FaultFacts::default()
+        };
+        assert_eq!(crash_cause(&timer), None);
+        let misaligned = FaultFacts {
+            number: 7,
+            code: 1,
+            addr: 0x7ffe_0000_1001,
+            sp: 0x7ffe_0000_1000,
+            pc: 0x4000,
+            ..FaultFacts::default()
+        };
+        assert_eq!(crash_cause(&misaligned), Some("misaligned memory access"));
+    }
+
+    #[test]
+    fn windows_causes() {
+        let f = |exception, addr| FaultFacts {
+            number: 11,
+            exception,
+            addr,
+            ..FaultFacts::default()
+        };
+        assert_eq!(
+            crash_cause(&f(0xC000_0005, 0)),
+            Some("null pointer dereference")
+        );
+        assert_eq!(
+            crash_cause(&f(0xC000_0005, 0x1234_0000)),
+            Some("invalid memory access")
+        );
+        assert_eq!(crash_cause(&f(0xC000_00FD, 0)), Some("stack overflow"));
+        assert_eq!(crash_cause(&f(0xDEAD_BEEF, 0)), None);
     }
 }

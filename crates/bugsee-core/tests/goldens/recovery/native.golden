@@ -18,7 +18,7 @@ ReportMeta {
 }
 
 == crash_json (raw) ==
-{"exception_type":"native","frames":[{"addr":"0x100001040","module":"/app/golden-app","reladdr":4160},{"addr":"0x100001080","module":"/app/golden-app","reladdr":4224},{"addr":"0x7ff800002010","module":"/lib/libgolden.so","reladdr":8208}],"handled":false,"modules":[{"base_addr":"0x100000000","code_id":"0123456789abcdef0123456789abcdef01234567","end_addr":"0x100010000","filename":"/app/golden-app"},{"base_addr":"0x7ff800000000","end_addr":"0x7ff800004000","filename":"/lib/libgolden.so"}],"ndkCrash":true,"obfuscated":false,"signal":{"abort_message":null,"addr":"0x10","cause":null,"code":1,"code_name":null,"name":"SIGSEGV","number":11},"signatures":["d1cfa95ef409d2739290c614d10c1d160e9b3219"],"source_arch":"<ARCH>","source_platform":"<OS>","source_sdk":"rust","timestamp":1700000000000,"uuid":null}
+{"exception_type":"native","frames":[{"addr":"0x100001040","module":"/app/golden-app","reladdr":4160},{"addr":"0x100001080","module":"/app/golden-app","reladdr":4224},{"addr":"0x7ff800002010","module":"/lib/libgolden.so","reladdr":8208}],"handled":false,"modules":[{"base_addr":"0x100000000","code_id":"0123456789abcdef0123456789abcdef01234567","end_addr":"0x100010000","filename":"/app/golden-app"},{"base_addr":"0x7ff800000000","end_addr":"0x7ff800004000","filename":"/lib/libgolden.so"}],"ndkCrash":true,"obfuscated":false,"signal":{"abort_message":null,"addr":"0x10","cause":"null pointer dereference","code":1,"code_name":"SEGV_MAPERR","name":"SIGSEGV","number":11},"signatures":["d1cfa95ef409d2739290c614d10c1d160e9b3219"],"source_arch":"<ARCH>","source_platform":"<OS>","source_sdk":"rust","timestamp":1700000000000,"uuid":null}
 
 == crash_json (pretty) ==
 {
@@ -59,9 +59,9 @@ ReportMeta {
   "signal": {
     "abort_message": null,
     "addr": "0x10",
-    "cause": null,
+    "cause": "null pointer dereference",
     "code": 1,
-    "code_name": null,
+    "code_name": "SEGV_MAPERR",
     "name": "SIGSEGV",
     "number": 11
   },

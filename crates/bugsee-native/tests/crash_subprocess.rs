@@ -87,6 +87,25 @@ fn native_handler_writes_marker_on_segfault() {
         "crashing-thread frames captured: {content:?}"
     );
 
+    // What the report will name: the fault's code and cause, and who crashed.
+    let info = bugsee_evidence::parse::parse_crash_info(&content);
+    #[cfg(windows)]
+    assert_eq!(
+        bugsee_evidence::signal::windows_exception_name(info.exception),
+        Some("EXCEPTION_ACCESS_VIOLATION"),
+        "{content:?}"
+    );
+    #[cfg(unix)]
+    {
+        // `code=` is `SEGV_MAPERR` or `SEGV_ACCERR` (macOS reports the latter).
+        let name = bugsee_evidence::signal::signal_code_name(info.number, info.code);
+        assert!(
+            matches!(name, Some("SEGV_MAPERR" | "SEGV_ACCERR")),
+            "{name:?} in {content:?}"
+        );
+    }
+    assert!(info.tid != 0, "thread id recorded: {content:?}");
+
     // The module map was snapshotted at install time (base<TAB>name entries).
     let modules = dir.join("crash_modules.bgsfile");
     assert!(modules.exists(), "module map written at install");
