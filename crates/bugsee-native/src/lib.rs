@@ -84,8 +84,9 @@
 //! sandbox; on Android the handler is the platform's crash dumper and is chained
 //! to), while `QUIT` and `PIPE` are chained to like the fault signals; `QUIT`
 //! is ignored on Android, where the runtime owns it. A `seccomp` kill action ends
-//! the process with `SIGSYS` before any handler runs, which no in-process code can
-//! observe.
+//! the process (`SECCOMP_RET_KILL_PROCESS`) or the calling thread
+//! (`SECCOMP_RET_KILL_THREAD`) with `SIGSYS` before any handler runs, which no
+//! in-process code can observe.
 //!
 //! # Supported platforms
 //!
@@ -3352,9 +3353,10 @@ mod imp {
                         if libc::sigaction(*sig, &sa, &mut old) == 0 {
                             // Something took the signal between the read above and
                             // this call (a sandbox starting on another thread):
-                            // put it back, and stay out of it. The slot holds the owner
-                            // first, so a signal that reaches us in the meantime chains
-                            // to it instead of ending the process.
+                            // put it back, and stay out of it. The slot is pointed at the
+                            // owner before the restore, which narrows the window in
+                            // which a signal that reaches us is judged against the stale
+                            // default; `sigaction` cannot close it entirely.
                             if !same_disposition(&old, &cur) && yields_to_owner(i, &old) {
                                 *prev.add(i) = old;
                                 libc::sigaction(*sig, &old, core::ptr::null_mut());
@@ -4798,6 +4800,34 @@ mod backend_plumbing_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    /// What a resolved selection means on this target: the POSIX-only kinds vanish
+    /// on Windows (a selection of only those is empty, like `NONE`), `QUIT` on
+    /// Android, and nothing is dropped elsewhere.
+    #[test]
+    fn effective_signals_follow_the_target() {
+        let default = CrashSignals::DEFAULT.resolve();
+        let all_kinds = CrashSignals::from_bits(0xFFFF).resolve();
+        for only in [CrashSignals::SYS, CrashSignals::QUIT, CrashSignals::PIPE] {
+            let e = effective_signals(only.resolve());
+            if cfg!(windows) || (cfg!(target_os = "android") && only == CrashSignals::QUIT) {
+                assert_eq!(e, CrashSignals::NONE, "{only:?}");
+            } else {
+                assert_eq!(e, only, "{only:?}");
+            }
+        }
+        if cfg!(windows) {
+            assert_eq!(effective_signals(default).bits(), 0x3F);
+            assert_eq!(effective_signals(all_kinds).bits(), 0x3F);
+        } else {
+            assert_eq!(effective_signals(default), default);
+        }
+        assert_eq!(
+            effective_signals(all_kinds).contains(CrashSignals::QUIT),
+            !cfg!(any(windows, target_os = "android"))
+        );
+        assert_eq!(effective_signals(CrashSignals::NONE), CrashSignals::NONE);
+    }
 
     struct Recorded(Arc<AtomicBool>);
     impl BackendGuard for Recorded {}
