@@ -2,7 +2,7 @@
 """End-to-end against a REAL Bugsee deployment (default: apidev.bugsee.com).
 
 This is the half `rust_worker_e2e.py` cannot cover. That harness feeds crash
-documents to worker code running in this process, with the endpoint pinned at
+documents to backend code running in this process, with the endpoint pinned at
 `http://127.0.0.1:1/v2` — a deliberately dead address — so it proves the
 documents parse and symbolicate but never exercises transport, auth, the
 symbol-upload API, the symbol-store lookup, or grouping.
@@ -36,8 +36,8 @@ shape of the endpoint — the CLI takes a base and appends `/v2/apps/<token>/…
 itself, while the SDK wants the `/v2` url. This script therefore treats the
 variable as the BASE and appends `/v2` for the SDK only.
 
-A note on the app: the application must be of type `rust` (appserver
-`473fa430`). Pointing this at an ios/android app will ingest through the wrong
+A note on the app: the application must be of type `rust` (supported by the
+backend). Pointing this at an ios/android app will ingest through the wrong
 branch and the result will be misleading rather than obviously broken.
 """
 
@@ -193,8 +193,8 @@ def preflight() -> dict:
         raise Failure(
             "BUGSEE_APP_TOKEN is not set.\n\n"
             "It must be the token of a Rust-type application. As of this "
-            "writing no Rust app exists on staging — the appserver gained the "
-            "type in 473fa430, but one still has to be created.\n\n"
+            "writing no Rust app exists on staging — the backend supports the "
+            "type, but one still has to be created.\n\n"
             "    export BUGSEE_APP_TOKEN=...   # never pass it as an argument"
         )
 

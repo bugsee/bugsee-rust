@@ -10,10 +10,10 @@
 //! key inventory inside each sub-object is platform-reported.
 //!
 //! Two fields carry the Rust-specific backend contract (DESIGN.md §15):
-//! - `sdk.type` = `"rust"` — the authoritative routing discriminator; the worker
+//! - `sdk.type` = `"rust"` — the authoritative routing discriminator; the backend
 //!   dispatches on it before `platform.type` (see [`SDK_TYPE`]).
 //! - `platform.type` — OS-typed (`linux`/`windows`/`macos`), unlike the mobile
-//!   SDKs' `ios`/`android`. The appserver treats `rust` as an umbrella app type
+//!   SDKs' `ios`/`android`. The backend treats `rust` as an umbrella app type
 //!   with the per-session OS riding here, exactly like the `javascript` type.
 
 use serde::{Deserialize, Serialize};
@@ -216,10 +216,10 @@ pub struct Hardware {
 
 /// The SDK family this recording came from — the **authoritative backend routing
 /// discriminator**, stamped on every recording (mirrors the JS SDK's
-/// `environment.sdk.type == "javascript"`). The worker routes on this *before*
+/// `environment.sdk.type == "javascript"`). The backend routes on this *before*
 /// looking at `platform.type`, so a `macos` Rust report is never mistaken for an
-/// Apple/iOS native crash. Must stay in sync with the worker's `crash/rust.py`
-/// routing and the appserver's `rust` application type.
+/// Apple/iOS native crash. Must stay in sync with the backend's Rust crash
+/// routing and the backend's `rust` application type.
 pub const SDK_TYPE: &str = "rust";
 
 /// The platform this build targets, as the backend names platforms:
@@ -239,8 +239,8 @@ pub fn source_platform() -> &'static str {
 /// Rust spells 64-bit ARM `aarch64`, but every symbol file in the pipeline is
 /// parsed by `symbolic`, which (like Apple and the Android NDK) spells it
 /// `arm64`. Reporting the Rust spelling would mean a crash's arch never
-/// string-matched the arch recorded on its own symbols — the worker's
-/// `normalize_arch` only strips ISA suffixes, it does not translate between the
+/// string-matched the arch recorded on its own symbols — the backend's
+/// arch normalization only strips ISA suffixes, it does not translate between the
 /// two vocabularies. Everything else already agrees, so it passes through.
 ///
 /// Used for both `environment.hardware.arch` and `crash.json`'s `source_arch`.
@@ -537,9 +537,7 @@ impl Environment {
             platform: Platform {
                 os_type,
                 // Not optional in practice. The backend folds this into a
-                // running counter with `(stats.jailbreak || 0) +
-                // (env.platform.jailbreak && 1)`; in JS `undefined && 1` is
-                // `undefined`, so an absent value makes the sum NaN and the
+                // running counter, so an absent value makes the sum NaN and the
                 // whole issue document fails validation — the report is
                 // rejected outright, not merely recorded without the field.
                 jailbreak: Some(false),
@@ -577,7 +575,7 @@ mod tests {
         let v = serde_json::to_value(&env).unwrap();
         assert_eq!(
             v["sdk"]["type"], "rust",
-            "the worker routes on environment.sdk.type; it must always be present"
+            "the backend routes on environment.sdk.type; it must always be present"
         );
         assert_eq!(v["sdk"]["version"], "1.2.3");
         // A default-constructed Sdk must also carry the discriminator.
@@ -605,14 +603,11 @@ mod tests {
 
     #[test]
     fn jailbreak_is_emitted_because_the_backend_sums_it() {
-        // Not a nicety. The appserver does
-        //     stats.jailbreak = (stats.jailbreak || 0)
-        //                     + (env.platform.jailbreak && 1);
-        // and in JS `undefined && 1` evaluates to `undefined`, so an absent
-        // value turns the running total into NaN. Mongoose then rejects the
-        // entire issue document ("Cast to Number failed for value \"NaN\" ...
-        // at path \"statistics.jailbreak\"", code 99006) and the crash report
-        // is thrown away. Verified against a live deployment: the same report
+        // Not a nicety. The backend aggregates this flag into a running
+        // total, and an absent value turns that total into NaN, so the
+        // backend rejects the entire issue document (a number-cast
+        // validation failure) and the crash report is thrown away. Verified
+        // against a live deployment: the same report
         // is rejected without this field and accepted with it.
         let env = Environment::detect("1.0.0");
         let v = serde_json::to_value(&env).unwrap();
@@ -717,9 +712,9 @@ mod tests {
 
     #[test]
     fn every_emitted_key_is_one_the_backend_declares() {
-        // The appserver's EnvironmentSchema is strict: an undeclared key is
+        // The backend's environment schema is strict: an undeclared key is
         // dropped on ingest, so sending one is dead weight at best. This list
-        // mirrors code/components/shared/dao/models/_environment.js.
+        // mirrors the keys the backend declares.
         const DECLARED: &[(&str, &[&str])] = &[
             (
                 "platform",

@@ -309,7 +309,7 @@ fn issue_error_from(status: &str, body: &'static [u8]) -> TransportError {
 #[test]
 fn validation_error_on_http_200_surfaces_the_server_message() {
     // Verbatim from apidev: a Rust report whose environment omits
-    // `platform.jailbreak`, which the appserver aggregates into NaN.
+    // `platform.jailbreak`, which the backend aggregates into NaN.
     let err = issue_error_from(
         "200 OK",
         br#"{"ok":false,"error":{"type":"DataValidationError","message":"Cast to Number failed for value \"NaN\" (type number) at path \"statistics.jailbreak\"\n","code":99006}}"#,

@@ -15,7 +15,7 @@
 //!
 //! So this checks our arithmetic against the AUTHORITY rather than against
 //! another copy of itself: `symbolic-debuginfo` is the crate `bugsee-cli` uses
-//! to key an upload and the worker uses to key the symbol store. If the two
+//! to key an upload and the backend uses to key the symbol store. If the two
 //! agree here, an upload can match; if they disagree, nothing downstream ever
 //! will.
 //!
@@ -72,7 +72,7 @@ fn the_reported_code_id_is_what_an_upload_would_be_keyed_on() {
         "the main module carries no code_id, so its symbols can never be found"
     );
 
-    // --- the authority: the same crate the CLI and worker use --------------
+    // --- the authority: the same crate the CLI and backend use --------------
     let bytes = std::fs::read(&exe).expect("read own executable");
     let object = symbolic_debuginfo::Object::parse(&bytes).expect("symbolic parses the executable");
 

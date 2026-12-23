@@ -7,7 +7,7 @@
 
 //! `request.json` (issue metadata + environment) and `manifest.json` (file
 //! inventory + capture window). `request.json` is byte-identical to the
-//! issue-creation request body (report-bundle-structure §2.2 / §4.2).
+//! issue-creation request body (report-bundle spec §2.2 / §4.2).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

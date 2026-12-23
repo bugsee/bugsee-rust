@@ -1,7 +1,7 @@
-# Rust SDK ↔ worker integration harness
+# Rust SDK ↔ backend integration harness
 
 An end-to-end check that the **producer** (this SDK) and the **consumer** (the
-`worker` repo's `crash/rust.py`) agree — the class of contract drift that unit
+Bugsee backend's Rust crash processor) agree — the class of contract drift that unit
 tests on either side structurally cannot catch.
 
 What `rust_worker_e2e.py` does:
@@ -21,36 +21,36 @@ What `rust_worker_e2e.py` does:
    into a report bundle, queued on disk (delivery points at an unreachable
    endpoint, so the bundle stays put).
 5. **Extracts `crash.json`** from each queued `*.bundle.zip`.
-6. **Feeds both to the real worker code** (`crash.rust.process_crash_report`) and
-   asserts the outcomes.
+6. **Feeds both to the real backend crash-processing code** (a checkout of it is
+   needed, see Running) and asserts the outcomes.
 
 The load-bearing assertion is step 7: the **`code_id` the SDK reports at runtime
 must equal the identity `symbolic` reads from the built binary** — the same
-value the worker uses to look symbols up. If those two ever diverge, symbol
+value the backend uses to look symbols up. If those two ever diverge, symbol
 upload silently resolves nothing, and *only* a test like this notices.
 
 ## Running
 
 ```sh
 python3 tests/integration/rust_worker_e2e.py \
-    --worker /Users/alexeykarimov/Projects/Bugsee/worker
+    --worker /path/to/backend-checkout
 ```
 
 Options:
-- `--worker PATH` — the worker checkout (default: `../worker` next to this repo)
+- `--worker PATH` — the backend checkout (default: a sibling directory next to this repo; pass it explicitly if your checkout lives elsewhere)
 - `--keep` — keep the generated project + data dir for inspection
-- `--skip-worker` — only produce the bundles (useful when the worker's Python
+- `--skip-worker` — only produce the bundles (useful when the backend's Python
   environment isn't available)
 
 ## Requirements
 
 - a Rust toolchain (`cargo`)
 - Python 3 for the harness itself
-- **for the worker half:** the worker's deps. You do not need to activate
+- **for the backend half:** the backend's deps. You do not need to activate
   anything — if the interpreter you launch with cannot import `symbolic` /
-  `typing_extensions`, the harness **re-executes itself** under the worker's
-  `.venv` (announcing which interpreter it switched to) and shims the two things
-  a non-3.14 environment lacks (`zipfile.ZIP_ZSTANDARD`, `bugsee_demangle`).
+  `typing_extensions`, the harness **re-executes itself** under the backend
+  checkout's `.venv` (announcing which interpreter it switched to) and shims the two things
+  an older Python environment lacks (a Zstandard ZIP constant and a native demangler module).
   When no venv exists it carries on and reports precisely what is missing; the
   `symbolic` cross-check then degrades to a clear skip rather than a failure —
   worth noticing, since that check is the load-bearing one.
@@ -62,7 +62,7 @@ Exit code is non-zero on any assertion failure, so it can gate CI.
 # `deployment_e2e.py` — against a real deployment
 
 `rust_worker_e2e.py` deliberately points delivery at `http://127.0.0.1:1/v2`, a
-dead address, and calls the worker **in-process**. That is the right design for
+dead address, and calls the backend code **in-process**. That is the right design for
 a CI gate — no network, no credentials, fully deterministic — but it means the
 harness has never exercised **transport, auth, the symbol-upload API, the
 symbol-store lookup, or grouping**. Those only exist on a real server.
@@ -95,8 +95,8 @@ Options: `--runs N` (default 2; more than 1 is what makes grouping meaningful),
 
 Two things that will bite otherwise:
 
-- **The app must be of type `rust`.** The appserver gained that type in
-  `473fa430`; pointing this at an ios/android app ingests through the wrong
+- **The app must be of type `rust`.** The backend supports that type;
+  pointing this at an ios/android app ingests through the wrong
   branch and the result misleads rather than obviously breaking. At the time of
   writing **no Rust app exists on staging** — one has to be created first.
 - **`BUGSEE_ENDPOINT` is the base url, not the `/v2` one.** `bugsee-cli`

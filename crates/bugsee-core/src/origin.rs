@@ -7,8 +7,8 @@
 
 //! `source.origin` for `code_upload` reports: the first call-stack frame above
 //! the SDK, so an app that uploads from several places can tell the sites apart.
-//! Mirrors Android's `digestOriginFromStackTrace` and iOS's
-//! `digestOriginFromCallStack`. Crash/error reports carry a full stack already
+//! Mirrors how the Bugsee Android and iOS SDKs derive the origin from the
+//! call stack. Crash/error reports carry a full stack already
 //! and leave `origin` null.
 //!
 //! Best effort by design: the answer depends on the build's symbols, and an

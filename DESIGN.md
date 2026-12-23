@@ -2,7 +2,7 @@
 
 **Status:** Approved design (brainstorm-validated). Implementation in progress.
 **Date:** 2026-07-25
-**Scope:** A standalone, cross-platform Rust SDK — a **crash + native-fatal + panic + handled-error reporter** built in the architectural style of the Bugsee mobile SDKs, producing **backend-compatible report bundles** that ingest into the existing Bugsee appserver/viewer unchanged.
+**Scope:** A standalone, cross-platform Rust SDK — a **crash + native-fatal + panic + handled-error reporter** built in the architectural style of the Bugsee mobile SDKs, producing **backend-compatible report bundles** that ingest into the existing Bugsee backend and viewer unchanged.
 
 ---
 
@@ -300,9 +300,9 @@ That last case previously produced **no report whatsoever** — the SDK shut dow
 
 ## 10. Export & transport
 
-**Export** (on worker): read linked parts, timestamp-filter to `[start,end]`, parse-free concat into per-type JSON files (`{"version":2,"events":[…]}`). Build `crash.json`, `manifest.json` (files[] + time + attrs), `request.json`, `.apptoken`. Each manifest `files[]` entry's `type` is the **shared base** per the cross-SDK contract (`events.user`/`events.system` → `events`, `traces.user`/`traces.system` → `traces`); the user/system split stays encoded in the filename only, so type-keyed consumers (worker ingest, MCP get-resource) resolve the file.
+**Export** (on the SDK's capture worker): read linked parts, timestamp-filter to `[start,end]`, parse-free concat into per-type JSON files (`{"version":2,"events":[…]}`). Build `crash.json`, `manifest.json` (files[] + time + attrs), `request.json`, `.apptoken`. Each manifest `files[]` entry's `type` is the **shared base** per the cross-SDK contract (`events.user`/`events.system` → `events`, `traces.user`/`traces.system` → `traces`); the user/system split stays encoded in the filename only, so type-keyed consumers (backend ingest and resource lookup) resolve the file.
 
-**Bundle:** flat ZIP (`<random20>.bundle.zip`) — STORE `request.json` + media, **Zstd method-93** for JSON/text (backend-validated: worker runs Python 3.14 native zstd-zip; mixed method-8/93 round-trips). Streamed entry writes.
+**Bundle:** flat ZIP (`<random20>.bundle.zip`) — STORE `request.json` + media, **Zstd method-93** for JSON/text (backend-validated: the backend reads native zstd-zip; mixed method-8/93 round-trips). Streamed entry writes.
 
 **3-step delivery** (`https://api.bugsee.com/v2`, overridable; `x-client-type: rust`):
 1. `POST /v2/sessions` — `{app_token, environment}` → `access_token`.
@@ -394,11 +394,11 @@ Tests: `crates/bugsee-native/tests/crash_windows.rs` pins the stack-overflow, CR
 
 **What is actually verified today (in CI):**
 - **Unit tests** — e.g. `record.rs` framing/`RecordIter` termination, `signature.rs`, `util.rs`, `errors.rs`.
-- **E2E / integration tests** — `bugsee-core/tests/{bundle,persistence,durable_queue,recovery_e2e,runtime_e2e,wire_format}.rs`, `bugsee/tests/{facade_e2e,error_channel,panic_channel,sampling,before_send,apm}.rs`, `bugsee-native/tests/crash_subprocess.rs`, `bugsee-ffi/tests/lifecycle.rs`, and the `bugsee-{log,tracing,reqwest}` capture tests. These cover launch→emit→export→bundle, rotation/eviction, hard-link snapshot, `kill -9`→recovery, and wire-format assertions against `report-bundle-structure` expectations.
+- **E2E / integration tests** — `bugsee-core/tests/{bundle,persistence,durable_queue,recovery_e2e,runtime_e2e,wire_format}.rs`, `bugsee/tests/{facade_e2e,error_channel,panic_channel,sampling,before_send,apm}.rs`, `bugsee-native/tests/crash_subprocess.rs`, `bugsee-ffi/tests/lifecycle.rs`, and the `bugsee-{log,tracing,reqwest}` capture tests. These cover launch→emit→export→bundle, rotation/eviction, hard-link snapshot, `kill -9`→recovery, and wire-format assertions against report-bundle specification expectations.
 - **A new `HttpTransport` test** exercising the default HTTP transport against a mock server (added alongside this doc pass).
 - **A record-reader proptest** — property test over `RecordIter` on torn/truncated/garbage buffers (added alongside this doc pass).
 
-**Wire-format conformance (contract-critical):** the `wire_format`/`bundle` E2E tests assert envelope versions, lowercase enums, null-tolerance, and custom-data flattening; signature golden vectors pin grouping. **Planned (not yet wired):** full golden-fixture schema validation against the published `report-bundle-structure` schemas for every type, and the strongest end-to-end gate — feeding a produced `*.bundle.zip` to the actual worker ingest in CI and asserting it parses.
+**Wire-format conformance (contract-critical):** the `wire_format`/`bundle` E2E tests assert envelope versions, lowercase enums, null-tolerance, and custom-data flattening; signature golden vectors pin grouping. **Planned (not yet wired):** full golden-fixture schema validation against the published report-bundle schemas for every type, and the strongest end-to-end gate — feeding a produced `*.bundle.zip` to the actual backend ingest in CI and asserting it parses.
 
 **Matrices:** panic (API/thread/task/holding-Mutex/`&str`/`String`/custom/panicking-Drop/double-panic/panic-in-observer/hook-before+after/multi-init); FFI (panic from C/JNI, C++/ObjC exception from callback, reentrancy, nested); native-fatal subprocess (SIGSEGV/SIGBUS/SIGILL/abort/stack-overflow/panic=abort/alloc-abort → artifact + next-launch recovery); correlation (abort→one event, caught→no dup, stale-snapshot→not correlated, cross-thread→not correlated); persistence (rotation, hybrid eviction, hard-link refcount, timestamp-filter, torn-tail/truncated-record recovery, `kill -9`→recovery); coexistence (both init orders).
 
@@ -418,20 +418,20 @@ Tests: `crates/bugsee-native/tests/crash_windows.rs` pins the stack-overflow, CR
 
 **Gate:** a phase ships only when its E2E flows are green **and** unit + property tests pass under the CI job (build/test/clippy/fmt + MSRV). Fuzz/loom/miri are aspirational gates, tracked as planned follow-ups rather than currently enforced.
 
-## 15. Backend-coordination items — **resolved** (implemented in `appserver` + `worker`)
+## 15. Backend-coordination items — **resolved** (implemented in the Bugsee backend)
 
 The ingestion contract is now implemented end-to-end. The keystone is that routing
 keys off **`environment.sdk.type == "rust"`**, not `platform.type` — the same
 discriminator the JS SDK uses. This is required, not cosmetic: Rust reports an
 OS-typed platform, so a `macos` report would otherwise fall through to the
-worker's Apple/Mach-O branch and a handled Rust error into the managed generic path.
+backend's Apple/Mach-O branch and a handled Rust error into the managed generic path.
 
-1. **`x-client-type: rust` + OS-typed `platform.type`** — *done*. `appserver`
-   gained a `rust` **umbrella application type** (`applicationTypes.APPLICATION_TYPE_RUST`),
+1. **`x-client-type: rust` + OS-typed `platform.type`** — *done*. The backend
+   gained a `rust` **umbrella application type**,
    modelled on `javascript`: one app per project, with the per-session OS
    (`linux`/`windows`/`macos`) riding `environment.platform.type`.
-   `utils.isValidForClient` accepts `x-client-type: rust` only for a `rust` app.
-   `isSupportedSdkVersion` reads a **flat** floor from `cfg.core.sdk.rust` (one
+   It accepts `x-client-type: rust` only for a `rust` app, and its
+   minimum-supported-SDK-version check uses a **flat** floor (one
    crate family across every OS — unlike the JS per-runtime floor).
 2. **Rust `crash.json` shape** — *done*. Every `crash.json` this SDK writes carries
    three **provenance** fields, making the document **self-describing**:
@@ -441,54 +441,54 @@ worker's Apple/Mach-O branch and a handled Rust error into the managed generic p
    (`model/environment.rs`), so the two documents cannot disagree — and
    `source_arch` deliberately uses the **symbol-pipeline spelling** (`arm64`, not
    Rust's `aarch64`), otherwise a crash's arch would never string-match the arch
-   recorded on its own symbols (`normalize_arch` strips ISA suffixes; it does not
+   recorded on its own symbols (the backend's arch normalization strips ISA suffixes; it does not
    translate vocabularies). The backend
    picks its processor from the crash document itself rather than from a second
-   file. This matters because the two do not travel together — on the worker's
-   resymbolication path `crash.json` is read from S3 while `environment` comes
-   from a separate `api.get_recording` call, so a missing or partial environment
+   file. This matters because the two do not travel together — on the backend's
+   resymbolication path `crash.json` is read from storage while `environment` comes
+   from a separate lookup, so a missing or partial environment
    previously left the crash unroutable (and, before the accompanying guard fix,
    raised before routing even ran). `environment.sdk.type = "rust"`
    (`model/environment.rs::SDK_TYPE`) remains as the **fallback**, so SDKs that do
-   not emit `source_sdk` yet route exactly as before. `worker/jobs/bundle.py`
-   resolves the two with `_crash_source_sdk()` and dispatches to the new
-   **`worker/crash/rust.py`**, which handles both variants:
+   not emit `source_sdk` yet route exactly as before. The backend
+   resolves the two and dispatches to a new
+   **dedicated Rust crash processor**, which handles both variants:
    the *managed* one (panic / handled error: `exception` + `frames` + `cause`
    chain) and the thin *native* one (`exception_type: "native"`, `signal{…}`,
    plus the generic minidump processor when a dump was harvested).
-   `__detect_platform` is bypassed entirely for Rust, so its
+   The backend's platform detection is bypassed entirely for Rust, so its
    iOS-fields-else-Android fingerprinting can no longer misclassify us.
 3. **Signature representation** — *resolved, and the client feed is kept.* The
    contract is: **client signatures ride `signatures[]` unprefixed; the server
-   APPENDS its own `"s."`-prefixed ones**, and grouping is a Mongo `$in` over that
+   APPENDS its own `"s."`-prefixed ones**, and grouping matches on any element of that
    flat array — so both are live grouping keys and neither clobbers the other.
-   (Precedent: the Android NDK path already emits an unprefixed "imitation of the
-   client's signature".) This closes the open question about the native
+   (Precedent: the backend's Android native-crash path already emits an unprefixed,
+   client-style signature.) This closes the open question about the native
    `signatures[]` placement: sending `[<client sig>]` is correct.
-   Rust-specific wrinkle handled in `crash/rust.py`: the shared managed signature
+   Rust-specific wrinkle handled in the backend's Rust processor: the shared managed signature
    builder takes its location from the *deepest* `cause`, but a Rust `source()`
    chain carries a backtrace only on the **outermost** error, so without a
    fallback every handled error with a cause produced *no* server signature and an
    "Unknown location" summary. The digest still covers the whole chain, so distinct
    root causes at one call site keep grouping apart.
-4. Zstd **method-93** is already backend-validated (worker Python 3.14) — no change needed, noted for reference.
+4. Zstd **method-93** is already backend-validated — no change needed, noted for reference.
 
-**Symbols.** A `rust` app rides the per-app **`symbols/`** store + `symbols.*`
-worker jobs (alongside `ios`/`javascript`), not Android's `mappings/` + ProGuard
-`mapping.*` path — the worker resolves a Rust minidump against that unified
+**Symbols.** A `rust` app rides the per-app **symbols** store and its symbol
+processing (alongside `ios`/`javascript`), not Android's ProGuard
+mapping-file path — the backend resolves a Rust minidump against that unified
 store, so the two halves must agree or every Rust minidump stays unsymbolicated.
 
 **Still open, release health (#12):** the backend has no session end/status/duration ingest and counts a session only at session-create; see §10, *Release health*, for the contract the Rust SDK would need and why crash-free users also needs a stable anonymous device identifier.
 
-**Still open (not required for ingestion):** the `viewer` dashboard has no
+**Still open (not required for ingestion):** the viewer dashboard has no
 Rust-specific rendering yet (reports display through the generic managed path),
 no Rust entry exists in the app-create wizard, and there is still no cross-repo
-E2E feeding a real `*.bundle.zip` to the worker's ingest (DESIGN §13).
+E2E feeding a real `*.bundle.zip` to the backend's ingest (DESIGN §13).
 
 ## 16. References
 
-- `bugsee/specs` (`sdk/reporting/`; formerly `report-bundle-structure`) — the authoritative cross-platform wire contract (extracted from Android SDK 7.0.0).
+- The shared Bugsee report-bundle specification — the authoritative cross-platform wire contract (extracted from Android SDK 7.0.0).
 - `rust_crash_panic_capture_design.md` — original crash/panic capture research (this repo).
-- Android SDK `com.bugsee.library` (`Bugsee.java`, `OptionsDescriptors.java`, `IssueReportingRequest.java`, `ReportFile.java`, `ExceptionSignature.java`).
-- iOS nextgen `BugseeLib` (`Reporting/`, `Capture/`, `Detection/Crash/`) — export/persistence/crash mechanics.
-- appserver `worker` (`utils/compression/zipfile.py`, `typedefs/crash.py`, `crash/processors/__init__.py`) — ingestion ground truth.
+- The Bugsee Android SDK — options, issue-reporting request, report files and exception signature.
+- The Bugsee iOS SDK — export, persistence and crash-detection mechanics.
+- The Bugsee backend's ingestion code (archive handling, crash document types, crash processors) — ingestion ground truth.

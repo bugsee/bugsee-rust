@@ -5,7 +5,7 @@
 //  Copyright © 2026 Bugsee. All rights reserved.
 //
 //! Golden serialization coverage the primary `wire_format` suite lacks:
-//!   1. an APM `Transaction` with a nested `Span` (report-bundle-structure §4.12);
+//!   1. an APM `Transaction` with a nested `Span` (report-bundle spec §4.12);
 //!   2. the recovery `crash.json` variants (§4.14) — native (thin, with a
 //!      `signal` object) and abnormal-exit (managed `AppExit`).
 //!
@@ -442,9 +442,9 @@ fn seed_panic_info(gen_dir: &Path, reason: &str) {
 fn every_crash_json_variant_identifies_its_source_sdk() {
     // `source_sdk` makes crash.json self-describing so the backend can pick a
     // processor from the document itself. This matters because the two documents
-    // do NOT travel together: on the worker's resymbolication path crash.json is
-    // fetched from S3 while `environment` (the previous sole routing key) comes
-    // from a separate API read, and an absent/partial environment leaves the
+    // do NOT travel together: on the backend's resymbolication path crash.json is
+    // fetched from storage while `environment` (the previous sole routing key) comes
+    // from a separate read, and an absent/partial environment leaves the
     // crash unroutable. Every variant must carry it — a single one that doesn't
     // is a report the backend can silently mis-route.
     /// Seeds one generation's on-disk state to produce a given crash variant.
