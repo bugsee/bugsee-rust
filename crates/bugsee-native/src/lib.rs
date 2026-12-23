@@ -47,8 +47,12 @@
 //!   from inside its own handler (its own dump, then `_exit`) leaves a marker
 //!   with a header but no frames. A host that leaves its handler by `siglongjmp`
 //!   keeps the marker (it is discarded if the session ends cleanly). On macOS a
-//!   signal that was merely *sent* looks like a fault, so a host that swallows
-//!   one by resetting the default action leaves a marker too (same cleanup).
+//!   signal that was merely *sent* is delivered with the siginfo of a fault, so
+//!   `si_code` cannot tell them apart. On Apple arm64 the saved exception state
+//!   proves most sent signals (the thread was in a system call, such as the
+//!   `kill` or `pthread_kill` that sent it); where it does not (a signal that
+//!   lands while the thread runs user code, and every Apple x86_64 target) a host that swallows one by resetting the default action leaves a
+//!   marker (same cleanup).
 //! * **Windows** — reporting happens in the unhandled-exception filter, which
 //!   runs only after every structured handler declined, so a fault a host
 //!   recovers from there never reaches it. The hooks (written here, not taken
@@ -2792,14 +2796,65 @@ mod imp {
         }
         static ALT: std::sync::Mutex<Option<AltSave>> = std::sync::Mutex::new(None);
 
-        /// Whether `si_code` says the signal was *sent* (`kill`, `raise`, …) rather
-        /// than raised by a fault: `<= 0` on Linux. macOS cannot tell — it delivers
-        /// a signal sent with `raise`/`pthread_kill` with a fault-like code
-        /// (`SEGV_ACCERR`), so there a *sent* signal that the host swallows by
-        /// resetting the default action keeps its marker (it is discarded if the
+        /// Whether the signal was *sent* (`kill`, `raise`, ...) rather than raised by
+        /// a fault. `si_code <= 0` says so on Linux.
+        ///
+        /// Darwin does not: it delivers a sent `SIGSEGV`, `SIGBUS` or `SIGILL` with a
+        /// fault-like code (`SEGV_ACCERR`) and no sender (`si_pid` is 0), the same
+        /// siginfo a real fault has, and a hardware trap, `abort()` and an external
+        /// `kill` of `SIGABRT` or `SIGTRAP` all carry the code 0. So `si_code` alone
+        /// cannot tell. On arm64 the saved exception state can: a signal sent from
+        /// user code is taken on the way out of the system call that sent it (or of the one the
+        /// target thread was blocked in), whose syndrome is the supervisor call, and no fault ever leaves that one behind.
+        /// The converse does not hold (a signal that lands while the thread runs user
+        /// code keeps whatever syndrome the thread last took, possibly a stale fault),
+        /// so an arm64 Apple signal can be proven sent but never proven raised; on
+        /// Apple x86_64 nothing is known. There a sent signal that the host swallows
+        /// by resetting the default action keeps its marker (it is discarded if the
         /// session ends cleanly).
-        fn is_sent(si_code: i32) -> bool {
-            si_code <= 0
+        ///
+        /// # Safety
+        /// `info` and `uc` are the kernel's for the signal being handled (`uc` may be
+        /// null).
+        #[inline(always)]
+        unsafe fn is_sent(info: *const libc::siginfo_t, uc: *const libc::c_void) -> bool {
+            // SAFETY: per the contract.
+            let code = unsafe { (*info).si_code };
+            #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+            {
+                // SAFETY: per the contract.
+                if unsafe { apple_syscall_syndrome(uc) } {
+                    return true;
+                }
+            }
+            #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
+            let _ = uc;
+            code <= 0
+        }
+
+        /// Does the saved exception state of an arm64 Apple context hold the
+        /// syndrome of a supervisor call (class `0x15`)?
+        ///
+        /// # Safety
+        /// `uc` is null or the kernel's context for the signal being handled.
+        #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+        #[inline(always)]
+        unsafe fn apple_syscall_syndrome(uc: *const libc::c_void) -> bool {
+            const EC_SVC64: u32 = 0x15;
+            if uc.is_null() {
+                return false;
+            }
+            // SAFETY: per the contract; the exception state is
+            // `{__far: u64, __esr: u32, __exception: u32}`, the first 16 bytes of the
+            // mcontext.
+            unsafe {
+                let mc = (*(uc as *const DarwinUcontext)).uc_mcontext;
+                if mc.is_null() {
+                    return false;
+                }
+                let esr = core::ptr::read_unaligned((mc as *const u8).add(8) as *const u32);
+                (esr >> 26) & 0x3f == EC_SVC64
+            }
         }
 
         fn gettid() -> i32 {
@@ -3572,7 +3627,7 @@ mod imp {
             let (code, address) = unsafe { ((*info).si_code, fault_address(info, sig)) };
             CrashEvent {
                 kind: EventKind::Signal,
-                origin: if is_sent(code) {
+                origin: if unsafe { is_sent(info, uc) } {
                     Origin::SentSignal
                 } else {
                     Origin::Fault
@@ -3780,7 +3835,7 @@ mod imp {
                     .cast::<libc::sigaction>()
                     .add(idx);
                 let h = prev.sa_sigaction;
-                if h == libc::SIG_IGN && is_sent((*info).si_code) {
+                if h == libc::SIG_IGN && is_sent(info, uc) {
                     // An ignored signal that was only sent is dropped; a real fault
                     // cannot be ignored (the retry would fault forever).
                     return;
@@ -3882,7 +3937,7 @@ mod imp {
                 }
                 // A signal that was only sent is swallowed by doing nothing, and a
                 // breakpoint resumes after itself: neither refaults.
-                if is_sent((*info).si_code) || sig == libc::SIGTRAP || before.len == 0 {
+                if is_sent(info, uc) || sig == libc::SIGTRAP || before.len == 0 {
                     return HostOutcome::Unknown;
                 }
                 let after = snapshot(uc);
@@ -3913,7 +3968,11 @@ mod imp {
         /// declining (the fault retriggers and kills the process); anything else —
         /// or a signal that was only sent — means the process lives.
         #[inline(never)]
-        unsafe fn host_declined(sig: libc::c_int, info: *const libc::siginfo_t) -> bool {
+        unsafe fn host_declined(
+            sig: libc::c_int,
+            info: *const libc::siginfo_t,
+            uc: *const libc::c_void,
+        ) -> bool {
             if sig == libc::SIGABRT {
                 return true;
             }
@@ -3921,7 +3980,7 @@ mod imp {
             unsafe {
                 let mut cur: libc::sigaction = core::mem::zeroed();
                 let ok = libc::sigaction(sig, core::ptr::null(), &mut cur) == 0;
-                ok && cur.sa_sigaction == libc::SIG_DFL && !is_sent((*info).si_code)
+                ok && cur.sa_sigaction == libc::SIG_DFL && !is_sent(info, uc)
             }
         }
 
@@ -4099,9 +4158,13 @@ mod imp {
         /// completed early; a nested abort of a later one still unwinds inside the
         /// nested handler.
         #[inline(never)]
-        fn must_complete_before_host(sig: libc::c_int, info: *const libc::siginfo_t) -> bool {
-            // SAFETY: kernel-provided siginfo.
-            if sig == libc::SIGTRAP || is_sent(unsafe { (*info).si_code }) {
+        fn must_complete_before_host(
+            sig: libc::c_int,
+            info: *const libc::siginfo_t,
+            uc: *const libc::c_void,
+        ) -> bool {
+            // SAFETY: kernel-provided siginfo and context.
+            if sig == libc::SIGTRAP || unsafe { is_sent(info, uc) } {
                 return false;
             }
             // Only when the unwind will fit: with less left it would overflow
@@ -4164,7 +4227,7 @@ mod imp {
             let regs = unsafe { regs_of(uc) };
             let t = unsafe { begin_phase(sinks, tid, sig, info, uc, regs) };
             let generation = t.get(0).raw();
-            let early = generation != 0 && must_complete_before_host(sig, info);
+            let early = generation != 0 && must_complete_before_host(sig, info, uc);
             if early {
                 unsafe { unwind_phase(sinks, &t, tid, sig, info, uc, regs) };
             }
@@ -4177,7 +4240,7 @@ mod imp {
                     .add(idx)
             };
             let h = prev.sa_sigaction;
-            if h == libc::SIG_DFL || (h == libc::SIG_IGN && !is_sent(unsafe { (*info).si_code })) {
+            if h == libc::SIG_DFL || (h == libc::SIG_IGN && !unsafe { is_sent(info, uc) }) {
                 // Nobody else handles it: the process dies of this fault.
                 if !path.is_null() || generation != 0 {
                     unsafe { finish_fatal(sinks, tid, sig, info, uc, regs, &t, early) };
@@ -4207,7 +4270,7 @@ mod imp {
                 || match outcome {
                     HostOutcome::Changed | HostOutcome::Retry => false,
                     HostOutcome::DidNothing | HostOutcome::RetryOneShot | HostOutcome::Unknown => unsafe {
-                        host_declined(sig, info)
+                        host_declined(sig, info, uc)
                     },
                 };
             if fatal {

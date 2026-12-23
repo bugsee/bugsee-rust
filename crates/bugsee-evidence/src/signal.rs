@@ -173,7 +173,12 @@ pub fn signal_code_name_for(number: i32, code: i32, apple: bool) -> Option<&'sta
     // The sender codes first: they do not depend on the signal.
     if apple {
         match code {
-            // Not `0`: Darwin raises `abort()` and `pthread_kill` with no code at all.
+            // Darwin has these codes but does not use them for `kill`, `raise` or
+            // `pthread_kill`: those arrive with code 0 (`SIGABRT`, `SIGTRAP`, `SIGFPE`) or
+            // a fault-like code (`SIGSEGV`, `SIGBUS`, `SIGILL`), and `abort()` and a
+            // hardware trap with code 0 too. Telling them apart would take the sender's
+            // pid (set for the code-0 signals, 0 for the fault-like ones), which is not
+            // recorded.
             0x1_0001 => return Some("SI_USER"),
             0x1_0002 => return Some("SI_QUEUE"),
             0x1_0003 => return Some("SI_TIMER"),
@@ -318,8 +323,9 @@ pub fn crash_cause(f: &FaultFacts) -> Option<&'static str> {
     };
     let code = f.code;
     let sent = if apple {
-        // Darwin gives a trap (`brk`), `abort()` and even `kill` the code 0, so 0 says
-        // nothing about who sent it: only the `SI_*` values do.
+        // Darwin gives a trap (`brk`), `abort()` and an external `kill` the code 0, and
+        // a sent `SIGSEGV`, `SIGBUS` or `SIGILL` a fault-like code, so the code says
+        // nothing about who sent it: only an `SI_*` value would (none seen in practice).
         code >= 0x1_0001
     } else {
         // x86 raises `int3`, a bad opcode or a divide as `SI_KERNEL` too: for the
@@ -329,9 +335,11 @@ pub fn crash_cause(f: &FaultFacts) -> Option<&'static str> {
     let bus = if apple { 10 } else { 7 };
     if number == 6 {
         // Only the deliveries that are an abort say so: `abort()` and `raise` signal
-        // their own thread (`SI_TKILL` on Linux, no code on Darwin; bionic's own
+        // their own thread (`SI_TKILL` on Linux, code 0 on Darwin; bionic's own
         // `abort()` raises through `rt_tgsigqueueinfo`, so on Android `SI_QUEUE` is
-        // how an abort looks). `kill` from another process is `SI_USER`. A timer, a
+        // how an abort looks). `kill` from another process is `SI_USER` on Linux. On
+        // Darwin an external `kill` is code 0 as well, so there the first branch
+        // also names a `kill` an abort: only the sender's pid could tell them apart. A timer, a
         // queue or a message queue that selected `SIGABRT` ran neither: no cause.
         let aborted = if apple {
             code == 0

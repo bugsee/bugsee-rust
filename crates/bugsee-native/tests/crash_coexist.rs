@@ -56,6 +56,18 @@ extern "C" fn swallowing_host(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut l
     }
 }
 
+/// A runtime that answers a signal it did not expect by putting the default
+/// action back and returning: for a signal that was only SENT, that swallows it.
+extern "C" fn resetting_host(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    // SAFETY: async-signal-safe calls only.
+    unsafe {
+        let mut dfl: libc::sigaction = std::mem::zeroed();
+        dfl.sa_sigaction = libc::SIG_DFL;
+        libc::sigaction(libc::SIGSEGV, &dfl, std::ptr::null_mut());
+        libc::sigaction(libc::SIGBUS, &dfl, std::ptr::null_mut());
+    }
+}
+
 /// A one-shot (`SA_RESETHAND`) crash logger: notes the fault and returns without
 /// fixing anything. Run by the kernel, it is gone after the first fault and the
 /// retriggered fault then kills the process; run by someone who forgets that, it
@@ -388,6 +400,23 @@ fn child() {
             unsafe {
                 std::ptr::write_volatile(std::hint::black_box(std::ptr::null_mut::<u8>()), 1)
             };
+        }
+        // A signal that was only SENT, swallowed by the host putting the default
+        // action back (not by returning: that is "sent_and_swallowed").
+        "sent_and_reset" => {
+            // SAFETY: zeroed + filled sigaction.
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = resetting_host as *const () as usize;
+                sa.sa_flags = libc::SA_ONSTACK | libc::SA_SIGINFO;
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(libc::SIGSEGV, &sa, std::ptr::null_mut());
+                libc::sigaction(libc::SIGBUS, &sa, std::ptr::null_mut());
+            }
+            let _h = bugsee_native::install(marker.clone()).unwrap();
+            // SAFETY: raises a signal at ourselves.
+            unsafe { libc::raise(libc::SIGSEGV) };
+            say(&format!("SURVIVED marker_present={}", marker.exists()));
         }
         // The thread already has a SMALL alternate stack (Rust gives its threads
         // one sized for its own tiny handler). Unwinding in our handler must not
@@ -793,6 +822,24 @@ fn a_sent_signal_swallowed_by_the_host_leaves_no_marker() {
         out.status
     );
     assert!(marker.contains("address=0x0\n"), "{marker:?}");
+}
+
+// Not Apple x86_64: the saved exception state cannot prove a signal was sent there
+// (see `is_sent`), so that swallowed signal keeps its marker.
+#[cfg(not(all(target_vendor = "apple", target_arch = "x86_64")))]
+#[test]
+fn a_sent_signal_the_host_swallows_by_resetting_the_default_leaves_no_marker() {
+    child();
+    let (out, marker) = run(
+        "sent_and_reset",
+        "a_sent_signal_the_host_swallows_by_resetting_the_default_leaves_no_marker",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("SURVIVED marker_present=false"),
+        "stdout={stdout} marker={marker:?}"
+    );
+    assert!(out.status.success(), "{:?}", out.status);
 }
 
 // Linux/Android only: macOS refuses an alternate stack under 32 KiB, and its
