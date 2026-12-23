@@ -33,6 +33,16 @@
 //!   full report. A fault that looks like a stack overflow is unwound first,
 //!   because Rust's own handler for it ends in `abort()`.
 //!
+//!   Stack overflow needs an alternate signal stack on the faulting thread. The
+//!   SDK sets one up on the thread that installs it. Rust's standard library
+//!   does for the threads it spawns, but only in a Rust executable: when the SDK
+//!   is loaded into a C, C++ or other host, even Rust threads have none, and so
+//!   do threads that host creates. An overflow on such a thread kills the process
+//!   without a marker (the next launch sees only an abnormal exit). A thread
+//!   calls [`prepare_current_thread`] early in its life to be covered. (Android's
+//!   C library already gives every thread a small one, which the handler then
+//!   works within.) Windows has no equivalent yet.
+//!
 //!   Limits: `SIGABRT` is always treated as fatal. A host that ends the process
 //!   from inside its own handler (its own dump, then `_exit`) leaves a marker
 //!   with a header but no frames. A host that leaves its handler by `siglongjmp`
@@ -719,6 +729,42 @@ mod imp {
     type PathChar = u16;
     #[cfg(not(any(unix, windows)))]
     type PathChar = u8;
+
+    /// Make sure a stack overflow on the calling thread can still reach the crash
+    /// handler. Returns whether the thread now has an alternate signal stack.
+    ///
+    /// A signal handler runs on the thread that faulted, and a stack overflow
+    /// leaves that thread no stack to run on unless it has an alternate signal
+    /// stack. The SDK gives one to the thread that installs it. Rust's standard
+    /// library gives one to the threads it spawns, but only in a Rust executable;
+    /// threads made by C or C++ code or another runtime, and every thread when
+    /// the SDK is loaded as a library into a non-Rust host, have none, and an
+    /// overflow there kills the process before any marker is written (on Android
+    /// the C library already gives each thread a small stack, which is kept).
+    /// Call this from such a thread, early in its life, and it gets a 128 KiB
+    /// stack that is unmapped again when the thread exits. A stack the thread
+    /// already has is never replaced (and `true` then only means it has one, not
+    /// that it is large enough to unwind on). The stack lives until the thread's
+    /// Rust thread-local destructors run, so a fault in a destructor that runs
+    /// after them (a C library's own `pthread_key` destructors, for example) has
+    /// none again. It does not depend on a handler being
+    /// installed yet, so it is safe to call before the SDK starts. Cheap to call
+    /// repeatedly; allocates, so it is not for use inside a signal handler.
+    ///
+    /// Returns `false` when the stack could not be set up, or on a target where
+    /// there is nothing to set up: Windows is not covered by this call (a
+    /// foreign thread there keeps whatever stack reserve it was created with) and
+    /// targets without native capture have no handler.
+    pub fn prepare_current_thread() -> bool {
+        #[cfg(unix)]
+        {
+            posix::prepare_current_thread()
+        }
+        #[cfg(windows)]
+        {
+            false
+        }
+    }
 
     /// The loaded-module map, exposed for tests only.
     ///
@@ -2769,6 +2815,126 @@ mod imp {
             }
         }
 
+        /// Map a fresh alternate stack (`ALT_STACK_BYTES` of read/write memory above
+        /// a `PROT_NONE` guard page) and return its lowest usable address.
+        ///
+        /// # Safety
+        /// The caller owns the mapping.
+        unsafe fn map_alt_stack() -> Option<*mut libc::c_void> {
+            // SAFETY: mmap/mprotect with filled arguments, unmapped again on failure.
+            unsafe {
+                let page = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize;
+                let map = libc::mmap(
+                    core::ptr::null_mut(),
+                    page + ALT_STACK_BYTES,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                );
+                if map == libc::MAP_FAILED {
+                    return None;
+                }
+                let sp = (map as usize + page) as *mut libc::c_void;
+                if libc::mprotect(sp, ALT_STACK_BYTES, libc::PROT_READ | libc::PROT_WRITE) != 0 {
+                    libc::munmap(map, page + ALT_STACK_BYTES);
+                    return None;
+                }
+                Some(sp)
+            }
+        }
+
+        /// Release a mapping made by [`map_alt_stack`].
+        ///
+        /// # Safety
+        /// `sp` came from `map_alt_stack` and no thread is running on it.
+        unsafe fn unmap_alt_stack(sp: *mut libc::c_void) {
+            // SAFETY: the guard page sits one page below `sp`, in the same mapping.
+            unsafe {
+                let page = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize;
+                libc::munmap(
+                    (sp as usize - page) as *mut libc::c_void,
+                    page + ALT_STACK_BYTES,
+                );
+            }
+        }
+
+        /// An alternate stack made by [`prepare_current_thread`]; the thread's exit
+        /// gives it back.
+        struct ThreadAltStack(*mut libc::c_void);
+        impl Drop for ThreadAltStack {
+            fn drop(&mut self) {
+                // SAFETY: sigaltstack query/disable on this thread, then the unmap of
+                // a mapping only this thread was using.
+                unsafe {
+                    let mut cur: libc::stack_t = core::mem::zeroed();
+                    if libc::sigaltstack(core::ptr::null(), &mut cur) != 0 {
+                        return; // cannot tell whether it is live: leak it
+                    }
+                    // Overlap, not equality: a host may have registered a sub-range of
+                    // our mapping.
+                    let (lo, hi) = (cur.ss_sp as usize, cur.ss_sp as usize + cur.ss_size);
+                    let ours = self.0 as usize;
+                    if cur.ss_flags & libc::SS_DISABLE == 0
+                        && lo < ours + ALT_STACK_BYTES
+                        && ours < hi
+                    {
+                        let mut off: libc::stack_t = core::mem::zeroed();
+                        off.ss_flags = libc::SS_DISABLE;
+                        // Some macOS releases reject a disable request below the minimum size.
+                        off.ss_size = ALT_STACK_BYTES;
+                        if libc::sigaltstack(&off, core::ptr::null_mut()) != 0 {
+                            return; // still in use: leak it rather than unmap it
+                        }
+                    }
+                    // Not current any more (the thread switched to a stack elsewhere):
+                    // ours is unused either way.
+                    unmap_alt_stack(self.0);
+                }
+            }
+        }
+
+        thread_local! {
+            static THREAD_ALT: core::cell::Cell<Option<ThreadAltStack>> =
+                const { core::cell::Cell::new(None) };
+        }
+
+        /// Give the calling thread an alternate signal stack if it has none, so a
+        /// stack overflow on it can still run the handler (see the public
+        /// `prepare_current_thread`).
+        pub(super) fn prepare_current_thread() -> bool {
+            // SAFETY: sigaltstack query/install with filled structs; the mapping is
+            // owned by this thread's `THREAD_ALT` slot.
+            unsafe {
+                let mut cur: libc::stack_t = core::mem::zeroed();
+                if libc::sigaltstack(core::ptr::null(), &mut cur) != 0 {
+                    return false;
+                }
+                // Any enabled stack is kept: a stack that is not ours is never
+                // replaced (on Linux and Android the handler's own pivot covers a
+                // small one at crash time).
+                if cur.ss_flags & libc::SS_DISABLE == 0 && !cur.ss_sp.is_null() {
+                    return true;
+                }
+                let Some(sp) = map_alt_stack() else {
+                    return false;
+                };
+                let st = libc::stack_t {
+                    ss_sp: sp,
+                    ss_flags: 0,
+                    ss_size: ALT_STACK_BYTES,
+                };
+                if libc::sigaltstack(&st, core::ptr::null_mut()) != 0 {
+                    unmap_alt_stack(sp);
+                    return false;
+                }
+                // During this thread's own TLS teardown the slot is gone; the stack
+                // then stays mapped (nothing else frees it) rather than dangling.
+                let _ = THREAD_ALT.try_with(|slot| slot.set(Some(ThreadAltStack(sp))));
+                true
+            }
+        }
+
         /// A handler needs somewhere to run when the faulting thread's own stack is
         /// the problem (stack overflow), and room to unwind. Keep the installing
         /// thread's alternate stack if it is big enough; otherwise give it ours.
@@ -2784,23 +2950,9 @@ mod imp {
                 if has_old && cur.ss_size >= ALT_STACK_MIN_KEEP {
                     return;
                 }
-                let page = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize;
-                let map = libc::mmap(
-                    core::ptr::null_mut(),
-                    page + ALT_STACK_BYTES,
-                    libc::PROT_NONE,
-                    libc::MAP_PRIVATE | libc::MAP_ANON,
-                    -1,
-                    0,
-                );
-                if map == libc::MAP_FAILED {
+                let Some(sp) = map_alt_stack() else {
                     return;
-                }
-                let sp = (map as usize + page) as *mut libc::c_void;
-                if libc::mprotect(sp, ALT_STACK_BYTES, libc::PROT_READ | libc::PROT_WRITE) != 0 {
-                    libc::munmap(map, page + ALT_STACK_BYTES);
-                    return;
-                }
+                };
                 let st = libc::stack_t {
                     ss_sp: sp,
                     ss_flags: 0,
@@ -4264,6 +4416,11 @@ mod unsupported {
                 "native crash capture is not implemented for this target",
             ))
         }
+    }
+
+    /// No native capture on this target: nothing to prepare.
+    pub fn prepare_current_thread() -> bool {
+        false
     }
 
     /// No modules are enumerated on an unsupported target.
