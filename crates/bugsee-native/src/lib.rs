@@ -2763,8 +2763,9 @@ mod imp {
         /// Per thread: the PC of the last fault a host returned from without doing
         /// anything, and how many times in a row that has happened. One such return
         /// is normal (a swallowed `raise`, which Apple x86_64, or arm64 when the
-        /// exception state cannot prove it, delivers looking exactly like a fault); the same fault coming straight back is a loop. Per thread, so
-        /// a recovery elsewhere cannot cancel another thread's count.
+        /// exception state cannot prove it, delivers looking exactly like a fault);
+        /// the same fault coming straight back is a loop. Per thread, so a recovery
+        /// elsewhere cannot cancel another thread's count.
         struct NoopSlot {
             tid: AtomicI32,
             pc: AtomicUsize,
@@ -3969,7 +3970,8 @@ mod imp {
 
         /// Did the host decline? A returned handler that put the default back is
         /// declining (the fault retriggers and kills the process); anything else —
-        /// or a signal that was only sent — means the process lives.
+        /// or a signal that was only sent, unless the host put the default back and
+        /// sent it again — means the process lives.
         #[inline(never)]
         unsafe fn host_declined(
             sig: libc::c_int,
