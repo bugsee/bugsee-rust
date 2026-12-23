@@ -58,7 +58,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::role::{RoleEnv, ROLE_ENV};
-use crate::spawn::{ExitStatus, Ready, SpawnPath};
+use crate::spawn::{ExitStatus, Ready, SpawnPath, MAX_WAIT};
 
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -384,11 +384,11 @@ impl Child {
     }
 
     pub(crate) fn await_ready(&mut self, deadline: Duration) -> Ready {
-        let Some(ready) = self.ready.take() else {
+        let Some(ready) = self.ready.as_ref() else {
             return Ready::Closed;
         };
-        let end = Instant::now() + deadline;
-        loop {
+        let end = Instant::now() + deadline.min(MAX_WAIT);
+        let result = loop {
             match pipe_available(ready.raw()) {
                 Some(n) if n > 0 => {
                     let mut b = [0u8; 1];
@@ -396,23 +396,28 @@ impl Child {
                     // SAFETY: one byte is available; valid buffer and out-pointer.
                     let ok =
                         unsafe { ReadFile(ready.raw(), b.as_mut_ptr(), 1, &mut got, null_mut()) };
-                    return if ok != 0 && got == 1 && b[0] == b'R' {
+                    break if ok != 0 && got == 1 && b[0] == b'R' {
                         Ready::Confirmed
                     } else {
                         Ready::Closed
                     };
                 }
                 Some(_) => {}
-                None => return Ready::Closed,
+                None => break Ready::Closed,
             }
             if self.try_wait().is_some() {
-                return Ready::Closed;
+                break Ready::Closed;
             }
             if Instant::now() >= end {
-                return Ready::TimedOut;
+                break Ready::TimedOut;
             }
             std::thread::sleep(Duration::from_millis(5));
+        };
+        // A timed-out wait can be resumed; any other outcome is final.
+        if !matches!(result, Ready::TimedOut) {
+            self.ready = None;
         }
+        result
     }
 
     pub(crate) fn try_wait(&mut self) -> Option<ExitStatus> {

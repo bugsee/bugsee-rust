@@ -33,6 +33,17 @@ use crate::sys;
 /// How long a started monitor has to confirm that it took the monitor role.
 pub const DEFAULT_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(3);
 
+/// The longest single wait this module performs, whatever a caller asks for, so an
+/// absurd value (`Duration::MAX` as "no limit") can neither overflow a clock nor
+/// hold the host for ever.
+pub(crate) const MAX_WAIT: Duration = Duration::from_secs(3600);
+
+/// How often the start-up reservation is renewed while a monitor is being waited
+/// for. Recovery treats the reservation as a live writer only while it is young
+/// (a few seconds), so a slow start, or a deployer's long deadline, must not let
+/// it lapse before the monitor exists.
+const RESERVATION_RENEWAL: Duration = Duration::from_millis(500);
+
 /// How the monitor process is started.
 #[derive(Clone, Debug)]
 pub enum LaunchModel {
@@ -277,13 +288,28 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
         }
     };
 
-    let failure = match child.await_ready(opts.handshake_deadline) {
+    let started = std::time::Instant::now();
+    let deadline = opts.handshake_deadline.min(MAX_WAIT);
+    let outcome = loop {
+        let left = deadline.saturating_sub(started.elapsed());
+        match child.await_ready(left.min(RESERVATION_RENEWAL)) {
+            Ready::TimedOut if started.elapsed() < deadline => {
+                // Still waiting: keep the reservation young.
+                let _ = store::write_monitor_start(&opts.crash_dir);
+            }
+            other => break other,
+        }
+    };
+    let failure = match outcome {
         Ready::Confirmed => {
+            // The grace period recovery allows a starting monitor runs from the
+            // confirmation, not from before the spawn.
+            let _ = store::write_monitor_start(&opts.crash_dir);
             return Ok(MonitorProcess {
                 child,
                 session,
                 token,
-            })
+            });
         }
         Ready::TimedOut => SpawnError::HandshakeTimeout,
         Ready::Closed => SpawnError::ExitedEarly(None),

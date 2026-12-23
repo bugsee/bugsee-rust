@@ -137,6 +137,11 @@ fn helper_main() {
             std::thread::sleep(Duration::from_secs(60));
         }
         "exit" => std::process::exit(3),
+        // A monitor that is slow to start.
+        "slow" => {
+            std::thread::sleep(Duration::from_millis(1500));
+            run_if_monitor();
+        }
         // A non-diverting application whose main process leaves at once, with a
         // worker of its own still running (and holding the inherited descriptors).
         "leader_exits" => {
@@ -446,6 +451,43 @@ fn a_worker_left_by_an_exited_second_instance_is_ended() {
         Duration::from_secs(10),
         || !process_alive(pid),
     );
+}
+
+/// Recovery reads the reservation as a live writer only while it is young, so a
+/// slow start (or a long deadline) must not let it age past the start-up grace
+/// before the monitor exists.
+fn the_reservation_is_renewed_while_the_monitor_starts() {
+    let dir = tmp("renew");
+    set_mode("slow");
+    let wall = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let before = wall();
+    let m = spawn_monitor(&reexec_opts(&dir, Duration::from_secs(30))).expect("spawn");
+    let text = fs::read_to_string(start_file(&dir)).unwrap();
+    let stamped: u64 = text
+        .lines()
+        .find_map(|l| l.strip_prefix("time="))
+        .expect("a wall-clock line")
+        .parse()
+        .unwrap();
+    assert!(
+        stamped >= before + 1400,
+        "reservation not renewed: stamped {stamped}, spawn began {before}"
+    );
+    assert!(m.shutdown(Duration::from_secs(10)).is_some());
+}
+
+/// `Duration::MAX` as "no limit" must not panic the host.
+fn an_unbounded_deadline_is_clamped_not_a_panic() {
+    let dir = tmp("maxdeadline");
+    let mut o = binary_opts(&dir);
+    o.handshake_deadline = Duration::MAX;
+    let m = spawn_monitor(&o).expect("spawn");
+    assert!(m.shutdown(Duration::MAX).is_some());
 }
 
 fn a_stopped_monitor_is_killed_at_the_deadline() {
@@ -919,6 +961,14 @@ pub fn main() {
         (
             "a_non_diverting_child_cannot_start_a_grandchild",
             a_non_diverting_child_cannot_start_a_grandchild,
+        ),
+        (
+            "the_reservation_is_renewed_while_the_monitor_starts",
+            the_reservation_is_renewed_while_the_monitor_starts,
+        ),
+        (
+            "an_unbounded_deadline_is_clamped_not_a_panic",
+            an_unbounded_deadline_is_clamped_not_a_panic,
         ),
         (
             "a_stopped_monitor_is_killed_at_the_deadline",

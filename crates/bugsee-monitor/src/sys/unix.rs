@@ -39,7 +39,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::role::{RoleEnv, ROLE_ENV};
-use crate::spawn::{ExitStatus, Ready, SpawnPath};
+use crate::spawn::{ExitStatus, Ready, SpawnPath, MAX_WAIT};
 
 /// The descriptors the monitor is given.
 const TOKEN_FD: c_int = 3;
@@ -569,7 +569,7 @@ impl Child {
         let Some(fd) = self.ready.as_ref().map(AsRawFd::as_raw_fd) else {
             return Ready::Closed;
         };
-        let end = Instant::now() + deadline;
+        let end = Instant::now() + deadline.min(MAX_WAIT);
         let result = loop {
             let left = end.saturating_duration_since(Instant::now());
             let mut p = libc::pollfd {
@@ -600,7 +600,10 @@ impl Child {
             }
             break Ready::Closed;
         };
-        self.ready = None;
+        // A timed-out wait can be resumed; any other outcome is final.
+        if !matches!(result, Ready::TimedOut) {
+            self.ready = None;
+        }
         result
     }
 
@@ -661,7 +664,7 @@ impl Child {
     }
 
     pub(crate) fn wait_timeout(&mut self, timeout: Duration) -> Option<ExitStatus> {
-        let end = Instant::now() + timeout;
+        let end = Instant::now() + timeout.min(MAX_WAIT);
         loop {
             if let Some(s) = self.try_wait() {
                 return Some(s);
