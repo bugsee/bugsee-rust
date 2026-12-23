@@ -47,7 +47,7 @@ pub(crate) fn locate_in(
     if let Some(p) = explicit {
         // An explicit path that is wrong is the host's mistake, and silently
         // trying other places would start a monitor the host did not choose.
-        return usable(p).then(|| p.to_path_buf());
+        return usable(p).then(|| absolutize(p));
     }
     if let Some(dir) = current_exe.and_then(Path::parent) {
         let candidate = dir.join(helper_file_name());
@@ -60,7 +60,14 @@ pub(crate) fn locate_in(
         return None;
     }
     let p = PathBuf::from(env);
-    usable(&p).then_some(p)
+    usable(&p).then(|| absolutize(&p))
+}
+
+/// The path made absolute against the current directory, so that what was checked
+/// is what runs: a name without a separator would otherwise be looked up on `PATH`
+/// by the fallback spawn, which could run a different executable.
+fn absolutize(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 fn usable(path: &Path) -> bool {
@@ -134,6 +141,20 @@ mod tests {
             locate_in(None, Some(&exe), Some(env.as_os_str())),
             Some(adjacent)
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_bare_name_is_made_absolute_so_it_is_never_searched_on_path() {
+        let bare = absolutize(Path::new("bugsee-monitor"));
+        assert!(bare.is_absolute());
+        assert!(bare.ends_with("bugsee-monitor"));
+        let d = tmp("abs");
+        let full = file(&d, "m", true);
+        assert_eq!(absolutize(&full), full);
+        // And the located path of an existing file is absolute.
+        let found = locate_in(Some(&full), None, None).unwrap();
+        assert!(found.is_absolute());
         let _ = fs::remove_dir_all(&d);
     }
 
