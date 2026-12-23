@@ -166,6 +166,16 @@ fn cause(info: &SignalInfo) -> Option<&'static str> {
     if (info.number == 0 && info.exception == 0) || is_codeless_windows_marker(info) {
         return None;
     }
+    // A partial header can leave the address empty: that is not address zero.
+    let real = if info.native_signal != 0 {
+        info.native_signal
+    } else {
+        info.number
+    };
+    let unreadable = usize::from_str_radix(info.addr.trim_start_matches("0x"), 16).is_err();
+    if info.exception == 0 && unreadable && matches!(real, 7 | 10 | 11) {
+        return None;
+    }
     crash_cause(&FaultFacts {
         number: info.number,
         code: info.code,

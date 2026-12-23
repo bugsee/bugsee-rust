@@ -1271,6 +1271,8 @@ mod imp {
             if msg.is_null() {
                 return;
             }
+            // A message past 64 KiB is left out, as is one glibc unmaps under a
+            // second fatal message on another thread (an accepted, rare race).
             let size = unsafe { *(msg as *const u32) } as usize;
             if size <= 4 || size > 64 * 1024 {
                 return;
@@ -1284,7 +1286,7 @@ mod imp {
             loop {
                 let next = pieces.next();
                 let mut b = ByteWriter::new();
-                crash_info::abort_message_piece(&mut b, piece, first, next.is_none());
+                crash_info::abort_message_piece(&mut b, piece, first, false);
                 unsafe {
                     let bytes = b.as_bytes();
                     let _ = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
@@ -1292,6 +1294,11 @@ mod imp {
                 let Some(n) = next else { break };
                 piece = n;
                 first = false;
+            }
+            // The line's end in a write of its own: a failed piece must not leave
+            // the line open for the frames appended after it.
+            unsafe {
+                let _ = libc::write(fd, b"\n".as_ptr() as *const libc::c_void, 1);
             }
         }
         #[cfg(not(all(target_os = "linux", target_env = "gnu")))]

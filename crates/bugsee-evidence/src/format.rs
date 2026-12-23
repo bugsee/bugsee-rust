@@ -287,7 +287,7 @@ pub mod crash_info {
         let start = w.len;
         let room = super::CAPACITY
             .saturating_sub(start + KEY.len() + 1)
-            .min(THREAD_NAME_MAX);
+            .min(THREAD_NAME_MAX + 1);
         if room < 16 {
             return;
         }
@@ -295,7 +295,9 @@ pub mod crash_info {
         let Some(slot) = w.buf.get_mut(from..from + room) else {
             return;
         };
-        let wrote = read(slot).min(room);
+        // One byte of scratch past the name: Darwin copies with `strlcpy`, which
+        // keeps a byte for the NUL.
+        let wrote = read(slot).min(room).min(THREAD_NAME_MAX);
         let mut n = 0;
         // Up to the first NUL, and no control character: the name must not forge
         // a line of the marker.
@@ -662,7 +664,7 @@ mod tests {
         let mut w = ByteWriter::new();
         crash_info::identity(&mut w, 1, 0, 0, 0);
         crash_info::thread_name_with(&mut w, |buf| {
-            assert!(buf.len() >= 16 && buf.len() <= crash_info::THREAD_NAME_MAX);
+            assert!(buf.len() >= 16 && buf.len() <= crash_info::THREAD_NAME_MAX + 1);
             buf[..8].copy_from_slice(b"wo\nker\0x");
             8
         });

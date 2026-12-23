@@ -247,6 +247,14 @@ fn recover_native(text: &str) -> (Value, serde_json::Map<String, Value>) {
 }
 
 #[test]
+fn an_unreadable_address_is_not_a_null_dereference() {
+    let (s, _) = recover_native("signal=11\ncode=2\naddress=\n");
+    assert_eq!(s["cause"], json!(null));
+    let (s, _) = recover_native("signal=11\ncode=1\naddress=0x0\n");
+    assert_eq!(s["cause"], json!("null pointer dereference"));
+}
+
+#[test]
 fn native_signal_names_the_code_and_the_cause() {
     // A null dereference with a field offset, a stack overflow (the fault is at
     // the stack pointer), a bad pointer elsewhere and a protection fault.
@@ -303,10 +311,12 @@ fn native_windows_exception_is_named() {
 #[test]
 fn native_abort_message_and_thread_identity() {
     // `-6` is Linux's `SI_TKILL`, how `abort()` signals its own thread.
-    let (s, attrs) = recover_native(
-        "signal=6\ncode=-6\naddress=0x0\ntid=4242\nthread=worker-3\n\
-         abort_message=prog: a.c:3: main: Assertion `x' failed.\n",
-    );
+    // (Darwin delivers it with no code.)
+    let code = if cfg!(target_vendor = "apple") { 0 } else { -6 };
+    let (s, attrs) = recover_native(&format!(
+        "signal=6\ncode={code}\naddress=0x0\ntid=4242\nthread=worker-3\n\
+         abort_message=prog: a.c:3: main: Assertion `x' failed.\n"
+    ));
     // Darwin has no name for `abort()`'s code; Linux (and a Windows host, which
     // reads the Linux numbering) does.
     if cfg!(target_vendor = "apple") {

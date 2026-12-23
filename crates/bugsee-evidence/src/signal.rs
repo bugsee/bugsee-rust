@@ -328,26 +328,24 @@ pub fn crash_cause(f: &FaultFacts) -> Option<&'static str> {
     };
     let bus = if apple { 10 } else { 7 };
     if number == 6 {
-        // `abort()` and `raise` signal their own thread (`SI_TKILL` on Linux, no
-        // code on Darwin, where `kill` also arrives codeless); on Linux `kill` from
-        // another process is `SI_USER`.
-        // A queued signal (`sigqueue`) ran neither: no cause.
-        // (bionic's own `abort()` raises through `rt_tgsigqueueinfo`, so on Android
-        // `SI_QUEUE` is how an abort looks.)
-        let queued = if apple {
-            code == 0x1_0002
+        // Only the deliveries that are an abort say so: `abort()` and `raise` signal
+        // their own thread (`SI_TKILL` on Linux, no code on Darwin; bionic's own
+        // `abort()` raises through `rt_tgsigqueueinfo`, so on Android `SI_QUEUE` is
+        // how an abort looks). `kill` from another process is `SI_USER`. A timer, a
+        // queue or a message queue that selected `SIGABRT` ran neither: no cause.
+        let aborted = if apple {
+            code == 0
         } else {
-            code == -1 && !cfg!(target_os = "android")
+            code == -6 || (code == -1 && cfg!(target_os = "android"))
         };
-        if queued {
-            return None;
-        }
         let by_kill = if apple { code == 0x1_0001 } else { code == 0 };
-        return Some(if by_kill {
-            "SIGABRT sent to the process"
+        return if aborted {
+            Some("abort() or raise(SIGABRT) called")
+        } else if by_kill {
+            Some("SIGABRT sent to the process")
         } else {
-            "abort() or raise(SIGABRT) called"
-        });
+            None
+        };
     }
     // x86 raises a general-protection fault (a non-canonical pointer) as `SIGSEGV`
     // with `SI_KERNEL` and no address: a real fault, not a sent signal.
@@ -372,6 +370,7 @@ pub fn crash_cause(f: &FaultFacts) -> Option<&'static str> {
         // address is the instruction itself.
         if f.sp >= NULL_PAGE_END
             && !(f.pc != 0 && f.addr == f.pc)
+            && !(number == bus && bus_code == 1)
             && f.addr.saturating_add(STACK_BELOW) >= f.sp
             && f.addr <= f.sp.saturating_add(STACK_ABOVE)
         {
@@ -553,7 +552,12 @@ mod tests {
         );
         assert_eq!(cause(&f(4, 1, 0x1000, 0)), Some("illegal instruction"));
         assert_eq!(
-            cause(&f(6, -6, 0, 0)),
+            cause(&f(
+                6,
+                if cfg!(target_vendor = "apple") { 0 } else { -6 },
+                0,
+                0
+            )),
             Some("abort() or raise(SIGABRT) called")
         );
         // A sent SEGV says nothing about a fault (Darwin never delivers one with
@@ -715,6 +719,28 @@ mod tests {
             ..FaultFacts::default()
         };
         assert_eq!(crash_cause(&sent), None);
+    }
+
+    #[test]
+    fn a_timer_abort_and_a_stack_misalignment_are_not_misnamed() {
+        if cfg!(target_vendor = "apple") {
+            return;
+        }
+        let timer = FaultFacts {
+            number: 6,
+            code: -2,
+            ..FaultFacts::default()
+        };
+        assert_eq!(crash_cause(&timer), None);
+        let misaligned = FaultFacts {
+            number: 7,
+            code: 1,
+            addr: 0x7ffe_0000_1001,
+            sp: 0x7ffe_0000_1000,
+            pc: 0x4000,
+            ..FaultFacts::default()
+        };
+        assert_eq!(crash_cause(&misaligned), Some("misaligned memory access"));
     }
 
     #[test]
