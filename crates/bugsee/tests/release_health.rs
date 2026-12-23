@@ -112,7 +112,14 @@ fn run_child(kind: &str, dir: &str) -> ! {
                 .spawn(|| panic!("worker-thread-panic"))
                 .unwrap()
                 .join();
-            std::thread::sleep(Duration::from_millis(6500));
+            // The app carries on past the panic's tail: an event well after it is
+            // the evidence the session survived (the worker's own telemetry
+            // sample is not).
+            std::thread::sleep(Duration::from_millis(6200));
+            Bugsee::event("after-the-panic");
+            // Bounded; the result also reflects the upload drain, so it is not
+            // asserted. What matters is that the event is on disk before the kill.
+            Bugsee::flush(Duration::from_secs(10));
             std::process::exit(3);
         }
         "segv" => fault_null(),
@@ -120,13 +127,18 @@ fn run_child(kind: &str, dir: &str) -> ! {
             let _keep = &guard;
             panic!("health-e2e-deliberate-panic");
         }
-        // A destructor that takes longer than the panic-snapshot freshness tail
-        // runs before the guard drops, with the recorder still capturing.
+        // A destructor that takes longer than the app-capture tail of the panic
+        // snapshot runs before the guard drops, with the app still capturing
+        // (the event below lands past the tail), so only the unwinding mark the
+        // recorder leaves settles this as the panic's crash.
         "slow_unwinding_panic" => {
             struct SlowDrop;
             impl Drop for SlowDrop {
                 fn drop(&mut self) {
-                    std::thread::sleep(Duration::from_millis(6500));
+                    std::thread::sleep(Duration::from_millis(5500));
+                    Bugsee::event("during-the-unwind");
+                    Bugsee::flush(Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_millis(500));
                 }
             }
             let _keep = &guard;

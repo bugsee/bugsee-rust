@@ -71,6 +71,7 @@ use serde::{Deserialize, Serialize};
 
 use bugsee_evidence::layout::{GenerationId, CRASH_DIR, PARTS_DIR};
 
+use crate::capture::store::SAMPLER_CHANNEL;
 use crate::model::environment::Environment;
 
 const HEALTH_DIR: &str = "health";
@@ -456,6 +457,58 @@ pub(crate) fn last_activity(generation_dir: &Path) -> Option<i64> {
     newest
 }
 
+/// The last time the session did capture work that something other than the
+/// worker's own clock asked for (epoch ms): [`last_activity`] without the
+/// periodic telemetry sampler's file ([`SAMPLER_CHANNEL`]), and counting files
+/// only, never the folder timestamps that creating a file moves.
+///
+/// What judges "the session survived its panic" wants this one. The worker keeps
+/// sampling and rotating for as long as the process lives, and on Windows a
+/// fast-fail abort takes seconds to finish the process, so a sample written in
+/// those seconds says the process was dying, not that the app carried on.
+pub(crate) fn last_app_activity(generation_dir: &Path) -> Option<i64> {
+    let mut newest = None::<i64>;
+    for entry in std::fs::read_dir(generation_dir).ok()?.flatten() {
+        let name = entry.file_name();
+        if name == CRASH_DIR {
+            continue;
+        }
+        let t = if name == PARTS_DIR {
+            newest_app_file_mtime(&entry.path(), 3)
+        } else {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                continue;
+            }
+            mtime_ms(&meta)
+        };
+        newest = newest.max(t);
+    }
+    newest
+}
+
+/// The newest modification time of a file under `dir` (to `depth` levels down)
+/// that is not the sampler's.
+fn newest_app_file_mtime(dir: &Path, depth: u32) -> Option<i64> {
+    let sampler = format!("{SAMPLER_CHANNEL}{}", bugsee_evidence::layout::PART_SUFFIX);
+    let mut newest = None::<i64>;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        let t = if meta.is_dir() {
+            if depth == 0 {
+                continue;
+            }
+            newest_app_file_mtime(&entry.path(), depth - 1)
+        } else if entry.file_name() == sampler.as_str() {
+            continue;
+        } else {
+            mtime_ms(&meta)
+        };
+        newest = newest.max(t);
+    }
+    newest
+}
+
 fn mtime_ms(meta: &std::fs::Metadata) -> Option<i64> {
     meta.modified()
         .ok()
@@ -713,6 +766,40 @@ mod tests {
             tmp_path(&live_path(&d, g(7))),
             tmp_path(&finished_path(&d, g(7)))
         );
+    }
+
+    #[test]
+    fn the_app_activity_stamp_ignores_the_telemetry_sample_and_folder_times() {
+        use std::time::Duration;
+        let d = tmp();
+        let gen = d.join("gen");
+        let part = gen.join(crate::layout::PARTS_DIR).join("00000000000001");
+        std::fs::create_dir_all(&part).unwrap();
+        let log = part.join("log.bgsfile");
+        std::fs::write(&log, b"x").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(50))
+            .unwrap();
+        // A fresh sample and a fresh (otherwise empty) part: the worker's clock.
+        let next = gen.join(crate::layout::PARTS_DIR).join("00000000000002");
+        std::fs::create_dir_all(&next).unwrap();
+        std::fs::write(next.join("traces.system.bgsfile"), b"x").unwrap();
+        let now = crate::util::epoch_ms();
+        let got = last_app_activity(&gen).unwrap();
+        assert!((now - got - 50_000).abs() < 5_000, "the log file, 50 s ago");
+        // Other channels, including user traces, are the app's.
+        std::fs::write(next.join("traces.user.bgsfile"), b"x").unwrap();
+        assert!(now - last_app_activity(&gen).unwrap() < 5_000);
+        // Nothing but a sample is no app activity at all.
+        let only = d.join("only");
+        let p = only.join(crate::layout::PARTS_DIR).join("00000000000001");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("traces.system.bgsfile"), b"x").unwrap();
+        assert_eq!(last_app_activity(&only), None);
+        assert!(last_activity(&only).is_some());
     }
 
     #[test]

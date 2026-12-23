@@ -496,6 +496,70 @@ mod tests {
     }
 
     #[test]
+    fn the_workers_own_telemetry_sample_after_a_panic_has_a_longer_tail() {
+        use crate::health::SessionStatus;
+        // An aborting panic on Windows can take seconds to finish the process,
+        // and the capture worker samples telemetry and rotates parts meanwhile.
+        // That is the process dying, not the app carrying on: the panic still
+        // ended the session. App-driven capture after the same panic does not.
+        let dir = tmp();
+        let id = gid(1);
+        let gen = seed(&dir, id);
+        let crash = crash_dir(&dir, id);
+        let snapshot = crash.join(layout::PANIC_INFO_NAME);
+        let panicked = crate::util::epoch_ms() - 60_000;
+        PanicInfo {
+            reason: "fatal".into(),
+            file: None,
+            line: 0,
+            column: 0,
+            timestamp: panicked,
+            frames: Vec::new(),
+        }
+        .write_to(&snapshot)
+        .unwrap();
+        // Captured up to the panic, a minute ago.
+        let first = layout::part_dir(&gen, 1);
+        std::fs::create_dir_all(&first).unwrap();
+        let log = first.join("log.bgsfile");
+        std::fs::write(&log, b"x").unwrap();
+        set_mtime(&log, Duration::from_secs(60));
+        set_mtime(&first, Duration::from_secs(60));
+        let pending = PendingSession {
+            generation: id,
+            generation_dir: gen.clone(),
+            minidump: None,
+            crash_info: None,
+            panic_info: Some(snapshot),
+        };
+        assert_eq!(dead_status(&pending), SessionStatus::Crashed);
+
+        // Then only the worker's sample in a fresh part, 10 s after the panic.
+        let second = layout::part_dir(&gen, 2);
+        std::fs::create_dir_all(&second).unwrap();
+        let sample = second.join("traces.system.bgsfile");
+        std::fs::write(&sample, b"x").unwrap();
+        set_mtime(&sample, Duration::from_secs(50));
+        set_mtime(&second, Duration::from_secs(50));
+        assert_eq!(dead_status(&pending), SessionStatus::Crashed);
+        let report = build_report(&pending, crate::util::epoch_ms());
+        assert!(!String::from_utf8_lossy(&report.crash_json).contains("AppExit"));
+
+        // The app logging 10 s after the panic is a session that survived it.
+        let late = second.join("log.bgsfile");
+        std::fs::write(&late, b"x").unwrap();
+        set_mtime(&late, Duration::from_secs(50));
+        set_mtime(&second, Duration::from_secs(50));
+        assert_eq!(dead_status(&pending), SessionStatus::Abnormal);
+        std::fs::remove_file(&late).unwrap();
+
+        // And a worker that kept sampling 40 s after it is not a death throes.
+        set_mtime(&sample, Duration::from_secs(20));
+        set_mtime(&second, Duration::from_secs(20));
+        assert_eq!(dead_status(&pending), SessionStatus::Abnormal);
+    }
+
+    #[test]
     fn post_mortem_files_in_crash_do_not_move_the_last_activity_stamp() {
         use crate::health::SessionStatus;
         // A fresh `crash_exit.bgsfile` or `monitor_progress.bgsmeta`, newer than
