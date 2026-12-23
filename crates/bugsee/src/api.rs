@@ -141,11 +141,14 @@ impl Bugsee {
         check_fork();
         // Threads the SDK starts below (and later, and in a fork child) prepare
         // themselves for stack-overflow capture; see `Bugsee::prepare_current_thread`.
+        // (Cleared only once this launch has succeeded: a failed relaunch keeps the
+        // previous one's handler, recorder and hook.)
         #[cfg(feature = "native")]
-        bugsee_core::thread::set_prepare_hook(
-            (options.crash_signals.resolve() != crate::CrashSignals::NONE)
-                .then_some(bugsee_native::prepare_current_thread as fn() -> bool),
-        );
+        let capture_on = options.crash_signals.resolve() != crate::CrashSignals::NONE;
+        #[cfg(feature = "native")]
+        if capture_on {
+            bugsee_core::thread::set_prepare_hook(Some(bugsee_native::prepare_current_thread));
+        }
         // No writable directory is not an error: the recorder runs in memory so
         // handled errors still go out (see `DataDirSource`).
         let DataDirResolution {
@@ -254,6 +257,10 @@ impl Bugsee {
         }
 
         let recorder = Recorder::launch(config, transport)?;
+        #[cfg(feature = "native")]
+        if !capture_on {
+            bugsee_core::thread::set_prepare_hook(None);
+        }
         // Nothing can be recovered without a disk, so crash markers and panic
         // snapshots have nowhere to go.
         let persistent = recorder.storage_mode() == StorageMode::Disk;

@@ -28,7 +28,9 @@ fn expected() -> ThreadStack {
 
 #[test]
 fn prepare_current_thread_outcomes_and_launch_hook() {
-    // Valid before any launch, idempotent, on a thread Rust did not prepare.
+    // Valid before any launch, and idempotent. (A Rust-made thread already has
+    // std's own stack, so this checks the keep-what-exists path; the real mapping
+    // is covered by the C ABI tests on raw pthreads.)
     std::thread::spawn(|| {
         for _ in 0..3 {
             assert_eq!(Bugsee::prepare_current_thread(), expected());
@@ -57,5 +59,8 @@ fn prepare_current_thread_outcomes_and_launch_hook() {
     assert!(bugsee::core::thread::has_prepare_hook());
     assert_eq!(Bugsee::prepare_current_thread(), expected());
     drop(guard);
+    // A later launch with capture off takes the hook away again.
+    drop(launch(Some(CrashSignals::NONE)));
+    assert!(!bugsee::core::thread::has_prepare_hook());
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -15,26 +15,29 @@
 //! (a test in this crate fails on a stray spawn).
 
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::thread::JoinHandle;
 
 /// What a prepare hook looks like: runs on the thread being prepared, returns
 /// whether it now has an alternate signal stack.
 pub type PrepareHook = fn() -> bool;
 
-/// 0 = none; otherwise a `PrepareHook` as an address.
-static HOOK: AtomicUsize = AtomicUsize::new(0);
+/// Null = none; otherwise a `PrepareHook`.
+static HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Set (or clear) the hook run at the start of every SDK-owned thread. The
 /// facade sets it at launch when native crash capture is compiled in and enabled.
 /// Threads already running keep what they have.
 pub fn set_prepare_hook(hook: Option<PrepareHook>) {
-    HOOK.store(hook.map_or(0, |f| f as usize), Ordering::SeqCst);
+    HOOK.store(
+        hook.map_or(core::ptr::null_mut(), |f| f as *mut ()),
+        Ordering::SeqCst,
+    );
 }
 
 /// Whether a prepare hook is registered.
 pub fn has_prepare_hook() -> bool {
-    HOOK.load(Ordering::SeqCst) != 0
+    !HOOK.load(Ordering::SeqCst).is_null()
 }
 
 /// Run the registered hook for the calling thread, if there is one. Called by
@@ -42,10 +45,10 @@ pub fn has_prepare_hook() -> bool {
 /// other means.
 pub fn prepare_sdk_thread() {
     let raw = HOOK.load(Ordering::SeqCst);
-    if raw != 0 {
-        // SAFETY: the only non-zero values stored are `PrepareHook` addresses
-        // (see `set_prepare_hook`), and a function pointer has the size of usize.
-        let hook = unsafe { core::mem::transmute::<usize, PrepareHook>(raw) };
+    if !raw.is_null() {
+        // SAFETY: the only non-null values stored are `PrepareHook` pointers
+        // (see `set_prepare_hook`).
+        let hook = unsafe { core::mem::transmute::<*mut (), PrepareHook>(raw) };
         let _ = hook();
     }
 }
@@ -95,14 +98,32 @@ mod tests {
                 scan(&path, stray);
             } else if path.extension().is_some_and(|e| e == "rs") {
                 let text = std::fs::read_to_string(&path).unwrap();
-                // Code before the file's test module only.
-                let body = text.split("#[cfg(test)]").next().unwrap_or("");
-                for (n, line) in body.lines().enumerate() {
+                let mut skip_until: Option<String> = None;
+                let lines: Vec<&str> = text.lines().collect();
+                for (n, line) in lines.iter().enumerate() {
+                    if let Some(end) = &skip_until {
+                        if *line == end.as_str() {
+                            skip_until = None;
+                        }
+                        continue;
+                    }
                     let l = line.trim_start();
+                    // A test module is skipped whole.
+                    if l == "#[cfg(test)]" {
+                        let next = lines.get(n + 1).map_or("", |x| x.trim_start());
+                        if next.starts_with("mod ") && next.ends_with('{') {
+                            let indent = &line[..line.len() - l.len()];
+                            skip_until = Some(format!("{indent}}}"));
+                        }
+                        continue;
+                    }
                     if l.starts_with("//") {
                         continue;
                     }
-                    if l.contains("thread::Builder::new") || l.contains("thread::spawn(") {
+                    if l.contains("thread::Builder")
+                        || l.contains("thread::spawn(")
+                        || l.contains("thread::scope(")
+                    {
                         let name = path.file_name().unwrap().to_string_lossy();
                         if name != "thread.rs" {
                             stray.push(format!("{name}:{}", n + 1));

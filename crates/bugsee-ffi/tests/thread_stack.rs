@@ -12,13 +12,12 @@
 //! (this test binary, re-run with an environment variable) that launches the SDK
 //! through the C ABI and overflows the stack of a raw pthread.
 
-use std::ffi::CString;
-
 use bugsee_ffi::*;
 
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use std::ffi::CString;
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;

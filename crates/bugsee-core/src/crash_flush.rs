@@ -577,19 +577,17 @@ mod imp {
         }
         // Raw handles are not `Send`; carry them as integers.
         let (wake, ack) = (wake as usize, ack as usize);
-        std::thread::Builder::new()
-            .name("bugsee-crash-flush".into())
-            .spawn(move || {
-                let _me = super::register_pipeline_thread();
-                super::HELPER_THREAD.store(thread_id(), Ordering::Release);
-                loop {
-                    // SAFETY: waits on an event that is never closed.
-                    if unsafe { WaitForSingleObject(wake as Handle, u32::MAX) } != WAIT_OBJECT_0 {
-                        break;
-                    }
-                    serve_request();
+        crate::thread::spawn_sdk_thread("bugsee-crash-flush", move || {
+            let _me = super::register_pipeline_thread();
+            super::HELPER_THREAD.store(thread_id(), Ordering::Release);
+            loop {
+                // SAFETY: waits on an event that is never closed.
+                if unsafe { WaitForSingleObject(wake as Handle, u32::MAX) } != WAIT_OBJECT_0 {
+                    break;
                 }
-            })?;
+                serve_request();
+            }
+        })?;
         ACK.store(ack, Ordering::Release);
         WAKE.store(wake, Ordering::Release);
         Ok(())
