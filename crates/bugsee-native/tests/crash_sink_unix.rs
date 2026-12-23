@@ -630,6 +630,30 @@ fn run_as_child_if_requested() {
             let _handler = install(Some(Outcome::Done));
             fault_on_null();
         }
+        // A SIGSEGV that was only sent, with nobody else handling it: still a
+        // crash, but recorded as a sent signal and not as a fault.
+        #[cfg(not(all(target_vendor = "apple", target_arch = "x86_64")))]
+        "sent_segv_no_host" => {
+            put_default_back();
+            let _handler = install(Some(Outcome::Done));
+            // SAFETY: raises a signal at ourselves.
+            unsafe { libc::raise(libc::SIGSEGV) };
+            std::process::exit(SURVIVED);
+        }
+        // A sent SIGSEGV while the previous disposition is "ignore": dropped, not a
+        // crash (a real fault cannot be ignored).
+        #[cfg(not(all(target_vendor = "apple", target_arch = "x86_64")))]
+        "sent_segv_ignored" => {
+            // SAFETY: plain sigaction calls.
+            unsafe {
+                libc::signal(libc::SIGSEGV, libc::SIG_IGN);
+                libc::signal(libc::SIGBUS, libc::SIG_IGN);
+            }
+            let _handler = install(Some(Outcome::Done));
+            // SAFETY: raises a signal at ourselves.
+            unsafe { libc::raise(libc::SIGSEGV) };
+            std::process::exit(SURVIVED);
+        }
         "fatal_primary_only" => {
             let _handler = install(None);
             fault_on_null();
@@ -998,6 +1022,25 @@ fn unix_sink_sequences() {
     assert!(run.died_of_fault(), "{:?}", run.status);
     assert_eq!(run.log, FATAL);
     assert!(run.frame_lines() > 1, "{:?}", run.marker);
+
+    // A signal that was only sent is reported as one, not as a fault (Apple
+    // arm64 proves it from the saved exception state; Apple x86_64 cannot).
+    #[cfg(not(all(target_vendor = "apple", target_arch = "x86_64")))]
+    {
+        let run = run_child("sent_segv_no_host");
+        assert!(run.died_of_fault(), "{:?}", run.status);
+        assert!(
+            run.events
+                .iter()
+                .any(|e| e.starts_with("commit Signal SentSignal ") && e.ends_with("signo=11")),
+            "{:?}",
+            run.events
+        );
+        // Ignored before us, a sent signal is dropped without a report.
+        let run = run_child("sent_segv_ignored");
+        assert_eq!(run.status.code(), Some(SURVIVED), "{:?}", run.status);
+        assert!(!run.marker.contains("signal="), "{:?}", run.marker);
+    }
 
     // A secondary that failed or gave up is the same sequence as one that sent.
     for kind in ["fatal_unhosted_failed", "fatal_unhosted_timed_out"] {
