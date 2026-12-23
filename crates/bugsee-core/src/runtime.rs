@@ -1855,6 +1855,9 @@ fn install_crash_flush(
                 }
                 std::thread::yield_now();
             };
+            if entries.is_empty() {
+                return true;
+            }
             shared.queued.fetch_sub(entries.len(), Ordering::Relaxed);
             let Ok(mut out) = crate::capture::store::Salvage::open(&parts_root) else {
                 return false;

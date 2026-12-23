@@ -19,7 +19,7 @@
 //!
 //! # What this does
 //!
-//! A fatal-crash handler cannot take the channel lock, allocate, or serialize
+//! A fatal-crash handler cannot take the queue locks, allocate, or serialize
 //! (the faulting thread may hold the allocator or the lock). So it does not
 //! touch the queue at all. It performs one `write(2)` / `SetEvent` on a
 //! process-wide wake handle created at first launch, then waits for an atomic
@@ -61,7 +61,8 @@
 //! What the worker had already taken from the tail when it faulted is lost, and so
 //! is any queued message that is not a capture entry (a report, a snapshot
 //! request): the worker that would have served it is gone. A worker that faulted
-//! holding the tail lock leaves nothing salvageable (the helper never waits). A fault on the helper itself skips the
+//! holding the tail lock leaves nothing salvageable (the helper retries it
+//! briefly, then gives up). A fault on the helper itself skips the
 //! wait: nothing else can serve it.
 //!
 //! # The dying flag
@@ -77,8 +78,8 @@
 //!   producer) but depends on the allocator being alive (and, apart from a fault
 //!   on the worker itself, on the worker). A fault that corrupts the heap forfeits
 //!   the flush.
-//!   A fault on the helper thread skips the wait entirely, and one on the
-//!   registered worker is served by salvage (above), which needs the allocator
+//!   A fault on the helper thread (or on another recorder's worker) skips the
+//!   wait entirely, and one on the registered worker is served by salvage (above), which needs the allocator
 //!   and the filesystem.
 //! * Entries are flushed to the OS page cache like every other append; this
 //!   survives the process dying, not the machine.
@@ -248,9 +249,13 @@ impl Drop for CrashFlush {
     }
 }
 
-/// The current flush target, for the helper thread.
-fn current_target() -> Option<Arc<Target>> {
-    STATE.lock().target.as_ref().map(|(_, t)| Arc::clone(t))
+/// The current flush target and whether its worker has faulted, for the helper
+/// thread. Read together under the lock that serialises binding, so a re-install
+/// cannot pair one target with the other's fault.
+fn current_target() -> Option<(Arc<Target>, bool)> {
+    let st = STATE.lock();
+    let t = st.target.as_ref().map(|(_, t)| Arc::clone(t))?;
+    Some((t, worker_faulted()))
 }
 
 /// Marks the current thread as part of the capture pipeline for its lifetime.
@@ -304,7 +309,7 @@ pub fn is_dying() -> bool {
     DYING.load(Ordering::Acquire)
 }
 
-/// Clear the dying flag. Tests only.
+/// Clear the dying flag and the worker-fault state. Tests only.
 #[doc(hidden)]
 pub fn reset_dying_for_test() {
     DYING.store(false, Ordering::Release);
@@ -324,7 +329,7 @@ pub fn flush_for_crash(budget: Duration) -> bool {
     }
     if on_target_worker() {
         // The worker faulted: it cannot answer a flush. Have the helper salvage
-        // its channel instead (see the module docs).
+        // its tail instead (see the module docs).
         WORKER_FAULTED.store(imp::thread_id(), Ordering::Release);
     } else if on_pipeline_thread() {
         // A worker of some other pipeline: it is alive, and a salvage would race it.
@@ -355,9 +360,8 @@ fn serve_request() {
     if target <= ACKED.load(Ordering::Acquire) {
         return;
     }
-    let salvage = worker_faulted();
     let ok = match current_target() {
-        Some(t) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Some((t, salvage)) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             match (salvage, &t.salvage) {
                 (true, Some(f)) => f(),
                 (true, None) => false,

@@ -186,6 +186,18 @@ impl TelemetrySampler for FaultingWorker {
 /// still stuck (it never ran again).
 #[test]
 fn a_fault_on_the_worker_still_saves_what_was_queued() {
+    fault_on_the_worker(false);
+}
+
+/// The same, with a normal flush already waiting on the (about to be dead)
+/// worker: the helper must give that wait up and serve the salvage in time,
+/// well inside the helper's own 10 s ack timeout.
+#[test]
+fn a_fault_on_the_worker_during_a_normal_flush_still_salvages() {
+    fault_on_the_worker(true);
+}
+
+fn fault_on_the_worker(flush_already_waiting: bool) {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     bugsee_core::crash_flush::reset_dying_for_test();
     let dir = TempDir::new();
@@ -217,6 +229,12 @@ fn a_fault_on_the_worker_still_saves_what_was_queued() {
     for i in 0..N {
         recorder.capture(event(i));
     }
+    let pending = flush_already_waiting
+        .then(|| std::thread::spawn(|| flush_in_flight(Duration::from_secs(60))));
+    if pending.is_some() {
+        // Let the helper pick the request up and block on the parked worker.
+        std::thread::sleep(Duration::from_millis(300));
+    }
     go.store(true, Ordering::SeqCst);
     let deadline = Instant::now() + Duration::from_secs(60);
     while !handled.load(Ordering::SeqCst) {
@@ -230,6 +248,10 @@ fn a_fault_on_the_worker_still_saves_what_was_queued() {
     // The worker is still stuck in its handler: only the helper wrote these.
     assert_eq!(records_on_disk(&dir.0), N, "all {N} salvaged");
     release.store(true, Ordering::SeqCst);
+    if let Some(p) = pending {
+        // The earlier request is covered by the salvage's ack.
+        assert!(p.join().unwrap(), "the waiting flush was confirmed too");
+    }
     bugsee_core::crash_flush::reset_dying_for_test();
     drop(recorder);
 }
