@@ -479,7 +479,15 @@ pub fn guard<R>(f: impl FnOnce() -> R) -> std::thread::Result<R> {
     GUARD_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
 
     match result {
-        Ok(value) => Ok(value),
+        Ok(value) => {
+            // A nested panic the closure caught itself (a plain `catch_unwind`)
+            // left its own context and snapshot behind: the outer panic's are put
+            // back.
+            if let Some(mut outer) = outer {
+                outer.restore_after_return();
+            }
+            Ok(value)
+        }
         Err(payload) => {
             report_caught(&payload, outer);
             Err(payload)
@@ -497,6 +505,11 @@ struct OuterPanic {
     hook_ran: bool,
     /// The outer panic's identity (see [`LAST_PANIC_KEY`]), put back afterwards.
     key: Option<CapturedContext>,
+    /// The outer panic's captured context (location and frames), which a guard that
+    /// reports the nested panic would otherwise take and overwrite. Put back
+    /// afterwards, so an enclosing guard reports the outer panic with its own
+    /// location and frames. The two reports stay independent.
+    context: Option<CapturedContext>,
 }
 
 impl OuterPanic {
@@ -511,10 +524,75 @@ impl OuterPanic {
             .try_with(|slot| slot.try_borrow().ok().and_then(|k| k.clone()))
             .unwrap_or(None);
         let snapshot = owned_snapshot(on_disk, key.as_ref());
+        // Taken, not copied: it is put back on every path out of the guard.
+        let context = LAST_PANIC
+            .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut c| c.take()))
+            .unwrap_or(None);
         OuterPanic {
             snapshot,
             key,
+            context,
             hook_ran: panicked_before_on_this_thread(),
+        }
+    }
+}
+
+impl OuterPanic {
+    /// Put the outer panic back after the guarded closure returned normally: the
+    /// snapshot too, when a nested panic that the closure caught itself replaced it.
+    fn restore_after_return(&mut self) {
+        let caught_key = LAST_PANIC_KEY
+            .try_with(|slot| slot.try_borrow().ok().and_then(|k| k.clone()))
+            .unwrap_or(None);
+        if let Some(kept) = &self.snapshot {
+            if let Some(path) = current_snapshot_path(&SNAPSHOT_PATH.lock()) {
+                let on_disk = PanicInfo::read_from(path);
+                // Nothing to do while the file still is the outer panic's own: the
+                // same panic, and not a later one raised from the same place (the
+                // time tells them apart).
+                let untouched = match (&on_disk, &self.key) {
+                    (Some(d), Some(k)) => is_snapshot_of(d, k) && d.timestamp == kept.timestamp,
+                    _ => false,
+                };
+                if !untouched {
+                    put_back_snapshot(path, kept, on_disk.as_ref(), caught_key.as_ref());
+                }
+            }
+        }
+        self.restore_in_memory();
+    }
+
+    /// Put the outer panic's in-memory identity and context back, over whatever a
+    /// nested panic (caught here or inside the guarded closure) left.
+    fn restore_in_memory(&mut self) {
+        let key = self.key.take();
+        let context = self.context.take();
+        let _ = LAST_PANIC_KEY.try_with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                *slot = key;
+            }
+        });
+        let _ = LAST_PANIC.try_with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                *slot = context;
+            }
+        });
+    }
+}
+
+/// Write the outer panic's snapshot `kept` back to `path` when [`may_restore_outer`]
+/// allows it over `on_disk` (`caught`: the nested panic's identity).
+fn put_back_snapshot(
+    path: &std::path::Path,
+    kept: &PanicInfo,
+    on_disk: Option<&PanicInfo>,
+    caught: Option<&CapturedContext>,
+) {
+    if may_restore_outer(on_disk, caught) {
+        // Neither write landing leaves the nested panic's snapshot, which would
+        // name a panic that was caught: delete it, as without an outer panic.
+        if kept.write_to(path).is_err() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -563,23 +641,20 @@ where
         })
 }
 
-fn report_caught(payload: &(dyn std::any::Any + Send), outer: Option<OuterPanic>) {
+fn report_caught(payload: &(dyn std::any::Any + Send), mut outer: Option<OuterPanic>) {
     HOOK_RAN.with(|ran| ran.set(outer.as_ref().is_some_and(|o| o.hook_ran)));
     // The caught panic's identity, read before the outer one is put back below.
     // Unlike `ctx` it is still there when an inner guard consumed that.
     let caught_key = LAST_PANIC_KEY
         .try_with(|slot| slot.try_borrow().ok().and_then(|k| k.clone()))
         .unwrap_or(None);
-    if let Some(o) = &outer {
-        // The nested panic's hook replaced the outer panic's identity; a later
-        // guard in the same unwind needs it.
-        let _ = LAST_PANIC_KEY.try_with(|slot| {
-            if let Ok(mut slot) = slot.try_borrow_mut() {
-                *slot = o.key.clone();
-            }
-        });
-    }
     let ctx = LAST_PANIC.with(|slot| slot.borrow_mut().take());
+    // The nested panic's hook replaced the outer panic's identity and context; a
+    // later guard in the same unwind, or an enclosing guard that catches the outer
+    // panic, needs them.
+    if let Some(o) = outer.as_mut() {
+        o.restore_in_memory();
+    }
 
     // The observer persists a snapshot for EVERY panic (it can't know at hook
     // time whether the panic will be caught). Since this panic was contained,
@@ -596,14 +671,7 @@ fn report_caught(payload: &(dyn std::any::Any + Send), outer: Option<OuterPanic>
         match outer.as_ref().and_then(|o| o.snapshot.as_ref()) {
             Some(kept) => {
                 let caught = caught_key.as_ref().or(ctx.as_ref());
-                if may_restore_outer(PanicInfo::read_from(path).as_ref(), caught) {
-                    // Neither write landing leaves the nested panic's snapshot, which
-                    // would name a panic that was caught: delete it, as without an
-                    // outer panic.
-                    if kept.write_to(path).is_err() {
-                        let _ = std::fs::remove_file(path);
-                    }
-                }
+                put_back_snapshot(path, kept, PanicInfo::read_from(path).as_ref(), caught);
             }
             None => {
                 let _ = std::fs::remove_file(path);
@@ -695,12 +763,23 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    /// A report's reason, file, line and number of frames.
+    type Detail = (String, Option<String>, u32, usize);
+
     #[derive(Default)]
     struct Collector {
         reports: Mutex<Vec<(String, bool, Option<String>)>>,
+        /// Per report: reason, file, line, number of frames.
+        details: Mutex<Vec<Detail>>,
     }
     impl PanicReporter for Collector {
         fn report_panic(&self, report: PanicReport) {
+            self.details.lock().unwrap().push((
+                report.reason.clone(),
+                report.file.clone(),
+                report.line,
+                report.frames.len(),
+            ));
             self.reports
                 .lock()
                 .unwrap()
@@ -989,6 +1068,106 @@ mod tests {
         assert!(owned_snapshot(Some(snap("other thread")), Some(&ctx)).is_none());
         assert!(owned_snapshot(Some(snap("outer")), None).is_none());
         assert!(owned_snapshot(None, Some(&ctx)).is_none());
+    }
+
+    /// The one report whose reason contains `needle`: its file, line and frames.
+    fn detail(c: &Collector, needle: &str) -> Detail {
+        let found: Vec<_> = c
+            .details
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|d| d.0.contains(needle))
+            .cloned()
+            .collect();
+        assert_eq!(found.len(), 1, "exactly one report for {needle}: {found:?}");
+        found[0].clone()
+    }
+
+    /// The line a `panic!("... {}", line!())` was raised on, from its reason.
+    fn line_in(reason: &str) -> u32 {
+        reason.rsplit(' ').next().unwrap().parse().unwrap()
+    }
+
+    /// A destructor holding a guard that catches a panic of its own.
+    struct PanicsInAGuard(&'static str);
+    impl Drop for PanicsInAGuard {
+        fn drop(&mut self) {
+            let name = self.0;
+            let _ = guard(|| panic!("{name} {}", line!()));
+        }
+    }
+
+    /// The outer panic, caught by an enclosing guard after a nested guard caught a
+    /// panic during its unwind, is reported with its own location and frames; the
+    /// nested panic is a second, independent report with its own.
+    #[test]
+    fn an_outer_panic_keeps_its_context_across_a_nested_guard() {
+        let c = collector();
+        let _ = guard(|| {
+            let _d = PanicsInAGuard("ctx-nested-a");
+            panic!("ctx-outer-a {}", line!())
+        });
+        let outer = detail(&c, "ctx-outer-a");
+        let nested = detail(&c, "ctx-nested-a");
+        assert!(outer.1.is_some(), "the outer panic keeps its file");
+        assert_eq!(outer.2, line_in(&outer.0), "and its line");
+        assert!(outer.3 > 0, "and its frames");
+        assert_eq!(nested.2, line_in(&nested.0), "the nested one has its own");
+        assert_ne!(outer.2, nested.2);
+        assert!(nested.3 > 0);
+        for r in [&outer.0, &nested.0] {
+            assert!(matching(&c, r).iter().all(|(_, handled, _)| *handled));
+        }
+    }
+
+    /// A guard nested inside another guard, during an unwind: each panic is
+    /// reported with its own context, and the outermost is not lost.
+    #[test]
+    fn a_guard_nested_in_a_guard_during_an_unwind_keeps_every_context() {
+        struct MiddleGuard;
+        impl Drop for MiddleGuard {
+            fn drop(&mut self) {
+                let _ = guard(|| {
+                    let _inner = PanicsInAGuard("ctx-inner-b");
+                    panic!("ctx-middle-b {}", line!())
+                });
+            }
+        }
+        let c = collector();
+        let _ = guard(|| {
+            let _d = MiddleGuard;
+            panic!("ctx-outer-b {}", line!())
+        });
+        for name in ["ctx-outer-b", "ctx-middle-b", "ctx-inner-b"] {
+            let d = detail(&c, name);
+            assert!(d.1.is_some(), "{name} keeps its file");
+            assert_eq!(d.2, line_in(&d.0), "{name} keeps its line");
+            assert!(d.3 > 0, "{name} keeps its frames");
+        }
+    }
+
+    /// A nested panic the guarded closure catches by itself (a plain
+    /// `catch_unwind`) does not replace the outer panic's context either.
+    #[test]
+    fn a_nested_panic_caught_without_a_guard_leaves_the_outer_context_alone() {
+        struct CatchesPlainly;
+        impl Drop for CatchesPlainly {
+            fn drop(&mut self) {
+                let _ = guard(|| {
+                    let _ = panic::catch_unwind(|| panic!("ctx-plain-c {}", line!()));
+                });
+            }
+        }
+        let c = collector();
+        let _ = guard(|| {
+            let _d = CatchesPlainly;
+            panic!("ctx-outer-c {}", line!())
+        });
+        let outer = detail(&c, "ctx-outer-c");
+        assert_eq!(outer.2, line_in(&outer.0), "the outer panic's own line");
+        assert!(outer.3 > 0);
+        assert!(matching(&c, "ctx-plain-c").is_empty(), "never reported");
     }
 
     #[test]
