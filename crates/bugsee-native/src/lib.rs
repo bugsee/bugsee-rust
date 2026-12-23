@@ -2762,8 +2762,8 @@ mod imp {
         }
         /// Per thread: the PC of the last fault a host returned from without doing
         /// anything, and how many times in a row that has happened. One such return
-        /// is normal (a swallowed `raise`, which macOS delivers looking exactly like
-        /// a fault); the same fault coming straight back is a loop. Per thread, so
+        /// is normal (a swallowed `raise`, which Apple x86_64 delivers looking exactly
+        /// like a fault); the same fault coming straight back is a loop. Per thread, so
         /// a recovery elsewhere cannot cancel another thread's count.
         struct NoopSlot {
             tid: AtomicI32,
@@ -3983,7 +3983,17 @@ mod imp {
             unsafe {
                 let mut cur: libc::sigaction = core::mem::zeroed();
                 let ok = libc::sigaction(sig, core::ptr::null(), &mut cur) == 0;
-                ok && cur.sa_sigaction == libc::SIG_DFL && !is_sent(info, uc)
+                if !ok || cur.sa_sigaction != libc::SIG_DFL {
+                    return false;
+                }
+                // A sent signal the host merely swallowed is over. One it put the
+                // default back for and sent again is pending (blocked while this
+                // handler runs) and ends the process as soon as the handler returns.
+                if !is_sent(info, uc) {
+                    return true;
+                }
+                let mut pending: libc::sigset_t = core::mem::zeroed();
+                libc::sigpending(&mut pending) == 0 && libc::sigismember(&pending, sig) == 1
             }
         }
 

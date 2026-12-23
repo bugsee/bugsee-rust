@@ -58,15 +58,21 @@ extern "C" fn swallowing_host(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut l
 
 /// A runtime that answers a signal it did not expect by putting the default
 /// action back and returning: for a signal that was only SENT, that swallows it.
-extern "C" fn resetting_host(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+extern "C" fn resetting_host(sig: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
     // SAFETY: async-signal-safe calls only.
     unsafe {
         let mut dfl: libc::sigaction = std::mem::zeroed();
         dfl.sa_sigaction = libc::SIG_DFL;
         libc::sigaction(libc::SIGSEGV, &dfl, std::ptr::null_mut());
         libc::sigaction(libc::SIGBUS, &dfl, std::ptr::null_mut());
+        if RERAISE.load(std::sync::atomic::Ordering::SeqCst) {
+            // Sent again under the default action: ends the process when we return.
+            libc::raise(sig);
+        }
     }
 }
+
+static RERAISE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A one-shot (`SA_RESETHAND`) crash logger: notes the fault and returns without
 /// fixing anything. Run by the kernel, it is gone after the first fault and the
@@ -403,7 +409,11 @@ fn child() {
         }
         // A signal that was only SENT, swallowed by the host putting the default
         // action back (not by returning: that is "sent_and_swallowed").
-        "sent_and_reset" => {
+        "sent_and_reset" | "sent_and_reset_reraised" => {
+            RERAISE.store(
+                kind == "sent_and_reset_reraised",
+                std::sync::atomic::Ordering::SeqCst,
+            );
             // SAFETY: zeroed + filled sigaction.
             unsafe {
                 let mut sa: libc::sigaction = std::mem::zeroed();
@@ -840,6 +850,24 @@ fn a_sent_signal_the_host_swallows_by_resetting_the_default_leaves_no_marker() {
         "stdout={stdout} marker={marker:?}"
     );
     assert!(out.status.success(), "{:?}", out.status);
+}
+
+// The same host also sends the signal again under the default action: that ends
+// the process, so it is a crash and keeps its report.
+#[cfg(not(all(target_vendor = "apple", target_arch = "x86_64")))]
+#[test]
+fn a_sent_signal_the_host_resets_and_sends_again_is_still_reported() {
+    child();
+    let (out, marker) = run(
+        "sent_and_reset_reraised",
+        "a_sent_signal_the_host_resets_and_sends_again_is_still_reported",
+    );
+    assert!(
+        matches!(out.status.signal(), Some(libc::SIGSEGV | libc::SIGBUS)),
+        "{:?}",
+        out.status
+    );
+    assert!(marker.contains("signal=11"), "{marker:?}");
 }
 
 // Linux/Android only: macOS refuses an alternate stack under 32 KiB, and its
