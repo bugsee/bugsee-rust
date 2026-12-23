@@ -449,6 +449,11 @@ pub fn guard<R>(f: impl FnOnce() -> R) -> std::thread::Result<R> {
     // ALSO report the panic inline (which would double-report it — once as
     // uncaught from the hook, once as handled from here). Restored on every
     // path, including the unwinding one.
+    //
+    // A guard entered from a destructor that runs while another panic unwinds is
+    // nested in that panic: what the outer panic left behind is kept aside, so a
+    // panic caught here cannot take it with it.
+    let outer = std::thread::panicking().then(OuterPanic::capture);
     GUARD_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
     let result = panic::catch_unwind(AssertUnwindSafe(f));
     GUARD_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
@@ -456,10 +461,62 @@ pub fn guard<R>(f: impl FnOnce() -> R) -> std::thread::Result<R> {
     match result {
         Ok(value) => Ok(value),
         Err(payload) => {
-            report_caught(&payload);
+            report_caught(&payload, outer);
             Err(payload)
         }
     }
+}
+
+/// What a panic that is still unwinding has left behind, kept aside by a [`guard`]
+/// entered while it unwinds (from a destructor), so the guard can put it back
+/// after it catches a panic of its own.
+struct OuterPanic {
+    /// The panic's snapshot, as it was on disk when the guard was entered.
+    snapshot: Option<PanicInfo>,
+    /// Whether the hook had run on this thread (see [`HOOK_RAN`]).
+    hook_ran: bool,
+}
+
+impl OuterPanic {
+    fn capture() -> OuterPanic {
+        // Blocking lock, as in `report_caught`: nothing on this path runs inside
+        // the panic hook.
+        let snapshot = current_snapshot_path(&SNAPSHOT_PATH.lock())
+            .and_then(|path| PanicInfo::read_from(path));
+        OuterPanic {
+            snapshot,
+            hook_ran: panicked_before_on_this_thread(),
+        }
+    }
+}
+
+/// Whether the outer panic's snapshot may be written back over what is on disk
+/// after a guard caught a nested panic (`ctx`, `None` when the hook could not
+/// store its context).
+///
+/// Yes when the file is gone, or is the caught panic's own snapshot, or cannot be
+/// attributed because the context is missing: the outer panic is known to be
+/// unwinding, so it is the likelier fate. No when the file is another panic's
+/// snapshot, or exists but cannot be parsed (a torn write is left as it is).
+fn may_restore_outer(
+    on_disk: Option<&PanicInfo>,
+    exists: bool,
+    ctx: Option<&CapturedContext>,
+) -> bool {
+    match (on_disk, ctx) {
+        (None, _) => !exists,
+        (Some(_), None) => true,
+        (Some(d), Some(c)) => is_snapshot_of(d, c),
+    }
+}
+
+/// Whether `on_disk` is the snapshot of the caught panic `ctx`, so deleting or
+/// replacing it takes nothing from anyone else.
+fn is_snapshot_of(on_disk: &PanicInfo, ctx: &CapturedContext) -> bool {
+    on_disk.reason == ctx.reason
+        && on_disk.file == ctx.file
+        && on_disk.line == ctx.line
+        && on_disk.column == ctx.column
 }
 
 /// Spawn an SDK-owned thread whose root contains any panic (reported as
@@ -475,8 +532,8 @@ where
         })
 }
 
-fn report_caught(payload: &(dyn std::any::Any + Send)) {
-    HOOK_RAN.with(|ran| ran.set(false));
+fn report_caught(payload: &(dyn std::any::Any + Send), outer: Option<OuterPanic>) {
+    HOOK_RAN.with(|ran| ran.set(outer.as_ref().is_some_and(|o| o.hook_ran)));
     let ctx = LAST_PANIC.with(|slot| slot.borrow_mut().take());
 
     // The observer persists a snapshot for EVERY panic (it can't know at hook
@@ -486,8 +543,25 @@ fn report_caught(payload: &(dyn std::any::Any + Send)) {
     // self-deadlock): this runs AFTER `catch_unwind` returns — the panic has
     // fully unwound and released any locks — so a spuriously-lost `try_lock` race
     // must not silently skip the cleanup and strand a stale snapshot.
+    //
+    // Inside a panic that is still unwinding (`outer`), the snapshot this panic
+    // replaced was that outer panic's, and the process may yet die of it: put it
+    // back instead. A snapshot some other panic wrote meanwhile is left alone.
     if let Some(path) = current_snapshot_path(&SNAPSHOT_PATH.lock()) {
-        let _ = std::fs::remove_file(path);
+        match outer.as_ref().and_then(|o| o.snapshot.as_ref()) {
+            Some(kept) => {
+                if may_restore_outer(
+                    PanicInfo::read_from(path).as_ref(),
+                    path.exists(),
+                    ctx.as_ref(),
+                ) {
+                    let _ = kept.write_to(path);
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 
     let Some(reporter) = REPORTER.get() else {
@@ -816,6 +890,36 @@ mod tests {
         assert!(!should_skip_notice(r, Some("src/lib.rs"), true, || true));
         // An ordinary panic never looks for the snapshot.
         assert!(!should_skip_notice("boom", core, true, || unreachable!()));
+    }
+
+    #[test]
+    fn a_caught_panic_owns_only_its_own_snapshot() {
+        let ctx = CapturedContext {
+            reason: "nested".into(),
+            file: Some("a.rs".into()),
+            line: 4,
+            column: 9,
+            frames: Vec::new(),
+        };
+        let mut on_disk = PanicInfo {
+            reason: "nested".into(),
+            file: Some("a.rs".into()),
+            line: 4,
+            column: 9,
+            timestamp: 1,
+            frames: Vec::new(),
+        };
+        assert!(is_snapshot_of(&on_disk, &ctx));
+        on_disk.line = 5;
+        assert!(!is_snapshot_of(&on_disk, &ctx), "another location");
+        on_disk.line = 4;
+        assert!(may_restore_outer(Some(&on_disk), true, Some(&ctx)));
+        assert!(may_restore_outer(None, false, Some(&ctx)), "deleted");
+        assert!(!may_restore_outer(None, true, Some(&ctx)), "unreadable");
+        assert!(may_restore_outer(Some(&on_disk), true, None), "no context");
+        on_disk.reason = "outer".into();
+        assert!(!is_snapshot_of(&on_disk, &ctx), "another panic");
+        assert!(!may_restore_outer(Some(&on_disk), true, Some(&ctx)));
     }
 
     #[test]
