@@ -1634,13 +1634,15 @@ mod imp {
                     });
                     // ... but a later one at 5000 or above proves both dead.
                     let again = claim(5000, 0x2000);
-                    assert!(again == outer || again == inner);
-                    assert!(
+                    assert_ne!(again, NONE);
+                    let me = unsafe { libc::pthread_self() } as usize;
+                    assert_eq!(
                         SLOTS
                             .iter()
-                            .filter(|s| s.owner.load(Ordering::Acquire) != 0)
-                            .count()
-                            <= 1
+                            .filter(|s| s.owner.load(Ordering::Acquire) == me)
+                            .count(),
+                        1,
+                        "only the new activation holds a slot"
                     );
                     SLOTS[again].owner.store(0, Ordering::Release);
                 })
@@ -5954,7 +5956,12 @@ mod imp {
             }
             // On a pivot the entry stack was too small for the phases, and the
             // pivot has all the room the unwind needs: the host that then aborts
-            // from its handler finds the report complete.
+            // from its handler, or a second thread whose fault ends the process
+            // first, finds the report complete. The price is that a fault the host
+            // recovers on such a thread also pays an unwind and a marker append
+            // (deleted again afterwards), as it already did on a larger alternate
+            // stack; a thread whose stack was too small even for that used to skip
+            // it, and with it the report.
             if on_pivot() {
                 return true;
             }
