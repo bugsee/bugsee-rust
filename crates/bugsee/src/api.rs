@@ -1181,15 +1181,18 @@ extern "C" fn early_end_at_exit() {
 /// unregister it; it consults [`EARLY_EXIT_HOOK`]).
 #[cfg(unix)]
 fn register_early_exit_hook() {
-    // `Once`: a concurrent caller waits until the handler is installed.
-    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    // An atomic, not a `Once`: a `fork` taken while another thread is inside the
+    // registration would leave a child waiting forever on a thread that does not
+    // exist there. A start racing the first one may return before the handler is
+    // installed; an exit in that gap reads as abnormal, the safe side.
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
     EARLY_EXIT_PID.store(std::process::id(), Ordering::SeqCst);
-    REGISTERED.call_once(|| {
+    if !REGISTERED.swap(true, Ordering::SeqCst) {
         // SAFETY: registering a plain `extern "C"` function.
         unsafe {
             atexit(early_end_at_exit);
         }
-    });
+    }
 }
 
 #[cfg(windows)]
