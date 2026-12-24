@@ -125,7 +125,10 @@ pub const fn ack_budget(reserve: Duration) -> Duration {
 ///
 /// A chained host handler runs with its own `sa_mask` blocked, and `SA_NODEFER`
 /// is honoured for `QUIT` and `PIPE`: a host that raises the signal again from
-/// inside its handler gets the nested delivery there. The fault signals (and
+/// inside its handler gets the nested delivery there (a host that does so to end
+/// the process, resetting the default and raising it again, ends it inside its own
+/// handler: the report of that `QUIT` or `PIPE` is then the header alone, as the
+/// SDK never gets to finish it). The fault signals (and
 /// `SYS`) keep the plain chaining, which leaves the signal blocked while the host
 /// runs: a known limit, tracked in #218.
 ///

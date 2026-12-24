@@ -4101,9 +4101,7 @@ mod imp {
         /// the host asked for `SA_NODEFER` (or unblocked it) and raised it again from
         /// its own handler: the nested entry belongs to the host.
         #[inline(never)]
-        fn async_reentered(tid: i32, sig: libc::c_int) -> bool {
-            let here = 0u8;
-            let sp = core::ptr::addr_of!(here) as usize;
+        fn async_reentered(tid: i32, sig: libc::c_int, sp: usize) -> bool {
             ASYNC_HOST.iter().any(|slot| {
                 if slot.tid.load(Ordering::Acquire) != tid
                     || slot.sig.load(Ordering::Acquire) != sig
@@ -4578,7 +4576,10 @@ mod imp {
             // The host's handler (called with the signal let through again when it
             // asked for `SA_NODEFER`) raised the same signal again from inside: that
             // is the host's own business, so it goes straight back to it.
-            if async_sig && async_reentered(tid, sig) {
+            // The handler's own frame is the reference point: a live entry's frame is
+            // always above it, while one left at the same depth by a host that left
+            // by `siglongjmp` is below it, and so excluded by position alone.
+            if async_sig && async_reentered(tid, sig, core::ptr::addr_of!(tid) as usize) {
                 let prev = unsafe {
                     &*(*PREVIOUS.0.get())
                         .as_ptr()
@@ -4713,19 +4714,25 @@ mod imp {
                 let slot = &ASYNC_HOST[ASYNC_HOST_SLOTS - 1];
                 let mut frame = 0xABCD_u64;
                 let addr = core::ptr::addr_of_mut!(frame) as usize;
+                let here = 0u8;
+                // The checker's own frame is below this one, as in the handler.
+                let sp = (core::ptr::addr_of!(here) as usize).min(addr) - 64;
                 // The entry must sit above the checker's stack pointer: the test's
                 // own frame is, being further up the stack.
                 slot.sig.store(libc::SIGQUIT, Ordering::Release);
                 slot.token.store(0xABCD, Ordering::Release);
                 slot.frame.store(addr, Ordering::Release);
                 slot.tid.store(tid, Ordering::Release);
-                assert!(async_reentered(tid, libc::SIGQUIT), "live entry");
-                assert!(!async_reentered(tid, libc::SIGPIPE), "another signal");
-                assert!(!async_reentered(tid + 1, libc::SIGQUIT), "another thread");
+                assert!(async_reentered(tid, libc::SIGQUIT, sp), "live entry");
+                assert!(!async_reentered(tid, libc::SIGPIPE, sp), "another signal");
+                assert!(
+                    !async_reentered(tid + 1, libc::SIGQUIT, sp),
+                    "another thread"
+                );
                 // The frame is reused: the token is gone.
                 // SAFETY: `frame` is a live local.
                 unsafe { core::ptr::write_volatile(&mut frame, 0x1234) };
-                assert!(!async_reentered(tid, libc::SIGQUIT), "stale entry");
+                assert!(!async_reentered(tid, libc::SIGQUIT, sp), "stale entry");
                 slot.tid.store(0, Ordering::Release);
                 slot.frame.store(0, Ordering::Release);
             }
