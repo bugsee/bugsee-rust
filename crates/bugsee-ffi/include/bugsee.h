@@ -132,12 +132,87 @@ typedef int32_t BugseeStatus;
 #endif // __cplusplus
 
 /*
+ The answer to a `BugseeHttpRequest`; valid only inside the callback.
+ */
+typedef struct BugseeHttpResponse BugseeHttpResponse;
+
+/*
  Launch options under construction: a plain bag of values the host fills with
  the `bugsee_options_set_*` setters, then hands to
  `bugsee_launch_with_options`. Opaque to C; created by `bugsee_options_new`,
  released by `bugsee_options_free`.
  */
 typedef struct BugseeOptions BugseeOptions;
+
+/*
+ The uploads that are in progress; valid only inside the callback.
+ */
+typedef struct BugseeUploadList BugseeUploadList;
+
+/*
+ A header of a `BugseeHttpRequest`.
+ */
+typedef struct {
+  const char *name;
+  const char *value;
+} BugseeHttpHeader;
+
+/*
+ A request for the host to do. Everything in it is valid for the call only.
+ */
+typedef struct {
+  /*
+   "POST" or "PUT".
+   */
+  const char *method;
+  const char *url;
+  /*
+   `Content-Length` is not among them.
+   */
+  const BugseeHttpHeader *headers;
+  size_t header_count;
+  const uint8_t *body;
+  size_t body_len;
+} BugseeHttpRequest;
+
+/*
+ Do `request`, wait for the answer and give it with `bugsee_http_response_set`. Without
+ that call there was no answer, and the request is tried again later.
+
+ These are the short requests of the report API, and a report's bundle if there was
+ no disk to keep it on. Needs a time limit of its own. `bugsee_stop` waits for it up
+ to 2 seconds: a host that stops the SDK while it shuts down should cut it short.
+ */
+typedef void (*BugseeSendCallback)(const BugseeHttpRequest *request,
+                                   BugseeHttpResponse *response,
+                                   void *user_data);
+
+/*
+ Start to upload the file at `path` to `url` with a PUT, and return 1 without
+ waiting for it, or 0 if it cannot be started now (it is tried again later). Tell
+ `bugsee_upload_finished` the outcome once it is known; calling that from in here is
+ fine, for a host that does wait.
+
+ The upload may outlive the process. The outcome can then be told after the next
+ launch, by `name`, which is unique. Until it is, the file stays where it is,
+ and nothing else is done about the report, so give up on an upload at some time.
+ `bugsee_flush` and `bugsee_shutdown` do not wait for it. Strings are valid for the call
+ only.
+ */
+typedef int32_t (*BugseeUploadFileCallback)(const char *name,
+                                            const char *path,
+                                            const char *url,
+                                            void *user_data);
+
+/*
+ Add the names of all uploads in progress to `list`, also of those that an earlier
+ process started, and return 1. Return 0 if that is not known now.
+
+ Asked about reports whose outcome is missing. One that is not in the list is sent
+ again, so an upload that is over must be told to `bugsee_upload_finished` before it
+ stops being listed.
+ */
+typedef int32_t (*BugseeUploadsInProgressCallback)(BugseeUploadList *list, void *user_data);
 
 #ifdef __cplusplus
 extern "C" {
@@ -499,8 +574,9 @@ BugseeStatus bugsee_capture_exception(const char *name, const char *reason);
 BugseeStatus bugsee_upload(void);
 
 /*
- Block until pending work drains, or `timeout_ms` elapses. Returns `Ok` on a
- full drain, `Timeout` if the SDK is launched but the queue did not drain in
+ Block until pending work drains, or `timeout_ms` elapses. Returns `Ok` when nothing
+ is left for this process to send (an upload that the host has taken over, see
+ `bugsee_options_set_network`, is not waited for), `Timeout` if the SDK is launched but the queue did not drain in
  time, or `NotLaunched` if the SDK is not launched (never launched, or
  stopped).
  */
@@ -568,6 +644,68 @@ BugseeStatus bugsee_storage_status(uint32_t *out_flags);
  `bugsee_last_error`.
  */
 BugseeStatus bugsee_report_error(const char *json, size_t len);
+
+/*
+ Give the server's answer, whatever its status. `body` is copied; it may be NULL if
+ `body_len` is 0.
+
+ # Safety
+ `response` must be the pointer the callback got; `body` must point at `body_len`
+ readable bytes.
+ */
+BugseeStatus bugsee_http_response_set(BugseeHttpResponse *response,
+                                      int32_t status,
+                                      const uint8_t *body,
+                                      size_t body_len);
+
+/*
+ Add an upload to the list, by the `name` that `BugseeUploadFileCallback` got.
+
+ # Safety
+ `list` must be the pointer the callback got; `name` must be a valid NUL-terminated
+ UTF-8 string.
+ */
+BugseeStatus bugsee_upload_list_add(BugseeUploadList *list, const char *name);
+
+/*
+ Let the host do the HTTP requests, with the network stack of its platform. The SDK
+ keeps everything else: what to send, when to try again, what an answer means. All
+ three callbacks, or NULL for all three: the built-in client, if the library has it.
+
+ They run on an SDK thread, one at a time per launch, must not throw, and must not call
+ the SDK except for the functions named with them. That thread can outlive
+ `bugsee_stop`: `user_data` must stay valid until the process ends, and after a relaunch
+ a callback of the launch before may run at the same time as one of the new launch.
+
+ # Safety
+ `options` must be a live handle from `bugsee_options_new` that no other
+ thread is using (NULL is `INVALID_ARGUMENT`).
+ */
+BugseeStatus bugsee_options_set_network(BugseeOptions *options,
+                                        BugseeSendCallback send,
+                                        BugseeUploadFileCallback upload_file,
+                                        BugseeUploadsInProgressCallback uploads_in_progress,
+                                        void *user_data);
+
+/*
+ Tell how an upload went that `BugseeUploadFileCallback` started, in this process or
+ an earlier one. `http_status` is the status of the answer, whatever it was; 0 if
+ there was none, then `error` says why (a short text, or NULL; for diagnostics, not used
+ yet).
+
+ From any thread and at any time, also before a launch and after a stop: it is kept
+ until the next launch in this process. Does not block.
+
+ It is kept in memory only, so a process that ends right after this call may send the
+ report again. One that the system has woken just for its uploads should launch the SDK,
+ and call `bugsee_flush` before it lets the system suspend or end it. For the same reason
+ the process that gets the outcomes has to be the one that uses the data directory.
+
+ # Safety
+ `name` must be a valid NUL-terminated UTF-8 string (NULL is `INVALID_ARGUMENT`);
+ `error` must be NULL or one.
+ */
+BugseeStatus bugsee_upload_finished(const char *name, int32_t http_status, const char *error);
 
 #ifdef __cplusplus
 }  // extern "C"

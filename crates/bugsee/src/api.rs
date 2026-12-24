@@ -158,19 +158,19 @@ impl Bugsee {
         let transport = match options.transport.clone() {
             Some(t) => t,
             None => {
-                #[cfg(feature = "net")]
-                {
-                    std::sync::Arc::new(crate::transport::HttpTransport::new(
-                        options.endpoint.clone(),
-                    ))
-                }
-                #[cfg(not(feature = "net"))]
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        "no transport: enable the `net` feature or inject one via LaunchOptions::with_transport",
-                    ));
-                }
+                let endpoint = options.endpoint.clone();
+                std::sync::Arc::new(match options.http_client.clone() {
+                    Some(client) => crate::transport::HttpTransport::with_client(endpoint, client),
+                    #[cfg(feature = "net")]
+                    None => crate::transport::HttpTransport::new(endpoint),
+                    #[cfg(not(feature = "net"))]
+                    None => {
+                        return Err(io::Error::other(
+                            "no network: enable the `net` feature, or supply an HTTP client \
+                             (LaunchOptions::with_http_client) or a transport",
+                        ));
+                    }
+                })
             }
         };
 
@@ -705,11 +705,31 @@ impl Bugsee {
         Self::with_recorder(|r| r.suppressed_reports()).unwrap_or(0)
     }
 
+    /// Tell how an upload went that an [`HttpClient`] answered with
+    /// [`Started`](crate::transport::FileUpload::Started). `name` is the file's name;
+    /// `answer` is the HTTP status, or why there was none.
+    ///
+    /// From any thread and at any time: what comes before a launch or after a stop is
+    /// kept for the next launch in this process. Does not block.
+    ///
+    /// [`HttpClient`]: crate::transport::HttpClient
+    pub fn upload_finished(name: &str, answer: Result<u16, String>) {
+        let outcome = answer
+            .map_err(bugsee_core::TransportError::Transient)
+            .and_then(crate::transport::upload_outcome);
+        bugsee_core::uploads::finished(name, outcome);
+        if let Some(handle) = Self::handle() {
+            handle.wake_uploader();
+        }
+    }
+
     /// Block until pending work drains, or `timeout` elapses.
     ///
     /// Persists everything captured before the call and tries to upload every
-    /// queued report; returns `true` only if the outbound queue is then empty
-    /// (`false` on timeout, a failing transport, or when not launched).
+    /// queued report; returns `true` only if then no report is left for this process to
+    /// send (`false` on timeout, a failing transport, or when not launched). One that
+    /// goes on by itself ([`FileUpload::Started`](crate::transport::FileUpload::Started))
+    /// is not waited for.
     /// Idempotent, callable from any thread, and it leaves the SDK running. A
     /// `false` loses nothing in disk mode: the reports stay queued. Not
     /// async-signal-safe. See [`Bugsee::stop`] for the per-exit-path contract.

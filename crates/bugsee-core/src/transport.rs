@@ -10,9 +10,8 @@
 //! network so the pipeline is testable without a live server; a recording
 //! [`MockTransport`] backs the tests.
 
+use std::path::Path;
 use std::sync::Mutex;
-
-use crate::reporting::AssembledReport;
 
 /// A terminal or retryable delivery failure.
 #[derive(Debug)]
@@ -23,10 +22,36 @@ pub enum TransportError {
     DuplicateDropped,
     /// Server reported too many similar crashes — blacklist these signatures.
     TooManySimilar { signatures: Vec<String> },
+    /// The storage refused the upload URL (it has expired). The issue is fine and
+    /// needs a new one.
+    LinkExpired,
+    /// The issue to renew an upload URL for is not on the server any more.
+    IssueGone,
     /// A transient failure worth retrying (network / 5xx / 429).
     Transient(String),
     /// A permanent failure — abandon the report.
     Permanent(String),
+}
+
+/// An issue the server has made for a report.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreatedIssue {
+    /// The presigned upload URL for the bundle.
+    pub endpoint: String,
+    /// `None` when the transport does not say.
+    pub id: Option<String>,
+    /// The recording the bundle becomes; needed to renew the upload URL.
+    pub recording_id: Option<String>,
+}
+
+/// What became of a bundle file given to [`Transport::upload_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upload {
+    /// The storage has it.
+    Done,
+    /// It is on its way, and may still be when this process is gone. The outcome is
+    /// told to [`crate::uploads::finished`], by this process or a later one.
+    Started,
 }
 
 /// The three server interactions a report delivery needs.
@@ -46,43 +71,130 @@ pub trait Transport: Send + Sync {
         request_json: &[u8],
     ) -> Result<String, TransportError>;
 
+    /// [`create_issue`](Self::create_issue) that also says which issue it made. This
+    /// is the one the SDK calls; override it to have an expired upload URL renewed
+    /// ([`renew_link`](Self::renew_link)) instead of a second issue made: without both ids
+    /// every expired URL makes one more.
+    fn create_issue_with_id(
+        &self,
+        app_token: &str,
+        access_token: Option<&str>,
+        request_json: &[u8],
+    ) -> Result<CreatedIssue, TransportError> {
+        let endpoint = self.create_issue(app_token, access_token, request_json)?;
+        Ok(CreatedIssue {
+            endpoint,
+            ..Default::default()
+        })
+    }
+
+    /// A new upload URL for an issue whose old one has expired. A transport that
+    /// cannot do that makes the issue again.
+    fn renew_link(
+        &self,
+        app_token: &str,
+        access_token: Option<&str>,
+        request_json: &[u8],
+        _issue_id: &str,
+        _recording_id: &str,
+    ) -> Result<CreatedIssue, TransportError> {
+        self.create_issue_with_id(app_token, access_token, request_json)
+    }
+
     /// Upload the raw bundle ZIP to the presigned URL.
     fn upload_bundle(&self, endpoint: &str, zip: &[u8]) -> Result<(), TransportError>;
+
+    /// Upload a bundle of the durable queue, which is most of them. The default reads
+    /// it into memory for [`upload_bundle`](Self::upload_bundle).
+    ///
+    /// A transport that outlives the process returns [`Upload::Started`] and names the
+    /// upload after the file: that name is unique, and what
+    /// [`crate::uploads::finished`] and
+    /// [`uploads_in_progress`](Self::uploads_in_progress) go by.
+    fn upload_file(&self, endpoint: &str, bundle: &Path) -> Result<Upload, TransportError> {
+        let zip = std::fs::read(bundle).map_err(|e| TransportError::Transient(e.to_string()))?;
+        self.upload_bundle(endpoint, &zip).map(|()| Upload::Done)
+    }
+
+    /// The names of the uploads that are still going on, also those that an earlier
+    /// process started. `None` when that is not known right now.
+    fn uploads_in_progress(&self) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
 }
 
-/// Deliver one assembled report through `transport`, holding/refreshing the
-/// session token in `session`. Retries once on session expiry.
+/// Where the bundle of a report is.
+#[derive(Debug, Clone, Copy)]
+pub enum Bundle<'a> {
+    Memory(&'a [u8]),
+    File(&'a Path),
+}
+
+/// What is known about a report's issue on the server. It is kept with the report, so
+/// that another attempt goes on from there and does not make a second issue.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IssueLink {
+    /// The presigned upload URL; `None` before the issue is made and once it expired.
+    pub endpoint: Option<String>,
+    pub issue_id: Option<String>,
+    pub recording_id: Option<String>,
+}
+
+impl IssueLink {
+    fn adopt(&mut self, issue: CreatedIssue) {
+        self.endpoint = Some(issue.endpoint);
+        // A renewal may leave the ids out: the ones we have are still right.
+        self.issue_id = issue.id.or(self.issue_id.take());
+        self.recording_id = issue.recording_id.or(self.recording_id.take());
+    }
+}
+
+/// Deliver one report through `transport`, holding/refreshing the session token in
+/// `session`. Registers again once if the session has expired.
 ///
-/// `cached_endpoint` is a presigned upload URL a prior attempt obtained but
-/// failed to PUT to; when set, delivery resumes at the PUT instead of re-creating
-/// the issue (avoiding a duplicate issue / a duplicate-verdict drop of an un-uploaded
-/// bundle). On a *transient* PUT failure the endpoint that should be persisted
-/// for the next retry is written to `endpoint_out`; on any other outcome
-/// `endpoint_out` is left `None` (the caller then clears any stale cache).
+/// `link` is what earlier attempts have learned about the report's issue; on return it is
+/// what the next one needs. With an upload URL in it, delivery resumes at the PUT. An
+/// expired one is renewed for the same issue.
+///
+/// `before_upload` is called with `link` right before each PUT, to be kept: the process
+/// may not live to see the end of it.
+#[allow(clippy::too_many_arguments)]
 pub fn deliver(
     transport: &dyn Transport,
     app_token: &str,
     environment_json: &[u8],
     session: &crate::fork::ForkLock<Option<String>>,
-    report: &AssembledReport,
-    cached_endpoint: Option<&str>,
-    endpoint_out: &mut Option<String>,
-) -> Result<(), TransportError> {
-    // Resume at the PUT if we already have a presigned endpoint from a prior
-    // attempt. A transient failure keeps it cached; any other failure (e.g. the
-    // presigned URL expired → 403) falls through to recreate the issue.
-    if let Some(endpoint) = cached_endpoint {
-        match transport.upload_bundle(endpoint, &report.zip) {
-            Ok(()) => return Ok(()),
-            Err(TransportError::Transient(e)) => {
-                *endpoint_out = Some(endpoint.to_string());
-                return Err(TransportError::Transient(e));
+    request_json: &[u8],
+    bundle: Bundle,
+    link: &mut IssueLink,
+    before_upload: &mut dyn FnMut(&IssueLink),
+) -> Result<Upload, TransportError> {
+    let mut upload = |link: &mut IssueLink, endpoint: &str| {
+        before_upload(link);
+        let result = match bundle {
+            Bundle::Memory(zip) => transport
+                .upload_bundle(endpoint, zip)
+                .map(|()| Upload::Done),
+            Bundle::File(path) => transport.upload_file(endpoint, path),
+        };
+        // Only a URL that may still work is worth keeping.
+        if matches!(result, Err(ref e) if !matches!(e, TransportError::Transient(_))) {
+            link.endpoint = None;
+        }
+        result
+    };
+
+    if let Some(endpoint) = link.endpoint.clone() {
+        match upload(link, &endpoint) {
+            Err(e) if !matches!(e, TransportError::Transient(_)) => {
+                // The URL has expired: go on to a new one.
             }
-            Err(_) => { /* stale/expired endpoint — recreate the issue below */ }
+            result => return result,
         }
     }
 
-    for attempt in 0..2 {
+    let mut registered_again = false;
+    loop {
         // Ensure we hold an access token, never holding the lock across the
         // (blocking) network call: read under the lock, register outside it, then
         // briefly re-lock to store — so a future second locker of `session` can't
@@ -101,27 +213,39 @@ pub fn deliver(
             }
         };
 
-        match transport.create_issue(app_token, token.as_deref(), &report.request_json) {
-            Ok(endpoint) => {
-                return match transport.upload_bundle(&endpoint, &report.zip) {
-                    Ok(()) => Ok(()),
-                    // Persist the endpoint so the retry resumes at the PUT rather
-                    // than re-POSTing create_issue (duplicate issue / duplicate-verdict drop).
-                    Err(TransportError::Transient(e)) => {
-                        *endpoint_out = Some(endpoint);
-                        Err(TransportError::Transient(e))
+        let token = token.as_deref();
+        let issue = match (&link.issue_id, &link.recording_id) {
+            (Some(issue_id), Some(recording_id)) => {
+                transport.renew_link(app_token, token, request_json, issue_id, recording_id)
+            }
+            _ => transport.create_issue_with_id(app_token, token, request_json),
+        };
+        match issue {
+            Ok(issue) => {
+                let endpoint = issue.endpoint.clone();
+                link.adopt(issue);
+                return match upload(link, &endpoint) {
+                    // Every other attempt would make one more issue.
+                    Err(TransportError::LinkExpired)
+                        if link.issue_id.is_none() || link.recording_id.is_none() =>
+                    {
+                        Err(TransportError::Permanent(
+                            "the storage refused a new upload link".into(),
+                        ))
                     }
-                    Err(e) => Err(e),
+                    result => result,
                 };
             }
-            Err(TransportError::SessionExpired) if attempt == 0 => {
-                *session.lock() = None; // re-register, retry
-                continue;
+            Err(TransportError::SessionExpired) if !registered_again => {
+                registered_again = true;
+                *session.lock() = None;
+            }
+            Err(TransportError::IssueGone) if link.issue_id.is_some() => {
+                *link = IssueLink::default();
             }
             Err(e) => return Err(e),
         }
     }
-    Err(TransportError::Permanent("session retry exhausted".into()))
 }
 
 /// A recording transport for tests: captures every created issue body and

@@ -19,6 +19,7 @@ use bugsee_core::reporting::ReportMeta;
 use bugsee_core::runtime::{BeforeBreadcrumb, BeforeSend};
 use bugsee_core::transport::Transport;
 
+use crate::transport::HttpClient;
 use crate::{CrashSignals, DumpLevel};
 
 /// Configuration passed to [`crate::Bugsee::launch_with`].
@@ -36,6 +37,7 @@ pub struct LaunchOptions {
     pub(crate) rotate_interval: Duration,
     pub(crate) endpoint: Option<String>,
     pub(crate) transport: Option<Arc<dyn Transport>>,
+    pub(crate) http_client: Option<Arc<dyn HttpClient>>,
     pub(crate) crash_signals: crate::CrashSignals,
     pub(crate) report_panics_from_hook: bool,
     pub(crate) system_telemetry: bool,
@@ -67,6 +69,7 @@ impl LaunchOptions {
             rotate_interval: Duration::from_secs(1),
             endpoint: None,
             transport: None,
+            http_client: None,
             crash_signals: crate::CrashSignals::DEFAULT,
             report_panics_from_hook: false,
             system_telemetry: true,
@@ -398,6 +401,7 @@ impl LaunchOptions {
         }
         put("custom_endpoint", json!(self.endpoint.is_some()));
         put("custom_transport", json!(self.transport.is_some()));
+        put("custom_http_client", json!(self.http_client.is_some()));
         put("before_send", json!(self.before_send.is_some()));
         put("before_breadcrumb", json!(self.before_breadcrumb.is_some()));
         put("on_report_dropped", json!(self.on_report_dropped.is_some()));
@@ -480,6 +484,13 @@ impl LaunchOptions {
     /// Inject a custom transport (e.g. for tests), bypassing the default HTTP one.
     pub fn with_transport(mut self, transport: Arc<dyn Transport>) -> Self {
         self.transport = Some(transport);
+        self
+    }
+
+    /// Do the HTTP requests with `client` instead of the built-in one. Has no effect
+    /// with a [transport](Self::with_transport) of your own.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.http_client = Some(client);
         self
     }
 

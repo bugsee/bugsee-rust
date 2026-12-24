@@ -92,6 +92,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # A host that does the HTTP requests itself can leave ureq and rustls out.
+      - name: Clippy without the built-in HTTP client
+        run: cargo clippy -p bugsee-ffi --no-default-features --all-targets -- -D warnings
+
       # The C header is generated from the Rust source; an ABI change must show
       # up as a header diff in the PR that made it. Linux only: it needs `nm -D`
       # and the header is platform-independent.

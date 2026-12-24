@@ -40,6 +40,7 @@ pub mod scrub;
 pub mod session;
 pub mod signature;
 pub mod transport;
+pub mod uploads;
 pub mod util;
 #[cfg(windows)]
 mod win32;
@@ -60,4 +61,6 @@ pub use model::{
 };
 pub use reporting::{AssembledReport, ReportMeta};
 pub use runtime::{Recorder, RecorderConfig, RecorderHandle, SnapshotHandle, TelemetrySampler};
-pub use transport::{deliver, MockTransport, Transport, TransportError};
+pub use transport::{
+    deliver, Bundle, CreatedIssue, IssueLink, MockTransport, Transport, TransportError, Upload,
+};
