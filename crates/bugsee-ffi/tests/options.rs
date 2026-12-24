@@ -111,5 +111,8 @@ fn launch_with_options_then_shutdown() {
     assert_eq!(bugsee_install_termination_flush(1000), BugseeStatus::Ok);
     assert_eq!(bugsee_install_termination_flush(2000), BugseeStatus::Ok);
 
+    // The module-list refresh is valid at any time (a no-op with no handler).
+    assert_eq!(bugsee_refresh_modules(), BugseeStatus::Ok);
+
     let _ = std::fs::remove_dir_all(data);
 }

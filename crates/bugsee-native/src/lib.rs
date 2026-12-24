@@ -117,6 +117,14 @@ mod windows_hooks;
     target_os = "macos",
     target_os = "windows"
 ))]
+mod modules;
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "windows"
+))]
 mod budget;
 #[cfg(any(
     target_os = "linux",
@@ -185,6 +193,7 @@ mod imp {
     impl Drop for InProcessGuard {
         fn drop(&mut self) {
             windows_hooks::uninstall();
+            track_stop();
         }
     }
 
@@ -199,6 +208,7 @@ mod imp {
     impl Drop for InProcessGuard {
         fn drop(&mut self) {
             posix::uninstall();
+            track_stop();
         }
     }
 
@@ -257,6 +267,9 @@ mod imp {
         ONCE.call_once(|| {
             extern "C" fn child() {
                 MARKER_PATH.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+                crate::modules::fork_child();
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                track::fork_child();
                 crate::sinks::fork_child();
             }
             // SAFETY: registers a plain `extern "C"` fn that only does atomic
@@ -292,9 +305,14 @@ mod imp {
         #[cfg(windows)]
         Watchdog::start();
 
-        // Snapshot the loaded module map NOW: `dyld`/`dl_iterate_phdr` are not
-        // async-signal-safe, so this cannot run at crash time. Recovery joins these
-        // bases with the crash-time frame PCs to derive ASLR-invariant offsets.
+        // Fill the module table NOW and keep it current from here on: `dyld`,
+        // `dl_iterate_phdr` and the Windows module calls take the loader lock, so
+        // none of them can run at crash time. The handler only reads the table
+        // (see `modules.rs`), and recovery joins the bases with the crash-time frame
+        // PCs to derive ASLR-invariant offsets. The file written here is the list
+        // as of install: what stays on disk if the process dies without the
+        // handler running, and what the handler replaces when it does.
+        track_start();
         if let Some(dir) = crash_info_path.parent() {
             write_modules_file(&dir.join(MODULES_NAME));
         }
@@ -302,7 +320,7 @@ mod imp {
         #[cfg(unix)]
         {
             resolve_abort_message_slot();
-            posix::install(signals.bits(), sinks)?;
+            posix::install(signals.bits(), sinks).inspect_err(|_| track_stop())?;
             Ok(InProcessGuard { _private: () })
         }
         #[cfg(windows)]
@@ -317,6 +335,7 @@ mod imp {
             windows_hooks::install(sinks, handle_event, selection).map_err(|e| {
                 // Never published: nothing can be using it.
                 sinks.release_owned();
+                track_stop();
                 std::io::Error::new(e.kind(), format!("crash handler attach failed: {e}"))
             })?;
             Ok(InProcessGuard { _private: () })
@@ -585,9 +604,72 @@ mod imp {
     #[inline(always)]
     fn write_frames(path: &[PathChar], ev: &CrashEvent) {
         let mut frames = [0usize; MAX_FRAMES];
+        // The module list before the walk (see the unix `on_crash_frames`).
+        // SAFETY: as below.
+        unsafe { dump_modules(path) };
         let n = unsafe { capture_frames(ev, &mut frames) };
         if n > 0 {
             unsafe { append_frames(path, &frames[..n]) };
+        }
+        // SAFETY: as above.
+        unsafe { dump_modules(path) };
+    }
+
+    /// Replace the module file next to the marker with the module table as it is
+    /// now (see the unix `dump_modules`): the table is read without a lock, the
+    /// paths are built in stack buffers, the file goes to a temporary name and is
+    /// moved over the old one only once whole. `CreateFileW`, `WriteFile` and
+    /// `MoveFileExW` take no loader lock and allocate nothing.
+    #[cfg(windows)]
+    #[inline(never)]
+    unsafe fn dump_modules(marker: &[PathChar]) {
+        const INVALID_HANDLE_VALUE: isize = -1;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+
+        if !crate::modules::changed_since_written() {
+            return;
+        }
+        let generation = crate::modules::generation_now();
+        let Some(mut bufs) = DumpBufs::take() else {
+            return;
+        };
+        let DumpBufs { dst, tmp, chunk } = bufs.get();
+        if !crate::modules::sibling_path(marker, b"\\/", MODULES_NAME, "", dst)
+            || !crate::modules::sibling_path(marker, b"\\/", MODULES_NAME, ".tmp", tmp)
+        {
+            return;
+        }
+        let handle = unsafe { open_marker(&tmp[..], false) };
+        if handle as isize == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut wrote = 0usize;
+        let mut ok = true;
+        crate::modules::render_with(chunk, |piece| {
+            if ok {
+                let mut written: u32 = 0;
+                let done = unsafe {
+                    win32::WriteFile(
+                        handle,
+                        piece.as_ptr(),
+                        piece.len() as u32,
+                        &mut written,
+                        core::ptr::null_mut(),
+                    )
+                };
+                ok = done != 0 && written as usize == piece.len();
+            }
+            wrote += piece.len();
+        });
+        unsafe {
+            win32::CloseHandle(handle);
+            if ok && wrote > 0 {
+                if win32::MoveFileExW(tmp.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING) != 0 {
+                    crate::modules::mark_written(generation);
+                }
+            } else {
+                win32::DeleteFileW(tmp.as_ptr());
+            }
         }
     }
 
@@ -808,6 +890,14 @@ mod imp {
     #[doc(hidden)]
     pub fn snapshot_modules_for_test() -> Vec<(usize, usize, String, String)> {
         snapshot_modules()
+    }
+
+    /// The modules the crash handler would write out right now, for tests only:
+    /// `(base, size, code_id, name)` of what the module table holds, which a
+    /// notification or the poller keeps current.
+    #[doc(hidden)]
+    pub fn tracked_modules_for_test() -> Vec<(usize, usize, String, String)> {
+        crate::modules::entries()
     }
 
     /// NUL-terminated path, prepared at install time so the crash-time path
@@ -1087,6 +1177,15 @@ mod imp {
     /// thread, which is NOT async-signal-safe (it may lock / re-fault).
     #[cfg(unix)]
     fn on_crash_frames(path_cbytes: &[PathChar], regs: Regs) {
+        // The module list first where the stack has room for it: unlike the walk
+        // below it uses static buffers and raw system calls, so a walk that faults,
+        // or is cut short by the watchdog, no longer takes the list with it. On a
+        // nearly spent signal stack it follows the frames instead, on the SDK's own
+        // stack (see `capture_and_append`); a second call changes nothing.
+        if alt_stack_headroom().is_none_or(|left| left >= MIN_UNWIND_HEADROOM) {
+            // SAFETY: as in `capture_and_append`.
+            unsafe { dump_modules(path_cbytes) };
+        }
         // The unwinder needs about 5.4 KiB on aarch64 Linux (3 KiB measured on
         // x86_64); on a signal stack with less than `MIN_UNWIND_HEADROOM` left it
         // would overflow and the process would die of SIGSEGV instead of the
@@ -1128,6 +1227,10 @@ mod imp {
         let skip = usize::from(n > 0 && regs.pc != 0 && frames[0] == regs.pc);
         // SAFETY: as in `on_crash_header`.
         unsafe { append_frames(path_cbytes, &frames[skip..n]) };
+        // The frames are on disk; now the module list they will be joined with, as
+        // it is at this moment (a library loaded since install is in it).
+        // SAFETY: as above.
+        unsafe { dump_modules(path_cbytes) };
     }
 
     /// The fault address for a signal that carries one (SIGSEGV/SIGBUS/SIGILL/
@@ -1199,6 +1302,139 @@ mod imp {
             let _ = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
         }
         fd
+    }
+
+    /// The buffers [`dump_modules`] works in, static because it runs on a signal
+    /// stack that may have little room left once the unwinder is done (the
+    /// headroom check budgets for the unwinder, not for this). One dump at a time:
+    /// the marker latch (unix) and the hooks' owner lock (Windows) already make it
+    /// so, and a second caller that finds them taken skips the dump.
+    #[cfg(any(unix, windows))]
+    struct DumpBufs {
+        dst: [PathChar; 1024],
+        tmp: [PathChar; 1024],
+        chunk: [u8; crate::modules::CHUNK],
+    }
+
+    #[cfg(any(unix, windows))]
+    struct DumpSlot(core::cell::UnsafeCell<DumpBufs>);
+    // SAFETY: handed out only through `take`, one holder at a time.
+    #[cfg(any(unix, windows))]
+    unsafe impl Sync for DumpSlot {}
+
+    #[cfg(any(unix, windows))]
+    static DUMP_BUFS: DumpSlot = DumpSlot(core::cell::UnsafeCell::new(DumpBufs {
+        dst: [0; 1024],
+        tmp: [0; 1024],
+        chunk: [0; crate::modules::CHUNK],
+    }));
+    #[cfg(any(unix, windows))]
+    static DUMP_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(any(unix, windows))]
+    struct DumpGuard;
+
+    #[cfg(any(unix, windows))]
+    impl DumpBufs {
+        /// The buffers, or `None` while another dump has them.
+        fn take() -> Option<DumpGuard> {
+            DUMP_BUSY
+                .compare_exchange(
+                    false,
+                    true,
+                    core::sync::atomic::Ordering::Acquire,
+                    core::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+                .then_some(DumpGuard)
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    impl DumpGuard {
+        fn get(&mut self) -> &mut DumpBufs {
+            // SAFETY: the guard is the only holder (see `DumpSlot`).
+            unsafe { &mut *DUMP_BUFS.0.get() }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    impl Drop for DumpGuard {
+        fn drop(&mut self) {
+            DUMP_BUSY.store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Replace the module file next to the marker with the module table as it is
+    /// now, so recovery can place a frame inside a library loaded after install.
+    ///
+    /// Async-signal-safe: the table is read without a lock (see `modules.rs`), the
+    /// paths are built in stack buffers, and the file is written with raw `open`,
+    /// `write` and `rename`. It goes to a temporary name first and is renamed over
+    /// the old file only once complete, so a handler that is cut short (the
+    /// watchdog, a second fault) leaves the previous whole list, not half of one.
+    /// A table with nothing in it, or a path that does not fit, leaves the
+    /// install-time file as it is.
+    #[cfg(unix)]
+    #[inline(never)]
+    unsafe fn dump_modules(marker: &[PathChar]) {
+        if !crate::modules::changed_since_written() {
+            return;
+        }
+        let generation = crate::modules::generation_now();
+        let Some(mut bufs) = DumpBufs::take() else {
+            return;
+        };
+        let DumpBufs { dst, tmp, chunk } = bufs.get();
+        if !crate::modules::sibling_path(marker, b"/", MODULES_NAME, "", dst)
+            || !crate::modules::sibling_path(marker, b"/", MODULES_NAME, ".tmp", tmp)
+        {
+            return;
+        }
+        let fd = unsafe {
+            libc::open(
+                tmp.as_ptr() as *const libc::c_char,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return;
+        }
+        let mut wrote = 0usize;
+        let mut ok = true;
+        crate::modules::render_with(chunk, |piece| {
+            let mut off = 0;
+            while ok && off < piece.len() {
+                let n = unsafe {
+                    libc::write(
+                        fd,
+                        piece.as_ptr().add(off) as *const libc::c_void,
+                        piece.len() - off,
+                    )
+                };
+                if n <= 0 {
+                    ok = false;
+                } else {
+                    off += n as usize;
+                }
+            }
+            wrote += piece.len();
+        });
+        unsafe {
+            libc::close(fd);
+            if ok && wrote > 0 {
+                if libc::rename(
+                    tmp.as_ptr() as *const libc::c_char,
+                    dst.as_ptr() as *const libc::c_char,
+                ) == 0
+                {
+                    crate::modules::mark_written(generation);
+                }
+            } else {
+                libc::unlink(tmp.as_ptr() as *const libc::c_char);
+            }
+        }
     }
 
     /// Append one `frame=0x<pc>` line per captured absolute PC to an already-written
@@ -1765,7 +2001,7 @@ mod imp {
     // the Windows exception path adds both together.
 
     // ---------------------------------------------------------------------------
-    // Module map (captured at install) + crash-time frame capture.
+    // Module map (written at install, replaced by the handler) + crash-time frame capture.
     // ---------------------------------------------------------------------------
 
     /// Write the loaded-module map, one `<base_hex>\t<size_hex>\t<code_id>\t<name>`
@@ -1782,17 +2018,18 @@ mod imp {
     /// `code_id` is empty when the module carries none (e.g. an ELF linked without
     /// `-Wl,--build-id`); recovery then simply omits it.
     fn write_modules_file(path: &std::path::Path) {
-        let modules = snapshot_modules();
-        if modules.is_empty() {
+        // Stale until this write succeeds: a failure must not leave the marker of
+        // an earlier install's file standing for this one's.
+        crate::modules::mark_written(u64::MAX);
+        let generation = crate::modules::generation_now();
+        let mut body = Vec::new();
+        crate::modules::render(|piece| body.extend_from_slice(piece));
+        if body.is_empty() {
             return;
         }
-        let mut body = String::with_capacity(modules.len() * 64);
-        for (base, size, code_id, name) in modules {
-            body.push_str(&bugsee_evidence::store::render_modules_line(
-                base, size, &code_id, &name,
-            ));
+        if std::fs::write(path, body).is_ok() {
+            crate::modules::mark_written(generation);
         }
-        let _ = std::fs::write(path, body);
     }
 
     /// Lowercase hex of raw id bytes (the form the symbol service stores).
@@ -2240,6 +2477,12 @@ mod imp {
             ) -> i32;
             pub fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
             pub fn DeleteFileW(name: *const u16) -> i32;
+            pub fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+            pub fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+            pub fn GetProcAddress(
+                module: *mut core::ffi::c_void,
+                name: *const u8,
+            ) -> *mut core::ffi::c_void;
             pub fn GetSystemTimeAsFileTime(ft: *mut FileTime);
             pub fn RtlCaptureStackBackTrace(
                 skip: u32,
@@ -2286,15 +2529,13 @@ mod imp {
     /// the classic crash-reporter deadlock, because the module APIs can take the
     /// loader lock the faulting thread may already hold.
     ///
-    /// The consequence is the same one the Apple and Linux paths carry: a module
-    /// loaded AFTER install is absent from the map, so a crash inside it reports
-    /// but cannot be symbolicated. That bites harder on Windows, where plugins and
-    /// delay-loaded DLLs are routine — a known limitation, not an oversight.
+    /// This is the install-time list. What loads afterwards reaches the module
+    /// table through the loader's DLL notification (see `track`).
     #[cfg(windows)]
     fn snapshot_modules() -> Vec<(usize, usize, String, String)> {
-        // Generous but bounded: a large process can map a few hundred modules, and
-        // this runs once at startup.
-        const MAX_MODULES: usize = 1024;
+        // As many as the module table holds: a module that did not fit there could
+        // not be recorded anyway.
+        const MAX_MODULES: usize = crate::modules::CAPACITY;
         let mut out = Vec::new();
 
         unsafe {
@@ -2368,6 +2609,503 @@ mod imp {
     )))]
     fn snapshot_modules() -> Vec<(usize, usize, String, String)> {
         Vec::new()
+    }
+
+    /// How many installed handlers rely on the module table being kept current. A
+    /// second install (a re-launch) takes its own hold before the first handler is
+    /// dropped, so the tracking stops only when the last one goes. No lock covers
+    /// a start or a stop (each reads from the loader, which a thread inside a
+    /// library constructor holds while it may be installing or dropping a handler):
+    /// both are idempotent, and each re-checks the count when it is done, so the
+    /// last one to finish leaves tracking as the count says.
+    #[cfg(any(unix, windows))]
+    static TRACKING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(any(unix, windows))]
+    fn track_start() {
+        TRACKING.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        track::start();
+        // A stop that counted the last holder out while this ran has switched
+        // tracking off under a handler that no longer exists; undo what this did.
+        if TRACKING.load(core::sync::atomic::Ordering::Acquire) == 0 {
+            track::stop();
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn track_stop() {
+        if TRACKING.fetch_sub(1, core::sync::atomic::Ordering::AcqRel) == 1 {
+            track::stop();
+            // ... and a start that took a hold meanwhile found tracking on and
+            // may have been undone by this stop.
+            if TRACKING.load(core::sync::atomic::Ordering::Acquire) > 0 {
+                track::start();
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Keeping the module table current.
+    //
+    // `modules.rs` holds the table and why the handler only reads it. What feeds it
+    // differs per platform, because the loaders differ in what they tell us:
+    //
+    // * Apple: dyld calls a registered function for every image already loaded and
+    //   for every one added or removed later. Nothing to poll, and the cost of a
+    //   load is the image's load commands read once.
+    // * Windows: `LdrRegisterDllNotification` calls a function on every load and
+    //   unload, under the loader lock, so the function does no loading, no waiting
+    //   and nothing that takes the lock.
+    // * Linux/Android: the dynamic linker offers no notification. A `dlopen` hook is
+    //   not ours to install (the host or its runtime may own one), and a handler
+    //   cannot walk the link map itself (it is mutated under the loader lock the
+    //   crashing thread may hold). So a poller thread watches the loader's
+    //   generation counters (`dlpi_adds`/`dlpi_subs`, mixed with the load
+    //   addresses) every `POLL_INTERVAL`, and re-reads the list when they move. A
+    //   host that loads a library and may crash inside it at once calls
+    //   `refresh_modules` right after the load.
+    // ---------------------------------------------------------------------------
+
+    #[cfg(target_vendor = "apple")]
+    mod track {
+        use super::{image_info, snapshot_modules};
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        /// Whether a handler is installed; the add notice does nothing otherwise.
+        static ACTIVE: AtomicBool = AtomicBool::new(false);
+        /// dyld cannot unregister a function, so it is registered once, for good.
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+
+        unsafe extern "C" {
+            fn _dyld_register_func_for_add_image(f: extern "C" fn(*const core::ffi::c_void, isize));
+            fn _dyld_register_func_for_remove_image(
+                f: extern "C" fn(*const core::ffi::c_void, isize),
+            );
+        }
+
+        /// The path dyld loaded `header` from.
+        fn image_path(header: usize) -> Option<String> {
+            // SAFETY: `header` is an image dyld has loaded; the name pointer is only
+            // read while the image is.
+            unsafe {
+                let mut info: libc::Dl_info = core::mem::zeroed();
+                if libc::dladdr(header as *const core::ffi::c_void, &mut info) == 0
+                    || info.dli_fname.is_null()
+                {
+                    return None;
+                }
+                Some(
+                    std::ffi::CStr::from_ptr(info.dli_fname)
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            }
+        }
+
+        /// dyld calls this on the loading thread, holding its own lock, for each
+        /// image that is loaded (first for every one that already is). It takes only
+        /// the table's lock, which nothing holds while calling into dyld.
+        extern "C" fn added(header: *const core::ffi::c_void, _slide: isize) {
+            if !ACTIVE.load(Ordering::Acquire) {
+                return;
+            }
+            let header = header as usize;
+            let Some(path) = image_path(header) else {
+                return;
+            };
+            let (size, code_id) = image_info(header);
+            crate::modules::insert(header, size, &code_id, &super::basename(&path));
+        }
+
+        /// Never gated on `ACTIVE`: forgetting an image is always right, and one
+        /// that unloads while no handler is installed must not come back stale.
+        extern "C" fn removed(header: *const core::ffi::c_void, _slide: isize) {
+            crate::modules::remove(header as usize);
+        }
+
+        pub(super) fn start() {
+            crate::modules::open();
+            ACTIVE.store(true, Ordering::Release);
+            REGISTERED.call_once(|| {
+                // SAFETY: both are plain `extern "C"` fns that live as long as the
+                // process; the add notice replays every loaded image on the way in.
+                unsafe {
+                    _dyld_register_func_for_add_image(added);
+                    _dyld_register_func_for_remove_image(removed);
+                }
+            });
+            // The replay covers the first install; a later one (after a stop that
+            // emptied the table) needs the list read again. Adding what is there
+            // already changes nothing.
+            for (base, size, code_id, name) in snapshot_modules() {
+                crate::modules::insert(base, size, &code_id, &name);
+            }
+        }
+
+        pub(super) fn stop() {
+            ACTIVE.store(false, Ordering::Release);
+            crate::modules::clear();
+        }
+
+        /// The loader tells us about every change, so there is nothing to catch up.
+        pub(super) fn refresh() {}
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod track {
+        use super::snapshot_modules;
+        use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        /// How often the poller checks whether the loader's list has changed. A
+        /// check is one `dl_iterate_phdr` pass that reads two words per module and
+        /// allocates nothing; only a change costs a full re-read. A library loaded
+        /// inside this window before a crash is the one a frame can still miss.
+        pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+        /// Whether a handler is installed (what `refresh` is for).
+        static ACTIVE: AtomicBool = AtomicBool::new(false);
+        /// The loader state the table was last read at.
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        /// Names the poller that may keep running. Starting or stopping bumps it, so
+        /// an older poller leaves at its next wake without being joined (a join
+        /// could wait on a thread that does not exist in a `fork` child; this
+        /// touches no lock and no thread handle).
+        static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+        /// Fold of the loader's generation counters and every module's load
+        /// address. Moves when a library is added or removed, including a swap at
+        /// the same address (the counters see that when the address cannot).
+        pub(super) fn fingerprint() -> u64 {
+            // The widths of these fields differ between 32- and 64-bit targets, so
+            // the casts are needed for portability where they are no-ops here.
+            #[allow(clippy::unnecessary_cast)]
+            extern "C" fn visit(
+                info: *mut libc::dl_phdr_info,
+                size: libc::size_t,
+                data: *mut libc::c_void,
+            ) -> libc::c_int {
+                // SAFETY: `info` is valid for `size` bytes for the call, `data` is
+                // the accumulator passed below. The counters sit after the fields
+                // every libc has, so they are read only when the struct is big
+                // enough to hold them.
+                unsafe {
+                    let acc = &mut *(data as *mut u64);
+                    let info = &*info;
+                    let mut h = acc.wrapping_mul(0x0000_0100_0000_01b3) ^ info.dlpi_addr as u64;
+                    if size
+                        >= core::mem::offset_of!(libc::dl_phdr_info, dlpi_subs)
+                            + core::mem::size_of::<u64>()
+                    {
+                        h = h.rotate_left(13) ^ info.dlpi_adds as u64;
+                        h = h.rotate_left(29) ^ info.dlpi_subs as u64;
+                    }
+                    *acc = h;
+                }
+                0
+            }
+            let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
+            // SAFETY: `visit` only touches `acc`.
+            unsafe {
+                libc::dl_iterate_phdr(Some(visit), &mut acc as *mut u64 as *mut libc::c_void);
+            }
+            acc
+        }
+
+        /// Re-read the loader's list into the table if the loader's state is not
+        /// the one the table was read at (so a caller that asks "is it current?"
+        /// repeatedly pays one `dl_iterate_phdr` pass, not a full read). The state
+        /// is taken before the list, so a load that lands between them moves the
+        /// next reading.
+        ///
+        /// The list is read with NO lock held (the read can wait on the loader,
+        /// which a thread inside a library constructor holds), and applied only if
+        /// no other writer changed the table meanwhile; otherwise it is read again.
+        /// `live` is checked under the table's lock too: a poller that was stopped
+        /// meanwhile must not refill a table that `stop` just emptied.
+        fn sync(live: impl Fn() -> bool) {
+            for _ in 0..8 {
+                if !live() {
+                    return;
+                }
+                let generation = crate::modules::generation();
+                let now = fingerprint();
+                if SEEN.load(Ordering::Acquire) == now {
+                    return;
+                }
+                let list = snapshot_modules();
+                if crate::modules::apply_if_unchanged(generation, &list, &live).is_some() {
+                    SEEN.store(now, Ordering::Release);
+                    return;
+                }
+            }
+        }
+
+        pub(super) fn refresh() {
+            sync(|| ACTIVE.load(Ordering::Acquire));
+        }
+
+        /// Block every asynchronous signal on the calling thread: the poller is the
+        /// SDK's own thread, and a host that delivers process-directed signals
+        /// (a timer, a profiler, an interpreter's alarm) expects them on its own.
+        /// The synchronous fault signals stay deliverable, so a fault in the poller
+        /// is still reported rather than ending the process unreported.
+        fn block_async_signals() {
+            // SAFETY: plain libc calls on a local set.
+            unsafe {
+                let mut set: libc::sigset_t = core::mem::zeroed();
+                libc::sigfillset(&mut set);
+                for sig in [
+                    libc::SIGSEGV,
+                    libc::SIGBUS,
+                    libc::SIGILL,
+                    libc::SIGFPE,
+                    libc::SIGTRAP,
+                    libc::SIGABRT,
+                    libc::SIGSYS,
+                ] {
+                    libc::sigdelset(&mut set, sig);
+                }
+                libc::pthread_sigmask(libc::SIG_BLOCK, &set, core::ptr::null_mut());
+            }
+        }
+
+        /// How many pollers are running, so `stop` can wait for them to be gone
+        /// before the SDK's code could be unloaded under them.
+        static POLLERS: AtomicUsize = AtomicUsize::new(0);
+
+        /// What a poller sleeps on between looks, so `stop` can wake it at once. (A
+        /// `fork` child never takes it unless it starts a poller of its own.)
+        static WAKE: (std::sync::Mutex<()>, std::sync::Condvar) =
+            (std::sync::Mutex::new(()), std::sync::Condvar::new());
+
+        /// A `fork` child has none of the parent's threads.
+        pub(super) fn fork_child() {
+            POLLERS.store(0, Ordering::Release);
+        }
+
+        pub(super) fn start() {
+            crate::modules::open();
+            ACTIVE.store(true, Ordering::Release);
+            let epoch = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+            // The first read forces itself: a table `stop` emptied has to be filled
+            // again whatever state the loader is in.
+            SEEN.store(0, Ordering::Release);
+            sync(|| true);
+            // Failing to start the poller (a host that forbids threads) leaves the
+            // install-time list and `refresh_modules`; it is not an install failure.
+            POLLERS.fetch_add(1, Ordering::AcqRel);
+            // Through the SDK's helper, so the thread is prepared for crash capture
+            // (an alternate signal stack) like every other thread the SDK starts.
+            let spawned = bugsee_core::thread::spawn_sdk_thread("bugsee-modules", move || {
+                block_async_signals();
+                let live = || EPOCH.load(Ordering::Acquire) == epoch;
+                while live() {
+                    {
+                        let guard = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if !live() {
+                            break;
+                        }
+                        // Woken early by `stop`; a spurious wake only costs a
+                        // look at the loader's counters.
+                        let _ = WAKE.1.wait_timeout(guard, POLL_INTERVAL);
+                    }
+                    sync(live);
+                }
+                POLLERS.fetch_sub(1, Ordering::AcqRel);
+            });
+            if spawned.is_err() {
+                POLLERS.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        pub(super) fn stop() {
+            ACTIVE.store(false, Ordering::Release);
+            EPOCH.fetch_add(1, Ordering::AcqRel);
+            // Through the mutex, so the wake cannot fall between a poller's check
+            // and its wait.
+            drop(WAKE.0.lock());
+            WAKE.1.notify_all();
+            // The poller runs this library's code. A host that unloads the SDK
+            // after stopping it must not find that code still running, so wait for
+            // the pollers to leave: they wake at once (and look every `POLL_INTERVAL` at the latest), and the
+            // wait is bounded for a poller stuck behind the loader.
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while POLLERS.load(Ordering::Acquire) != 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            crate::modules::clear();
+        }
+    }
+
+    #[cfg(windows)]
+    mod track {
+        use super::{pe_debug_id, snapshot_modules, win32};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        /// What `LdrRegisterDllNotification` returned; `0` when not registered.
+        static COOKIE: AtomicUsize = AtomicUsize::new(0);
+
+        /// `COOKIE` while a start is calling `LdrRegisterDllNotification`.
+        const REGISTERING: usize = usize::MAX;
+
+        const REASON_LOADED: u32 = 1;
+        const REASON_UNLOADED: u32 = 2;
+
+        #[repr(C)]
+        struct UnicodeString {
+            length: u16,
+            maximum_length: u16,
+            buffer: *const u16,
+        }
+
+        /// `LDR_DLL_NOTIFICATION_DATA`; the loaded and unloaded forms are laid out
+        /// the same.
+        #[repr(C)]
+        struct NotificationData {
+            flags: u32,
+            full_dll_name: *const UnicodeString,
+            base_dll_name: *const UnicodeString,
+            dll_base: *mut core::ffi::c_void,
+            size_of_image: u32,
+        }
+
+        type Notify =
+            unsafe extern "system" fn(u32, *const NotificationData, *mut core::ffi::c_void);
+
+        /// Called by the loader on every load and unload, holding the loader lock.
+        /// So: no loading, no waiting, no module query. It reads the image the
+        /// loader has just mapped, allocates, and takes the table's lock (which
+        /// nothing holds while calling into the loader).
+        unsafe extern "system" fn notification(
+            reason: u32,
+            data: *const NotificationData,
+            _context: *mut core::ffi::c_void,
+        ) {
+            // SAFETY: the loader passes a valid record for the call.
+            let Some(d) = (unsafe { data.as_ref() }) else {
+                return;
+            };
+            let base = d.dll_base as usize;
+            match reason {
+                REASON_LOADED => {
+                    let size = d.size_of_image as usize;
+                    if base == 0 || size == 0 {
+                        return;
+                    }
+                    // SAFETY: the name record is valid for the call, and its buffer
+                    // holds `length` bytes of UTF-16.
+                    let name = unsafe {
+                        d.base_dll_name
+                            .as_ref()
+                            .filter(|n| !n.buffer.is_null() && n.length >= 2)
+                            .map_or(String::new(), |n| {
+                                String::from_utf16_lossy(core::slice::from_raw_parts(
+                                    n.buffer,
+                                    n.length as usize / 2,
+                                ))
+                            })
+                    };
+                    // SAFETY: the image is mapped for `size_of_image` bytes.
+                    let image = unsafe { core::slice::from_raw_parts(base as *const u8, size) };
+                    let code_id = pe_debug_id(image).unwrap_or_default();
+                    crate::modules::insert(base, size, &code_id, &name);
+                }
+                REASON_UNLOADED => crate::modules::remove(base),
+                _ => {}
+            }
+        }
+
+        fn ntdll_export(name: &[u8]) -> *mut core::ffi::c_void {
+            let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+            // SAFETY: NUL-terminated names; ntdll is always loaded.
+            unsafe {
+                let module = win32::GetModuleHandleW(ntdll.as_ptr());
+                if module.is_null() {
+                    return core::ptr::null_mut();
+                }
+                win32::GetProcAddress(module, name.as_ptr())
+            }
+        }
+
+        fn unregister_cookie(cookie: usize) {
+            let f = ntdll_export(b"LdrUnregisterDllNotification\0");
+            if !f.is_null() {
+                // SAFETY: the documented signature of the export.
+                let unregister: unsafe extern "system" fn(usize) -> i32 =
+                    unsafe { core::mem::transmute(f) };
+                unsafe { unregister(cookie) };
+            }
+        }
+
+        pub(super) fn start() {
+            crate::modules::open();
+            // Claim the registration so two starts running together register once.
+            if COOKIE
+                .compare_exchange(0, REGISTERING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                // Resolved at run time: the function is exported by ntdll on every
+                // supported version, but is not part of the import libraries.
+                let f = ntdll_export(b"LdrRegisterDllNotification\0");
+                if !f.is_null() {
+                    // SAFETY: the documented signature of the export.
+                    let register: unsafe extern "system" fn(
+                        u32,
+                        Notify,
+                        *mut core::ffi::c_void,
+                        *mut usize,
+                    ) -> i32 = unsafe { core::mem::transmute(f) };
+                    let mut cookie = 0usize;
+                    // SAFETY: `notification` lives as long as the process.
+                    let registered =
+                        unsafe { register(0, notification, core::ptr::null_mut(), &mut cookie) }
+                            >= 0;
+                    let mine = if registered { cookie } else { 0 };
+                    // A stop that ran meanwhile cleared the claim; then this
+                    // registration is not wanted, and is undone rather than leaked.
+                    if COOKIE
+                        .compare_exchange(REGISTERING, mine, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                        && mine != 0
+                    {
+                        unregister_cookie(mine);
+                    }
+                } else {
+                    COOKIE.store(0, Ordering::Release);
+                }
+            }
+            // After the registration, so nothing loaded in between is missed; a
+            // module both see is recorded once.
+            for (base, size, code_id, name) in snapshot_modules() {
+                crate::modules::insert(base, size, &code_id, &name);
+            }
+        }
+
+        pub(super) fn stop() {
+            // (A registration still in progress stores its cookie after this; the
+            // count check in `track_start` then stops it again.)
+            let cookie = COOKIE.swap(0, Ordering::AcqRel);
+            if cookie != 0 && cookie != REGISTERING {
+                unregister_cookie(cookie);
+            }
+            crate::modules::clear();
+        }
+
+        /// The loader tells us about every change, so there is nothing to catch up.
+        pub(super) fn refresh() {}
+    }
+
+    /// Bring the module list the crash handler writes up to date now, for a host
+    /// that has just loaded a library and cannot wait for it to be noticed.
+    ///
+    /// Needed on Linux and Android only, where the loader gives no notice and the
+    /// SDK checks for changes on a timer; there it re-reads the list on the calling
+    /// thread. Apple and Windows are told of every load and unload, so it does
+    /// nothing there. It does nothing either while no native handler is installed.
+    /// Not async-signal-safe: call it from ordinary code.
+    pub fn refresh_modules() {
+        track::refresh();
     }
 
     /// Strip ARM pointer-authentication (PAC) bits from a return address read off the
@@ -4965,6 +5703,15 @@ mod unsupported {
 
     /// Nothing to register on an unsupported target.
     pub fn prepare_fork_hook() {}
+
+    /// No native capture on this target: no module list to refresh.
+    pub fn refresh_modules() {}
+
+    /// No modules are tracked on an unsupported target.
+    #[doc(hidden)]
+    pub fn tracked_modules_for_test() -> Vec<(usize, usize, String, String)> {
+        Vec::new()
+    }
 
     /// No modules are enumerated on an unsupported target.
     #[doc(hidden)]

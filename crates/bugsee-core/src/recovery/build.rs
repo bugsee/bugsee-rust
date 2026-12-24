@@ -564,8 +564,8 @@ fn native_frame_signature(modules: &[ModuleEntry], signal: Option<&SignalInfo>) 
     if modules.is_empty() {
         return None;
     }
-    // Absolute PC → (module, pc - base); frames in modules loaded after the
-    // install-time snapshot resolve to nothing and are skipped.
+    // Absolute PC → (module, pc - base); frames in a module the list does not
+    // hold resolve to nothing and are skipped.
     let frames: Vec<(String, u64)> = signal
         .frames
         .iter()
