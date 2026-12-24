@@ -147,6 +147,35 @@ fn run_as_child_if_requested() {
             std::mem::forget(guard);
             std::process::exit(0);
         }
+        // A fault left evidence for the session (written here, as the native
+        // handler does) and the process then ends through a plain exit: the
+        // hook must leave the marker, so the exit stays a crash.
+        "hook_with_evidence" | "hook_with_evidence_crt" => {
+            let guard = Bugsee::start_early(&hooked(&dir)).expect("early start");
+            std::mem::forget(guard);
+            for g in std::fs::read_dir(dir.join("capture").join("generations"))
+                .expect("generations")
+                .flatten()
+            {
+                let crash = g.path().join("crash");
+                std::fs::write(crash.join("crash_info.bgsfile"), b"x").expect("evidence");
+            }
+            if scenario == "hook_with_evidence_crt" {
+                #[cfg(unix)]
+                unsafe {
+                    libc::exit(0)
+                };
+                #[cfg(windows)]
+                {
+                    extern "C" {
+                        fn exit(code: std::os::raw::c_int) -> !;
+                    }
+                    // SAFETY: the C runtime's `exit`.
+                    unsafe { exit(0) };
+                }
+            }
+            std::process::exit(0);
+        }
         // A host SIGSEGV handler installed before the early start ends the
         // process with a plain `exit` after ours recorded the fault: the hook
         // must not turn that crash into a clean exit.
@@ -364,6 +393,14 @@ fn hook_host_atexit_after_child_entry() {
     run_as_child_if_requested();
 }
 #[test]
+fn hook_with_evidence_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
+fn hook_with_evidence_crt_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
 fn hook_after_stop_child_entry() {
     run_as_child_if_requested();
 }
@@ -503,6 +540,26 @@ fn an_earlier_opt_in_does_not_carry_over_to_a_later_early_start() {
     let bundles = relaunch_and_collect(&dir);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(bundles.len(), 1, "the unhooked start was left behind");
+}
+
+/// Recorded evidence of a fault keeps the exit a crash on every platform, through
+/// both exit paths (on Windows `process::exit` and the CRT's `exit` differ).
+#[test]
+fn the_exit_hook_leaves_the_marker_when_a_fault_left_evidence() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for scenario in ["hook_with_evidence", "hook_with_evidence_crt"] {
+        let dir = tmp_dir(scenario);
+        let out = run_child(scenario, &dir);
+        assert!(out.status.success(), "{scenario}: {out:?}");
+        let marker_left = std::fs::read_dir(dir.join("capture").join("generations"))
+            .map(|d| {
+                d.flatten()
+                    .any(|g| g.path().join("crash").join("alive.bgsmeta").exists())
+            })
+            .unwrap_or(false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(marker_left, "{scenario}: the marker must survive");
+    }
 }
 
 #[test]

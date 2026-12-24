@@ -495,7 +495,7 @@ BugseeStatus bugsee_options_set_flush_at_exit_ms(BugseeOptions *options, uint32_
  nothing after a launch has taken the early start over (the launched SDK has
  its own exit handling, `bugsee_options_set_flush_at_exit_ms`), after
  `bugsee_stop` or `bugsee_shutdown`, when a fault left crash evidence, or in a
- forked child, so it is safe to run before or after the host's own exit
+ forked child for its parent's session, so it is safe to run before or after the host's own exit
  handlers, and runs at most once. The native handlers stay installed until
  the process is gone, so a fault after the hook ran (in an exit handler that
  runs later, such as a C++ static destructor or an interpreter finalizer, or
