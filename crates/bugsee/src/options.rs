@@ -309,8 +309,13 @@ impl LaunchOptions {
     /// - in a `fork` child, which does not own the parent's session.
     ///
     /// The native handlers stay installed until the process is gone (removing
-    /// them waits on their lock), so a fault in the last moments of an exit
-    /// after the hook ran is not recovered. A host must still `stop` before it
+    /// them waits on their lock), so a fault in an exit handler that runs after
+    /// this one (a C++ static destructor, an interpreter finalizer) is not
+    /// recovered. Nor is a fault that never reaches the SDK's handlers: a host
+    /// handler installed after the early start that ends the process with
+    /// `exit`, or a panic unwinding out of `main` while the guard was leaked
+    /// (the runtime then calls `exit`; without the option the next launch
+    /// recovers it), looks like a clean exit. A host must still `stop` before it
     /// unloads the library (`dlclose`). Under `ExitProcess` the step allocates
     /// and removes files on the dying thread, so a host with a custom
     /// `#[global_allocator]` that spins in user mode could hang there if a

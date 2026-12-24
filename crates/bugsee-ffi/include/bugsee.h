@@ -496,7 +496,10 @@ BugseeStatus bugsee_options_set_flush_at_exit_ms(BugseeOptions *options, uint32_
  `bugsee_stop` or `bugsee_shutdown`, when a fault left crash evidence, or in a
  forked child, so it is safe to run before or after the host's own exit
  handlers, and runs at most once. The native handlers stay installed until
- the process is gone. Call `bugsee_stop` before unloading the library
+ the process is gone, so a fault in an exit handler that runs after this one
+ (a C++ static destructor, an interpreter finalizer) is not recovered, and a
+ host signal handler installed after the early start that ends the process
+ with `exit` looks like a clean exit. Call `bugsee_stop` before unloading the library
  (`dlclose`). On Windows, setting it pins the library in memory, and the
  `ExitProcess` step allocates, so a host with a custom allocator that uses
  user-mode spin locks should call `bugsee_stop` before exiting instead.

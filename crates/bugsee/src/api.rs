@@ -485,6 +485,13 @@ impl Bugsee {
         #[cfg(feature = "native")]
         bugsee_native::prepare_fork_hook();
         check_fork();
+        // Registered ahead of the early lock, like the fork hook above: the
+        // exit-handler tables, the module pin and the loader take C-library locks.
+        // A registration for a start that turns out to be a no-op is harmless
+        // (the hook reads the flag, set under the lock below).
+        if options.end_early_at_exit {
+            register_early_exit_hook();
+        }
 
         let mut slot = EARLY.lock();
         if !matches!(*slot, EarlySlot::Idle) || RECORDER.lock().is_some() {
@@ -577,9 +584,6 @@ impl Bugsee {
         // Decided for this session (a stale value from an earlier one never
         // applies), under the early lock the exit hook reads the slot under.
         EARLY_EXIT_HOOK.store(options.end_early_at_exit, Ordering::SeqCst);
-        if options.end_early_at_exit {
-            register_early_exit_hook();
-        }
         *slot = EarlySlot::Armed(early);
         Ok(EarlyGuard {
             session: Some(session),

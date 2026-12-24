@@ -138,7 +138,12 @@ fn run_as_child_if_requested() {
                 unsafe { libc::exit(0) };
             }
             // SAFETY: installing a plain handler before the SDK's.
-            unsafe { libc::signal(libc::SIGSEGV, host_handler as libc::sighandler_t) };
+            unsafe {
+                libc::signal(
+                    libc::SIGSEGV,
+                    host_handler as *const () as libc::sighandler_t,
+                )
+            };
             let guard = Bugsee::start_early(&hooked(&dir)).expect("early start");
             std::mem::forget(guard);
             fault();

@@ -104,17 +104,27 @@ impl EarlySession {
     }
 
     /// End the session for a process that is exiting: clean, bounded (a few
-    /// file removals; no wait, no thread, no lock but the file system's) and
+    /// file removals; no wait, no thread, no lock of ours) and
     /// safe to call with other threads gone. Does nothing, and returns `false`,
     /// when the exit must stay a crash: a fault left evidence for this session,
     /// or the calling thread is unwinding from a panic. The marker then stays
     /// for the next launch to report.
     pub fn end_at_exit(self) -> bool {
-        if std::thread::panicking() || self.has_crash_evidence() {
+        if std::thread::panicking() {
+            // As `end` does: the process is dying of that panic.
+            let _ = std::fs::write(self.crash_dir().join(layout::PANIC_UNWINDING_NAME), b"");
+            self.forget();
+            return false;
+        }
+        if self.has_crash_evidence() {
             self.forget();
             return false;
         }
         self.session.end();
+        // Never dropped: dropping the session takes the claim registry's lock,
+        // which a thread that is already gone could hold. The kernel releases
+        // the file lock with the process.
+        self.forget();
         true
     }
 
@@ -189,6 +199,11 @@ mod tests {
         }));
         assert!(result.is_err());
         assert!(marker.exists());
+        let note = marker.parent().unwrap().join(layout::PANIC_UNWINDING_NAME);
+        assert!(
+            note.exists(),
+            "recovery learns the process died of the panic"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
