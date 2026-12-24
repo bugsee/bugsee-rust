@@ -3611,7 +3611,8 @@ mod tests {
         let dir = tmp_dir();
         let transport = Arc::new(MockTransport::default());
         let mut config = RecorderConfig::new(&dir, "T");
-        // No tick before the test is done: the entry stays in the tail.
+        // No rotation tick before the test is done; the entry stays in the tail
+        // unless the worker's own heartbeat drains it first (see below).
         config.rotate_interval = Duration::from_secs(3600);
         let recorder = Recorder::launch(config, transport).unwrap();
         recorder
@@ -3627,9 +3628,11 @@ mod tests {
                 custom: Default::default(),
             }));
 
-        // The result is not asserted: the live worker may be mid-drain, holding
-        // the tail lock (this returns `false` and the worker writes the entry
-        // instead). That race is independent of forks and is not closed here.
+        // The result is not asserted: the worker's heartbeat may already have
+        // drained the tail (this returns `true` and writes nothing) or be
+        // mid-drain, holding the lock (`false`); either way the worker writes the
+        // entry. That is independent of forks, and a slow worker append can still
+        // outlast the read below; this test does not close that race.
         recorder.write_tail_after_threads_terminated();
 
         let session = recorder.session.as_ref().unwrap();
