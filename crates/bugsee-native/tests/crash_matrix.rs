@@ -38,8 +38,9 @@ fn fault_null() {
 }
 
 /// A real illegal-instruction fault. (Not `raise(SIGILL)`: that is a sent
-/// signal, which the SDK does not report as an illegal-instruction fault, and
-/// which a host that swallows it survives.)
+/// signal, which the SDK does not report as an illegal-instruction fault where it
+/// can tell, and which a host that swallows it survives. Apple x86_64 cannot tell
+/// it from a fault.)
 #[inline(never)]
 fn fault_illegal_instruction() {
     // SAFETY: deliberately faulting.
