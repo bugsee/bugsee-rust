@@ -4122,37 +4122,6 @@ mod imp {
             })
         }
 
-        #[cfg(test)]
-        mod async_host_tests {
-            use super::*;
-
-            /// A live entry (its frame still holds the token) is a re-entry; one the
-            /// stack has since reused (a host that left by `siglongjmp`) is not, so
-            /// a later real signal on the thread is recorded as usual.
-            #[test]
-            fn a_stale_entry_is_not_a_reentry() {
-                let tid = gettid();
-                let slot = &ASYNC_HOST[ASYNC_HOST_SLOTS - 1];
-                let mut frame = 0xABCD_u64;
-                let addr = core::ptr::addr_of_mut!(frame) as usize;
-                // The entry must sit above the checker's stack pointer: the test's
-                // own frame is, being further up the stack.
-                slot.sig.store(libc::SIGQUIT, Ordering::Release);
-                slot.token.store(0xABCD, Ordering::Release);
-                slot.frame.store(addr, Ordering::Release);
-                slot.tid.store(tid, Ordering::Release);
-                assert!(async_reentered(tid, libc::SIGQUIT), "live entry");
-                assert!(!async_reentered(tid, libc::SIGPIPE), "another signal");
-                assert!(!async_reentered(tid + 1, libc::SIGQUIT), "another thread");
-                // The frame is reused: the token is gone.
-                // SAFETY: `frame` is a live local.
-                unsafe { core::ptr::write_volatile(&mut frame, 0x1234) };
-                assert!(!async_reentered(tid, libc::SIGQUIT), "stale entry");
-                slot.tid.store(0, Ordering::Release);
-                slot.frame.store(0, Ordering::Release);
-            }
-        }
-
         /// Run a saved `SIGQUIT`/`SIGPIPE` handler as the kernel would have: its
         /// `sa_mask` blocked, the signal itself let through again when it asked for
         /// `SA_NODEFER`, and the mask put back afterwards. (The fault signals keep
@@ -4729,6 +4698,37 @@ mod imp {
             // pins the one set this fault entered (a bounded, documented limit; the
             // design note allows at most one retained endpoint per such fault).
             sinks.leave();
+        }
+
+        #[cfg(test)]
+        mod async_host_tests {
+            use super::*;
+
+            /// A live entry (its frame still holds the token) is a re-entry; one the
+            /// stack has since reused (a host that left by `siglongjmp`) is not, so
+            /// a later real signal on the thread is recorded as usual.
+            #[test]
+            fn a_stale_entry_is_not_a_reentry() {
+                let tid = gettid();
+                let slot = &ASYNC_HOST[ASYNC_HOST_SLOTS - 1];
+                let mut frame = 0xABCD_u64;
+                let addr = core::ptr::addr_of_mut!(frame) as usize;
+                // The entry must sit above the checker's stack pointer: the test's
+                // own frame is, being further up the stack.
+                slot.sig.store(libc::SIGQUIT, Ordering::Release);
+                slot.token.store(0xABCD, Ordering::Release);
+                slot.frame.store(addr, Ordering::Release);
+                slot.tid.store(tid, Ordering::Release);
+                assert!(async_reentered(tid, libc::SIGQUIT), "live entry");
+                assert!(!async_reentered(tid, libc::SIGPIPE), "another signal");
+                assert!(!async_reentered(tid + 1, libc::SIGQUIT), "another thread");
+                // The frame is reused: the token is gone.
+                // SAFETY: `frame` is a live local.
+                unsafe { core::ptr::write_volatile(&mut frame, 0x1234) };
+                assert!(!async_reentered(tid, libc::SIGQUIT), "stale entry");
+                slot.tid.store(0, Ordering::Release);
+                slot.frame.store(0, Ordering::Release);
+            }
         }
     }
 
