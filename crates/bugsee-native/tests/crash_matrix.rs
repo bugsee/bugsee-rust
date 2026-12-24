@@ -423,8 +423,12 @@ fn output_with_timeout(mut cmd: Command, limit: std::time::Duration) -> std::pro
     }
 }
 
+/// A directory of its own for every call: tests run in parallel and several run the
+/// same `kind`, and each one removes its directory when it is done.
 fn scratch_dir(kind: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bugsee-matrix-{}-{kind}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("bugsee-matrix-{}-{n}-{kind}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
