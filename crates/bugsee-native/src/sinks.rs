@@ -1037,17 +1037,25 @@ mod tests {
         }
         // The publishes must overlap entries: publish the fixed number, then keep
         // going (bounded by the same deadline) until a reader has completed an
-        // entry after the first replacement began.
+        // entry after a replacement began (at most 20k more, paced).
+        publish(make());
         let base = seen.load(Ordering::SeqCst);
         for _ in 0..3000 {
             publish(make());
         }
+        let mut extra = 0u32;
         while seen.load(Ordering::SeqCst) == base
             && std::time::Instant::now() < deadline
             && !readers.iter().any(|r| r.is_finished())
         {
+            // Every set leaks: pace the extra publishes so a starved reader is not
+            // outrun, and bound them.
             publish(make());
-            std::thread::yield_now(); // every set leaks: do not outrun starved readers
+            extra += 1;
+            if extra > 20_000 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
         }
         stop.store(true, Ordering::Relaxed);
         let total: u64 = readers.into_iter().map(|r| r.join().unwrap()).sum();
