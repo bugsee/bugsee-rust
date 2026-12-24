@@ -608,6 +608,15 @@ mod tests {
     }
 
     #[test]
+    fn crash_info_reads_the_sent_proof_only_as_one() {
+        assert!(parse_crash_info("signal=6\ncode=0\nsent=1\n").sent);
+        // Absent, zero or anything else is "not proven".
+        assert!(!parse_crash_info("signal=6\ncode=0\n").sent);
+        assert!(!parse_crash_info("signal=6\nsent=0\n").sent);
+        assert!(!parse_crash_info("signal=6\nsent=yes\n").sent);
+    }
+
+    #[test]
     fn crash_info_reads_the_cxx_exception_keys() {
         let info = parse_crash_info(
             "signal=0\ncxx_type=.?AVruntime_error@std@@\ncxx_what= boom = 1 \nframe=0x10\n",

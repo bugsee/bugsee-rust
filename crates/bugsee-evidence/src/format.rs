@@ -652,6 +652,14 @@ mod tests {
     }
 
     #[test]
+    fn the_sent_proof_is_written_and_read_back() {
+        let mut w = ByteWriter::new();
+        crash_info::sent(&mut w);
+        assert_eq!(text(&w), "sent=1\n");
+        assert!(parse_crash_info(text(&w)).sent);
+    }
+
+    #[test]
     fn zero_identity_values_are_left_out() {
         let mut w = ByteWriter::new();
         crash_info::identity(&mut w, 0, 0, 0, 0);
