@@ -374,8 +374,11 @@ pub fn crash_cause(f: &FaultFacts) -> Option<&'static str> {
     if apple && f.sent {
         // The handler saw the signal leave a system call, so it was sent. Which call
         // sent it is not known: only `SIGABRT` is also what `abort()` raises. Never a
-        // fault description, whatever the code looks like.
-        return match number {
+        // fault description, whatever the code looks like. The signals the kernel
+        // itself delivers on the way out of a system call (`SIGPIPE`, `SIGSYS`, and
+        // `SIGQUIT` whoever sends it) carry the same proof but say nothing about a
+        // sender, so they fall through to their own causes below.
+        let sent_by_syscall = match number {
             6 => Some("SIGABRT sent by syscall (abort, raise or kill)"),
             11 => Some("SIGSEGV sent by syscall (raise or kill)"),
             10 => Some("SIGBUS sent by syscall (raise or kill)"),
@@ -384,6 +387,9 @@ pub fn crash_cause(f: &FaultFacts) -> Option<&'static str> {
             5 => Some("SIGTRAP sent by syscall (raise or kill)"),
             _ => None,
         };
+        if sent_by_syscall.is_some() {
+            return sent_by_syscall;
+        }
     }
     if number == 6 {
         // Only the deliveries that are an abort say so: `abort()` and `raise` signal
@@ -718,6 +724,28 @@ mod tests {
         );
         // A signal the SDK has no wording for says nothing rather than guess.
         assert_eq!(sent_cause(15, 0), None);
+    }
+
+    #[test]
+    fn the_kernels_own_signals_keep_their_cause_when_proven_to_leave_a_syscall() {
+        // The kernel delivers these on the way out of a system call too, so the
+        // proof holds for a real closed pipe, a real quit and a real bad syscall.
+        for (number, want) in [
+            (13, "write to a closed pipe or socket"),
+            (3, "quit signal received"),
+            (12, "bad system call"),
+        ] {
+            let with = |sent| FaultFacts {
+                number,
+                code: 0,
+                sent,
+                ..FaultFacts::default()
+            };
+            if cfg!(target_vendor = "apple") {
+                assert_eq!(crash_cause(&with(true)), Some(want), "signal {number}");
+                assert_eq!(crash_cause(&with(false)), Some(want), "signal {number}");
+            }
+        }
     }
 
     #[test]
