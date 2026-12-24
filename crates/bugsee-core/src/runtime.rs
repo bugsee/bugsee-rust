@@ -3627,8 +3627,8 @@ mod tests {
                 custom: Default::default(),
             }));
 
-        // May report `false` if the live worker holds the tail for an instant;
-        // it then writes the entry itself, which is what is asserted below.
+        // The result is not asserted: the live worker may drain the tail first,
+        // and the marker is checked on disk below either way.
         recorder.write_tail_after_threads_terminated();
 
         let session = recorder.session.as_ref().unwrap();
