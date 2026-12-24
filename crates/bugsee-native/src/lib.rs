@@ -1165,6 +1165,15 @@ mod imp {
         // therefore blocked for that time (restored for the host); a fault inside the
         // handler itself still arrives, and the latch ends the process.
         //
+        // Known limits. A host that leaves its handler by `siglongjmp` keeps the slot
+        // it was running under until that thread pivots again at the same depth, or
+        // exits: the ring is sized for that (8 slots), and once it is used up the
+        // handler runs where it was entered, as before. Signals that cannot be
+        // blocked (a C library's reserved real-time signals) and are handled
+        // `SA_ONSTACK` would still build their frame over the live one; the SDK's
+        // own handler-stack case (a spawned thread's few KiB) is the one pivoted
+        // today, and the platform's own larger stacks are not.
+        //
         // The code that needs the pivot to be a legal stack switch: CFI in the asm
         // keeps unwinders working across it; a shadow stack (CET) follows call and
         // return, not `sp`, and both are balanced; BTI and pointer authentication
@@ -1173,7 +1182,7 @@ mod imp {
         // return address.
 
         /// Pivot stacks in the ring.
-        const RING_SLOTS: usize = 4;
+        const RING_SLOTS: usize = 8;
         /// The handler is moved off an alternate stack with less than this left.
         /// Above the unwinder's own need (`MIN_UNWIND_HEADROOM`) because the other
         /// phases and the frames of the code that calls them come first.
@@ -1303,9 +1312,14 @@ mod imp {
             // SAFETY: reads this thread's own id.
             let me = unsafe { libc::pthread_self() } as usize;
             for s in &SLOTS {
+                let theirs = s.entry_sp.load(Ordering::Acquire);
+                // (`theirs == 0`: still being set up by an activation of this thread
+                // that a signal interrupted between its claim and its stores, which
+                // is live, not dead.)
                 if s.owner.load(Ordering::Acquire) == me
+                    && theirs != 0
                     && s.alt_lo.load(Ordering::Acquire) == alt_lo
-                    && s.entry_sp.load(Ordering::Acquire) <= entry_sp
+                    && theirs <= entry_sp
                 {
                     // A live outer activation of this thread entered ABOVE this one;
                     // one at or below it is dead (left by `siglongjmp`). (A fault in
@@ -1559,7 +1573,7 @@ mod imp {
                 let _turn = exclusive();
                 ensure_ring();
                 assert_ne!(RING_BASE.load(Ordering::Acquire), 0);
-                // Four distinct threads hold the four slots; a fifth finds none.
+                // All the slots held by distinct threads: one more finds none.
                 let (tx, rx) = std::sync::mpsc::channel();
                 let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
                 let go_rx = std::sync::Arc::new(std::sync::Mutex::new(go_rx));
@@ -1612,6 +1626,26 @@ mod imp {
                             <= 1
                     );
                     SLOTS[again].owner.store(0, Ordering::Release);
+                })
+                .join()
+                .unwrap();
+            }
+
+            #[test]
+            fn a_slot_still_being_set_up_is_not_taken_for_a_dead_one() {
+                let _turn = exclusive();
+                ensure_ring();
+                std::thread::spawn(|| {
+                    // As if a signal arrived between the claim and its stores.
+                    let me = unsafe { libc::pthread_self() } as usize;
+                    SLOTS[0].alt_lo.store(0x6000, Ordering::Release);
+                    SLOTS[0].entry_sp.store(0, Ordering::Release);
+                    SLOTS[0].owner.store(me, Ordering::Release);
+                    let nested = claim(2000, 0x6000);
+                    assert_ne!(nested, 0, "the half-made slot stays with its owner");
+                    assert_ne!(nested, NONE);
+                    SLOTS[nested].owner.store(0, Ordering::Release);
+                    SLOTS[0].owner.store(0, Ordering::Release);
                 })
                 .join()
                 .unwrap();

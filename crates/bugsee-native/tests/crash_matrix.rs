@@ -337,9 +337,9 @@ const SPARE_FAULT: usize = 2048;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const SPARE_OVERFLOW: usize = 3 * 1024;
 
-/// Six: two more threads than the ring of pivot stacks has.
+/// Ten: two more threads than the ring of pivot stacks has.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const RING_SLOTS_PLUS_TWO: usize = 6;
+const RING_SLOTS_PLUS_TWO: usize = 10;
 
 /// How many bytes the kernel's signal frame takes on this CPU (it grows with the
 /// vector state), measured on a thread with a generous alternate stack.
