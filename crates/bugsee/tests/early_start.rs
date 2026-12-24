@@ -444,3 +444,75 @@ fn a_chdir_between_the_early_start_and_the_launch_keeps_the_adoption() {
     drop(launched);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Whether the calling thread has an alternate signal stack.
+#[cfg(unix)]
+fn has_alt_stack() -> bool {
+    let mut old: libc::stack_t = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::sigaltstack(std::ptr::null(), &mut old) }, 0);
+    old.ss_flags & libc::SS_DISABLE == 0
+}
+
+#[cfg(unix)]
+#[test]
+fn a_thread_started_in_the_early_window_is_prepared_for_stack_overflow() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("prepared");
+    assert!(!bugsee::core::thread::has_prepare_hook());
+    let early = Bugsee::start_early(&options(&dir)).expect("early");
+    assert!(bugsee::core::thread::has_prepare_hook());
+    static PREPARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    bugsee::spawn_guarded("early-window", || {
+        PREPARED.store(has_alt_stack(), std::sync::atomic::Ordering::SeqCst)
+    })
+    .expect("spawn")
+    .join()
+    .expect("join");
+    let prepared = PREPARED.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        prepared,
+        "an SDK thread started while armed has an alternate stack"
+    );
+    drop(early);
+    assert!(
+        !bugsee::core::thread::has_prepare_hook(),
+        "disarming leaves no hook"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stop_and_disarm_leave_no_prepare_hook() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("hook-stop");
+    // stop() ends an early start and its hook.
+    let early = Bugsee::start_early(&options(&dir)).expect("early");
+    assert!(bugsee::core::thread::has_prepare_hook());
+    Bugsee::stop();
+    assert!(!bugsee::core::thread::has_prepare_hook());
+    drop(early);
+    // After a launch, stop() clears what the launch set.
+    let guard = Bugsee::launch_with(options(&dir)).expect("launch");
+    assert!(bugsee::core::thread::has_prepare_hook());
+    Bugsee::stop();
+    assert!(!bugsee::core::thread::has_prepare_hook());
+    drop(guard);
+    // A launch that adopted an early start keeps the hook, and stop clears it.
+    let early = Bugsee::start_early(&options(&dir)).expect("early");
+    let guard = Bugsee::launch_with(options(&dir)).expect("launch");
+    assert!(bugsee::core::thread::has_prepare_hook());
+    drop(early);
+    assert!(
+        bugsee::core::thread::has_prepare_hook(),
+        "launch owns it now"
+    );
+    Bugsee::stop();
+    assert!(!bugsee::core::thread::has_prepare_hook());
+    drop(guard);
+    // Signals NONE: nothing armed, no hook.
+    let early =
+        Bugsee::start_early(&options(&dir).crash_signals(CrashSignals::NONE)).expect("early");
+    assert!(!bugsee::core::thread::has_prepare_hook());
+    drop(early);
+    let _ = std::fs::remove_dir_all(&dir);
+}

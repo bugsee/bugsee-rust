@@ -532,15 +532,31 @@ impl Bugsee {
         let early = bugsee_core::early::EarlySession::begin(&dir, &requested, app)?;
 
         #[cfg(feature = "native")]
-        if options.crash_signals.resolve() != crate::CrashSignals::NONE {
-            match install_native(early.crash_info_path(), options.crash_signals) {
-                Ok(handler) => {
-                    let old = NATIVE.lock().replace(handler);
-                    drop(old);
-                }
-                Err(e) => {
-                    early.end();
-                    return Err(e);
+        {
+            // What is left of the selection on this target, as in `launch_with`.
+            let none = bugsee_native::effective_signals(options.crash_signals.resolve())
+                == crate::CrashSignals::NONE;
+            if none {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                bugsee_core::util::warn_once(
+                    &WARNED,
+                    "crash signals are NONE, or name only kinds that do not apply on this \
+                     platform; native crashes will not be reported",
+                );
+            } else {
+                match install_native(early.crash_info_path(), options.crash_signals) {
+                    Ok(handler) => {
+                        let old = NATIVE.lock().replace(handler);
+                        drop(old);
+                        // Threads the SDK starts from now on prepare themselves.
+                        bugsee_core::thread::set_prepare_hook(Some(
+                            bugsee_native::prepare_current_thread,
+                        ));
+                    }
+                    Err(e) => {
+                        early.end();
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -673,6 +689,9 @@ impl Bugsee {
             let handler = if matches!(*early, EarlySlot::Launching(_)) {
                 None
             } else {
+                // No handler to reach any more (a launch in progress keeps the
+                // hook it set, and decides it itself).
+                bugsee_core::thread::set_prepare_hook(None);
                 NATIVE.lock().take()
             };
             let recorder = RECORDER.lock().take();
@@ -686,13 +705,7 @@ impl Bugsee {
             session.end();
         }
         #[cfg(feature = "native")]
-        {
-            if handler.is_some() {
-                // No handler to reach any more.
-                bugsee_core::thread::set_prepare_hook(None);
-            }
-            drop(handler);
-        }
+        drop(handler);
         drop(recorder);
     }
 
@@ -1283,6 +1296,7 @@ fn stop_early_matching(only: Option<(&std::path::Path, bugsee_core::layout::Gene
     // Still under the early lock: a launch that wants the session waits for it,
     // and finds nothing to take over.
     disarm_early_handlers();
+    clear_prepare_hook_if_unhandled();
     early.end();
 }
 
@@ -1301,6 +1315,16 @@ fn register_locks() {
     bugsee_panic::ensure_registered();
     #[cfg(feature = "native")]
     NATIVE.ensure_registered();
+}
+
+/// Stop SDK threads preparing themselves once no native handler is installed
+/// (the hook is set whenever one is armed, see `launch_with` and `start_early`).
+/// Not called where a launch decides the hook itself.
+fn clear_prepare_hook_if_unhandled() {
+    #[cfg(feature = "native")]
+    if NATIVE.lock().is_none() {
+        bugsee_core::thread::set_prepare_hook(None);
+    }
 }
 
 /// Remove the handlers an early start armed.
@@ -1389,6 +1413,7 @@ impl LaunchingGuard {
             && (self.took_early || RECORDER.lock().is_none())
         {
             disarm_early_handlers();
+            clear_prepare_hook_if_unhandled();
         }
     }
 }
@@ -1489,7 +1514,11 @@ fn revive_after_fork(epoch: u64) {
                     // the recorder's own revival.
                     unsafe { bugsee_core::runtime::reset_claim_registry_once_per_epoch(epoch) };
                     #[cfg(feature = "native")]
-                    drop(old_native);
+                    {
+                        drop(old_native);
+                        // The parent's handler is not the child's.
+                        bugsee_core::thread::set_prepare_hook(None);
+                    }
                     #[cfg(feature = "panic")]
                     bugsee_panic::clear_snapshot_path();
                     SEEN_FORK_EPOCH.store(epoch, Ordering::SeqCst);
