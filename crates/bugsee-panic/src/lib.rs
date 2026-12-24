@@ -118,8 +118,8 @@ pub fn clear_snapshot_path() {
     *SNAPSHOT_PATH.lock() = None;
 }
 
-/// Opt-in: report every panic from inside the hook instead of relying on
-/// next-launch recovery. See [`set_report_from_hook`].
+/// Opt-in: also report a main-thread panic from inside the hook instead of
+/// relying on next-launch recovery. See [`set_report_from_hook`].
 static REPORT_FROM_HOOK: AtomicBool = AtomicBool::new(false);
 
 /// Report panics **immediately, from inside the panic hook**, rather than the
@@ -128,18 +128,19 @@ static REPORT_FROM_HOOK: AtomicBool = AtomicBool::new(false);
 /// Default (`false`): a panic on the **main** thread is only captured. An
 /// uncaught one that kills the process is reported on the **next launch** by
 /// recovery, and one caught at a [`guard`] boundary is reported there as
-/// `handled`. A panic that ends a **worker** (non-main) thread is reported from
-/// the hook in this mode too, as a non-fatal error naming the thread: it never
-/// unwinds out of `main`, so there is no process death for recovery to observe.
+/// `handled`. A panic on a **worker** (non-main) thread that no [`guard`] covers is
+/// reported from the hook in this mode too, as a non-fatal error naming the
+/// thread: it does not unwind out of `main`, so (unless the build aborts on
+/// panic) there is no process death for recovery to observe.
 ///
 /// Enabled (`true`): the hook also builds the report for a **main-thread** panic
-/// and hands it to the reporter straight away (the host then flushes
-/// synchronously), so delivery does not wait for a next launch. In both modes
+/// and hands it to the reporter straight away, so delivery does not wait for a
+/// next launch. In both modes
 /// nothing is reported from the hook while a [`guard`] is on the stack, because
 /// the guard reports it.
 ///
-/// The hook itself always allocates, captures a backtrace and writes a snapshot
-/// file. The trade-off of enabling this is that the report's own allocation,
+/// The hook itself always allocates and captures a backtrace, and writes a
+/// snapshot file when the SDK has set a snapshot path. The trade-off of enabling this is that the report's own allocation,
 /// disk and network work then also runs on a thread that is about to die. Prefer
 /// the default unless you need immediate delivery of a main-thread panic.
 pub fn set_report_from_hook(enabled: bool) {
