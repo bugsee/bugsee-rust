@@ -87,10 +87,13 @@ fn recurse(n: u64) -> u64 {
 /// so the parent can check the first recorded frame lies inside it.
 fn crash_fn(kind: &str) -> Option<usize> {
     match kind {
-        "segv" | "segv_thread" => Some(fault_null as fn() as usize),
-        "stack_overflow" | "stack_overflow_thread" | "stack_overflow_foreign_thread" => {
-            Some(recurse as fn(u64) -> u64 as usize)
+        "segv" | "segv_thread" | "segv_small_altstack" | "segv_small_altstack_host" => {
+            Some(fault_null as fn() as usize)
         }
+        "stack_overflow"
+        | "stack_overflow_thread"
+        | "stack_overflow_foreign_thread"
+        | "stack_overflow_small_altstack" => Some(recurse as fn(u64) -> u64 as usize),
         _ => None,
     }
 }
@@ -102,7 +105,15 @@ fn run_as_child_if_requested() {
     let marker = std::env::var(PATH_ENV).expect("marker path");
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if kind == "host_handler" {
-        install_host_segv_handler();
+        install_host_segv_handler(false, 0);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if kind == "segv_small_altstack_host" {
+        install_host_segv_handler(true, 0);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if kind == "segv_small_altstack_exhausted" {
+        install_host_segv_handler(true, RING_SLOTS_PLUS_TWO);
     }
     if kind == "prepare_contract" {
         // Installs the handler itself, after the first case (see below).
@@ -168,6 +179,60 @@ fn run_as_child_if_requested() {
                     0
                 );
                 libc::pthread_join(t, std::ptr::null_mut());
+            }
+        }
+        // A spawned thread whose alternate signal stack is too small for the handler
+        // to run on (what `std` gives every thread: 8 KiB, of which the kernel's own
+        // signal frame takes several), however large the CPU's frame is.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "segv_small_altstack" | "segv_small_altstack_host" => {
+            on_small_altstack_thread(SPARE_FAULT, fault_null);
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "stack_overflow_small_altstack" => {
+            on_small_altstack_thread(SPARE_OVERFLOW, || {
+                recurse(0);
+            });
+        }
+        // Several threads fault at the same moment, each on its own small stack.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "segv_small_altstack_two_threads" => {
+            let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let hs: Vec<_> = (0..2)
+                .map(|_| {
+                    let gate = gate.clone();
+                    std::thread::Builder::new()
+                        .name(WORKER_NAME.into())
+                        .spawn(move || {
+                            small_altstack(SPARE_FAULT);
+                            gate.wait();
+                            fault_null();
+                        })
+                        .unwrap()
+                })
+                .collect();
+            for h in hs {
+                let _ = h.join();
+            }
+        }
+        // More threads in the handler at once than the pivot ring has stacks, held
+        // there by the host's handler: the extra ones fall back to the stack they
+        // were entered on.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "segv_small_altstack_exhausted" => {
+            let hs: Vec<_> = (0..RING_SLOTS_PLUS_TWO)
+                .map(|_| {
+                    std::thread::Builder::new()
+                        .name(WORKER_NAME.into())
+                        .spawn(|| {
+                            small_altstack(SPARE_FAULT);
+                            fault_null();
+                        })
+                        .unwrap()
+                })
+                .collect();
+            for h in hs {
+                let _ = h.join();
             }
         }
         "abort" => std::process::abort(),
@@ -250,6 +315,94 @@ fn run_as_child_if_requested() {
     }
     // A handled-and-returned signal must still not let the process carry on.
     std::process::exit(0);
+}
+
+/// Bytes of alternate stack left after the kernel's frame in the small-stack cases:
+/// well under what the handler's first phases need. The stack overflow gets more
+/// because the host there is `std`'s overflow handler, which prints and aborts.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SPARE_FAULT: usize = 2048;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SPARE_OVERFLOW: usize = 3 * 1024;
+
+/// Six: two more threads than the ring of pivot stacks has.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const RING_SLOTS_PLUS_TWO: usize = 6;
+
+/// How many bytes the kernel's signal frame takes on this CPU (it grows with the
+/// vector state), measured on a thread with a generous alternate stack.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn signal_frame_bytes() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static TOP: AtomicUsize = AtomicUsize::new(0);
+    static USED: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn probe(_: libc::c_int) {
+        let here = 0u8;
+        USED.store(
+            TOP.load(Ordering::Acquire) - std::ptr::addr_of!(here) as usize,
+            Ordering::Release,
+        );
+    }
+    std::thread::spawn(|| {
+        // SAFETY: plain libc calls on this thread; the stack outlives the signal and
+        // is taken off again before it is freed, the handler put back to the default.
+        unsafe {
+            let mut buf = vec![0u8; 256 * 1024].into_boxed_slice();
+            let st = libc::stack_t {
+                ss_sp: buf.as_mut_ptr().cast(),
+                ss_flags: 0,
+                ss_size: buf.len(),
+            };
+            assert_eq!(libc::sigaltstack(&st, std::ptr::null_mut()), 0);
+            TOP.store(buf.as_ptr() as usize + buf.len(), Ordering::Release);
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = probe as *const () as usize;
+            sa.sa_flags = libc::SA_ONSTACK;
+            libc::sigemptyset(&mut sa.sa_mask);
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGUSR1, &sa, &mut old);
+            libc::raise(libc::SIGUSR1);
+            libc::sigaction(libc::SIGUSR1, &old, std::ptr::null_mut());
+            let mut off: libc::stack_t = std::mem::zeroed();
+            off.ss_flags = libc::SS_DISABLE;
+            libc::sigaltstack(&off, std::ptr::null_mut());
+        }
+    })
+    .join()
+    .unwrap();
+    USED.load(Ordering::Acquire)
+}
+
+/// Give the calling thread an alternate signal stack that holds the kernel's signal
+/// frame for this CPU and `spare` bytes more: less than the handler's first phases
+/// need, whatever the CPU (`std`'s 8 KiB stack on a CPU with wide vector state is
+/// the same case), yet enough for a host's small handler.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn small_altstack(spare: usize) {
+    let size = (signal_frame_bytes() + spare + 15) & !15;
+    // SAFETY: plain libc calls; the buffer is leaked, the thread may still be on it.
+    unsafe {
+        let buf = Box::leak(vec![0u8; size].into_boxed_slice());
+        let st = libc::stack_t {
+            ss_sp: buf.as_mut_ptr().cast(),
+            ss_flags: 0,
+            ss_size: size,
+        };
+        assert_eq!(libc::sigaltstack(&st, std::ptr::null_mut()), 0);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn on_small_altstack_thread(spare: usize, f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .name(WORKER_NAME.into())
+        .spawn(move || {
+            small_altstack(spare);
+            f();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 /// What `prepare_current_thread` promises, checked on threads made by
@@ -350,13 +503,61 @@ fn prepare_contract(marker: PathBuf) {
 }
 
 /// Stand-in for a host application's (or another reporter's) own `SIGSEGV`
-/// handler, installed before the SDK. It announces itself and exits 77.
+/// handler, installed before the SDK. It announces itself and exits 77. With
+/// `report_stack` it also says whether it runs on the thread's alternate signal
+/// stack (the kernel marks it `SS_ONSTACK` then), and with `wait_for` set it holds
+/// each thread inside it (for up to 2 s) until that many have arrived.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn install_host_segv_handler() {
+fn install_host_segv_handler(report_stack: bool, wait_for: usize) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    static REPORT_STACK: AtomicBool = AtomicBool::new(false);
+    static WAIT_FOR: AtomicUsize = AtomicUsize::new(0);
+    static ARRIVED: AtomicUsize = AtomicUsize::new(0);
+    REPORT_STACK.store(report_stack, Ordering::Release);
+    WAIT_FOR.store(wait_for, Ordering::Release);
     extern "C" fn host(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
         const MSG: &[u8] = b"HOST_HANDLER_RAN\n";
+        const ON: &[u8] = b"HOST_ON_ALTSTACK\n";
+        const OFF: &[u8] = b"HOST_OFF_ALTSTACK\n";
         // SAFETY: async-signal-safe calls only.
         unsafe {
+            ARRIVED.fetch_add(1, Ordering::AcqRel);
+            for _ in 0..2000 {
+                if ARRIVED.load(Ordering::Acquire) >= WAIT_FOR.load(Ordering::Acquire) {
+                    break;
+                }
+                libc::usleep(1000);
+            }
+            if REPORT_STACK.load(Ordering::Acquire) {
+                let mut cur: libc::stack_t = std::mem::zeroed();
+                libc::sigaltstack(std::ptr::null(), &mut cur);
+                let here = 0u8;
+                let left = std::ptr::addr_of!(here) as isize - cur.ss_sp as isize;
+                let mut digits = [0u8; 24];
+                let mut n = left.unsigned_abs();
+                let mut i = digits.len() - 1;
+                digits[i] = b'\n';
+                loop {
+                    i -= 1;
+                    digits[i] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                if left < 0 {
+                    i -= 1;
+                    digits[i] = b'-';
+                }
+                libc::write(1, b"HOST_LEFT=".as_ptr().cast(), 10);
+                libc::write(1, digits[i..].as_ptr().cast(), digits.len() - i);
+                let m = if cur.ss_flags & libc::SS_ONSTACK != 0 {
+                    ON
+                } else {
+                    OFF
+                };
+                libc::write(1, m.as_ptr().cast(), m.len());
+            }
             libc::write(1, MSG.as_ptr().cast(), MSG.len());
             libc::_exit(77);
         }
@@ -504,7 +705,12 @@ fn assert_identity_and_names(kind: &str, marker: &str) {
     let code_name = signal_code_name(real, info.code);
     let cause = crash_cause(&facts);
     let prefix = match kind {
-        "segv" | "segv_thread" | "stack_overflow" | "stack_overflow_thread" => "SEGV_",
+        "segv"
+        | "segv_thread"
+        | "stack_overflow"
+        | "stack_overflow_thread"
+        | "segv_small_altstack"
+        | "stack_overflow_small_altstack" => "SEGV_",
         "ill" => "ILL_",
         "fpe" => "FPE_",
         "bus" => "BUS_",
@@ -523,8 +729,10 @@ fn assert_identity_and_names(kind: &str, marker: &str) {
         "[{kind}] code name {code_name:?} for {marker:?}"
     );
     let want_cause = match kind {
-        "segv" | "segv_thread" => Some("null pointer dereference"),
-        "stack_overflow" | "stack_overflow_thread" => Some("stack overflow"),
+        "segv" | "segv_thread" | "segv_small_altstack" => Some("null pointer dereference"),
+        "stack_overflow" | "stack_overflow_thread" | "stack_overflow_small_altstack" => {
+            Some("stack overflow")
+        }
         "ill" => Some("illegal instruction"),
         "fpe" => Some("integer divide by zero"),
         // Darwin gives `abort()`, `raise` and `kill` one code: arm64 proves the signal
@@ -548,7 +756,7 @@ fn assert_identity_and_names(kind: &str, marker: &str) {
 
     // Who crashed: a thread id, and the name where the thread has one.
     assert!(info.tid != 0, "[{kind}] no tid in {marker:?}");
-    if kind.ends_with("_thread") {
+    if kind.ends_with("_thread") || kind.ends_with("_small_altstack") {
         assert_eq!(
             info.thread_name.as_deref(),
             Some(WORKER_NAME),
@@ -818,4 +1026,107 @@ fn a_previously_installed_handler_still_runs_after_ours() {
         output.status
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("HOST_HANDLER_RAN"));
+}
+
+/// #223: a thread whose alternate signal stack is too small for the handler's own
+/// phases (every spawned Rust thread's 8 KiB, less a CPU-dependent kernel frame)
+/// used to die of the overflow with no report at all.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod small_altstack {
+    use super::*;
+
+    fn assert_reported(kind: &str, c: &Crashed) {
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGSEGV),
+            "[{kind}] no marker for the fault: {:?} (status {:?})",
+            c.marker,
+            c.status
+        );
+        let fr = frames(&c.marker);
+        assert!(!fr.is_empty(), "[{kind}] no frames: {:?}", c.marker);
+        if let Some(f) = crash_fn_from(&c.stdout) {
+            assert!(
+                fr.iter().take(2).any(|pc| (f..f + 512).contains(pc)),
+                "[{kind}] the crash function at {f:#x} is not first in {:x?}",
+                &fr[..fr.len().min(4)]
+            );
+        }
+        assert_identity_and_names(kind, &c.marker);
+    }
+
+    #[test]
+    fn a_fault_on_a_thread_with_a_tiny_alternate_stack_is_reported() {
+        let c = crash("segv_small_altstack");
+        assert_reported("segv_small_altstack", &c);
+        assert_eq!(c.status.signal(), Some(libc::SIGSEGV), "{:?}", c.status);
+    }
+
+    #[test]
+    fn a_stack_overflow_on_a_thread_with_a_tiny_alternate_stack_is_reported() {
+        let c = crash("stack_overflow_small_altstack");
+        assert_reported("stack_overflow_small_altstack", &c);
+        assert!(c.status.signal().is_some(), "{:?}", c.status);
+    }
+
+    /// The host's handler is not moved: it runs on the thread's alternate stack, as
+    /// it would without the SDK, and still decides the exit.
+    #[test]
+    fn a_host_handler_still_runs_on_the_threads_own_alternate_stack() {
+        let dir = scratch_dir("small-host");
+        let marker = dir.join("crash_info.bgsfile");
+        let output = spawn_child("segv_small_altstack_host", &marker);
+        let written = std::fs::read_to_string(&marker).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(77),
+            "{:?} {stdout:?}",
+            output.status
+        );
+        assert!(stdout.contains("HOST_ON_ALTSTACK"), "{stdout:?}");
+        assert!(stdout.contains("HOST_HANDLER_RAN"), "{stdout:?}");
+        assert!(
+            written.contains("signal=11"),
+            "our marker first: {written:?}"
+        );
+    }
+
+    /// Two threads in the handler at once take a stack each; whichever wins the
+    /// marker writes it whole, and the process still dies of the fault.
+    #[test]
+    fn two_threads_faulting_at_once_on_tiny_stacks_are_reported() {
+        let c = crash("segv_small_altstack_two_threads");
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGSEGV),
+            "{:?}",
+            c.marker
+        );
+        assert!(!frames(&c.marker).is_empty(), "no frames: {:?}", c.marker);
+        assert_eq!(c.status.signal(), Some(libc::SIGSEGV), "{:?}", c.status);
+    }
+
+    /// More threads in the handler than there are pivot stacks: the extra ones keep
+    /// the old behaviour (they may not manage to record), nothing hangs, and the
+    /// marker of the first fault is there.
+    #[test]
+    fn running_out_of_pivot_stacks_falls_back_without_hanging() {
+        let dir = scratch_dir("small-exhausted");
+        let marker = dir.join("crash_info.bgsfile");
+        let output = spawn_child("segv_small_altstack_exhausted", &marker);
+        let written = std::fs::read_to_string(&marker).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        // The threads past the ring run as before, on a stack too small for them, so
+        // how the process ends (the host's exit, the fault, or the host's abort after
+        // a refault) is not the point; a hang, ended by the watchdog, would be.
+        assert!(
+            output.status.code() == Some(77)
+                || matches!(output.status.signal(), Some(s) if s != libc::SIGALRM),
+            "the process must end of the host's exit or a fault, not hang: {:?}",
+            output.status
+        );
+        assert!(written.contains("signal=11"), "marker: {written:?}");
+    }
 }
