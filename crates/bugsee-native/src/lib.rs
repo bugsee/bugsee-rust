@@ -2833,6 +2833,9 @@ mod imp {
             set: AtomicPtr<SinkSet>,
             /// One ticket per sink of that set.
             tickets: [AtomicU64; SetTicket::LEN],
+            /// The signal as delivered, which the host handler was called for (as
+            /// opposed to `sig`, which is how a marker records it).
+            host_sig: AtomicI32,
             /// The fault itself (as recorded in a marker), for a report that has
             /// to be written from here if it was not the first in flight.
             sig: AtomicI32,
@@ -2852,6 +2855,7 @@ mod imp {
                 fp: AtomicUsize::new(0),
                 set: AtomicPtr::new(core::ptr::null_mut()),
                 tickets: [const { AtomicU64::new(0) }; SetTicket::LEN],
+                host_sig: AtomicI32::new(0),
                 sig: AtomicI32::new(0),
                 code: AtomicI32::new(0),
                 addr: AtomicUsize::new(0),
@@ -2896,6 +2900,7 @@ mod imp {
             ) {
                 // SAFETY: kernel-provided siginfo and context.
                 unsafe {
+                    self.host_sig.store(sig, Ordering::Release);
                     self.native.store(native_signal_of(sig), Ordering::Release);
                     self.fault_sp.store(context_sp(uc), Ordering::Release);
                     self.sig.store(recorded_signal(sig), Ordering::Release);
@@ -2920,6 +2925,51 @@ mod imp {
                     t.set(i, Ticket::from_raw(cell.load(Ordering::Acquire)));
                 }
                 t
+            }
+        }
+
+        /// Is this signal delivered while THIS thread is inside the host handler
+        /// that `call_host` ran for the same signal? That happens only when the host
+        /// unblocked it (`SA_NODEFER`, or by hand) and raised it again, or faulted
+        /// again, from its own handler. Such an entry belongs to the host: it is
+        /// passed straight back to it, never recorded a second time and never
+        /// waited on (the first entry still holds its own report).
+        #[inline(never)]
+        fn reentered_from_host(tid: i32, sig: libc::c_int) -> bool {
+            let here = 0u8;
+            let sp = core::ptr::addr_of!(here) as usize;
+            CHAIN.iter().any(|slot| {
+                if slot.tid.load(Ordering::Acquire) != tid {
+                    return false;
+                }
+                let chain_sp = slot.sp.load(Ordering::Acquire);
+                chain_sp != 0
+                    && slot.host_sig.load(Ordering::Acquire) == sig
+                    && sp < chain_sp
+                    && chain_sp - sp < NESTED_WINDOW
+            })
+        }
+
+        /// Set the signal mask for the host's handler the way the kernel would have
+        /// when delivering to it: its `sa_mask` is blocked, and the signal itself
+        /// is blocked unless it asked for `SA_NODEFER` (this handler runs with the
+        /// signal blocked, so only that case needs it lifted). Returns the mask to
+        /// restore afterwards.
+        #[inline(never)]
+        unsafe fn enter_host_mask(prev: &libc::sigaction, sig: libc::c_int) -> libc::sigset_t {
+            // SAFETY: plain libc calls on locals.
+            unsafe {
+                let mut saved: libc::sigset_t = core::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, &prev.sa_mask, &mut saved);
+                if prev.sa_flags & libc::SA_NODEFER != 0
+                    && libc::sigismember(&prev.sa_mask, sig) != 1
+                {
+                    let mut unblock: libc::sigset_t = core::mem::zeroed();
+                    libc::sigemptyset(&mut unblock);
+                    libc::sigaddset(&mut unblock, sig);
+                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &unblock, core::ptr::null_mut());
+                }
+                saved
             }
         }
 
@@ -4052,12 +4102,12 @@ mod imp {
                     die_of(sig, info);
                     return;
                 }
-                // The handler's own mask is blocked while it runs, as the kernel
+                // The handler's own mask is blocked while it runs, and the signal
+                // is let through again if it asked for `SA_NODEFER`, as the kernel
                 // would have. Its `SA_RESETHAND` is deliberately not emulated: the
                 // live disposition here is the host's (it sits on top of ours), and
                 // resetting it would take the host's handler away.
-                let mut saved: libc::sigset_t = core::mem::zeroed();
-                libc::pthread_sigmask(libc::SIG_BLOCK, &prev.sa_mask, &mut saved);
+                let saved = enter_host_mask(prev, sig);
                 if prev.sa_flags & libc::SA_SIGINFO != 0 {
                     let f: unsafe extern "C" fn(
                         libc::c_int,
@@ -4121,8 +4171,7 @@ mod imp {
                     libc::sigemptyset(&mut dfl.sa_mask);
                     libc::sigaction(sig, &dfl, core::ptr::null_mut());
                 }
-                let mut saved: libc::sigset_t = core::mem::zeroed();
-                libc::pthread_sigmask(libc::SIG_BLOCK, &prev.sa_mask, &mut saved);
+                let saved = enter_host_mask(prev, sig);
                 if prev.sa_flags & libc::SA_SIGINFO != 0 {
                     let f: unsafe extern "C" fn(
                         libc::c_int,
@@ -4448,6 +4497,13 @@ mod imp {
             if let Some(slot) = aborting_inside_host(tid, sig) {
                 unsafe { report_nested(slot, tid, sig, info, uc) };
                 unsafe { die_of(sig, info) };
+                return;
+            }
+            // The host's handler (called below with the signal unblocked when it
+            // asked for `SA_NODEFER`) raised or hit the same signal again: that is
+            // the host's own business, so it goes straight back to it.
+            if reentered_from_host(tid, sig) {
+                unsafe { pass_through(idx, sig, info, uc) };
                 return;
             }
             // The installed set, counted in flight until this handler is done with

@@ -217,6 +217,19 @@ unsafe fn fault_broken_pipe() {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+            // The flag is set by the host handler, which the SDK calls BEFORE it
+            // retracts the marker it wrote for the signal: wait for that too, or
+            // the child can exit with the marker still in place.
+            if SURVIVOR_RAN.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Ok(marker) = std::env::var(PATH_ENV) {
+                    for _ in 0..500 {
+                        if !std::path::Path::new(&marker).exists() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            }
         }
     }
 }
@@ -382,6 +395,57 @@ extern "C" fn survivor(_: libc::c_int) {
     SURVIVOR_RAN.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// How many times [`nodefer_host`] has been entered.
+#[cfg(unix)]
+static NESTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Set by [`usr1_host`].
+#[cfg(unix)]
+static USR1_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Exit status of a host handler whose `SA_NODEFER` re-raise was not delivered
+/// inside it, and of one whose `sa_mask` was not applied.
+#[cfg(unix)]
+const NODEFER_BROKEN: i32 = 46;
+#[cfg(unix)]
+const MASK_BROKEN: i32 = 47;
+
+/// A host handler that asked for `SA_NODEFER` and raises its own signal again from
+/// inside: the nested delivery must reach it (here) before it returns.
+#[cfg(unix)]
+extern "C" fn nodefer_host(sig: libc::c_int) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if NESTED.fetch_add(1, SeqCst) == 0 {
+        // SAFETY: raise is async-signal-safe.
+        unsafe { libc::raise(sig) };
+        if NESTED.load(SeqCst) != 2 {
+            // SAFETY: async-signal-safe.
+            unsafe { libc::_exit(NODEFER_BROKEN) };
+        }
+    }
+    SURVIVOR_RAN.store(true, SeqCst);
+}
+
+#[cfg(unix)]
+extern "C" fn usr1_host(_: libc::c_int) {
+    USR1_RAN.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A host handler whose `sa_mask` holds `SIGUSR1`: one raised from inside must stay
+/// pending until the handler has returned.
+#[cfg(unix)]
+extern "C" fn masked_host(_: libc::c_int) {
+    use std::sync::atomic::Ordering::SeqCst;
+    // SAFETY: async-signal-safe calls on locals.
+    unsafe {
+        libc::raise(libc::SIGUSR1);
+        let mut pending: libc::sigset_t = std::mem::zeroed();
+        libc::sigpending(&mut pending);
+        if USR1_RAN.load(SeqCst) || libc::sigismember(&pending, libc::SIGUSR1) != 1 {
+            libc::_exit(MASK_BROKEN);
+        }
+    }
+    SURVIVOR_RAN.store(true, SeqCst);
+}
+
 /// Put the optional signals into the state a child's `PRE_ENV` asks for.
 #[cfg(unix)]
 fn apply_pre(pre: &str) {
@@ -392,7 +456,22 @@ fn apply_pre(pre: &str) {
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             libc::sigemptyset(&mut sa.sa_mask);
+            if what == "nodefer" {
+                sa.sa_flags = libc::SA_NODEFER;
+            }
+            if what == "masked" {
+                libc::sigaddset(&mut sa.sa_mask, libc::SIGUSR1);
+                let mut usr1: libc::sigaction = std::mem::zeroed();
+                libc::sigemptyset(&mut usr1.sa_mask);
+                usr1.sa_sigaction = usr1_host as *const () as usize;
+                assert_eq!(
+                    libc::sigaction(libc::SIGUSR1, &usr1, std::ptr::null_mut()),
+                    0
+                );
+            }
             sa.sa_sigaction = match what {
+                "nodefer" => nodefer_host as *const () as usize,
+                "masked" => masked_host as *const () as usize,
                 "ign" => libc::SIG_IGN,
                 "dfl" => libc::SIG_DFL,
                 "host" => sentinel as *const () as usize,
@@ -488,6 +567,25 @@ fn survivor_verdict(kind: &str, before: &[(usize, libc::c_int)]) -> Option<i32> 
     }
     if before[i].0 == survivor as *const () as usize && !ran {
         return Some(45);
+    }
+    let host = before[i].0;
+    if host == nodefer_host as *const () as usize
+        && (!ran || NESTED.load(std::sync::atomic::Ordering::SeqCst) != 2)
+    {
+        return Some(NODEFER_BROKEN);
+    }
+    if host == masked_host as *const () as usize {
+        // Delivered once the host's own mask was put back, and our mask restored.
+        // SAFETY: plain libc calls on locals.
+        let blocked = unsafe {
+            let mut cur: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut cur);
+            libc::sigismember(&cur, libc::SIGUSR1) == 1
+                || libc::sigismember(&cur, signal_of(kind)) == 1
+        };
+        if !ran || blocked || !USR1_RAN.load(std::sync::atomic::Ordering::SeqCst) {
+            return Some(MASK_BROKEN);
+        }
     }
     Some(0)
 }
@@ -1192,6 +1290,45 @@ fn quit_and_pipe_chain_to_an_existing_handler() {
         // A handler that ends the process itself still runs, after the SDK.
         let o = run_child_pre("crash", kind, set, false, &format!("host:{kind}"));
         assert_eq!(o.status.code(), Some(HOST_EXIT), "{kind}: {}", o.output);
+    }
+}
+
+/// A host that asked for `SA_NODEFER` and raises the signal again from its own
+/// handler gets the nested delivery inside it, as without the SDK: the nested entry
+/// goes straight to the host and is neither recorded twice nor waited on.
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn a_host_sa_nodefer_re_raise_is_delivered_inside_it() {
+    for kind in ["quit", "pipe"] {
+        let set = CrashSignals::QUIT.bits() | CrashSignals::PIPE.bits();
+        let o = run_child_pre("crash", kind, set, false, &format!("nodefer:{kind}"));
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{kind}: {:?}; {}",
+            o.status,
+            o.output
+        );
+        assert_not_recorded(&o, kind, "the host handled it, nested or not");
+    }
+}
+
+/// The host's `sa_mask` is blocked while its handler runs, and the mask is as it
+/// was afterwards.
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn a_host_sa_mask_is_applied_while_its_handler_runs() {
+    for kind in ["quit", "pipe"] {
+        let set = CrashSignals::QUIT.bits() | CrashSignals::PIPE.bits();
+        let o = run_child_pre("crash", kind, set, false, &format!("masked:{kind}"));
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{kind}: {:?}; {}",
+            o.status,
+            o.output
+        );
+        assert_not_recorded(&o, kind, "the host handled it");
     }
 }
 
