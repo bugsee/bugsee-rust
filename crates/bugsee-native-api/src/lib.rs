@@ -118,7 +118,16 @@ pub const fn ack_budget(reserve: Duration) -> Duration {
 /// program the SDK finds it ignored and installs nothing; the bit matters in a
 /// host that keeps or restores the default action (a C or C++ program, or an
 /// interpreter embedding the SDK through the C ABI), where a write to a closed
-/// pipe or socket would otherwise end the process silently.
+/// pipe or socket would otherwise end the process silently. A report names the
+/// signal as a closed pipe unless its `si_code` says it was sent (`raise`, a queued
+/// signal); on Linux a plain `kill(SIGPIPE)` carries the same code as the kernel's
+/// own and so is indistinguishable from a real broken pipe.
+///
+/// A chained host handler runs with its own `sa_mask` blocked, and `SA_NODEFER`
+/// is honoured for `QUIT` and `PIPE`: a host that raises the signal again from
+/// inside its handler gets the nested delivery there. The fault signals (and
+/// `SYS`) keep the plain chaining, which leaves the signal blocked while the host
+/// runs: a known limit, tracked in #218.
 ///
 /// The "not over a sandbox's handler" rule is checked when the SDK installs. A host
 /// that starts a `seccomp` trap sandbox after launching the SDK should leave `SYS`

@@ -2833,9 +2833,6 @@ mod imp {
             set: AtomicPtr<SinkSet>,
             /// One ticket per sink of that set.
             tickets: [AtomicU64; SetTicket::LEN],
-            /// The signal as delivered, which the host handler was called for (as
-            /// opposed to `sig`, which is how a marker records it).
-            host_sig: AtomicI32,
             /// The fault itself (as recorded in a marker), for a report that has
             /// to be written from here if it was not the first in flight.
             sig: AtomicI32,
@@ -2855,7 +2852,6 @@ mod imp {
                 fp: AtomicUsize::new(0),
                 set: AtomicPtr::new(core::ptr::null_mut()),
                 tickets: [const { AtomicU64::new(0) }; SetTicket::LEN],
-                host_sig: AtomicI32::new(0),
                 sig: AtomicI32::new(0),
                 code: AtomicI32::new(0),
                 addr: AtomicUsize::new(0),
@@ -2900,7 +2896,6 @@ mod imp {
             ) {
                 // SAFETY: kernel-provided siginfo and context.
                 unsafe {
-                    self.host_sig.store(sig, Ordering::Release);
                     self.native.store(native_signal_of(sig), Ordering::Release);
                     self.fault_sp.store(context_sp(uc), Ordering::Release);
                     self.sig.store(recorded_signal(sig), Ordering::Release);
@@ -2925,51 +2920,6 @@ mod imp {
                     t.set(i, Ticket::from_raw(cell.load(Ordering::Acquire)));
                 }
                 t
-            }
-        }
-
-        /// Is this signal delivered while THIS thread is inside the host handler
-        /// that `call_host` ran for the same signal? That happens only when the host
-        /// unblocked it (`SA_NODEFER`, or by hand) and raised it again, or faulted
-        /// again, from its own handler. Such an entry belongs to the host: it is
-        /// passed straight back to it, never recorded a second time and never
-        /// waited on (the first entry still holds its own report).
-        #[inline(never)]
-        fn reentered_from_host(tid: i32, sig: libc::c_int) -> bool {
-            let here = 0u8;
-            let sp = core::ptr::addr_of!(here) as usize;
-            CHAIN.iter().any(|slot| {
-                if slot.tid.load(Ordering::Acquire) != tid {
-                    return false;
-                }
-                let chain_sp = slot.sp.load(Ordering::Acquire);
-                chain_sp != 0
-                    && slot.host_sig.load(Ordering::Acquire) == sig
-                    && sp < chain_sp
-                    && chain_sp - sp < NESTED_WINDOW
-            })
-        }
-
-        /// Set the signal mask for the host's handler the way the kernel would have
-        /// when delivering to it: its `sa_mask` is blocked, and the signal itself
-        /// is blocked unless it asked for `SA_NODEFER` (this handler runs with the
-        /// signal blocked, so only that case needs it lifted). Returns the mask to
-        /// restore afterwards.
-        #[inline(never)]
-        unsafe fn enter_host_mask(prev: &libc::sigaction, sig: libc::c_int) -> libc::sigset_t {
-            // SAFETY: plain libc calls on locals.
-            unsafe {
-                let mut saved: libc::sigset_t = core::mem::zeroed();
-                libc::pthread_sigmask(libc::SIG_BLOCK, &prev.sa_mask, &mut saved);
-                if prev.sa_flags & libc::SA_NODEFER != 0
-                    && libc::sigismember(&prev.sa_mask, sig) != 1
-                {
-                    let mut unblock: libc::sigset_t = core::mem::zeroed();
-                    libc::sigemptyset(&mut unblock);
-                    libc::sigaddset(&mut unblock, sig);
-                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &unblock, core::ptr::null_mut());
-                }
-                saved
             }
         }
 
@@ -4102,12 +4052,12 @@ mod imp {
                     die_of(sig, info);
                     return;
                 }
-                // The handler's own mask is blocked while it runs, and the signal
-                // is let through again if it asked for `SA_NODEFER`, as the kernel
+                // The handler's own mask is blocked while it runs, as the kernel
                 // would have. Its `SA_RESETHAND` is deliberately not emulated: the
                 // live disposition here is the host's (it sits on top of ours), and
                 // resetting it would take the host's handler away.
-                let saved = enter_host_mask(prev, sig);
+                let mut saved: libc::sigset_t = core::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, &prev.sa_mask, &mut saved);
                 if prev.sa_flags & libc::SA_SIGINFO != 0 {
                     let f: unsafe extern "C" fn(
                         libc::c_int,
@@ -4121,6 +4071,181 @@ mod imp {
                 }
                 libc::pthread_sigmask(libc::SIG_SETMASK, &saved, core::ptr::null_mut());
             }
+        }
+
+        /// One entry per thread that is inside a host handler called for `SIGQUIT` or
+        /// `SIGPIPE`: who, which signal, and where a token lives on that call's
+        /// stack frame. The token is how a stale entry (a host that left its handler
+        /// by `siglongjmp`, so the entry was never cleared) is told from a live one:
+        /// the frame it names has been reused, so the token is gone.
+        struct AsyncHostSlot {
+            tid: AtomicI32,
+            sig: AtomicI32,
+            frame: AtomicUsize,
+            token: AtomicU64,
+        }
+        const ASYNC_HOST_SLOTS: usize = 16;
+        static ASYNC_HOST: [AsyncHostSlot; ASYNC_HOST_SLOTS] = [const {
+            AsyncHostSlot {
+                tid: AtomicI32::new(0),
+                sig: AtomicI32::new(0),
+                frame: AtomicUsize::new(0),
+                token: AtomicU64::new(0),
+            }
+        }; ASYNC_HOST_SLOTS];
+        static ASYNC_TOKENS: AtomicU64 = AtomicU64::new(1);
+
+        /// Is this `SIGQUIT`/`SIGPIPE` delivered while this thread is inside the
+        /// host handler that [`call_async_host`] is running for the same signal,
+        /// above the current stack pointer, with its token intact? That happens when
+        /// the host asked for `SA_NODEFER` (or unblocked it) and raised it again from
+        /// its own handler: the nested entry belongs to the host.
+        #[inline(never)]
+        fn async_reentered(tid: i32, sig: libc::c_int) -> bool {
+            let here = 0u8;
+            let sp = core::ptr::addr_of!(here) as usize;
+            ASYNC_HOST.iter().any(|slot| {
+                if slot.tid.load(Ordering::Acquire) != tid
+                    || slot.sig.load(Ordering::Acquire) != sig
+                {
+                    return false;
+                }
+                let frame = slot.frame.load(Ordering::Acquire);
+                // SAFETY: the frame is above the current stack pointer, on this
+                // thread's own stack, which is mapped; a stale entry reads whatever
+                // the stack holds now, which is not the token.
+                frame != 0
+                    && sp < frame
+                    && frame - sp < NESTED_WINDOW
+                    && unsafe { core::ptr::read_volatile(frame as *const u64) }
+                        == slot.token.load(Ordering::Acquire)
+            })
+        }
+
+        #[cfg(test)]
+        mod async_host_tests {
+            use super::*;
+
+            /// A live entry (its frame still holds the token) is a re-entry; one the
+            /// stack has since reused (a host that left by `siglongjmp`) is not, so
+            /// a later real signal on the thread is recorded as usual.
+            #[test]
+            fn a_stale_entry_is_not_a_reentry() {
+                let tid = gettid();
+                let slot = &ASYNC_HOST[ASYNC_HOST_SLOTS - 1];
+                let mut frame = 0xABCD_u64;
+                let addr = core::ptr::addr_of_mut!(frame) as usize;
+                // The entry must sit above the checker's stack pointer: the test's
+                // own frame is, being further up the stack.
+                slot.sig.store(libc::SIGQUIT, Ordering::Release);
+                slot.token.store(0xABCD, Ordering::Release);
+                slot.frame.store(addr, Ordering::Release);
+                slot.tid.store(tid, Ordering::Release);
+                assert!(async_reentered(tid, libc::SIGQUIT), "live entry");
+                assert!(!async_reentered(tid, libc::SIGPIPE), "another signal");
+                assert!(!async_reentered(tid + 1, libc::SIGQUIT), "another thread");
+                // The frame is reused: the token is gone.
+                // SAFETY: `frame` is a live local.
+                unsafe { core::ptr::write_volatile(&mut frame, 0x1234) };
+                assert!(!async_reentered(tid, libc::SIGQUIT), "stale entry");
+                slot.tid.store(0, Ordering::Release);
+                slot.frame.store(0, Ordering::Release);
+            }
+        }
+
+        /// Run a saved `SIGQUIT`/`SIGPIPE` handler as the kernel would have: its
+        /// `sa_mask` blocked, the signal itself let through again when it asked for
+        /// `SA_NODEFER`, and the mask put back afterwards. (The fault signals keep
+        /// the plain `call_host` path.)
+        #[inline(never)]
+        unsafe fn run_async_host(
+            prev: &libc::sigaction,
+            sig: libc::c_int,
+            info: *mut libc::siginfo_t,
+            uc: *mut libc::c_void,
+        ) {
+            // SAFETY: `prev.sa_sigaction` was a valid handler of the recorded kind
+            // when saved; the other calls are async-signal-safe.
+            unsafe {
+                let mut saved: libc::sigset_t = core::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, &prev.sa_mask, &mut saved);
+                if prev.sa_flags & libc::SA_NODEFER != 0
+                    && libc::sigismember(&prev.sa_mask, sig) != 1
+                {
+                    let mut unblock: libc::sigset_t = core::mem::zeroed();
+                    libc::sigemptyset(&mut unblock);
+                    libc::sigaddset(&mut unblock, sig);
+                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &unblock, core::ptr::null_mut());
+                }
+                if prev.sa_flags & libc::SA_SIGINFO != 0 {
+                    let f: unsafe extern "C" fn(
+                        libc::c_int,
+                        *mut libc::siginfo_t,
+                        *mut libc::c_void,
+                    ) = core::mem::transmute(prev.sa_sigaction);
+                    f(sig, info, uc);
+                } else {
+                    let f: unsafe extern "C" fn(libc::c_int) =
+                        core::mem::transmute(prev.sa_sigaction);
+                    f(sig);
+                }
+                libc::pthread_sigmask(libc::SIG_SETMASK, &saved, core::ptr::null_mut());
+            }
+        }
+
+        /// The `SIGQUIT`/`SIGPIPE` counterpart of [`call_host`]: they are never a
+        /// fault (the outcome is always `Unknown`), so there is nothing to record
+        /// for a nested abort and no register state to compare; what it adds is the
+        /// registration that lets [`async_reentered`] recognise a re-entry.
+        #[inline(never)]
+        unsafe fn call_async_host(
+            prev: &libc::sigaction,
+            tid: i32,
+            sig: libc::c_int,
+            info: *mut libc::siginfo_t,
+            uc: *mut libc::c_void,
+        ) -> HostOutcome {
+            // The frame token this call's entry points at.
+            let token = ASYNC_TOKENS.fetch_add(1, Ordering::Relaxed);
+            let frame = token;
+            let frame_addr = core::ptr::addr_of!(frame) as usize;
+            // An entry of this thread for this signal is stale (a host that left by
+            // `siglongjmp`; a live one never gets here, it is re-entered): reuse it.
+            let slot = ASYNC_HOST
+                .iter()
+                .find(|s| {
+                    s.tid.load(Ordering::Acquire) == tid && s.sig.load(Ordering::Acquire) == sig
+                })
+                .or_else(|| {
+                    ASYNC_HOST.iter().find(|s| {
+                        s.tid
+                            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    })
+                });
+            if let Some(slot) = slot {
+                slot.sig.store(sig, Ordering::Release);
+                slot.token.store(token, Ordering::Release);
+                slot.frame.store(frame_addr, Ordering::Release);
+            }
+            // SAFETY: see `run_async_host`.
+            unsafe {
+                if prev.sa_flags & libc::SA_RESETHAND != 0 {
+                    let mut dfl: libc::sigaction = core::mem::zeroed();
+                    dfl.sa_sigaction = libc::SIG_DFL;
+                    libc::sigemptyset(&mut dfl.sa_mask);
+                    libc::sigaction(sig, &dfl, core::ptr::null_mut());
+                }
+                run_async_host(prev, sig, info, uc);
+            }
+            // Keep `frame` alive to here.
+            let _ = core::hint::black_box(&frame);
+            if let Some(slot) = slot {
+                slot.frame.store(0, Ordering::Release);
+                slot.sig.store(0, Ordering::Release);
+                slot.tid.store(0, Ordering::Release);
+            }
+            HostOutcome::Unknown
         }
 
         /// Call the previous handler the way the kernel would have. Reports whether
@@ -4171,7 +4296,8 @@ mod imp {
                     libc::sigemptyset(&mut dfl.sa_mask);
                     libc::sigaction(sig, &dfl, core::ptr::null_mut());
                 }
-                let saved = enter_host_mask(prev, sig);
+                let mut saved: libc::sigset_t = core::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, &prev.sa_mask, &mut saved);
                 if prev.sa_flags & libc::SA_SIGINFO != 0 {
                     let f: unsafe extern "C" fn(
                         libc::c_int,
@@ -4480,6 +4606,23 @@ mod imp {
                 unsafe { pass_through(idx, sig, info, uc) };
                 return;
             }
+            // The host's handler (called with the signal let through again when it
+            // asked for `SA_NODEFER`) raised the same signal again from inside: that
+            // is the host's own business, so it goes straight back to it.
+            if async_sig && async_reentered(tid, sig) {
+                let prev = unsafe {
+                    &*(*PREVIOUS.0.get())
+                        .as_ptr()
+                        .cast::<libc::sigaction>()
+                        .add(idx)
+                };
+                if prev.sa_sigaction != libc::SIG_DFL && prev.sa_sigaction != libc::SIG_IGN {
+                    unsafe { run_async_host(prev, sig, info, uc) };
+                } else {
+                    unsafe { pass_through(idx, sig, info, uc) };
+                }
+                return;
+            }
             // A fault while WE are writing the marker: nothing more can be done.
             if WRITER.holds_latch(tid) {
                 if async_sig {
@@ -4497,13 +4640,6 @@ mod imp {
             if let Some(slot) = aborting_inside_host(tid, sig) {
                 unsafe { report_nested(slot, tid, sig, info, uc) };
                 unsafe { die_of(sig, info) };
-                return;
-            }
-            // The host's handler (called below with the signal unblocked when it
-            // asked for `SA_NODEFER`) raised or hit the same signal again: that is
-            // the host's own business, so it goes straight back to it.
-            if reentered_from_host(tid, sig) {
-                unsafe { pass_through(idx, sig, info, uc) };
                 return;
             }
             // The installed set, counted in flight until this handler is done with
@@ -4542,7 +4678,9 @@ mod imp {
                 unsafe { die_of(sig, info) };
                 return;
             }
-            let outcome = if h != libc::SIG_IGN {
+            let outcome = if h != libc::SIG_IGN && async_sig {
+                unsafe { call_async_host(prev, tid, sig, info, uc) }
+            } else if h != libc::SIG_IGN {
                 unsafe { call_host(prev, tid, sig, info, uc, regs, sinks, &t) }
             } else {
                 HostOutcome::Unknown
