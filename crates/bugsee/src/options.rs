@@ -45,6 +45,7 @@ pub struct LaunchOptions {
     pub(crate) scrub: bugsee_core::scrub::ScrubConfig,
     pub(crate) rate_limit: bugsee_core::ratelimit::RateLimitConfig,
     pub(crate) flush_at_exit: Option<Duration>,
+    pub(crate) end_early_at_exit: bool,
     pub(crate) launch_recovery_budget: Duration,
     pub(crate) release_health: bool,
     pub(crate) dump_level: crate::DumpLevel,
@@ -76,6 +77,7 @@ impl LaunchOptions {
             scrub: Default::default(),
             rate_limit: Default::default(),
             flush_at_exit: None,
+            end_early_at_exit: false,
             launch_recovery_budget: bugsee_core::runtime::DEFAULT_LAUNCH_RECOVERY_BUDGET,
             release_health: false,
             dump_level: crate::DumpLevel::default(),
@@ -282,6 +284,44 @@ impl LaunchOptions {
     /// See [`crate::Bugsee::stop`] for exactly what is guaranteed.
     pub fn flush_at_exit(mut self, timeout: Duration) -> Self {
         self.flush_at_exit = Some(timeout);
+        self
+    }
+
+    /// Opt in to ending an early start ([`crate::Bugsee::start_early`]) cleanly
+    /// when the process exits, so a clean exit that no `launch` followed does not
+    /// leave one abnormal exit for the next launch to report. Default off. Read
+    /// by `start_early` only; a launch ignores it (use
+    /// [`LaunchOptions::flush_at_exit`] for the launched SDK).
+    ///
+    /// The hook covers a Unix process exit (`exit`, return from `main`; not
+    /// `_exit`, `exec` or a signal) and, on Windows, both `exit()` and
+    /// `ExitProcess` (what `std::process::exit` calls), and does one thing: end
+    /// the early session. It never waits, joins or spawns a thread and takes
+    /// the SDK's lock with `try_lock` only, giving up (the exit then stays
+    /// abnormal, the safe side) if it is held. It does nothing:
+    ///
+    /// - once a `launch` has taken the early start over (the launched SDK ends
+    ///   its own session, with `flush_at_exit`, or not), or after `stop`,
+    ///   `stop_early` or the guard ended it: it runs at most once, whatever
+    ///   order the host's own exit handlers run in;
+    /// - if a fault left crash evidence for the session, or the exiting thread
+    ///   is panicking: that exit stays a crash;
+    /// - in a `fork` child, which does not own the parent's session.
+    ///
+    /// The native handlers stay installed until the process is gone (removing
+    /// them waits on their lock), so a fault in the last moments of an exit
+    /// after the hook ran is not recovered. A host must still `stop` before it
+    /// unloads the library (`dlclose`). Under `ExitProcess` the step allocates
+    /// and removes files on the dying thread, so a host with a custom
+    /// `#[global_allocator]` that spins in user mode could hang there if a
+    /// thread was killed inside the allocator (the default process heap makes
+    /// Windows end the process instead); such a host disarms before exiting. On
+    /// Windows, setting it pins the module that contains the SDK (the C API
+    /// library, for C hosts) so it is never unloaded. As with
+    /// `flush_at_exit`, anything that ends in `ExitProcess` counts as a
+    /// deliberate exit, the default Ctrl+C handling of a console process included.
+    pub fn end_early_at_exit(mut self, enabled: bool) -> Self {
+        self.end_early_at_exit = enabled;
         self
     }
 
