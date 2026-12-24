@@ -1145,14 +1145,19 @@ fn run_early_exit_hook() {
     }
     // The lock is released before the session ends, as `stop` does.
     let session = match EARLY.try_lock() {
-        Some(mut slot) => match std::mem::replace(&mut *slot, EarlySlot::Idle) {
-            EarlySlot::Armed(session) => Some(session),
-            other => {
-                *slot = other;
-                None
+        // The flag is read again under the lock: the early start that set it
+        // may have ended and another, without the opt-in, armed since the
+        // unlocked read above.
+        Some(mut slot) if EARLY_EXIT_HOOK.load(Ordering::SeqCst) => {
+            match std::mem::replace(&mut *slot, EarlySlot::Idle) {
+                EarlySlot::Armed(session) => Some(session),
+                other => {
+                    *slot = other;
+                    None
+                }
             }
-        },
-        None => None,
+        }
+        _ => None,
     };
     if let Some(session) = session {
         session.end_at_exit();

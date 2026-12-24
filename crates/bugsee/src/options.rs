@@ -309,9 +309,9 @@ impl LaunchOptions {
     /// - in a `fork` child, which does not own the parent's session.
     ///
     /// The native handlers stay installed until the process is gone (removing
-    /// them waits on their lock), so a fault in an exit handler that runs after
-    /// this one (a C++ static destructor, an interpreter finalizer) is not
-    /// recovered. Nor is a fault that never reaches the SDK's handlers: a host
+    /// them waits on their lock), so a fault after the hook ran (in an exit
+    /// handler that runs later, such as a C++ static destructor or an
+    /// interpreter finalizer, or on a thread still running) is not recovered. Nor is a fault that never reaches the SDK's handlers: a host
     /// handler installed after the early start that ends the process with
     /// `exit`, or a panic unwinding out of `main` while the guard was leaked
     /// (the runtime then calls `exit`; without the option the next launch
