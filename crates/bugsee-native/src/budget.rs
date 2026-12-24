@@ -96,6 +96,14 @@ impl Watchdog {
     pub(crate) fn disarm(self) {
         // SAFETY: as in `arm`.
         unsafe {
+            // `arm` left SIGALRM unblocked (so the deadline can fire): block it again
+            // before the host's disposition comes back, so that a host tick that
+            // expires in these few calls waits for the mask restored below rather
+            // than running the host's handler right here.
+            let mut alarm: libc::sigset_t = core::mem::zeroed();
+            libc::sigemptyset(&mut alarm);
+            libc::sigaddset(&mut alarm, libc::SIGALRM);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &alarm, core::ptr::null_mut());
             // Put the host's timer back exactly (this also cancels ours).
             libc::setitimer(ITIMER_REAL as _, &self.timer, core::ptr::null_mut());
             libc::sigaction(libc::SIGALRM, &self.previous, core::ptr::null_mut());

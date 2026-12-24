@@ -1326,8 +1326,7 @@ mod imp {
                     // the SDK's own code while on a pivot also lands here, at the top
                     // of the alternate stack, over the outer frames: that process is
                     // already past saving, and the latch ends it.)
-                    s.tid.store(0, Ordering::Release);
-                    s.owner.store(0, Ordering::Release);
+                    free_slot(s);
                 }
             }
             for pass in 0..2 {
@@ -1355,6 +1354,17 @@ mod imp {
             NONE
         }
 
+        /// Owner value of a slot being emptied: not free, and no thread's.
+        const CLEARING: usize = usize::MAX;
+
+        /// Empty a slot: its fields go first, so that whoever claims it next never
+        /// meets the last owner's.
+        fn free_slot(s: &Slot) {
+            s.entry_sp.store(0, Ordering::Release);
+            s.tid.store(0, Ordering::Release);
+            s.owner.store(0, Ordering::Release);
+        }
+
         /// Free every slot whose owner thread has exited.
         fn reap_dead_threads() {
             for s in &SLOTS {
@@ -1362,7 +1372,7 @@ mod imp {
                     s.owner.load(Ordering::Acquire),
                     s.tid.load(Ordering::Acquire),
                 );
-                if owner == 0 || tid == 0 {
+                if owner == 0 || owner == CLEARING || tid == 0 {
                     continue;
                 }
                 // SAFETY: signal 0 only checks that the thread exists.
@@ -1370,12 +1380,14 @@ mod imp {
                     libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, 0) == -1
                         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
                 };
+                // Marked first, so that nobody claims the slot (or reaps it again)
+                // while its fields are cleared.
                 if gone
                     && s.owner
-                        .compare_exchange(owner, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .compare_exchange(owner, CLEARING, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                 {
-                    s.tid.store(0, Ordering::Release);
+                    free_slot(s);
                 }
             }
         }
@@ -1466,9 +1478,7 @@ mod imp {
                     core::ptr::null_mut(),
                 );
             }
-            SLOTS[slot].entry_sp.store(0, Ordering::Release);
-            SLOTS[slot].tid.store(0, Ordering::Release);
-            SLOTS[slot].owner.store(0, Ordering::Release);
+            free_slot(&SLOTS[slot]);
         }
 
         /// Run `f` where the handler was entered when the handler is on a pivot: the
@@ -1553,7 +1563,7 @@ mod imp {
             let me = unsafe { libc::pthread_self() } as usize;
             for s in &SLOTS {
                 if s.owner.load(Ordering::Acquire) != me {
-                    s.owner.store(0, Ordering::Release);
+                    free_slot(s);
                 }
             }
         }
@@ -1655,7 +1665,7 @@ mod imp {
             fn a_slot_of_an_exited_thread_is_taken_back_when_the_ring_is_full() {
                 let _turn = exclusive();
                 ensure_ring();
-                // Four threads claim a slot each and exit without giving it back.
+                // One thread per slot claims it and exits without giving it back.
                 let leaked: Vec<usize> = (0..RING_SLOTS)
                     .map(|_| std::thread::spawn(|| claim(1000, 0x4000)).join().unwrap())
                     .collect();
