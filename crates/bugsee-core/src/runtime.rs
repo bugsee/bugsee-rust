@@ -3603,12 +3603,17 @@ mod tests {
 
     #[test]
     fn the_tail_the_worker_never_wrote_is_written_for_the_next_launch() {
+        // The tail's lock is a registered fork lock; a concurrent fork test
+        // would hold it and make the write give up.
+        let _serial = crate::fork::test_serial();
         use crate::model::entry::LogEntry;
         use crate::model::enums::{LogLevel, LogSource};
         let dir = tmp_dir();
         let transport = Arc::new(MockTransport::default());
         let mut config = RecorderConfig::new(&dir, "T");
-        // No tick before the test is done: the entry stays in the tail.
+        // No rotation tick before the test is done; the entry stays in the tail
+        // unless the worker's periodic wake (at least once every 2 s) drains it first (see
+        // below).
         config.rotate_interval = Duration::from_secs(3600);
         let recorder = Recorder::launch(config, transport).unwrap();
         recorder
@@ -3624,6 +3629,11 @@ mod tests {
                 custom: Default::default(),
             }));
 
+        // The result is not asserted: the worker's periodic wake may already have
+        // drained the tail (this returns `true` and writes nothing) or be
+        // mid-drain, holding the lock (`false`); either way the worker writes the
+        // entry. That is independent of forks, and a slow worker append can still
+        // outlast the read below; this test does not close that race.
         recorder.write_tail_after_threads_terminated();
 
         let session = recorder.session.as_ref().unwrap();

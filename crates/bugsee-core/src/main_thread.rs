@@ -213,6 +213,9 @@ mod tests {
     #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     #[test]
     fn the_thread_that_survives_a_fork_is_the_main_thread() {
+        // The fork holds every registered lock; keep it clear of the tests that
+        // assert a registered lock is free.
+        let _serial = crate::fork::test_serial();
         crate::fork::install_fork_hook();
         let status = std::thread::spawn(|| {
             // The forking thread is a worker here, so it is not main yet.

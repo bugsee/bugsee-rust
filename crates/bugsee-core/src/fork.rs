@@ -437,6 +437,17 @@ pub fn install_fork_hook() {
     }
 }
 
+/// Held by every lib test that forks, and by every lib test that asserts a
+/// registered lock is free (a `try_lock` on a recorder's or a static's lock):
+/// `prepare` holds every registered lock for the length of a `fork()`, so
+/// without it such an assertion fails whenever another test forks at that
+/// moment.
+#[cfg(test)]
+pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static FORK_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    FORK_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,10 +466,27 @@ mod tests {
     #[test]
     fn mutex_initialises_lazily_and_registers_once() {
         static M: ForkMutex<Vec<u8>> = ForkMutex::new(|| vec![1, 2]);
+        // Not while another test forks: `prepare` would be holding `M`.
+        let _serial = test_serial();
+        // Lazy: nothing is registered or initialised before the first lock.
+        assert!(!M.registered.load(Ordering::Acquire));
+        assert!(M.inner.try_lock().is_some_and(|g| g.is_none()));
         assert_eq!(*M.lock(), vec![1, 2]);
         M.lock().push(3);
         assert_eq!(*M.lock(), vec![1, 2, 3]);
         assert!(M.try_lock().is_some());
+        // Registered exactly once, however often it was locked.
+        REGISTRY.lock.lock();
+        // SAFETY: registry lock held.
+        let n = unsafe { &*REGISTRY.entries.get() }
+            .iter()
+            .filter(|(_, e)| {
+                matches!(e, Entry::Static(s)
+                    if std::ptr::addr_eq(*s as *const dyn ForkLockable, &M.inner as *const _))
+            })
+            .count();
+        REGISTRY.lock.unlock();
+        assert_eq!(n, 1);
     }
 
     #[test]
@@ -493,6 +521,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn prepare_takes_nested_locks_in_rank_order_not_registration_order() {
+        let _serial = test_serial();
         static OUTER: ForkMutex<u64> = ForkMutex::ranked(|| 0, 10);
         static INNER: ForkMutex<u64> = ForkMutex::ranked(|| 0, 20);
         install_fork_hook();
@@ -559,6 +588,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_child_forked_while_another_thread_holds_the_lock_can_still_take_it() {
+        let _serial = test_serial();
         static M: ForkMutex<u64> = ForkMutex::new(|| 0);
         install_fork_hook();
         // Prime registration, then hammer the lock from another thread so some
