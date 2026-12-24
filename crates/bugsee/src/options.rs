@@ -216,10 +216,9 @@ impl LaunchOptions {
     /// hook in this mode as well, as a non-fatal error naming the thread: the process
     /// normally survives it, so there is nothing for recovery to observe.
     ///
-    /// Enable this to deliver a main-thread panic's report during the panic
-    /// instead. The reason to want it is **immediacy**: the report does not wait
-    /// for a next launch, which matters for short-lived processes that may never
-    /// restart.
+    /// Enable this to deliver a main-thread panic's report during the panic,
+    /// without waiting for a next launch. The reason to want it is **immediacy**,
+    /// which matters for short-lived processes that may never restart.
     ///
     /// The cost is that reporting runs on the panicking thread. Pair it with a
     /// `flush` in your own hook/shutdown path if you need delivery guaranteed

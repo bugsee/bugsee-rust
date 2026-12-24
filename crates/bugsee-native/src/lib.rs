@@ -220,7 +220,7 @@ mod imp {
 
     /// The in-process backend: a POSIX signal handler (on Apple platforms too: there
     /// is no Mach exception handler) or, on Windows, an unhandled-exception filter
-    /// with CRT hooks, written in Rust, that writes an
+    /// and a vectored handler with CRT hooks, written in Rust, that writes an
     /// async-signal-safe marker for next-launch recovery. Needs no helper process
     /// and no third-party native code, which is why it is the default wherever
     /// nothing better exists.

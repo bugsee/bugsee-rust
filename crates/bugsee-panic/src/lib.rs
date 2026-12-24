@@ -118,7 +118,7 @@ pub fn clear_snapshot_path() {
     *SNAPSHOT_PATH.lock() = None;
 }
 
-/// Opt-in: also report a main-thread panic from inside the hook instead of
+/// Opt-in: also report a main-thread panic from inside the hook, without
 /// relying on next-launch recovery. See [`set_report_from_hook`].
 static REPORT_FROM_HOOK: AtomicBool = AtomicBool::new(false);
 

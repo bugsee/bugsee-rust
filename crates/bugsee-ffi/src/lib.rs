@@ -634,7 +634,7 @@ pub unsafe extern "C" fn bugsee_options_set_system_telemetry(
 }
 
 /// Report a main-thread Rust panic from the panic hook, outside any guarded call,
-/// instead of on the next launch. Default off. A panic on a non-main thread that
+/// without waiting for the next launch. Default off. A panic on a non-main thread that
 /// no guard covers is reported from the hook either way, as a non-fatal error.
 ///
 /// # Safety
