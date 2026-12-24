@@ -178,8 +178,17 @@ fn run_as_child_if_requested() {
             if pid == 0 {
                 unsafe { libc::exit(0) };
             }
+            // A failed fork or an abnormal child must not pass as the hook
+            // having been exercised: end with a distinct, clean status.
             let mut status = 0;
-            unsafe { libc::waitpid(pid, &mut status, 0) };
+            let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if pid <= 0
+                || waited != pid
+                || !libc::WIFEXITED(status)
+                || libc::WEXITSTATUS(status) != 0
+            {
+                std::process::exit(42);
+            }
             fault();
         }
         // A host exit handler that stops the SDK, registered before the early
@@ -555,6 +564,7 @@ fn the_exit_hook_does_nothing_in_a_forked_child() {
     let dir = tmp_dir("hook-fork");
     let out = run_child("hook_fork_child_exits", &dir);
     assert!(!out.status.success(), "the parent dies of the fault");
+    assert_ne!(out.status.code(), Some(42), "the fork or the child failed");
     let bundles = relaunch_and_collect(&dir);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(

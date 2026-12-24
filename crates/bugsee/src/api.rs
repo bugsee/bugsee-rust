@@ -1181,19 +1181,20 @@ extern "C" fn early_end_at_exit() {
 /// unregister it; it consults [`EARLY_EXIT_HOOK`]).
 #[cfg(unix)]
 fn register_early_exit_hook() {
-    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    // `Once`: a concurrent caller waits until the handler is installed.
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
     EARLY_EXIT_PID.store(std::process::id(), Ordering::SeqCst);
-    if !REGISTERED.swap(true, Ordering::SeqCst) {
+    REGISTERED.call_once(|| {
         // SAFETY: registering a plain `extern "C"` function.
         unsafe {
             atexit(early_end_at_exit);
         }
-    }
+    });
 }
 
 #[cfg(windows)]
 fn register_early_exit_hook() {
-    windows_exit::register();
+    windows_exit::register_early();
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1262,8 +1263,10 @@ fn register_exit_flush(_timeout: Option<Duration>) {}
 /// `RtlDllShutdownInProgress` tells the two situations apart even when a
 /// handler is run late by a module-local table.
 ///
-/// The same two hooks also carry [`LaunchOptions::end_early_at_exit`]: they end
-/// an early start nothing launched (`run_early_exit_hook`), which is a few file
+/// [`LaunchOptions::end_early_at_exit`] has its own `exit()` registration (made by
+/// the early start, so the flush above keeps the place in the exit order that
+/// registering at launch gives it) and shares the `ExitProcess` TLS callback: both
+/// end an early start nothing launched (`run_early_exit_hook`), which is a few file
 /// removals under a `try_lock`, with the same limits as above.
 #[cfg(windows)]
 mod windows_exit {
@@ -1339,18 +1342,24 @@ mod windows_exit {
     }
 
     extern "C" fn at_exit() {
+        let Some(ms) = armed() else {
+            return;
+        };
         let _ = std::panic::catch_unwind(|| {
-            if let Some(ms) = armed() {
-                if tearing_down() {
-                    end_session_only();
-                } else if !crash_recorded() {
-                    Bugsee::shutdown(Duration::from_millis(ms));
-                }
+            if tearing_down() {
+                end_session_only();
+            } else if !crash_recorded() {
+                Bugsee::shutdown(Duration::from_millis(ms));
             }
-            // An early start nothing launched (a no-op once a launch took it
-            // over), with the same try-lock and no waiting on either path.
-            run_early_exit_hook();
         });
+    }
+
+    /// The early start's `exit()` hook: its own registration, made by the early
+    /// start, so the launched SDK's flush above keeps the place in the exit order
+    /// it gets from being registered at launch. An early start nothing launched
+    /// (a no-op once a launch took it over), with a `try_lock` and no waiting.
+    extern "C" fn early_at_exit() {
+        let _ = std::panic::catch_unwind(run_early_exit_hook);
     }
 
     unsafe extern "system" fn on_tls_event(_module: *mut c_void, reason: u32, _: *mut c_void) {
@@ -1370,12 +1379,21 @@ mod windows_exit {
     #[used]
     static TLS_CALLBACK: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = on_tls_event;
 
-    /// Register the exit hooks, once per process.
+    /// Register the launched SDK's `exit()` hook, once per process.
     pub(super) fn register() {
-        static REGISTERED: AtomicBool = AtomicBool::new(false);
-        if REGISTERED.swap(true, Ordering::SeqCst) {
-            return;
-        }
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        REGISTERED.call_once(|| register_callback(at_exit));
+    }
+
+    /// Register the early start's `exit()` hook, once per process.
+    pub(super) fn register_early() {
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        REGISTERED.call_once(|| register_callback(early_at_exit));
+    }
+
+    /// Link in the TLS callback, pin this module and add `callback` to the
+    /// process-wide exit table.
+    fn register_callback(callback: extern "C" fn()) {
         // Referenced from code that runs, so the object holding the callback is
         // always linked in; so is the image's TLS directory, which the loader
         // reads the callbacks from.
@@ -1385,20 +1403,20 @@ mod windows_exit {
             #[cfg(target_env = "msvc")]
             let _ = std::ptr::read_volatile(std::ptr::addr_of!(_tls_used));
         }
-        // SAFETY: pinning the module that holds `at_exit`, then registering it.
+        // SAFETY: pinning the module that holds `callback`, then registering it.
         // A failed pin leaves a (rare) unload-before-exit window, no worse than
         // any `atexit` from a DLL.
         unsafe {
             let mut module = std::ptr::null_mut();
             GetModuleHandleExW(
                 GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                at_exit as *const () as *const u16,
+                callback as *const () as *const u16,
                 &mut module,
             );
             #[cfg(target_env = "msvc")]
-            _crt_atexit(at_exit);
+            _crt_atexit(callback);
             #[cfg(not(target_env = "msvc"))]
-            atexit(at_exit);
+            atexit(callback);
         }
     }
 }

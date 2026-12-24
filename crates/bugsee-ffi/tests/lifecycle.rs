@@ -234,6 +234,17 @@ fn exit_hook_child_entry() {
         );
     }
     assert_eq!(unsafe { bugsee_start_early(options) }, BugseeStatus::Ok);
+    // Live until the exit, so only the hook can have ended it.
+    let live = std::fs::read_dir(
+        std::path::Path::new(&data)
+            .join("capture")
+            .join("generations"),
+    )
+    .expect("generations dir")
+    .flatten()
+    .filter(|g| g.path().join("crash").join("alive.bgsmeta").exists())
+    .count();
+    assert_eq!(live, 1, "the session is live before the exit");
     std::process::exit(0);
 }
 

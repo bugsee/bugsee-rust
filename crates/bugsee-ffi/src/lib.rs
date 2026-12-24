@@ -788,7 +788,8 @@ pub unsafe extern "C" fn bugsee_options_set_flush_at_exit_ms(
 /// `enabled` is true.
 ///
 /// Covers `exit()` / return from `main` on Unix and, on Windows, `exit()` and
-/// `ExitProcess`; not `_exit`, `exec` or a signal. The hook only ends the early
+/// `ExitProcess` (so a Windows `_exit`, which ends there, counts too); not Unix
+/// `_exit`, `exec` or a signal. The hook only ends the early
 /// session: it never waits or spawns a thread and takes the SDK's lock with a
 /// try-lock, giving up (an abnormal exit, the safe side) if it is held. It does
 /// nothing after a launch has taken the early start over (the launched SDK has
