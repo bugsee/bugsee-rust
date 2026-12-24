@@ -1781,6 +1781,7 @@ mod tests {
             assert_eq!(o.sample_rate, Some(0.25));
             assert_eq!(o.launch_recovery_budget, Some(Duration::from_millis(1500)));
             assert_eq!(o.flush_at_exit, Some(Duration::from_millis(2000)));
+            let _ = o.to_launch_options();
             assert_eq!(o.end_early_at_exit, None);
             assert_eq!(
                 bugsee_options_set_end_early_at_exit(handle, 1),
@@ -1796,7 +1797,6 @@ mod tests {
                 bugsee_options_set_end_early_at_exit(std::ptr::null_mut(), 1),
                 BugseeStatus::InvalidArgument
             );
-            let _ = o.to_launch_options();
 
             // NULL resets a string; 0 disables flush-at-exit.
             assert_eq!(
