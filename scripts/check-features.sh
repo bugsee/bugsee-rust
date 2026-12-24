@@ -13,6 +13,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 lint_only=0
+if [ $# -gt 1 ]; then echo "usage: $0 [--lint]" >&2; exit 2; fi
 case "${1:-}" in
   "") ;;
   --lint) lint_only=1 ;;

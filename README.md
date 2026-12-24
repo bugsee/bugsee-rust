@@ -91,6 +91,7 @@ cargo build --workspace --all-targets
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
+scripts/check-features.sh   # non-default feature combinations of the facade
 ```
 
 MSRV is 1.89 and `Cargo.lock` is committed (CI builds with `--locked`).
