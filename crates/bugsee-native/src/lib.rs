@@ -2874,10 +2874,13 @@ mod imp {
         /// before the SDK's code could be unloaded under them.
         static POLLERS: AtomicUsize = AtomicUsize::new(0);
 
-        /// What a poller sleeps on between looks, so `stop` can wake it at once. (A
-        /// `fork` child never takes it unless it starts a poller of its own.)
-        static WAKE: (std::sync::Mutex<()>, std::sync::Condvar) =
-            (std::sync::Mutex::new(()), std::sync::Condvar::new());
+        /// The latest poller's thread, so `stop` can wake it at once. A parked
+        /// thread is woken with no lock involved, so there is nothing for a `fork`
+        /// child to inherit held by a thread that no longer exists (a lock here
+        /// would hang a child that stops tracking). The handle is leaked: one per
+        /// start, which is rare.
+        static POLLER_THREAD: core::sync::atomic::AtomicPtr<std::thread::Thread> =
+            core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
         /// A `fork` child has none of the parent's threads.
         pub(super) fn fork_child() {
@@ -2900,15 +2903,17 @@ mod imp {
             let spawned = bugsee_core::thread::spawn_sdk_thread("bugsee-modules", move || {
                 block_async_signals();
                 let live = || EPOCH.load(Ordering::Acquire) == epoch;
+                // Published before the first check of `live`, so a `stop` that
+                // lands from here on finds it; one that landed earlier is seen by
+                // the check (and an unpark that comes before the park is not lost).
+                let me = Box::into_raw(Box::new(std::thread::current()));
+                POLLER_THREAD.store(me, Ordering::Release);
                 while live() {
-                    {
-                        let guard = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
-                        if !live() {
-                            break;
-                        }
-                        // Woken early by `stop`; a spurious wake only costs a
-                        // look at the loader's counters.
-                        let _ = WAKE.1.wait_timeout(guard, POLL_INTERVAL);
+                    // Woken early by `stop`; a spurious wake only costs a look at
+                    // the loader's counters.
+                    std::thread::park_timeout(POLL_INTERVAL);
+                    if !live() {
+                        break;
                     }
                     sync(live);
                 }
@@ -2922,10 +2927,11 @@ mod imp {
         pub(super) fn stop() {
             ACTIVE.store(false, Ordering::Release);
             EPOCH.fetch_add(1, Ordering::AcqRel);
-            // Through the mutex, so the wake cannot fall between a poller's check
-            // and its wait.
-            drop(WAKE.0.lock());
-            WAKE.1.notify_all();
+            let poller = POLLER_THREAD.load(Ordering::Acquire);
+            if !poller.is_null() {
+                // SAFETY: leaked by the poller, never freed.
+                unsafe { (*poller).unpark() };
+            }
             // The poller runs this library's code. A host that unloads the SDK
             // after stopping it must not find that code still running, so wait for
             // the pollers to leave: they wake at once (and look every `POLL_INTERVAL` at the latest), and the

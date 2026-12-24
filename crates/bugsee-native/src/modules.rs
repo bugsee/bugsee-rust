@@ -16,8 +16,7 @@
 //!
 //! The list cannot be enumerated at crash time: `dl_iterate_phdr`, the dyld image
 //! calls and the Windows module APIs take the loader lock, which the crashing
-//! thread may hold (a crash in a constructor, or in `DllMain`, is exactly the case
-//! this feature is for). So the list is kept in a **preallocated, bounded table**
+//! thread may hold (a crash in a constructor, or in `DllMain`). So the list is kept in a **preallocated, bounded table**
 //! that is refreshed in normal context, and the handler only *reads* it:
 //!
 //! * Writers (install, the load and unload notifications, the Linux poller) run in
