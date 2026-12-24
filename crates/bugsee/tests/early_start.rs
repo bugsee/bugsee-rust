@@ -184,7 +184,6 @@ fn run_as_child_if_requested() {
         }
         // A host exit handler that stops the SDK, registered before the early
         // start (so it runs after our hook) or after it (so it runs first).
-        #[cfg(unix)]
         "hook_host_atexit_before" | "hook_host_atexit_after" => {
             use std::sync::atomic::{AtomicBool, Ordering};
             use std::sync::OnceLock;
@@ -204,14 +203,28 @@ fn run_as_child_if_requested() {
                 // ran first, and still live when this handler runs first.
                 let ended = live(DIR.get().unwrap()) == 0;
                 if ended != EXPECT_ENDED.load(Ordering::SeqCst) {
-                    unsafe { libc::_exit(7) };
+                    // The wrong order: end without the clean exit the parent expects.
+                    std::process::abort();
                 }
                 Bugsee::stop();
             }
             DIR.set(dir.clone()).unwrap();
+            #[cfg(windows)]
+            extern "C" {
+                fn _crt_atexit(callback: extern "C" fn()) -> std::os::raw::c_int;
+                fn exit(code: std::os::raw::c_int) -> !;
+            }
             let register = || {
-                // SAFETY: registering a plain `extern "C"` function.
-                unsafe { libc::atexit(host_stop) };
+                // SAFETY: registering a plain `extern "C"` function, in the
+                // process-wide table the CRT's `exit` runs (on Windows).
+                #[cfg(unix)]
+                unsafe {
+                    libc::atexit(host_stop)
+                };
+                #[cfg(windows)]
+                unsafe {
+                    _crt_atexit(host_stop)
+                };
             };
             if scenario == "hook_host_atexit_before" {
                 // Registered first, so it runs after our hook.
@@ -224,7 +237,14 @@ fn run_as_child_if_requested() {
                 // Registered last, so it runs before our hook.
                 register();
             }
+            // The C runtime's `exit` runs its handler table on Windows too.
+            #[cfg(unix)]
             std::process::exit(0);
+            #[cfg(windows)]
+            // SAFETY: the C runtime's `exit`, as a C host would call it.
+            unsafe {
+                exit(0)
+            };
         }
         other => panic!("unknown scenario {other}"),
     }
@@ -318,12 +338,10 @@ fn hook_crt_exit_child_entry() {
 fn hook_then_unhooked_child_entry() {
     run_as_child_if_requested();
 }
-#[cfg(unix)]
 #[test]
 fn hook_host_atexit_before_child_entry() {
     run_as_child_if_requested();
 }
-#[cfg(unix)]
 #[test]
 fn hook_host_atexit_after_child_entry() {
     run_as_child_if_requested();
@@ -446,7 +464,6 @@ fn the_exit_hook_ends_an_early_start_through_the_c_runtime_exit() {
 
 /// The host's own exit handler stops the SDK, before or after our hook: either
 /// order ends the session once and cleanly.
-#[cfg(unix)]
 #[test]
 fn the_exit_hook_is_safe_in_either_order_with_a_host_exit_handler() {
     let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

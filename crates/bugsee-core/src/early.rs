@@ -186,18 +186,24 @@ mod tests {
     fn a_panicking_thread_does_not_end_the_session_at_exit() {
         let (dir, early) = begin();
         let marker = marker(&dir, &early);
-        struct EndsAtExit(Option<EarlySession>, bool);
+        // Held outside the unwind, so a regression fails here instead of
+        // panicking inside a destructor (which aborts the test binary).
+        let ended = std::rc::Rc::new(std::cell::Cell::new(None));
+        struct EndsAtExit(
+            Option<EarlySession>,
+            std::rc::Rc<std::cell::Cell<Option<bool>>>,
+        );
         impl Drop for EndsAtExit {
             fn drop(&mut self) {
-                self.1 = self.0.take().unwrap().end_at_exit();
-                assert!(!self.1);
+                self.1.set(Some(self.0.take().unwrap().end_at_exit()));
             }
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _g = EndsAtExit(Some(early), true);
+            let _g = EndsAtExit(Some(early), ended.clone());
             panic!("unwinding");
         }));
         assert!(result.is_err());
+        assert_eq!(ended.get(), Some(false));
         assert!(marker.exists());
         let note = marker.parent().unwrap().join(layout::PANIC_UNWINDING_NAME);
         assert!(

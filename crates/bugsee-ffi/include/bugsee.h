@@ -498,10 +498,11 @@ BugseeStatus bugsee_options_set_flush_at_exit_ms(BugseeOptions *options, uint32_
  handlers, and runs at most once. The native handlers stay installed until
  the process is gone, so a fault after the hook ran (in an exit handler that
  runs later, such as a C++ static destructor or an interpreter finalizer, or
- on a thread still running) is not recovered, and a
+ on a thread still running, or one still inside the native handler on another
+ thread when the hook runs) is not recovered, and a
  host signal handler installed after the early start that ends the process
  with `exit` looks like a clean exit. Call `bugsee_stop` before unloading the library
- (`dlclose`). On Windows, setting it pins the library in memory, and the
+ (`dlclose`). On Windows, an early start with it on pins the library in memory, and the
  `ExitProcess` step allocates, so a host with a custom allocator that uses
  user-mode spin locks should call `bugsee_stop` before exiting instead. The
  hook allocates, so do not call `exit` from a signal handler with it on. On

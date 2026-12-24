@@ -311,7 +311,8 @@ impl LaunchOptions {
     /// The native handlers stay installed until the process is gone (removing
     /// them waits on their lock), so a fault after the hook ran (in an exit
     /// handler that runs later, such as a C++ static destructor or an
-    /// interpreter finalizer, or on a thread still running) is not recovered. Nor is a fault that never reaches the SDK's handlers: a host
+    /// interpreter finalizer, or on a thread still running, or one that is still inside the native handler
+    /// on another thread when the hook runs) is not recovered. Nor is a fault that never reaches the SDK's handlers: a host
     /// handler installed after the early start that ends the process with
     /// `exit`, or a panic unwinding out of `main` while the guard was leaked
     /// (the runtime then calls `exit`; without the option the next launch
@@ -321,7 +322,7 @@ impl LaunchOptions {
     /// `#[global_allocator]` that spins in user mode could hang there if a
     /// thread was killed inside the allocator (the default process heap makes
     /// Windows end the process instead); such a host disarms before exiting. On
-    /// Windows, setting it pins the module that contains the SDK (the C API
+    /// Windows, an early start with it on pins the module that contains the SDK (the C API
     /// library, for C hosts) so it is never unloaded. As with
     /// `flush_at_exit`, anything that ends in `ExitProcess` counts as a
     /// deliberate exit, the default Ctrl+C, close and logoff handling of a console
