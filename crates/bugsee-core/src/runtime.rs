@@ -3612,7 +3612,8 @@ mod tests {
         let transport = Arc::new(MockTransport::default());
         let mut config = RecorderConfig::new(&dir, "T");
         // No rotation tick before the test is done; the entry stays in the tail
-        // unless the worker's own heartbeat drains it first (see below).
+        // unless the worker's periodic wake (at most every 2 s) drains it first (see
+        // below).
         config.rotate_interval = Duration::from_secs(3600);
         let recorder = Recorder::launch(config, transport).unwrap();
         recorder
@@ -3628,7 +3629,7 @@ mod tests {
                 custom: Default::default(),
             }));
 
-        // The result is not asserted: the worker's heartbeat may already have
+        // The result is not asserted: the worker's periodic wake may already have
         // drained the tail (this returns `true` and writes nothing) or be
         // mid-drain, holding the lock (`false`); either way the worker writes the
         // entry. That is independent of forks, and a slow worker append can still
