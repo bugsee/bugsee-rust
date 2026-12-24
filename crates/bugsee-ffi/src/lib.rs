@@ -808,9 +808,9 @@ pub unsafe extern "C" fn bugsee_options_set_flush_at_exit_ms(
 /// user-mode spin locks should call `bugsee_stop` before exiting instead. The
 /// hook allocates, so do not call `exit` from a signal handler with it on. On
 /// Windows the default Ctrl+C, close and logoff handling of a console process
-/// ends in `ExitProcess` and so counts as a deliberate exit; on Linux a raw
-/// `exit_group` system call (as Go's `os.Exit` makes) skips the hook, like a
-/// Unix `_exit`.
+/// ends in `ExitProcess` and so counts as a deliberate exit; on Unix other than
+/// macOS a raw exit system call (`exit_group` on Linux, as Go's `os.Exit` makes)
+/// skips the hook, like a Unix `_exit`.
 ///
 /// # Safety
 /// `options` must be a live handle from `bugsee_options_new` that no other

@@ -329,9 +329,9 @@ impl LaunchOptions {
     /// process included. If a host signal handler calls
     /// `exit` (a common SIGTERM pattern), the hook runs inside it, and it
     /// allocates: as with `flush_at_exit`, do not call `exit` from a signal
-    /// handler with the option on. On Linux a host that leaves through
-    /// the raw `exit_group` system call (as Go's `os.Exit` does) skips the
-    /// hook, like a Unix `_exit`.
+    /// handler with the option on. On Unix other than macOS a host
+    /// that leaves through a raw exit system call (`exit_group` on Linux, as
+    /// Go's `os.Exit` makes) skips the hook, like a Unix `_exit`.
     pub fn end_early_at_exit(mut self, enabled: bool) -> Self {
         self.end_early_at_exit = enabled;
         self
