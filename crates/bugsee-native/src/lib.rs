@@ -1189,6 +1189,8 @@ mod imp {
         struct Slot {
             /// `pthread_self` of the thread running on the slot; 0 when free.
             owner: AtomicUsize,
+            /// Its kernel thread id (set just after the claim; 0 until then).
+            tid: core::sync::atomic::AtomicI32,
             /// Where the owner's activation entered (an address on its original
             /// alternate stack), and the base of that stack: a later activation of
             /// the same thread at the same depth or higher proves this one is dead
@@ -1203,6 +1205,7 @@ mod imp {
         static SLOTS: [Slot; RING_SLOTS] = [const {
             Slot {
                 owner: AtomicUsize::new(0),
+                tid: core::sync::atomic::AtomicI32::new(0),
                 entry_sp: AtomicUsize::new(0),
                 alt_lo: AtomicUsize::new(0),
                 host_sp: AtomicUsize::new(0),
@@ -1258,7 +1261,9 @@ mod imp {
                 let set = BLOCK_SET.0.get();
                 libc::sigfillset(set);
                 // Faults stay deliverable (the handler's own latch ends the process),
-                // as does SIGABRT; SIGALRM is the watchdog's and ends the process.
+                // as does SIGABRT. SIGALRM is blocked like the rest: the watchdog
+                // unblocks it itself while it is armed, and a host's own SIGALRM
+                // handler must not run on top of the live frames.
                 for sig in [
                     libc::SIGSEGV,
                     libc::SIGBUS,
@@ -1267,7 +1272,6 @@ mod imp {
                     libc::SIGTRAP,
                     libc::SIGSYS,
                     libc::SIGABRT,
-                    libc::SIGALRM,
                 ] {
                     libc::sigdelset(set, sig);
                 }
@@ -1308,20 +1312,58 @@ mod imp {
                     // the SDK's own code while on a pivot also lands here, at the top
                     // of the alternate stack, over the outer frames: that process is
                     // already past saving, and the latch ends it.)
+                    s.tid.store(0, Ordering::Release);
                     s.owner.store(0, Ordering::Release);
                 }
             }
-            for (i, s) in SLOTS.iter().enumerate() {
-                if s.owner
-                    .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    s.entry_sp.store(entry_sp, Ordering::Release);
-                    s.alt_lo.store(alt_lo, Ordering::Release);
-                    return i;
+            for pass in 0..2 {
+                for (i, s) in SLOTS.iter().enumerate() {
+                    if s.owner
+                        .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        s.entry_sp.store(entry_sp, Ordering::Release);
+                        s.alt_lo.store(alt_lo, Ordering::Release);
+                        // SAFETY: plain syscall.
+                        s.tid.store(
+                            unsafe { libc::syscall(libc::SYS_gettid) } as i32,
+                            Ordering::Release,
+                        );
+                        return i;
+                    }
+                }
+                // Full: give back the slots of threads that no longer exist (one that
+                // left its host handler by `siglongjmp` and then exited).
+                if pass == 0 {
+                    reap_dead_threads();
                 }
             }
             NONE
+        }
+
+        /// Free every slot whose owner thread has exited.
+        fn reap_dead_threads() {
+            for s in &SLOTS {
+                let (owner, tid) = (
+                    s.owner.load(Ordering::Acquire),
+                    s.tid.load(Ordering::Acquire),
+                );
+                if owner == 0 || tid == 0 {
+                    continue;
+                }
+                // SAFETY: signal 0 only checks that the thread exists.
+                let gone = unsafe {
+                    libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, 0) == -1
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                };
+                if gone
+                    && s.owner
+                        .compare_exchange(owner, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    s.tid.store(0, Ordering::Release);
+                }
+            }
         }
 
         /// Called first thing by the handler, on whatever stack it was entered:
@@ -1411,6 +1453,7 @@ mod imp {
                 );
             }
             SLOTS[slot].entry_sp.store(0, Ordering::Release);
+            SLOTS[slot].tid.store(0, Ordering::Release);
             SLOTS[slot].owner.store(0, Ordering::Release);
         }
 
@@ -1428,29 +1471,43 @@ mod imp {
             struct Hop<F, R> {
                 f: Option<F>,
                 out: Option<R>,
+                mask: *const libc::sigset_t,
             }
             extern "C" fn hop<F: FnOnce() -> R, R>(arg: *mut core::ffi::c_void, _old_sp: usize) {
                 // SAFETY: `arg` is the `Hop` below, alive across the switch.
                 let h = unsafe { &mut *arg.cast::<Hop<F, R>>() };
                 if let Some(f) = h.f.take() {
+                    // Both mask changes happen here, on the original stack: while
+                    // `sp` is still on the pivot an unblocked signal would build its
+                    // frame at the top of the alternate stack, over the live one.
+                    // SAFETY: the mask is the one the kernel entered the handler with.
+                    unsafe {
+                        libc::pthread_sigmask(libc::SIG_SETMASK, h.mask, core::ptr::null_mut());
+                    }
                     h.out = Some(f());
+                    // SAFETY: as above.
+                    unsafe {
+                        libc::pthread_sigmask(
+                            libc::SIG_BLOCK,
+                            BLOCK_SET.0.get(),
+                            core::ptr::null_mut(),
+                        );
+                    }
                 }
             }
+            let s = &SLOTS[slot];
             let mut h = Hop {
                 f: Some(f),
                 out: None,
+                mask: s.mask.0.get(),
             };
-            let s = &SLOTS[slot];
-            // SAFETY: the original stack is free below `host_sp`; the mask is the one
-            // the kernel entered the handler with.
+            // SAFETY: the original stack is free below `host_sp`.
             unsafe {
-                libc::pthread_sigmask(libc::SIG_SETMASK, s.mask.0.get(), core::ptr::null_mut());
                 bugsee_native_switch_stack(
                     s.host_sp.load(Ordering::Acquire) & !15,
                     hop::<F, R>,
                     core::ptr::addr_of_mut!(h).cast::<core::ffi::c_void>(),
                 );
-                libc::pthread_sigmask(libc::SIG_BLOCK, BLOCK_SET.0.get(), core::ptr::null_mut());
             }
             match h.out.take() {
                 Some(r) => r,
@@ -1561,7 +1618,23 @@ mod imp {
             }
 
             #[test]
+            fn a_slot_of_an_exited_thread_is_taken_back_when_the_ring_is_full() {
+                let _turn = exclusive();
+                ensure_ring();
+                // Four threads claim a slot each and exit without giving it back.
+                let leaked: Vec<usize> = (0..RING_SLOTS)
+                    .map(|_| std::thread::spawn(|| claim(1000, 0x4000)).join().unwrap())
+                    .collect();
+                assert!(leaked.iter().all(|&i| i != NONE), "{leaked:?}");
+                // The ring now looks full, but every owner is gone.
+                let again = claim(1000, 0x5000);
+                assert_ne!(again, NONE, "dead owners' slots are reclaimed");
+                SLOTS[again].owner.store(0, Ordering::Release);
+            }
+
+            #[test]
             fn a_slot_is_found_from_a_stack_address_inside_it_only() {
+                let _turn = exclusive();
                 ensure_ring();
                 let top = top_of(2);
                 assert_eq!(slot_of(top - 16), Some(2));
@@ -4128,7 +4201,7 @@ mod imp {
         /// threads can be chaining at once (a host recovering faults on many
         /// threads), so this is a small table, not one global slot.
         struct ChainSlot {
-            tid: AtomicI32,
+            tid: core::sync::atomic::AtomicI32,
             sp: AtomicUsize,
             pc: AtomicUsize,
             fp: AtomicUsize,
@@ -4150,7 +4223,7 @@ mod imp {
         const CHAIN_SLOTS: usize = 16;
         static CHAIN: [ChainSlot; CHAIN_SLOTS] = [const {
             ChainSlot {
-                tid: AtomicI32::new(0),
+                tid: core::sync::atomic::AtomicI32::new(0),
                 sp: AtomicUsize::new(0),
                 pc: AtomicUsize::new(0),
                 fp: AtomicUsize::new(0),
@@ -4237,7 +4310,7 @@ mod imp {
         /// the same fault coming straight back is a loop. Per thread, so a recovery
         /// elsewhere cannot cancel another thread's count.
         struct NoopSlot {
-            tid: AtomicI32,
+            tid: core::sync::atomic::AtomicI32,
             pc: AtomicUsize,
             addr: AtomicUsize,
             run: AtomicUsize,
@@ -4245,7 +4318,7 @@ mod imp {
         const NOOP_SLOTS: usize = 16;
         static NOOP: [NoopSlot; NOOP_SLOTS] = [const {
             NoopSlot {
-                tid: AtomicI32::new(0),
+                tid: core::sync::atomic::AtomicI32::new(0),
                 pc: AtomicUsize::new(0),
                 addr: AtomicUsize::new(0),
                 run: AtomicUsize::new(0),
@@ -5360,7 +5433,7 @@ mod imp {
         /// by `siglongjmp`, so the entry was never cleared) is told from a live one:
         /// the frame it names has been reused, so the token is gone.
         struct AsyncHostSlot {
-            tid: AtomicI32,
+            tid: core::sync::atomic::AtomicI32,
             sig: AtomicI32,
             frame: AtomicUsize,
             token: AtomicU64,
@@ -5368,7 +5441,7 @@ mod imp {
         const ASYNC_HOST_SLOTS: usize = 16;
         static ASYNC_HOST: [AsyncHostSlot; ASYNC_HOST_SLOTS] = [const {
             AsyncHostSlot {
-                tid: AtomicI32::new(0),
+                tid: core::sync::atomic::AtomicI32::new(0),
                 sig: AtomicI32::new(0),
                 frame: AtomicUsize::new(0),
                 token: AtomicU64::new(0),

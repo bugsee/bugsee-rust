@@ -345,6 +345,14 @@ const RING_SLOTS_PLUS_TWO: usize = 6;
 /// vector state), measured on a thread with a generous alternate stack.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn signal_frame_bytes() -> usize {
+    // Measured once: the probe uses the process-wide `SIGUSR1`, so threads must not
+    // run it at the same time.
+    static FRAME: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FRAME.get_or_init(measure_signal_frame)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn measure_signal_frame() -> usize {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static TOP: AtomicUsize = AtomicUsize::new(0);
     static USED: AtomicUsize = AtomicUsize::new(0);
