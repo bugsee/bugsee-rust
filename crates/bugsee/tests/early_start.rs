@@ -376,6 +376,12 @@ fn a_crash_after_launching_into_another_directory_is_reported_from_there() {
     let bundles = relaunch_and_collect(&dir.join("other"));
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(bundles.len(), 1, "the launch's own handlers recorded it");
+    let crash: serde_json::Value =
+        serde_json::from_slice(&entry(&bundles[0], "crash.json").expect("crash.json")).unwrap();
+    assert_eq!(
+        crash["signal"]["name"], "SIGSEGV",
+        "native evidence: {crash}"
+    );
 }
 
 #[test]

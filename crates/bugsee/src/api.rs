@@ -1347,6 +1347,9 @@ fn disarm_early_handlers() {
 
 /// Marks a launch in progress in [`EARLY`] and carries the early session in.
 struct LaunchingGuard {
+    /// Whether this launch adopted an early start (read on Windows, where the
+    /// early handler is taken out before the install).
+    #[cfg_attr(not(windows), allow(dead_code))]
     took_early: bool,
     /// Whether this launch has already left the slot's `Launching` count.
     finished: bool,
@@ -1413,12 +1416,11 @@ impl LaunchingGuard {
         // Only when this is the one launch in progress, decided and done under
         // the early lock (a launch starting meanwhile waits for it): another
         // launch may already have installed handlers of its own. Handlers are
-        // left armed only while a recorder is running to own them: a `stop` that
-        // took it meanwhile leaves nothing to write their evidence for.
+        // left armed only while a recorder is running to own them: a recorder
+        // another launch published meanwhile owns them, and a `stop` that took it
+        // leaves nothing to write their evidence for.
         let slot = EARLY.lock();
-        if matches!(*slot, EarlySlot::Launching(1))
-            && (self.took_early || RECORDER.lock().is_none())
-        {
+        if matches!(*slot, EarlySlot::Launching(1)) && RECORDER.lock().is_none() {
             disarm_early_handlers();
             clear_prepare_hook_if_unhandled();
         }

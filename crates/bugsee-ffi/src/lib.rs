@@ -808,7 +808,9 @@ pub unsafe extern "C" fn bugsee_launch_with_options(options: *const BugseeOption
 ///
 /// A crash between this call and the launch is reported by the next launch, as
 /// the release described here. Launch with the same data directory: the launch
-/// takes the early session over and the handlers stay armed across the handover.
+/// takes the early session over. On Unix the handlers stay armed across the
+/// handover; on Windows the early native handler is removed first, so a fault
+/// during that swap has no native handler.
 /// If the launch never comes, call `bugsee_stop` on every clean exit path, an
 /// early return or an error exit included: it disarms the early start, and a
 /// process that ends without it is reported once as an abnormal exit by the next
