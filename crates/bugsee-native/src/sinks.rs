@@ -699,14 +699,14 @@ mod tests {
     }
 
     #[test]
-    fn retract_names_the_faulting_thread_so_threads_sharing_a_sequence_stay_apart() {
+    fn retract_hands_every_sink_the_faulting_thread_so_a_per_thread_sink_keeps_the_others() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         take();
         let sink: &'static PerThread = Box::leak(Box::new(PerThread {
             records: Mutex::new(Vec::new()),
         }));
         let s: &'static SinkSet = Box::leak(Box::new(SinkSet::new(sink, flush)));
-        // Two threads fault in the same sequence window: the same `fault_seq` and
+        // Two threads (ids as their events carry them) fault in the same sequence window: the same `fault_seq` and
         // the same ticket value, told apart only by the thread id.
         let handles: Vec<_> = [11u32, 12]
             .into_iter()

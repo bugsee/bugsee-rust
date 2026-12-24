@@ -63,7 +63,8 @@ pub unsafe trait EvidenceSink: Send + Sync {
     /// front-end may settle a recovered fault from another thread). A sink that
     /// keeps records per thread matches on it and must not remove another
     /// thread's evidence, even when it carries the same fault sequence number or
-    /// the same ticket value.
+    /// the same ticket value. A front-end retracts the event it still holds a
+    /// ticket for: a recovered event it could not settle stays undecided.
     fn retract(&self, _tid: u32, _t: Ticket) {}
 }
 
