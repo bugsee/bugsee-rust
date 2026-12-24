@@ -234,17 +234,28 @@ fn run_as_child_if_requested() {
         // were entered on.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         "segv_small_altstack_exhausted" => {
-            let hs: Vec<_> = (0..RING_SLOTS_PLUS_TWO)
-                .map(|_| {
-                    std::thread::Builder::new()
-                        .name(WORKER_NAME.into())
-                        .spawn(|| {
-                            small_altstack(SPARE_FAULT);
-                            fault_null();
-                        })
-                        .unwrap()
-                })
-                .collect();
+            let spawn = || {
+                std::thread::Builder::new()
+                    .name(WORKER_NAME.into())
+                    .spawn(|| {
+                        small_altstack(SPARE_FAULT);
+                        fault_null();
+                    })
+                    .unwrap()
+            };
+            // The ring's worth first, and the extra ones only once all of those are
+            // inside the host's handler, so the first fault's header is on disk
+            // before a thread that has no stack to pivot to can end the process.
+            let mut hs: Vec<_> = (0..RING_SLOTS_PLUS_TWO - 2).map(|_| spawn()).collect();
+            for _ in 0..4000 {
+                if HOST_ARRIVED.load(std::sync::atomic::Ordering::Acquire)
+                    >= RING_SLOTS_PLUS_TWO - 2
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            hs.extend((0..2).map(|_| spawn()));
             for h in hs {
                 let _ = h.join();
             }
@@ -338,6 +349,10 @@ fn run_as_child_if_requested() {
 const SPARE_FAULT: usize = 2048;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const SPARE_OVERFLOW: usize = 3 * 1024;
+
+/// How many threads have entered the stand-in host handler.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static HOST_ARRIVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Ten: two more threads than the ring of pivot stacks has.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -557,7 +572,6 @@ fn install_host_segv_handler(report_stack: bool, wait_for: usize) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     static REPORT_STACK: AtomicBool = AtomicBool::new(false);
     static WAIT_FOR: AtomicUsize = AtomicUsize::new(0);
-    static ARRIVED: AtomicUsize = AtomicUsize::new(0);
     REPORT_STACK.store(report_stack, Ordering::Release);
     WAIT_FOR.store(wait_for, Ordering::Release);
     extern "C" fn host(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
@@ -566,9 +580,11 @@ fn install_host_segv_handler(report_stack: bool, wait_for: usize) {
         const OFF: &[u8] = b"HOST_OFF_ALTSTACK\n";
         // SAFETY: async-signal-safe calls only.
         unsafe {
-            ARRIVED.fetch_add(1, Ordering::AcqRel);
+            HOST_ARRIVED.fetch_add(1, Ordering::AcqRel);
             for _ in 0..2000 {
-                if ARRIVED.load(Ordering::Acquire) >= WAIT_FOR.load(Ordering::Acquire) {
+                if HOST_ARRIVED.load(std::sync::atomic::Ordering::Acquire)
+                    >= WAIT_FOR.load(Ordering::Acquire)
+                {
                     break;
                 }
                 libc::usleep(1000);
