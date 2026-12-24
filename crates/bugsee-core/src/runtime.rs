@@ -3627,8 +3627,8 @@ mod tests {
                 custom: Default::default(),
             }));
 
-        // The result is not asserted: the live worker may drain the tail first,
-        // and the marker is checked on disk below either way.
+        // The result is not asserted: the live worker could drain the tail
+        // first (a rare, fork-independent race this test does not cover).
         recorder.write_tail_after_threads_terminated();
 
         let session = recorder.session.as_ref().unwrap();

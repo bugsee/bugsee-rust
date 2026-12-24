@@ -468,6 +468,9 @@ mod tests {
         static M: ForkMutex<Vec<u8>> = ForkMutex::new(|| vec![1, 2]);
         // Not while another test forks: `prepare` would be holding `M`.
         let _serial = test_serial();
+        // Lazy: nothing is registered or initialised before the first lock.
+        assert!(!M.registered.load(Ordering::Acquire));
+        assert!(M.inner.try_lock().is_some_and(|g| g.is_none()));
         assert_eq!(*M.lock(), vec![1, 2]);
         M.lock().push(3);
         assert_eq!(*M.lock(), vec![1, 2, 3]);
