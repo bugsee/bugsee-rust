@@ -3603,6 +3603,9 @@ mod tests {
 
     #[test]
     fn the_tail_the_worker_never_wrote_is_written_for_the_next_launch() {
+        // The tail's lock is a registered fork lock; a concurrent fork test
+        // would hold it and make the write give up.
+        let _serial = crate::fork::test_serial();
         use crate::model::entry::LogEntry;
         use crate::model::enums::{LogLevel, LogSource};
         let dir = tmp_dir();
@@ -3624,6 +3627,8 @@ mod tests {
                 custom: Default::default(),
             }));
 
+        // May report `false` if the live worker holds the tail for an instant;
+        // it then writes the entry itself, which is what is asserted below.
         recorder.write_tail_after_threads_terminated();
 
         let session = recorder.session.as_ref().unwrap();
