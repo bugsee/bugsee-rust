@@ -4109,9 +4109,9 @@ mod imp {
                     return false;
                 }
                 let frame = slot.frame.load(Ordering::Acquire);
-                // SAFETY: the frame is above the current stack pointer, on this
-                // thread's own stack, which is mapped, so the read is safe. It is
-                // a best-effort test, not a proof: a stale entry (a host that left
+                // SAFETY: the address is probed with the kernel before it is read
+                // (a stale entry's stack may be gone: its thread exited), so the read
+                // cannot fault. It is a best-effort test, not a proof: a stale entry (a host that left
                 // by `siglongjmp`) is excluded by position when the next signal runs
                 // at the same depth or shallower, and by its token when the stack
                 // has been reused; one left untouched far above a much deeper later
@@ -4121,6 +4121,7 @@ mod imp {
                 frame != 0
                     && sp < frame
                     && frame - sp < NESTED_WINDOW
+                    && unsafe { !unreadable(frame) && !unreadable(frame + 7) }
                     && unsafe { core::ptr::read_volatile(frame as *const u64) }
                         == slot.token.load(Ordering::Acquire)
             })

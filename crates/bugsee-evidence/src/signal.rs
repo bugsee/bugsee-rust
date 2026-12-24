@@ -392,9 +392,10 @@ pub fn crash_cause(f: &FaultFacts) -> Option<&'static str> {
     if !apple && code == 0x80 && (number == 11 || number == bus) {
         return Some("invalid memory access");
     }
-    // `SIGPIPE` and `SIGQUIT` mean the same whoever sent them: the kernel itself
-    // delivers `SIGPIPE` for a write to a closed pipe or socket (as `SI_USER` on
-    // Linux), so the sender code says nothing about it.
+    // `SIGQUIT` means the same whoever sent it. `SIGPIPE` is a closed pipe unless its
+    // code says the process sent it: the kernel itself delivers it for a write to a
+    // closed pipe or socket (as `SI_USER` on Linux), so only a code that says
+    // "sent" tells otherwise.
     if number == 13 {
         // A write to a closed pipe is delivered by the kernel, which Linux and
         // Darwin both give code 0. A signal that says it was sent (`raise` is
