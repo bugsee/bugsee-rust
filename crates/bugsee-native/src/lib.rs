@@ -372,7 +372,7 @@ mod imp {
             // process runs it, and only when there was a marker to complete.
             sinks.fatal(ev, &t, false, !t.get(0).is_none());
         }
-        windows_hooks::record_ticket(&t);
+        windows_hooks::record_ticket(ev.tid, &t);
         if let Some(watchdog) = watchdog {
             watchdog.disarm();
         }
@@ -535,8 +535,9 @@ mod imp {
         }
 
         #[inline(never)]
-        fn retract(&self, t: Ticket) {
-            // SAFETY: as in `unwind`.
+        fn retract(&self, _tid: u32, t: Ticket) {
+            // SAFETY: as in `unwind`. (The ticket is the marker's own path, and
+            // there is one marker at a time, so the thread id adds nothing here.)
             if let Some(path) = unsafe { Self::path_of(t) } {
                 discard_marker(path);
             }
@@ -726,9 +727,9 @@ mod imp {
                 self.tap.end();
                 WRITER.end();
             }
-            fn retract(&self, t: Ticket) {
-                self.tap.retract(t);
-                WRITER.retract(t);
+            fn retract(&self, tid: u32, t: Ticket) {
+                self.tap.retract(tid, t);
+                WRITER.retract(tid, t);
             }
         }
 
@@ -5549,10 +5550,14 @@ mod imp {
                 }
 
                 #[inline(never)]
-                fn retract(&self, t: Ticket) {
+                fn retract(&self, tid: u32, t: Ticket) {
                     if !t.is_none() {
+                        // The faulting thread's id, the one `complete_report` takes
+                        // the latch under: not `gettid()`, which names whichever
+                        // thread runs the retract (and a different one in a fork
+                        // child).
                         // SAFETY: `t` is a generation `begin` returned.
-                        unsafe { drop_marker(gettid(), t.raw()) };
+                        unsafe { drop_marker(tid as i32, t.raw()) };
                     }
                 }
             }
@@ -6557,7 +6562,7 @@ mod imp {
                 // Every sink that has a ticket of its own gets its `retract`; the
                 // primary's is `NONE` for a fault that was not first in flight,
                 // which its `retract` ignores.
-                sinks.retract(&t);
+                sinks.retract(tid as u32, &t);
                 sinks.end();
             }
             // Returning means the process lives, or dies of the retried fault (or of

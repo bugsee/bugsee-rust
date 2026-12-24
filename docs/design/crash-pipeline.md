@@ -201,8 +201,8 @@ pub unsafe trait EvidenceSink: Send + Sync {
     fn fatal_decided(&self, t: Ticket) {}
     /// The fault's flight is over on this path, whatever its outcome (decrements the in-flight count). Called on the exits that follow `begin`, whether or not the handler then returns (the three exits listed in 3.3, `InProcessWriter`).
     fn end(&self) {}
-    /// The host recovered: retract what `begin` and `unwind` wrote, if it is still ours.
-    fn retract(&self, t: Ticket) {}
+    /// The host recovered: retract what `begin` and `unwind` wrote, if it is still ours. `tid` is the faulting thread of the retracted event, the very `CrashEvent.tid` that `begin`, `unwind` and `commit` got for it (the Unix handler passes the id it read once on entry; the Windows settle point passes the one the event's callback recorded with its ticket, because the thread that settles a recovered invalid-parameter event may not be the one that faulted). A sink that keeps records per thread matches on it, and a `retract` never removes another thread's evidence.
+    fn retract(&self, tid: u32, t: Ticket) {}
 }
 
 /// Read-only notification of decided events only (there is no pre-decision notification: the out-of-process doc,

@@ -662,7 +662,7 @@ mod tests {
         assert_eq!(s.commit(&ev, Ticket::from_raw(9)), Outcome::Done);
         s.fatal_decided(Ticket::NONE);
         s.end();
-        s.retract(Ticket::from_raw(9));
+        s.retract(5, Ticket::from_raw(9));
         s.after_fork_child();
 
         let o = BareObserver;

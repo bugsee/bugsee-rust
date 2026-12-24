@@ -275,12 +275,13 @@ impl SinkSet {
 
     /// The host recovered: `retract` on the primary, then on each secondary, each
     /// with its own element of the event's ticket, then `on_retract` on the
-    /// observers. Nothing is sent.
+    /// observers. Nothing is sent. `tid` is the faulting thread of the event
+    /// (the `tid` its `CrashEvent` carried), which every sink is given.
     #[inline(never)]
-    pub(crate) fn retract(&self, t: &SetTicket) {
-        self.primary.retract(t.get(0));
+    pub(crate) fn retract(&self, tid: u32, t: &SetTicket) {
+        self.primary.retract(tid, t.get(0));
         for (i, s) in self.secondaries() {
-            s.retract(t.get(i));
+            s.retract(tid, t.get(i));
         }
         for o in self.observers() {
             o.on_retract();
@@ -535,8 +536,8 @@ mod tests {
         fn end(&self) {
             log(format!("{}:end", self.name));
         }
-        fn retract(&self, t: Ticket) {
-            log(format!("{}:retract({})", self.name, t.raw()));
+        fn retract(&self, tid: u32, t: Ticket) {
+            log(format!("{}:retract({}@{})", self.name, t.raw(), tid));
         }
     }
 
@@ -551,6 +552,10 @@ mod tests {
     fn flush() {
         log("flush".into());
     }
+
+    /// The faulting thread a test retracts for: not the event's own `tid`, so a
+    /// sink that read it from anywhere else would show.
+    const RETRACT_TID: u32 = 7;
 
     fn event() -> CrashEvent {
         CrashEvent {
@@ -662,17 +667,78 @@ mod tests {
         let ev = event();
         let t = s.begin(&ev);
         s.unwind(&ev, &t);
-        s.retract(&t);
+        s.retract(RETRACT_TID, &t);
         assert_eq!(
             take(),
             [
                 "P:begin",
                 "S:begin",
                 "P:unwind(1)",
-                "P:retract(1)",
-                "S:retract(77)",
+                "P:retract(1@7)",
+                "S:retract(77@7)",
             ]
         );
+    }
+
+    /// A sink that keeps one record per faulting thread, as a monitor-side writer
+    /// would: `begin` files `(tid, fault_seq)` and hands back the same ticket value
+    /// for every thread, so only the thread id tells the records apart.
+    struct PerThread {
+        records: Mutex<Vec<(u32, u64)>>,
+    }
+
+    // SAFETY: test sink; allocation and locks are fine off the crash path.
+    unsafe impl EvidenceSink for PerThread {
+        fn begin(&self, ev: &CrashEvent) -> Ticket {
+            self.records.lock().unwrap().push((ev.tid, ev.fault_seq));
+            Ticket::from_raw(5)
+        }
+        fn retract(&self, tid: u32, _t: Ticket) {
+            self.records.lock().unwrap().retain(|r| r.0 != tid);
+        }
+    }
+
+    #[test]
+    fn retract_names_the_faulting_thread_so_threads_sharing_a_sequence_stay_apart() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        take();
+        let sink: &'static PerThread = Box::leak(Box::new(PerThread {
+            records: Mutex::new(Vec::new()),
+        }));
+        let s: &'static SinkSet = Box::leak(Box::new(SinkSet::new(sink, flush)));
+        // Two threads fault in the same sequence window: the same `fault_seq` and
+        // the same ticket value, told apart only by the thread id.
+        let handles: Vec<_> = [11u32, 12]
+            .into_iter()
+            .map(|tid| {
+                std::thread::spawn(move || {
+                    let ev = CrashEvent {
+                        tid,
+                        fault_seq: 3,
+                        ..event()
+                    };
+                    (tid, s.begin(&ev))
+                })
+            })
+            .collect();
+        let mut tickets: Vec<(u32, SetTicket)> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        tickets.sort_by_key(|(tid, _)| *tid);
+        let (_, t11) = &tickets[0];
+        let (_, t12) = &tickets[1];
+        assert_eq!(t11.get(0), t12.get(0));
+        assert_eq!(sink.records.lock().unwrap().len(), 2);
+
+        // A retract that names a thread with no record removes nothing.
+        s.retract(99, t11);
+        assert_eq!(sink.records.lock().unwrap().len(), 2);
+        // Naming the thread removes that thread's record and leaves the other's,
+        // whichever ticket it was handed.
+        s.retract(11, t12);
+        assert_eq!(*sink.records.lock().unwrap(), [(12, 3)]);
+        s.retract(12, t11);
+        assert!(sink.records.lock().unwrap().is_empty());
+        take();
     }
 
     #[test]
@@ -694,7 +760,7 @@ mod tests {
         let ev = event();
         let t = s.begin(&ev);
         s.fatal(&ev, &t, false, true);
-        s.retract(&t);
+        s.retract(RETRACT_TID, &t);
         assert_eq!(
             take(),
             [
@@ -707,9 +773,9 @@ mod tests {
                 "P:unwind(1)",
                 "P:commit(1)",
                 "flush",
-                "P:retract(1)",
-                "A:retract(10)",
-                "B:retract(20)",
+                "P:retract(1@7)",
+                "A:retract(10@7)",
+                "B:retract(20@7)",
             ]
         );
     }
@@ -782,7 +848,7 @@ mod tests {
         let ev = event();
         let t = s.begin(&ev);
         s.fatal(&ev, &t, false, true);
-        s.retract(&t);
+        s.retract(RETRACT_TID, &t);
         assert_eq!(
             take(),
             [
@@ -795,8 +861,8 @@ mod tests {
                 "O1:on_commit",
                 "O2:on_commit",
                 "flush",
-                "P:retract(1)",
-                "S:retract(77)",
+                "P:retract(1@7)",
+                "S:retract(77@7)",
                 "O1:on_retract",
                 "O2:on_retract",
             ]

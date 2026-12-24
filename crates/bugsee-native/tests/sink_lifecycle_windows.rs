@@ -26,7 +26,7 @@ use std::io::Write;
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 const KIND_ENV: &str = "BUGSEE_LIFECYCLE_KIND";
@@ -89,13 +89,17 @@ fn handle_count() -> u32 {
     n
 }
 
+/// The faulting thread `begin` was given. `retract` must be handed the same one.
+static BEGIN_TID: AtomicU32 = AtomicU32::new(0);
+
 /// A secondary that logs the calls that matter here.
 struct Recorder;
 
 // SAFETY: test sink; allocation and file I/O are fine for the plain events these
 // tests provoke.
 unsafe impl EvidenceSink for Recorder {
-    fn begin(&self, _: &CrashEvent) -> Ticket {
+    fn begin(&self, ev: &CrashEvent) -> Ticket {
+        BEGIN_TID.store(ev.tid, Ordering::SeqCst);
         log_line("S:begin");
         Ticket::from_raw(TICKET)
     }
@@ -103,7 +107,15 @@ unsafe impl EvidenceSink for Recorder {
         log_line(&format!("S:commit({})", t.raw()));
         Outcome::Done
     }
-    fn retract(&self, t: Ticket) {
+    fn retract(&self, tid: u32, t: Ticket) {
+        // The thread `retract` names is the faulting thread `begin` was given (and
+        // `commit` would get), not whichever thread runs the retract.
+        if tid == 0 || tid != BEGIN_TID.load(Ordering::SeqCst) {
+            log_line(&format!(
+                "BAD_TID retract={tid} begin={}",
+                BEGIN_TID.load(Ordering::SeqCst)
+            ));
+        }
         log_line(&format!("S:retract({})", t.raw()));
     }
 }

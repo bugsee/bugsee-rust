@@ -56,7 +56,15 @@ pub unsafe trait EvidenceSink: Send + Sync {
 
     /// The host recovered: retract what `begin` and `unwind` wrote, if it is
     /// still ours.
-    fn retract(&self, _t: Ticket) {}
+    ///
+    /// `tid` is the faulting thread of the event being retracted: exactly the
+    /// [`CrashEvent::tid`] that `begin`, `unwind` and `commit` got for that fault
+    /// (the thread that took it, not necessarily the one that calls `retract`: a
+    /// front-end may settle a recovered fault from another thread). A sink that
+    /// keeps records per thread matches on it and must not remove another
+    /// thread's evidence, even when it carries the same fault sequence number or
+    /// the same ticket value.
+    fn retract(&self, _tid: u32, _t: Ticket) {}
 }
 
 /// Read-only notification of decided events. There is no pre-decision
