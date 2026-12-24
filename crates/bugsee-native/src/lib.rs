@@ -1265,6 +1265,7 @@ mod imp {
                     libc::SIGILL,
                     libc::SIGFPE,
                     libc::SIGTRAP,
+                    libc::SIGSYS,
                     libc::SIGABRT,
                     libc::SIGALRM,
                 ] {
@@ -1303,7 +1304,10 @@ mod imp {
                     && s.entry_sp.load(Ordering::Acquire) <= entry_sp
                 {
                     // A live outer activation of this thread entered ABOVE this one;
-                    // one at or below it is dead (left by `siglongjmp`).
+                    // one at or below it is dead (left by `siglongjmp`). (A fault in
+                    // the SDK's own code while on a pivot also lands here, at the top
+                    // of the alternate stack, over the outer frames: that process is
+                    // already past saving, and the latch ends it.)
                     s.owner.store(0, Ordering::Release);
                 }
             }
@@ -1396,6 +1400,16 @@ mod imp {
                     core::ptr::addr_of_mut!(e).cast::<core::ffi::c_void>(),
                 );
             }
+            // Back on the original stack: the mask the handler was entered with, so a
+            // caller that does not return through `sigreturn` is not left blocked.
+            // SAFETY: as above.
+            unsafe {
+                libc::pthread_sigmask(
+                    libc::SIG_SETMASK,
+                    SLOTS[slot].mask.0.get(),
+                    core::ptr::null_mut(),
+                );
+            }
             SLOTS[slot].entry_sp.store(0, Ordering::Release);
             SLOTS[slot].owner.store(0, Ordering::Release);
         }
@@ -1445,6 +1459,12 @@ mod imp {
             }
         }
 
+        /// Is the caller's frame on a pivot stack?
+        pub(super) fn on_pivot() -> bool {
+            let here = 0u8;
+            slot_of(core::ptr::addr_of!(here) as usize).is_some()
+        }
+
         /// For a frame at `here`: where the host's frames will be (see
         /// [`on_host_stack`]), which is `here` unless it is on a pivot.
         pub(super) fn host_stack_ref(here: usize) -> usize {
@@ -1471,8 +1491,15 @@ mod imp {
         mod tests {
             use super::*;
 
+            /// The ring is process-wide: tests that hold slots take turns.
+            static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+                ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+            }
+
             #[test]
             fn the_ring_is_claimed_released_and_exhausted() {
+                let _turn = exclusive();
                 ensure_ring();
                 assert_ne!(RING_BASE.load(Ordering::Acquire), 0);
                 // Four distinct threads hold the four slots; a fifth finds none.
@@ -1506,6 +1533,7 @@ mod imp {
 
             #[test]
             fn a_dead_activation_of_this_thread_is_reclaimed_a_live_one_is_not() {
+                let _turn = exclusive();
                 ensure_ring();
                 std::thread::spawn(|| {
                     // An outer activation entered at 5000 is live while an inner one
@@ -1545,6 +1573,7 @@ mod imp {
 
             #[test]
             fn work_runs_on_a_slots_stack_and_hops_back_to_the_original() {
+                let _turn = exclusive();
                 ensure_ring();
                 let slot = claim(usize::MAX - 1, 0x3000);
                 assert_ne!(slot, NONE);
@@ -1617,6 +1646,9 @@ mod imp {
         pub(super) fn fork_child() {}
         pub(super) fn host_stack_ref(here: usize) -> usize {
             here
+        }
+        pub(super) fn on_pivot() -> bool {
+            false
         }
     }
 
@@ -5796,6 +5828,12 @@ mod imp {
             if sig == libc::SIGTRAP || unsafe { is_sent(info, uc) } {
                 return false;
             }
+            // On a pivot the entry stack was too small for the phases, and the
+            // pivot has all the room the unwind needs: the host that then aborts
+            // from its handler finds the report complete.
+            if on_pivot() {
+                return true;
+            }
             // Only when the unwind will fit: with less left it would overflow
             // here, ahead of the host, and turn a fault the host recovers into a
             // crash. Those faults keep the old behaviour (the report is completed
@@ -5841,6 +5879,19 @@ mod imp {
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             {
                 f()
+            }
+        }
+
+        /// Is the body running on a pivot stack?
+        #[inline(always)]
+        fn on_pivot() -> bool {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                super::pivot::on_pivot()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                false
             }
         }
 

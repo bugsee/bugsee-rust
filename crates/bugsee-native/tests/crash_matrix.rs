@@ -93,7 +93,8 @@ fn crash_fn(kind: &str) -> Option<usize> {
         "stack_overflow"
         | "stack_overflow_thread"
         | "stack_overflow_foreign_thread"
-        | "stack_overflow_small_altstack" => Some(recurse as fn(u64) -> u64 as usize),
+        | "stack_overflow_small_altstack"
+        | "stack_overflow_small_altstack_no_abrt" => Some(recurse as fn(u64) -> u64 as usize),
         _ => None,
     }
 }
@@ -120,7 +121,18 @@ fn run_as_child_if_requested() {
         prepare_contract(PathBuf::from(marker));
         std::process::exit(0);
     }
-    let _handler = bugsee_native::install(PathBuf::from(marker)).expect("install handler");
+    // With `SIGABRT` left out the host's own `abort()` is nobody's to report, so
+    // the report must be complete before the host runs.
+    let _handler = if kind.ends_with("_no_abrt") {
+        bugsee_native::install_with(
+            &*bugsee_native::default_backend(),
+            bugsee_native::BackendConfig::new(PathBuf::from(marker))
+                .with_crash_signals(bugsee_native::CrashSignals::SEGV),
+        )
+    } else {
+        bugsee_native::install(PathBuf::from(marker))
+    }
+    .expect("install handler");
     if let Some(f) = crash_fn(&kind) {
         println!("CRASH_FN={f:#x}");
     }
@@ -189,7 +201,7 @@ fn run_as_child_if_requested() {
             on_small_altstack_thread(SPARE_FAULT, fault_null);
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        "stack_overflow_small_altstack" => {
+        "stack_overflow_small_altstack" | "stack_overflow_small_altstack_no_abrt" => {
             on_small_altstack_thread(SPARE_OVERFLOW, || {
                 recurse(0);
             });
@@ -380,11 +392,35 @@ fn signal_frame_bytes() -> usize {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn small_altstack(spare: usize) {
     let size = (signal_frame_bytes() + spare + 15) & !15;
-    // SAFETY: plain libc calls; the buffer is leaked, the thread may still be on it.
+    // SAFETY: plain libc calls. The stack is mapped like `std`'s own (a guard page
+    // below it, so an overrun dies instead of corrupting the heap) and leaked: the
+    // thread may still be on it.
     unsafe {
-        let buf = Box::leak(vec![0u8; size].into_boxed_slice());
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        let pages = size.div_ceil(page) + 1;
+        let map = libc::mmap(
+            std::ptr::null_mut(),
+            pages * page + page,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        );
+        assert_ne!(map, libc::MAP_FAILED);
+        // Exactly `size` bytes, ending at the top of the mapping; under them is at
+        // most one page of slack, then the guard.
+        let top = map as usize + page + pages * page;
+        let lo = top - size;
+        assert_eq!(
+            libc::mprotect(
+                (map as usize + page) as *mut libc::c_void,
+                pages * page,
+                libc::PROT_READ | libc::PROT_WRITE
+            ),
+            0
+        );
         let st = libc::stack_t {
-            ss_sp: buf.as_mut_ptr().cast(),
+            ss_sp: lo as *mut libc::c_void,
             ss_flags: 0,
             ss_size: size,
         };
@@ -1069,6 +1105,21 @@ mod small_altstack {
         assert!(c.status.signal().is_some(), "{:?}", c.status);
     }
 
+    /// With `SIGABRT` not selected nothing reports the host's own `abort()`, so the
+    /// frames must already be in the marker when the host runs.
+    #[test]
+    fn an_overflow_on_a_tiny_stack_is_complete_before_the_host_aborts() {
+        let c = crash("stack_overflow_small_altstack_no_abrt");
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGSEGV),
+            "{:?}",
+            c.marker
+        );
+        assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);
+        assert!(c.status.signal().is_some(), "{:?}", c.status);
+    }
+
     /// The host's handler is not moved: it runs on the thread's alternate stack, as
     /// it would without the SDK, and still decides the exit.
     #[test]
@@ -1109,8 +1160,7 @@ mod small_altstack {
     }
 
     /// More threads in the handler than there are pivot stacks: the extra ones keep
-    /// the old behaviour (they may not manage to record), nothing hangs, and the
-    /// marker of the first fault is there.
+    /// the old behaviour (they may not manage to record), and nothing hangs.
     #[test]
     fn running_out_of_pivot_stacks_falls_back_without_hanging() {
         let dir = scratch_dir("small-exhausted");
@@ -1127,6 +1177,8 @@ mod small_altstack {
             "the process must end of the host's exit or a fault, not hang: {:?}",
             output.status
         );
-        assert!(written.contains("signal=11"), "marker: {written:?}");
+        // A report was started (which fault it ends up naming depends on which thread
+        // got furthest on a stack that is too small for the old path).
+        assert!(written.contains("signal="), "marker: {written:?}");
     }
 }
