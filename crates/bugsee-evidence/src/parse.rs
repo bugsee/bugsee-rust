@@ -96,8 +96,9 @@ pub struct SignalInfo {
     pub native_signal: i32,
     /// The message that led to an abort (`abort_message=`), if one was found.
     pub abort_message: Option<String>,
-    /// The handler proved the signal was sent, not raised by a fault (`sent=1`;
-    /// written on Apple arm64 only). `false` is "not proven".
+    /// The handler proved the signal was taken on the way out of a system call, so
+    /// no fault raised it (`sent=1`; written on Apple arm64 only). `false` is "not
+    /// proven".
     pub sent: bool,
 }
 

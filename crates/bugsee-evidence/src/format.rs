@@ -259,9 +259,10 @@ pub mod crash_info {
         }
     }
 
-    /// `sent=1\n`: the handler proved the signal was sent (`kill`, `raise`,
-    /// `abort()`), not raised by a fault. Apple arm64 only, where `si_code` cannot
-    /// say. Absent means "not proven", never "a fault".
+    /// `sent=1\n`: the handler proved the signal was taken on the way out of a system
+    /// call, so no fault raised it (for the fault signals: it was sent by `kill`,
+    /// `raise` or `abort()`). Apple arm64 only, where `si_code` cannot say. Absent
+    /// means "not proven", never "a fault".
     pub fn sent(w: &mut ByteWriter) {
         w.s(b"sent=1\n");
     }

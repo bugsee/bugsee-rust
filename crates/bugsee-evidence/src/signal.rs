@@ -325,11 +325,13 @@ pub struct FaultFacts {
     pub exception: u32,
     /// The instruction pointer at the fault; `0` when unknown.
     pub pc: usize,
-    /// The handler proved the signal was sent (`kill`, `raise`, `abort()`) rather
-    /// than raised by a fault: the marker's `sent=`. Only Apple arm64 writes it
-    /// (from the exception state of a signal taken on the way out of a system
-    /// call); Linux and Android read the same fact from `si_code`, and Apple
-    /// x86_64 cannot know it. `false` means "not proven", not "a fault".
+    /// The handler proved the signal was taken on the way out of a system call, so
+    /// no fault raised it: the marker's `sent=`. For the fault signals that means
+    /// sent (`kill`, `raise`, `abort()`); a signal the kernel itself delivers from
+    /// a system call (`SIGPIPE`, `SIGSYS`) carries the same proof and says nothing
+    /// about a sender. Only Apple arm64 writes it (from the exception state);
+    /// Linux and Android read the sender from `si_code`, and Apple x86_64 cannot
+    /// know it. `false` means "not proven", not "a fault".
     pub sent: bool,
 }
 

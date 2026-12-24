@@ -1146,8 +1146,16 @@ fn assert_named(o: &Outcome, kind: &str) {
     let cause = crash_cause(&FaultFacts {
         number: info.number,
         code: info.code,
+        sent: info.sent,
         ..FaultFacts::default()
     });
+    // Apple arm64 records the proof for every signal taken on the way out of a system
+    // call, the kernel's own `SIGPIPE` and bad-call `SIGSYS` included: they keep their
+    // own cause all the same.
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+    if matches!(kind, "pipe" | "sys_call") {
+        assert!(info.sent, "{kind}: {:?}", o.marker);
+    }
     match kind {
         "quit" => assert_eq!(cause, Some("quit signal received")),
         "pipe" => assert_eq!(cause, Some("write to a closed pipe or socket")),
