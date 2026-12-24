@@ -87,9 +87,11 @@ fn recurse(n: u64) -> u64 {
 /// so the parent can check the first recorded frame lies inside it.
 fn crash_fn(kind: &str) -> Option<usize> {
     match kind {
-        "segv" | "segv_thread" | "segv_small_altstack" | "segv_small_altstack_host" => {
-            Some(fault_null as fn() as usize)
-        }
+        "segv"
+        | "segv_thread"
+        | "segv_small_altstack"
+        | "segv_small_altstack_host"
+        | "segv_small_altstack_two_threads" => Some(fault_null as fn() as usize),
         "stack_overflow"
         | "stack_overflow_thread"
         | "stack_overflow_foreign_thread"
@@ -405,23 +407,22 @@ fn small_altstack(spare: usize) {
     // thread may still be on it.
     unsafe {
         let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
-        let pages = size.div_ceil(page) + 1;
+        let pages = size.div_ceil(page);
         let map = libc::mmap(
             std::ptr::null_mut(),
-            pages * page + page,
+            (pages + 1) * page,
             libc::PROT_NONE,
             libc::MAP_PRIVATE | libc::MAP_ANON,
             -1,
             0,
         );
         assert_ne!(map, libc::MAP_FAILED);
-        // Exactly `size` bytes, ending at the top of the mapping; under them is at
-        // most one page of slack, then the guard.
-        let top = map as usize + page + pages * page;
-        let lo = top - size;
+        // The stack starts right above the guard page, as `std`'s does: an overrun
+        // dies at once instead of running into slack.
+        let lo = map as usize + page;
         assert_eq!(
             libc::mprotect(
-                (map as usize + page) as *mut libc::c_void,
+                lo as *mut libc::c_void,
                 pages * page,
                 libc::PROT_READ | libc::PROT_WRITE
             ),
@@ -754,6 +755,7 @@ fn assert_identity_and_names(kind: &str, marker: &str) {
         | "stack_overflow"
         | "stack_overflow_thread"
         | "segv_small_altstack"
+        | "segv_small_altstack_two_threads"
         | "stack_overflow_small_altstack" => "SEGV_",
         "ill" => "ILL_",
         "fpe" => "FPE_",
@@ -773,7 +775,9 @@ fn assert_identity_and_names(kind: &str, marker: &str) {
         "[{kind}] code name {code_name:?} for {marker:?}"
     );
     let want_cause = match kind {
-        "segv" | "segv_thread" | "segv_small_altstack" => Some("null pointer dereference"),
+        "segv" | "segv_thread" | "segv_small_altstack" | "segv_small_altstack_two_threads" => {
+            Some("null pointer dereference")
+        }
         "stack_overflow" | "stack_overflow_thread" | "stack_overflow_small_altstack" => {
             Some("stack overflow")
         }
@@ -800,7 +804,10 @@ fn assert_identity_and_names(kind: &str, marker: &str) {
 
     // Who crashed: a thread id, and the name where the thread has one.
     assert!(info.tid != 0, "[{kind}] no tid in {marker:?}");
-    if kind.ends_with("_thread") || kind.ends_with("_small_altstack") {
+    if kind.ends_with("_thread")
+        || kind.ends_with("_small_altstack")
+        || kind.ends_with("_two_threads")
+    {
         assert_eq!(
             info.thread_name.as_deref(),
             Some(WORKER_NAME),
@@ -1075,7 +1082,10 @@ fn a_previously_installed_handler_still_runs_after_ours() {
 /// #223: a thread whose alternate signal stack is too small for the handler's own
 /// phases (every spawned Rust thread's 8 KiB, less a CPU-dependent kernel frame)
 /// used to die of the overflow with no report at all.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod small_altstack {
     use super::*;
 
@@ -1157,13 +1167,7 @@ mod small_altstack {
     #[test]
     fn two_threads_faulting_at_once_on_tiny_stacks_are_reported() {
         let c = crash("segv_small_altstack_two_threads");
-        assert_eq!(
-            recorded_signal(&c.marker),
-            Some(libc::SIGSEGV),
-            "{:?}",
-            c.marker
-        );
-        assert!(!frames(&c.marker).is_empty(), "no frames: {:?}", c.marker);
+        assert_reported("segv_small_altstack_two_threads", &c);
         assert_eq!(c.status.signal(), Some(libc::SIGSEGV), "{:?}", c.status);
     }
 

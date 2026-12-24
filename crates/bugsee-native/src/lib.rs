@@ -1387,7 +1387,14 @@ mod imp {
                         .compare_exchange(owner, CLEARING, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                 {
-                    free_slot(s);
+                    // A thread id can be reused: if the slot was freed and claimed anew
+                    // between the reads above and the swap, its `tid` is not the one
+                    // that was checked, and it is live. Put it back.
+                    if s.tid.load(Ordering::Acquire) == tid {
+                        free_slot(s);
+                    } else {
+                        s.owner.store(owner, Ordering::Release);
+                    }
                 }
             }
         }
