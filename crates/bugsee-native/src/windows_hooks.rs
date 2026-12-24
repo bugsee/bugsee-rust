@@ -91,9 +91,9 @@ pub(crate) struct Selection {
 }
 
 /// Called for every admitted event, on the faulting thread, one event at a time:
-/// runs the event through the sink set and records the faulting thread and the event's whole ticket with
-/// [`record_ticket`], which the settle point hands back to the sinks if the host
-/// recovers. (Recorded by the callback, not returned, so the dispatching frame
+/// runs the event through the sink set and records the faulting thread and the
+/// event's whole ticket with [`record_ticket`], which the settle point hands back
+/// to the sinks if the host recovers. (Recorded by the callback, not returned, so the dispatching frame
 /// holds no ticket across the deep call.)
 pub(crate) type OnEvent = fn(&'static SinkSet, &CrashContext);
 
@@ -191,6 +191,7 @@ impl Drop for Entered {
 /// can be admitted), read under the lock by [`RecoveredIph`].
 static LAST_TICKET: [AtomicU64; SetTicket::LEN] =
     [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
 /// The faulting thread of that event: the `tid` of its `CrashEvent`. The settle
 /// point may run on another thread (the last host handler to return), and the
 /// sinks' `retract` names the event's thread, not the settling one. Stored with

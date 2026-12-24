@@ -5552,10 +5552,11 @@ mod imp {
                 #[inline(never)]
                 fn retract(&self, _tid: u32, t: Ticket) {
                     if !t.is_none() {
-                        // The marker is one file, named by the ticket's generation,
-                        // so the faulting thread's id adds nothing here. The latch
-                        // is taken under the id of the thread that runs this (it
-                        // records who is writing, for `holds_latch`).
+                        // The marker is one file, and the ticket's generation says
+                        // whether it is still ours, so the faulting thread's id adds
+                        // nothing here. The latch is taken under the id of the thread
+                        // that runs this (it records who is writing, for
+                        // `holds_latch`).
                         // SAFETY: `t` is a generation `begin` returned.
                         unsafe { drop_marker(gettid(), t.raw()) };
                     }

@@ -693,8 +693,11 @@ mod tests {
             self.records.lock().unwrap().push((ev.tid, ev.fault_seq));
             Ticket::from_raw(5)
         }
-        fn retract(&self, tid: u32, _t: Ticket) {
-            self.records.lock().unwrap().retain(|r| r.0 != tid);
+        fn retract(&self, tid: u32, t: Ticket) {
+            // Matches on the thread and on its own ticket, as the contract asks.
+            if t.raw() == 5 {
+                self.records.lock().unwrap().retain(|r| r.0 != tid);
+            }
         }
     }
 
@@ -733,8 +736,8 @@ mod tests {
         // A retract that names a thread with no record removes nothing.
         s.retract(99, t11);
         assert_eq!(sink.records.lock().unwrap().len(), 2);
-        // Naming the thread removes that thread's record and leaves the other's,
-        // whichever ticket it was handed.
+        // Naming the thread removes that thread's record and leaves the other's:
+        // the two share the sequence and the ticket value, so only the id tells.
         s.retract(11, t12);
         assert_eq!(*sink.records.lock().unwrap(), [(12, 3)]);
         s.retract(12, t11);
