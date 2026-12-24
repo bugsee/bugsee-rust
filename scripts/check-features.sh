@@ -20,8 +20,9 @@ case "${1:-}" in
   *) echo "usage: $0 [--lint]" >&2; exit 2 ;;
 esac
 
-# "" is --no-default-features alone. `out-of-process` is linted by its own CI step.
-lint_sets=("" net panic native telemetry "native,panic")
+# "" is --no-default-features alone. (`out-of-process` is also linted with the
+# defaults by its own CI step.)
+lint_sets=("" net panic native telemetry out-of-process "native,panic")
 # Tests: no features at all, and the two that gate the most code.
 test_sets=("" native panic)
 
