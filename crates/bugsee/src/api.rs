@@ -1485,9 +1485,9 @@ fn disarm_early_handlers() {
 
 /// Marks a launch in progress in [`EARLY`] and carries the early session in.
 struct LaunchingGuard {
-    /// Whether this launch adopted an early start (read on Windows, where the
-    /// early handler is taken out before the install).
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// Whether this launch adopted an early start (read on Windows with the
+    /// `native` feature, where the early handler is taken out before the install).
+    #[cfg_attr(not(all(windows, feature = "native")), allow(dead_code))]
     took_early: bool,
     /// Whether this launch has already left the slot's `Launching` count.
     finished: bool,
