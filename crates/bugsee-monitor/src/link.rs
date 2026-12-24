@@ -279,9 +279,10 @@ impl Link {
         !self.ctx_broken.load(Ordering::Acquire) && !Self::closed(&self.ctx.conn)
     }
 
-    /// The record was claimed and the grace has not passed.
+    /// The record was claimed and the grace has not passed. The claim itself counts
+    /// (not only its time stamp, which is stored a moment later).
     fn record_in_flight(&self) -> bool {
-        self.claimed_ms.load(Ordering::Acquire) != 0 && !self.record_outlived()
+        self.sent.load(Ordering::Acquire) && !self.record_outlived()
     }
 
     fn record_outlived(&self) -> bool {
@@ -630,6 +631,8 @@ mod tests {
         link.ctx_broken.store(true, Ordering::Release);
         assert!(!link.is_healthy(), "no record: the link is condemned");
         // The record is claimed: the monitor may be serving it, so it is not killed.
+        link.sent.store(true, Ordering::Release);
+        assert!(link.is_healthy(), "claimed, not yet stamped");
         link.claimed_ms.store(
             link.born.elapsed().as_millis() as u64 + 1,
             Ordering::Release,
