@@ -234,6 +234,7 @@ pub fn read_record(path: &Path, offset: u64, max: usize) -> ReadRecord {
                         Err(e) => break Err(e),
                     }
                 };
+                reserved.begin_close();
                 drop(file); // close before leaving the registry
                 match outcome {
                     Ok(()) => {
@@ -255,7 +256,19 @@ impl Drop for Claim {
     fn drop(&mut self) {
         // Close (releasing the OS lock) strictly before leaving the registry, so
         // a thread that acquires next never has its lock dropped by our close.
+        // Closing the last descriptor of a file with no link left frees its inode
+        // number, and the file-id key must not read as held to a new file that
+        // takes the number before the release below: say it is closing.
+        self.reserved.begin_close();
         drop(self.file.take());
+        #[cfg(any(test, feature = "test-hooks"))]
+        // `try_with`: a claim dropped during thread teardown may outlive the hook's
+        // storage.
+        let _ = AFTER_CLOSE_BEFORE_RELEASE.try_with(|h| {
+            if let Some(hook) = h.borrow().as_ref() {
+                hook();
+            }
+        });
         self.reserved.release();
     }
 }
@@ -395,6 +408,7 @@ pub fn probe(path: &Path) -> Probe {
                     // holder and hide a crash forever.
                     Ok(Peek::Unsupported) | Err(_) => Probe::Unknown,
                 };
+                reserved.begin_close();
                 drop(file); // close before leaving the registry
                 r
             }
@@ -683,6 +697,7 @@ fn acquire_n(path: &Path, retries: u32) -> Acquire {
     match test_try_lock(&file) {
         Ok(Lock::Got) if !is_the_file_at(&file, path) => {
             // The file was unlinked (or replaced) between our open and our lock.
+            reserved.begin_close();
             drop(file);
             reserved.release();
             if retries > 0 {
@@ -698,6 +713,7 @@ fn acquire_n(path: &Path, retries: u32) -> Acquire {
             os_locked: true,
         }),
         Ok(Lock::Contended) => {
+            reserved.begin_close();
             drop(file);
             reserved.release();
             Acquire::Held
@@ -716,6 +732,7 @@ fn acquire_n(path: &Path, retries: u32) -> Acquire {
             })
         }
         Err(e) => {
+            reserved.begin_close();
             drop(file);
             reserved.release();
             Acquire::Unavailable(Unavailable::from_error(&e, path))
@@ -760,7 +777,7 @@ impl Reserved {
         let mut files = Vec::new();
         if let Some((d, i)) = file_id_of_path(path) {
             let k = Key::File(d, i);
-            if !registry().insert(&k) {
+            if !registry().insert_file(&k) {
                 registry().remove(&path_key);
                 return None;
             }
@@ -806,7 +823,7 @@ impl Reserved {
             }
             _ => true,
         });
-        if registry().insert(&now) {
+        if registry().insert_file(&now) {
             self.files.push(now);
             Ok(())
         } else {
@@ -824,10 +841,17 @@ impl Reserved {
                 .files
                 .iter()
                 .any(|f| matches!(f, Key::File(_, n) if *n == i));
-            if same_inode && !self.files.contains(&k) && registry().insert(&k) {
+            if same_inode && !self.files.contains(&k) && registry().insert_file(&k) {
                 self.files.push(k);
             }
         }
+    }
+
+    /// Call just before closing the descriptor the file keys were taken for: the
+    /// close may free the inode number, and a claimant of a new file that gets it
+    /// must wait for [`Reserved::release`] instead of finding it held.
+    fn begin_close(&self) {
+        registry().mark_closing(&self.files);
     }
 
     fn release(&mut self) {
@@ -929,6 +953,11 @@ thread_local! {
     #[doc(hidden)]
     pub static BEFORE_PROBE_OPEN: std::cell::RefCell<Option<Hook>> =
         const { std::cell::RefCell::new(None) };
+    /// Test hook: runs in a claim's drop after its descriptor is closed and before
+    /// its registry keys are released.
+    #[doc(hidden)]
+    pub static AFTER_CLOSE_BEFORE_RELEASE: std::cell::RefCell<Option<Hook>> =
+        const { std::cell::RefCell::new(None) };
     /// Test hook: runs between a claim's open and its lock, so a test can unlink
     /// the file at exactly that point.
     #[doc(hidden)]
@@ -977,7 +1006,12 @@ struct Registry {
 /// caller that found, after the open, that the file is held under this key.
 /// They stay open until the holder lets go, because closing one earlier would
 /// drop the holder's POSIX lock.
-type Entry = (u32, Key, Vec<File>);
+///
+/// The last field is set while the holder is closing its own descriptor: the file
+/// may lose its last link to the inode number in that instant, so a key of a file
+/// id read as held then may be the leftover of a file that is already gone (see
+/// [`Registry::insert_file`]).
+type Entry = (u32, Key, Vec<File>, bool);
 
 // SAFETY: `held` is only touched while `owner` is held (see `with`).
 unsafe impl Sync for Registry {}
@@ -986,6 +1020,20 @@ static REGISTRY: Registry = Registry {
     owner: AtomicU32::new(0),
     held: UnsafeCell::new(Vec::new()),
 };
+
+/// Keys a claimant has had to wait for (unit tests: lets a test see the wait
+/// begin). Unit tests only, so that no other build, such as a `test-hooks` test
+/// binary that forks, can inherit this mutex locked in a child.
+#[cfg(test)]
+static WAITED: std::sync::Mutex<Vec<Key>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn note_wait(key: &Key) {
+    WAITED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.clone());
+}
 
 fn registry() -> &'static Registry {
     &REGISTRY
@@ -1029,14 +1077,71 @@ impl Registry {
     fn insert(&self, key: &Key) -> bool {
         let pid = std::process::id();
         self.with(|held| {
-            if held.iter().any(|(p, q, _)| *p == pid && q == key) {
+            if held.iter().any(|(p, q, _, _)| *p == pid && q == key) {
                 return false;
             }
             // Entries of a different pid are a forked-from parent's; drop them.
-            held.retain(|(p, _, _)| *p == pid);
-            held.push((pid, key.clone(), Vec::new()));
+            held.retain(|(p, _, _, _)| *p == pid);
+            held.push((pid, key.clone(), Vec::new(), false));
             true
         })
+    }
+
+    /// [`Registry::insert`] for a file-id key, which a holder that is only now
+    /// closing its descriptor (see [`Registry::mark_closing`]) may still show as
+    /// held although the inode number is already free for another file to reuse.
+    /// That holder is about to leave the registry, so wait for it (it needs a
+    /// `close`, which can be slow on a network filesystem, and one registry
+    /// update, and it may be descheduled meanwhile) rather than report the new
+    /// file as held. Waiting is also right if the key names the same file:
+    /// our lock is taken only after the holder's close, which therefore cannot
+    /// drop it. A holder that is not closing is really holding it: `false`.
+    fn insert_file(&self, key: &Key) -> bool {
+        let pid = std::process::id();
+        // Bounded by time all the same: a bug must not turn into a hang.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut spins = 0u32;
+        loop {
+            let outcome =
+                self.with(
+                    |held| match held.iter().find(|(p, q, _, _)| *p == pid && q == key) {
+                        None => {
+                            held.retain(|(p, _, _, _)| *p == pid);
+                            held.push((pid, key.clone(), Vec::new(), false));
+                            Some(true)
+                        }
+                        Some((_, _, _, true)) => None,
+                        Some(_) => Some(false),
+                    },
+                );
+            match outcome {
+                Some(taken) => return taken,
+                None if std::time::Instant::now() >= deadline => return false,
+                None if spins == 0 => {
+                    #[cfg(test)]
+                    note_wait(key);
+                    spins += 1;
+                    std::thread::yield_now();
+                }
+                None if spins < 100 => {
+                    spins += 1;
+                    std::thread::yield_now();
+                }
+                None => std::thread::sleep(std::time::Duration::from_micros(200)),
+            }
+        }
+    }
+
+    /// Say that the holder of `keys` is about to close its descriptor of the file.
+    fn mark_closing(&self, keys: &[Key]) {
+        let pid = std::process::id();
+        self.with(|held| {
+            for (p, q, _, closing) in held.iter_mut() {
+                if *p == pid && keys.contains(q) {
+                    *closing = true;
+                }
+            }
+        });
     }
 
     fn remove(&self, key: &Key) {
@@ -1046,7 +1151,7 @@ impl Registry {
         // claims the file next (through another name) cannot have its lock
         // dropped by the close. A holder closes its own descriptor first.
         // `close` takes no registry lock, so this cannot deadlock.
-        self.with(|held| held.retain(|(p, q, _)| !(*p == pid && q == key)));
+        self.with(|held| held.retain(|(p, q, _, _)| !(*p == pid && q == key)));
     }
 
     /// Park `file` on `key`'s holder, to be closed when the holder is released.
@@ -1055,7 +1160,9 @@ impl Registry {
     fn park(&self, key: &Key, file: File) {
         let pid = std::process::id();
         self.with(|held| {
-            if let Some((_, _, parked)) = held.iter_mut().find(|(p, q, _)| *p == pid && q == key) {
+            if let Some((_, _, parked, _)) =
+                held.iter_mut().find(|(p, q, _, _)| *p == pid && q == key)
+            {
                 parked.push(file);
             } else {
                 drop(file);
@@ -1066,7 +1173,7 @@ impl Registry {
     /// How many descriptors are parked (tests).
     #[cfg(all(test, unix))]
     fn parked(&self) -> usize {
-        self.with(|held| held.iter().map(|(_, _, f)| f.len()).sum())
+        self.with(|held| held.iter().map(|(_, _, f, _)| f.len()).sum())
     }
 
     /// Discard everything, including a lock word left held by a thread that does
@@ -1639,6 +1746,102 @@ mod tests {
             assert!(!registry().insert(&Key::Path(key_of(&path))));
             drop(claim);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whether a claimant starts waiting for `key` within a few seconds.
+    #[cfg(unix)]
+    fn wait_until_waited_for(key: &Key) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if WAITED.lock().unwrap().contains(key) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        false
+    }
+
+    /// A file-id key read as held is really held, unless its holder is only now
+    /// closing the descriptor: then a claimant waits for the release.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_id_key_of_a_closing_holder_is_waited_for_not_reported_held() {
+        let key = Key::File(u64::MAX, 0x00C1_051D);
+        assert!(registry().insert_file(&key));
+        assert!(!registry().insert_file(&key), "a real holder keeps it");
+        registry().mark_closing(std::slice::from_ref(&key));
+        let waiter = {
+            let key = key.clone();
+            std::thread::spawn(move || registry().insert_file(&key))
+        };
+        // Release the key only once the claimant has been seen waiting for it.
+        assert!(
+            wait_until_waited_for(&key),
+            "the claimant waits on the closing key"
+        );
+        assert!(!waiter.is_finished(), "and does not report it held");
+        registry().remove(&key);
+        assert!(waiter.join().unwrap(), "and takes the key once it is gone");
+        registry().remove(&key);
+    }
+
+    /// The inode of a lock file that is unlinked while claimed is free the moment
+    /// the claim closes it, and a new lock file may take the number before the
+    /// claim leaves the registry. That file is not held.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_lock_file_that_reuses_a_just_freed_inode_is_not_reported_held() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tmp();
+        let mut reused = 0;
+        for round in 0..50 {
+            let old = dir.join(format!("old-{round}.bgslock"));
+            let claim = try_claim(&old).expect("claim");
+            let old_ino = std::fs::metadata(&old).unwrap().ino();
+            std::fs::remove_file(&old).unwrap();
+            // Runs after the descriptor is closed and before the keys go: make
+            // new lock files (the filesystem hands the freed number to one of
+            // them, on those that reuse them at once) and claim them from
+            // another thread, which has to wait for the release.
+            let claimants = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let (d, c) = (dir.clone(), claimants.clone());
+            let dev = std::fs::metadata(&dir).unwrap().dev();
+            // Forget a wait for this number noted by an earlier round.
+            WAITED
+                .lock()
+                .unwrap()
+                .retain(|k| *k != Key::File(dev, old_ino));
+            AFTER_CLOSE_BEFORE_RELEASE.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    for n in 0..4 {
+                        let path = d.join(format!("new-{round}-{n}.bgslock"));
+                        std::fs::File::create(&path).unwrap();
+                        let ino = std::fs::metadata(&path).unwrap().ino();
+                        c.borrow_mut()
+                            .push((ino, std::thread::spawn(move || try_claim(&path).is_some())));
+                        if ino == old_ino {
+                            // The claimant of the reused number must be seen
+                            // waiting on the closing key before the release.
+                            assert!(
+                                wait_until_waited_for(&Key::File(dev, ino)),
+                                "round {round}: no wait on the closing key"
+                            );
+                        }
+                    }
+                }));
+            });
+            drop(claim);
+            AFTER_CLOSE_BEFORE_RELEASE.with(|h| *h.borrow_mut() = None);
+            for (ino, handle) in claimants.take() {
+                let got = handle.join().unwrap();
+                assert!(got, "round {round}: a free lock file read as held");
+                reused += usize::from(ino == old_ino);
+            }
+        }
+        // Some filesystems never reuse a number at once (APFS, tmpfs): there the
+        // test only checks that nothing is reported held, and says so.
+        eprintln!("inode reused in {reused} of 50 rounds");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
