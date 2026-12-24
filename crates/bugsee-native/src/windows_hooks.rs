@@ -91,7 +91,7 @@ pub(crate) struct Selection {
 }
 
 /// Called for every admitted event, on the faulting thread, one event at a time:
-/// runs the event through the sink set and records the event's whole ticket with
+/// runs the event through the sink set and records the faulting thread and the event's whole ticket with
 /// [`record_ticket`], which the settle point hands back to the sinks if the host
 /// recovers. (Recorded by the callback, not returned, so the dispatching frame
 /// holds no ticket across the deep call.)

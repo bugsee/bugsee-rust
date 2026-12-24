@@ -706,7 +706,8 @@ mod tests {
             records: Mutex::new(Vec::new()),
         }));
         let s: &'static SinkSet = Box::leak(Box::new(SinkSet::new(sink, flush)));
-        // Two threads (ids as their events carry them) fault in the same sequence window: the same `fault_seq` and
+        // Two threads fault in the same sequence window (the ids are the ones their
+        // events carry): the same `fault_seq` and
         // the same ticket value, told apart only by the thread id.
         let handles: Vec<_> = [11u32, 12]
             .into_iter()

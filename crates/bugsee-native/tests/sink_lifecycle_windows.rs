@@ -451,6 +451,7 @@ fn windows_sink_lifecycle() {
             "CROSS names_faulting_thread=true settled_on_other_thread=true"
         ]
     );
+    assert_eq!(run.marker, "");
 
     // A relaunch while a fatal event's secondary is still committing: the old
     // sink stays open, a handle opened meanwhile gets another value, and the late

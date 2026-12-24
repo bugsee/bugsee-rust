@@ -353,8 +353,8 @@ mod imp {
     /// then, for an event the process is not expected to survive, the fixed fatal
     /// sequence of [`SinkSet::fatal`]; for one the host may recover from, the
     /// frames only (no decision is made here: the hooks' settle point retracts the
-    /// event if the host recovers). Records the event's ticket for that settle
-    /// point.
+    /// event if the host recovers). Records the event's ticket and its
+    /// faulting thread for that settle point.
     #[cfg(windows)]
     fn handle_event(sinks: &'static SinkSet, cc: &CrashContext) {
         // The watchdog ends the process when the handler overruns its budget, which
