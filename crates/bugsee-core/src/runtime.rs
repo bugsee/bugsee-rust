@@ -3627,8 +3627,9 @@ mod tests {
                 custom: Default::default(),
             }));
 
-        // The result is not asserted: the live worker could drain the tail
-        // first (a rare, fork-independent race this test does not cover).
+        // The result is not asserted: the live worker may be mid-drain, holding
+        // the tail lock (this returns `false` and the worker writes the entry
+        // instead). That race is independent of forks and is not closed here.
         recorder.write_tail_after_threads_terminated();
 
         let session = recorder.session.as_ref().unwrap();
