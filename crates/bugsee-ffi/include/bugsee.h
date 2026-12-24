@@ -503,7 +503,11 @@ BugseeStatus bugsee_options_set_flush_at_exit_ms(BugseeOptions *options, uint32_
  with `exit` looks like a clean exit. Call `bugsee_stop` before unloading the library
  (`dlclose`). On Windows, setting it pins the library in memory, and the
  `ExitProcess` step allocates, so a host with a custom allocator that uses
- user-mode spin locks should call `bugsee_stop` before exiting instead.
+ user-mode spin locks should call `bugsee_stop` before exiting instead. The
+ hook allocates, so do not call `exit` from a signal handler with it on. On
+ Windows the default Ctrl+C, close and logoff handling of a console process
+ ends in `ExitProcess` and so counts as a deliberate exit; a raw exit system
+ call (Go's `os.Exit`) skips the hook, like `_exit`.
 
  # Safety
  `options` must be a live handle from `bugsee_options_new` that no other

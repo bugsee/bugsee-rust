@@ -324,7 +324,12 @@ impl LaunchOptions {
     /// Windows, setting it pins the module that contains the SDK (the C API
     /// library, for C hosts) so it is never unloaded. As with
     /// `flush_at_exit`, anything that ends in `ExitProcess` counts as a
-    /// deliberate exit, the default Ctrl+C handling of a console process included.
+    /// deliberate exit, the default Ctrl+C, close and logoff handling of a console
+    /// process included. If a host signal handler calls
+    /// `exit` (a common SIGTERM pattern), the hook runs inside it, and it
+    /// allocates: as with `flush_at_exit`, do not call `exit` from a signal
+    /// handler with the option on. A host that leaves through the raw exit
+    /// system call (as Go's `os.Exit` does) skips the hook, like `_exit`.
     pub fn end_early_at_exit(mut self, enabled: bool) -> Self {
         self.end_early_at_exit = enabled;
         self

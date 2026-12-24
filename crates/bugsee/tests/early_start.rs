@@ -186,19 +186,42 @@ fn run_as_child_if_requested() {
         // start (so it runs after our hook) or after it (so it runs first).
         #[cfg(unix)]
         "hook_host_atexit_before" | "hook_host_atexit_after" => {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::OnceLock;
+            static DIR: OnceLock<PathBuf> = OnceLock::new();
+            static EXPECT_ENDED: AtomicBool = AtomicBool::new(false);
+            fn live(dir: &Path) -> usize {
+                std::fs::read_dir(dir.join("capture").join("generations"))
+                    .map(|d| {
+                        d.flatten()
+                            .filter(|g| g.path().join("crash").join("alive.bgsmeta").exists())
+                            .count()
+                    })
+                    .unwrap_or(0)
+            }
             extern "C" fn host_stop() {
+                // Proves the order: the session is already ended when the hook
+                // ran first, and still live when this handler runs first.
+                let ended = live(DIR.get().unwrap()) == 0;
+                if ended != EXPECT_ENDED.load(Ordering::SeqCst) {
+                    unsafe { libc::_exit(7) };
+                }
                 Bugsee::stop();
             }
+            DIR.set(dir.clone()).unwrap();
             let register = || {
                 // SAFETY: registering a plain `extern "C"` function.
                 unsafe { libc::atexit(host_stop) };
             };
             if scenario == "hook_host_atexit_before" {
+                // Registered first, so it runs after our hook.
+                EXPECT_ENDED.store(true, Ordering::SeqCst);
                 register();
             }
             let guard = Bugsee::start_early(&hooked(&dir)).expect("early start");
             std::mem::forget(guard);
             if scenario == "hook_host_atexit_after" {
+                // Registered last, so it runs before our hook.
                 register();
             }
             std::process::exit(0);
