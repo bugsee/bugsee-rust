@@ -291,6 +291,8 @@ impl Bugsee {
             Ok(recorder) => recorder,
             Err(e) => {
                 launching.disarm_early();
+                // The hook set on entry means nothing without a handler.
+                clear_prepare_hook_if_unhandled();
                 return Err(e);
             }
         };
@@ -340,6 +342,10 @@ impl Bugsee {
                     Ok(handler) => {
                         let old = NATIVE.lock().replace(handler);
                         drop(old);
+                        // A stop meanwhile may have cleared what was set on entry.
+                        bugsee_core::thread::set_prepare_hook(Some(
+                            bugsee_native::prepare_current_thread,
+                        ));
                     }
                     Err(e) => {
                         if NATIVE.lock().is_none() {
@@ -1528,6 +1534,7 @@ fn revive_after_fork(epoch: u64) {
             #[cfg(feature = "native")]
             {
                 *NATIVE.lock() = old_native;
+                clear_prepare_hook_if_unhandled();
             }
             SEEN_FORK_EPOCH.store(epoch, Ordering::SeqCst);
             return;
@@ -1607,6 +1614,9 @@ fn revive_after_fork(epoch: u64) {
         if NATIVE.lock().is_none() {
             bugsee_core::thread::set_prepare_hook(None);
         }
+    } else {
+        // No handler was inherited: nothing for the inherited hook to reach.
+        clear_prepare_hook_if_unhandled();
     }
     #[cfg(feature = "panic")]
     if recorder.storage_mode() == StorageMode::Disk {
