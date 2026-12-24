@@ -211,7 +211,11 @@ fn run_as_child_if_requested() {
             DIR.set(dir.clone()).unwrap();
             #[cfg(windows)]
             extern "C" {
+                // The table the C runtime's `exit` runs, as the SDK's own hook uses.
+                #[cfg(target_env = "msvc")]
                 fn _crt_atexit(callback: extern "C" fn()) -> std::os::raw::c_int;
+                #[cfg(not(target_env = "msvc"))]
+                fn atexit(callback: extern "C" fn()) -> std::os::raw::c_int;
                 fn exit(code: std::os::raw::c_int) -> !;
             }
             let register = || {
@@ -221,9 +225,13 @@ fn run_as_child_if_requested() {
                 unsafe {
                     libc::atexit(host_stop)
                 };
-                #[cfg(windows)]
+                #[cfg(all(windows, target_env = "msvc"))]
                 unsafe {
                     _crt_atexit(host_stop)
+                };
+                #[cfg(all(windows, not(target_env = "msvc")))]
+                unsafe {
+                    atexit(host_stop)
                 };
             };
             if scenario == "hook_host_atexit_before" {
