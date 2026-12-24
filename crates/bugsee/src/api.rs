@@ -526,7 +526,9 @@ impl Bugsee {
     /// it still reaches the native crash handler. See [`ThreadStack`] for the
     /// outcomes.
     ///
-    /// Threads the SDK starts itself are prepared automatically. Call this from a
+    /// Threads the SDK starts itself are prepared automatically while native crash
+    /// capture is enabled (the one helper thread that lives for the whole process
+    /// is prepared only if the first launch had capture on). Call this from a
     /// thread created by anything else (C or C++ code, an interpreter or another
     /// runtime embedding the SDK) early in that thread's life: without it, a
     /// stack overflow there kills the process and leaves only an abnormal exit

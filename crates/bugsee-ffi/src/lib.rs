@@ -1123,7 +1123,8 @@ pub extern "C" fn bugsee_shutdown(timeout_ms: u32) -> BugseeStatus {
 /// it still reaches the crash handler. Call it early in every thread that the
 /// host (not the SDK) creates and that may overflow its stack: interpreter
 /// threads, C or C++ worker threads. Threads the SDK starts itself are prepared
-/// automatically.
+/// automatically while native crash capture is enabled (the one helper thread
+/// that lives for the whole process only if the first launch had capture on).
 ///
 /// * Returns `OK` when the thread has an alternate stack on return: made by this
 ///   call, made by an earlier one, or already present (one the thread already
