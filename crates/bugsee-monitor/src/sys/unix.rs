@@ -846,47 +846,13 @@ pub(crate) fn signal_ready(env: &RoleEnv) -> io::Result<()> {
     r
 }
 
-/// Block until the host is gone: the lifeline reaches end of file, or the process
-/// that started this one is no longer its parent. The second check covers a
-/// lifeline some other process still holds (a descriptor that leaked into an
-/// unrelated child of the host before it was marked close-on-exec, or a forked
-/// child of the host): the monitor must never linger after its host.
-pub(crate) fn wait_host_gone(env: &RoleEnv, host_pid: u32) {
-    let Some(fd) = fd_of(env.token) else { return };
-    loop {
-        let mut p = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid `pollfd`.
-        let n = unsafe { libc::poll(&mut p, 1, 1000) };
-        if n < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return;
-        }
-        if n == 0 {
-            if !parent_is(host_pid, env) {
-                return;
-            }
-            continue;
-        }
-        if p.revents & libc::POLLIN != 0 {
-            let mut buf = [0u8; 64];
-            // SAFETY: a valid writable buffer.
-            let r = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if r == 0 {
-                return;
-            }
-            if r < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                return;
-            }
-        } else if p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-            return;
-        }
-    }
+/// Whether the host is gone, without blocking: the lifeline reached end of file, or
+/// the process that started this one is no longer its parent. The second check
+/// covers a lifeline some other process still holds (a descriptor that leaked into
+/// an unrelated child of the host, or a forked child of the host): the monitor must
+/// never linger after its host.
+pub(crate) fn host_gone(env: &RoleEnv, host_pid: u32) -> bool {
+    super::ipc_unix::host_gone_fd(fd_of(env.token), host_pid)
 }
 
 /// A monitor that is busy writing a dump must not compete with the host's own

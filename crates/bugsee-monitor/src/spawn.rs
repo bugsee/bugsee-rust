@@ -49,7 +49,10 @@ const RESERVATION_RENEWAL: Duration = Duration::from_millis(500);
 pub enum LaunchModel {
     /// The separate `bugsee-monitor` executable: at the given path, or located
     /// next to the host's executable or through `BUGSEE_MONITOR`. The only model
-    /// for hosts that do not own `main`, and the one `Auto` uses.
+    /// for hosts that do not own `main`, and the one `Auto` uses. The helper must
+    /// be the very process the host starts: a launcher shim that starts the real
+    /// helper as another process fails the pid check of the connection, and the
+    /// host then stays on its in-process handler.
     SeparateBinary {
         /// An explicit path to the executable.
         helper: Option<PathBuf>,
@@ -171,6 +174,7 @@ pub struct MonitorProcess {
     child: sys::Child,
     session: String,
     token: Token,
+    endpoint: PathBuf,
 }
 
 impl fmt::Debug for MonitorProcess {
@@ -198,6 +202,12 @@ impl MonitorProcess {
     /// The session's secret, for the endpoint authentication added later.
     pub fn token(&self) -> &Token {
         &self.token
+    }
+
+    /// Where the monitor's endpoint is: a path the host chose and prepared before it
+    /// started the monitor.
+    pub fn endpoint(&self) -> &std::path::Path {
+        &self.endpoint
     }
 
     /// The mechanism that started the process.
@@ -267,6 +277,15 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
     // finished as a failed monitor, and has to be able to tell it from none.
     store::write_monitor_start(&opts.crash_dir).map_err(SpawnError::Reservation)?;
 
+    // The endpoint's private directory, made by the host and handed to the monitor.
+    let endpoint = match sys::prepare_endpoint(&session) {
+        Ok(p) => p,
+        Err(e) => {
+            store::remove_monitor_start(&opts.crash_dir);
+            return Err(SpawnError::Spawn(e));
+        }
+    };
+
     let plan = sys::SpawnPlan {
         exe,
         args: vec![role::role_arg(&session)],
@@ -276,7 +295,7 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
             ready: 0,
             host: 0,
         },
-        frame: role::encode_frame(&session, &token, std::process::id()),
+        frame: role::encode_frame(&session, &token, std::process::id(), &endpoint),
         force_fallback: opts.force_fallback,
     };
 
@@ -284,6 +303,7 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
         Ok(c) => c,
         Err(e) => {
             store::remove_monitor_start(&opts.crash_dir);
+            sys::remove_endpoint(&endpoint);
             return Err(SpawnError::Spawn(e));
         }
     };
@@ -309,6 +329,7 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
                 child,
                 session,
                 token,
+                endpoint,
             });
         }
         Ready::TimedOut => SpawnError::HandshakeTimeout,
@@ -324,5 +345,6 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
         other => other,
     };
     store::remove_monitor_start(&opts.crash_dir);
+    sys::remove_endpoint(&endpoint);
     Err(failure)
 }

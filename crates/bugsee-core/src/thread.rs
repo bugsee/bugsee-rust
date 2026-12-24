@@ -100,6 +100,83 @@ mod tests {
         );
     }
 
+    /// Files that may start a plain thread, each named explicitly (no directory or
+    /// crate wildcard). This file is the helper itself; `server.rs` of the monitor
+    /// crate is the monitor process's side of the endpoint: its connection threads
+    /// run in the separate monitor process, which by contract (the host calls
+    /// `run_if_monitor` first in `main`, or starts the separate binary) never
+    /// installs crash handlers or starts an SDK session, so they are not SDK
+    /// threads. The contract is documented, not enforced here: keep only
+    /// monitor-process code in that file. A thread that the monitor crate would
+    /// start inside the HOST process needs a prepare hook reachable from that crate
+    /// (it does not depend on this one), not a wider allow-list.
+    const ALLOWED: &[&[&str]] = &[
+        &["bugsee-core", "src", "thread.rs"],
+        &["bugsee-monitor", "src", "server.rs"],
+    ];
+
+    fn is_allowed(path: &Path) -> bool {
+        let parts: Vec<String> = path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        ALLOWED
+            .iter()
+            .any(|a| parts.ends_with(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>()))
+    }
+
+    #[test]
+    fn the_allow_list_is_one_file_not_a_crate() {
+        assert_eq!(ALLOWED.len(), 2, "a new entry needs a reason and a review");
+        let base = Path::new("crates");
+        assert!(is_allowed(&base.join("bugsee-monitor/src/server.rs")));
+        // Host-side files of the monitor crate, and same-named files elsewhere, are not.
+        assert!(!is_allowed(&base.join("bugsee-monitor/src/link.rs")));
+        assert!(!is_allowed(&base.join("bugsee-monitor/src/host.rs")));
+        assert!(!is_allowed(
+            &base.join("bugsee-monitor/src/sys/ipc_unix.rs")
+        ));
+        assert!(!is_allowed(&base.join("bugsee-core/src/server.rs")));
+    }
+
+    /// Whether a line names `std::thread`'s plain ways to start a thread, in a call or
+    /// in an import (so a bare `Builder::new()` or `spawn(` cannot hide behind a
+    /// `use`). Text based, like the rest of this lint; `spawn_sdk_thread` is fine.
+    fn is_plain_thread_use(l: &str) -> bool {
+        if l.contains("thread::{") || l.contains("thread::Builder") {
+            return true;
+        }
+        ["thread::spawn", "thread::scope"].iter().any(|p| {
+            l.match_indices(p).any(|(i, _)| {
+                !l[i + p.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+        })
+    }
+
+    #[test]
+    fn the_matcher_sees_imports_and_calls_but_not_the_helper() {
+        for hit in [
+            "use std::thread::spawn;",
+            "use std::thread::scope;",
+            "use std::thread::{Builder, spawn};",
+            "std::thread::Builder::new()",
+            "let h = std::thread::spawn(move || 1);",
+            "thread::scope(|s| {})",
+        ] {
+            assert!(is_plain_thread_use(hit), "{hit}");
+        }
+        for miss in [
+            "bugsee_core::thread::spawn_sdk_thread(\"x\", f)",
+            "std::thread::sleep(d);",
+            "std::thread::current().id()",
+        ] {
+            assert!(!is_plain_thread_use(miss), "{miss}");
+        }
+    }
+
     fn scan(dir: &Path, stray: &mut Vec<String>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let path = entry.path();
@@ -129,12 +206,9 @@ mod tests {
                     if l.starts_with("//") {
                         continue;
                     }
-                    if l.contains("thread::Builder")
-                        || l.contains("thread::spawn(")
-                        || l.contains("thread::scope(")
-                    {
+                    if is_plain_thread_use(l) {
                         let name = path.file_name().unwrap().to_string_lossy();
-                        if name != "thread.rs" {
+                        if !is_allowed(&path) {
                             stray.push(format!("{name}:{}", n + 1));
                         }
                     }

@@ -12,12 +12,20 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod ipc_unix;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use ipc_unix::*;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use unix::*;
 
 #[cfg(windows)]
+mod ipc_windows;
+#[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use ipc_windows::*;
 #[cfg(windows)]
 pub(crate) use windows::*;
 
