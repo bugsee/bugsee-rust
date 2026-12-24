@@ -182,6 +182,27 @@ fn run_as_child_if_requested() {
             unsafe { libc::waitpid(pid, &mut status, 0) };
             fault();
         }
+        // A host exit handler that stops the SDK, registered before the early
+        // start (so it runs after our hook) or after it (so it runs first).
+        #[cfg(unix)]
+        "hook_host_atexit_before" | "hook_host_atexit_after" => {
+            extern "C" fn host_stop() {
+                Bugsee::stop();
+            }
+            let register = || {
+                // SAFETY: registering a plain `extern "C"` function.
+                unsafe { libc::atexit(host_stop) };
+            };
+            if scenario == "hook_host_atexit_before" {
+                register();
+            }
+            let guard = Bugsee::start_early(&hooked(&dir)).expect("early start");
+            std::mem::forget(guard);
+            if scenario == "hook_host_atexit_after" {
+                register();
+            }
+            std::process::exit(0);
+        }
         other => panic!("unknown scenario {other}"),
     }
 }
@@ -272,6 +293,16 @@ fn hook_crt_exit_child_entry() {
 }
 #[test]
 fn hook_then_unhooked_child_entry() {
+    run_as_child_if_requested();
+}
+#[cfg(unix)]
+#[test]
+fn hook_host_atexit_before_child_entry() {
+    run_as_child_if_requested();
+}
+#[cfg(unix)]
+#[test]
+fn hook_host_atexit_after_child_entry() {
     run_as_child_if_requested();
 }
 #[test]
@@ -388,6 +419,22 @@ fn the_exit_hook_ends_an_early_start_through_the_c_runtime_exit() {
     let bundles = relaunch_and_collect(&dir);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(bundles.is_empty());
+}
+
+/// The host's own exit handler stops the SDK, before or after our hook: either
+/// order ends the session once and cleanly.
+#[cfg(unix)]
+#[test]
+fn the_exit_hook_is_safe_in_either_order_with_a_host_exit_handler() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for scenario in ["hook_host_atexit_before", "hook_host_atexit_after"] {
+        let dir = tmp_dir(scenario);
+        let out = run_child(scenario, &dir);
+        assert!(out.status.success(), "{scenario}: {out:?}");
+        let bundles = relaunch_and_collect(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bundles.is_empty(), "{scenario}");
+    }
 }
 
 #[test]

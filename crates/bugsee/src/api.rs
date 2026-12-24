@@ -1143,6 +1143,12 @@ fn run_early_exit_hook() {
     if !EARLY_EXIT_HOOK.load(Ordering::SeqCst) || bugsee_core::crash_flush::is_dying() {
         return;
     }
+    // A fork child that has not touched the SDK since still holds its parent's
+    // slot: not its session to end (the pid check on Unix cannot tell a child
+    // forked into a new pid namespace that got the same pid).
+    if bugsee_core::fork::fork_epoch() != SEEN_FORK_EPOCH.load(Ordering::SeqCst) {
+        return;
+    }
     // The lock is released before the session ends, as `stop` does.
     let session = match EARLY.try_lock() {
         // The flag is read again under the lock: the early start that set it
