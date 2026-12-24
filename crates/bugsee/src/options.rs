@@ -187,7 +187,8 @@ impl LaunchOptions {
     /// `SIG_IGN` when the SDK installs is left ignored, and a handler already
     /// installed for `QUIT` or `PIPE` is chained to: that costs a small crash-marker
     /// write and delete for every such signal, so an opt-in `PIPE` in a server that
-    /// takes many broken-pipe signals pays it each time. The three have no effect
+    /// takes many broken-pipe signals pays it each time.
+    /// A host handler that ends the process from inside itself (`_exit`, `exit`) leaves the crash marker the SDK wrote before calling it, so the next launch reports a crash: a host that uses QUIT or PIPE for a graceful shutdown by exiting in its handler should not select them. The three have no effect
     /// on Windows. There is no `SIGHUP` kind.
     ///
     /// Leaving out `ABRT` also means the `abort()` that ends a stack overflow

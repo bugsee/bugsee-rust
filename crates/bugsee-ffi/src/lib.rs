@@ -585,8 +585,9 @@ pub unsafe extern "C" fn bugsee_options_set_native_crash_capture(
 /// * The optional kinds (SYS, QUIT, PIPE) are skipped when the signal is ignored
 ///   (`SIG_IGN`) at launch, SYS also when another handler owns it (on Android it
 ///   chains to the platform's crash dumper instead), and QUIT and PIPE chain to an
-///   existing handler. They have no effect on Windows, and QUIT
-///   none on Android.
+///   existing handler (a host handler that exits the process from inside itself
+///   leaves the crash marker written before it was called, so such a host should
+///   not select them). They have no effect on Windows, and QUIT none on Android.
 ///
 /// The set is fixed once the SDK has launched.
 ///

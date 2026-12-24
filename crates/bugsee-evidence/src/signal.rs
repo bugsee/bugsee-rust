@@ -644,23 +644,26 @@ mod tests {
 
     #[test]
     fn the_optional_signals_are_named_in_both_numbering_families() {
+        // The number the host calls SIGSYS where it is not Apple, and one that is not.
+        let sys = expected_linux_sigsys();
+        let not_sys = if sys == 31 { 12 } else { 31 };
         for bsd in [false, true] {
             assert_eq!(signal_name_for(3, bsd), "SIGQUIT");
             assert_eq!(signal_name_for(13, bsd), "SIGPIPE");
         }
         // 12 and 31 swap meaning between the families: never confuse them.
-        assert_eq!(signal_name_for(31, false), "SIGSYS");
+        assert_eq!(signal_name_for(31, false), "SIGSYS"); // the name table is by family
         assert_eq!(signal_name_for(12, true), "SIGSYS");
         assert_eq!(signal_name_for(12, false), "UNKNOWN");
         assert_eq!(signal_name_for(31, true), "UNKNOWN");
-        assert_eq!(signal_code_name_for(31, 1, false), Some("SYS_SECCOMP"));
+        assert_eq!(signal_code_name_for(sys, 1, false), Some("SYS_SECCOMP"));
         assert_eq!(
-            signal_code_name_for(31, 2, false),
+            signal_code_name_for(sys, 2, false),
             Some("SYS_USER_DISPATCH")
         );
-        assert_eq!(signal_code_name_for(31, 0, false), Some("SI_USER"));
+        assert_eq!(signal_code_name_for(sys, 0, false), Some("SI_USER"));
         assert_eq!(signal_code_name_for(12, 0, true), None);
-        assert_eq!(signal_code_name_for(12, 1, false), None);
+        assert_eq!(signal_code_name_for(not_sys, 1, false), None);
     }
 
     /// What the platform calls `SIGSYS` where it is not Apple: the OS's own number on
@@ -676,6 +679,7 @@ mod tests {
 
     #[test]
     fn optional_signal_causes() {
+        let sys = expected_linux_sigsys();
         let f = |number, code| FaultFacts {
             number,
             code,
@@ -711,16 +715,16 @@ mod tests {
             assert_eq!(crash_cause(&f(12, 0x1_0001)), None);
         } else {
             assert_eq!(
-                crash_cause(&f(31, 1)),
+                crash_cause(&f(sys, 1)),
                 Some("system call blocked by a seccomp filter")
             );
             assert_eq!(
-                crash_cause(&f(31, 2)),
+                crash_cause(&f(sys, 2)),
                 Some("system call intercepted by user dispatch")
             );
             // Sent with `kill` or `tkill`: nothing to say about a syscall.
-            assert_eq!(crash_cause(&f(31, 0)), None);
-            assert_eq!(crash_cause(&f(31, -6)), None);
+            assert_eq!(crash_cause(&f(sys, 0)), None);
+            assert_eq!(crash_cause(&f(sys, -6)), None);
         }
     }
 

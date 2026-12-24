@@ -123,6 +123,11 @@ pub const fn ack_budget(reserve: Duration) -> Duration {
 /// signal); on Linux a plain `kill(SIGPIPE)` carries the same code as the kernel's
 /// own and so is indistinguishable from a real broken pipe.
 ///
+/// A host handler that ends the process from inside itself (`_exit`, `exit`) leaves
+/// the crash marker the SDK wrote before calling it, so the next launch reports a
+/// crash: a host that uses `QUIT` or `PIPE` for a graceful shutdown by exiting in
+/// its handler should not select them.
+///
 /// A chained host handler runs with its own `sa_mask` blocked, and `SA_NODEFER`
 /// is honoured for `QUIT` and `PIPE`: a host that raises the signal again from
 /// inside its handler gets the nested delivery there (a host that does so to end
