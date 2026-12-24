@@ -682,7 +682,8 @@ mod tests {
 
     /// A sink that keeps one record per faulting thread, as a monitor-side writer
     /// would: `begin` files `(tid, fault_seq)` and hands back the same ticket value
-    /// for every thread, so only the thread id tells the records apart.
+    /// for every thread, so only the thread id tells the records apart. The set only
+    /// forwards the id: this shows what the id is for, and that it arrives.
     struct PerThread {
         records: Mutex<Vec<(u32, u64)>>,
     }
