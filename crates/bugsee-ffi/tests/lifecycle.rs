@@ -162,3 +162,47 @@ fn shutdown_ends_an_early_start_that_was_never_launched() {
     unsafe { bugsee_options_free(options) };
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// Whether `signal` has a handler installed (not the default or ignore).
+#[cfg(unix)]
+fn handled(signal: libc::c_int) -> bool {
+    let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::sigaction(signal, std::ptr::null(), &mut old) },
+        0
+    );
+    old.sa_sigaction != libc::SIG_DFL && old.sa_sigaction != libc::SIG_IGN
+}
+
+/// `bugsee_start_early` honours `bugsee_options_set_crash_signals`: only the
+/// kinds chosen are intercepted.
+#[cfg(unix)]
+#[test]
+fn early_start_honours_the_crash_signals_set_from_c() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let data = std::env::temp_dir().join(format!("bugsee-ffi-early-sig-{}", std::process::id()));
+    let token = c(&format!("ffiEarlySig{}", std::process::id()));
+    let mut options: *mut BugseeOptions = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { bugsee_options_new(BUGSEE_ABI_VERSION, token.as_ptr(), &mut options) },
+        BugseeStatus::Ok
+    );
+    assert_eq!(
+        unsafe { bugsee_options_set_data_dir(options, c(data.to_str().unwrap()).as_ptr()) },
+        BugseeStatus::Ok
+    );
+    // A kind the SDK also covers on Apple (where SEGV and BUS go together) is
+    // avoided: ILL alone leaves SIGFPE untouched.
+    assert_eq!(
+        unsafe { bugsee_options_set_crash_signals(options, BUGSEE_CRASH_SIGNAL_ILL) },
+        BugseeStatus::Ok
+    );
+    assert!(!handled(libc::SIGFPE) && !handled(libc::SIGILL));
+    assert_eq!(unsafe { bugsee_start_early(options) }, BugseeStatus::Ok);
+    assert!(handled(libc::SIGILL), "the chosen kind is intercepted");
+    assert!(!handled(libc::SIGFPE), "a kind left out is untouched");
+    assert_eq!(bugsee_stop(), BugseeStatus::Ok);
+    assert!(!handled(libc::SIGILL), "stop restores it");
+    unsafe { bugsee_options_free(options) };
+    let _ = std::fs::remove_dir_all(&data);
+}

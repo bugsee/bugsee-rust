@@ -812,7 +812,8 @@ pub unsafe extern "C" fn bugsee_launch_with_options(options: *const BugseeOption
 /// If the launch never comes, call `bugsee_stop` on every clean exit path, an
 /// early return or an error exit included: it disarms the early start, and a
 /// process that ends without it is reported once as an abnormal exit by the next
-/// launch. `flush_at_exit` does not apply to an early start.
+/// launch. `flush_at_exit` does not apply to an early start (an optional exit
+/// hook is tracked in #217).
 /// Calling it again, or after the launch, is a no-op that returns `OK`. It
 /// returns `INTERNAL_ERROR` when there is no writable data directory or the
 /// session or the handlers cannot be set up. A forked

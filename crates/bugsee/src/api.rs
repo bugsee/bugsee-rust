@@ -462,7 +462,8 @@ impl Bugsee {
     ///
     /// If `launch` never comes, drop the guard (or call [`Bugsee::stop_early`] or
     /// [`Bugsee::stop`]) on every clean exit path, including an early return or
-    /// an error exit; `flush_at_exit` does not apply to an early start. A process that ends without any of them
+    /// an error exit; `flush_at_exit` does not apply to an early start (an optional exit hook is
+    /// tracked in #217). A process that ends without any of them
     /// leaves the session behind, and the next launch reports one abnormal exit,
     /// as it does for a launched SDK that was not stopped. A forked child does
     /// not inherit the early start: it runs uncovered until it starts one itself.
