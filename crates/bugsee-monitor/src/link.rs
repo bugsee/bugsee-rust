@@ -261,18 +261,27 @@ impl Link {
 
     /// Whether the link is usable: nothing failed, and it is this process's.
     pub fn is_healthy(&self) -> bool {
-        self.ours()
-            && !self.ctx_broken.load(Ordering::Acquire)
-            && !self.crash_broken.load(Ordering::Acquire)
-            // The one record was claimed long ago and the host is still here (a
-            // fault that was survived): this link cannot carry another, so the
-            // host replaces the monitor. Not before the grace: the record may be
-            // in flight, and the monitor must not be killed while it serves it.
-            && !self.record_outlived()
-            // Only the context connection is probed: reading the crash
-            // connection could take the acknowledgement from the crash path, and
-            // the monitor ends both together.
-            && !Self::closed(&self.ctx.conn)
+        // The one record was claimed long ago and the host is still here (a fault
+        // that was survived): this link cannot carry another, so the host replaces
+        // the monitor.
+        if !self.ours() || self.crash_broken.load(Ordering::Acquire) || self.record_outlived() {
+            return false;
+        }
+        // Not before the grace: while the record may be in flight the monitor
+        // must not be killed, so a heartbeat that failed half way (or a closed
+        // context connection) does not condemn the link until the grace is over.
+        if self.record_in_flight() {
+            return true;
+        }
+        // Only the context connection is probed: reading the crash connection
+        // could take the acknowledgement from the crash path, and the monitor ends
+        // both together.
+        !self.ctx_broken.load(Ordering::Acquire) && !Self::closed(&self.ctx.conn)
+    }
+
+    /// The record was claimed and the grace has not passed.
+    fn record_in_flight(&self) -> bool {
+        self.claimed_ms.load(Ordering::Acquire) != 0 && !self.record_outlived()
     }
 
     fn record_outlived(&self) -> bool {
@@ -575,6 +584,60 @@ mod tests {
         let took = started.elapsed();
         assert!(took >= Duration::from_millis(250), "{took:?}");
         assert!(took < Duration::from_millis(1200), "{took:?}");
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_broken_context_connection_does_not_condemn_a_link_while_its_record_is_in_flight() {
+        let session = crate::role::random_hex().unwrap();
+        let token = Token::generate().unwrap();
+        let path = sys::prepare_endpoint(&session).unwrap();
+        let listener = sys::bind(&path).unwrap();
+        let path2 = path.clone();
+        let t = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for _ in 0..2 {
+                let conn = listener
+                    .accept(Instant::now() + Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                let mut r = Reader::new();
+                let _hello = r.next(&conn, Instant::now() + Duration::from_secs(5));
+                ipc::send(
+                    &conn,
+                    &Message::HelloAck {
+                        monitor_pid: std::process::id(),
+                    },
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .unwrap();
+                held.push(conn);
+            }
+            std::thread::sleep(Duration::from_millis(2500));
+            drop(held);
+            #[allow(clippy::drop_non_drop)]
+            drop(listener);
+            sys::remove_endpoint(&path);
+        });
+        let opts = LinkOptions {
+            ack_timeout: MIN_ACK_TIMEOUT,
+            survived_grace: Duration::from_millis(1),
+            ..LinkOptions::default()
+        };
+        let link = Link::open(&session, &token, &path2, std::process::id(), &opts).unwrap();
+        assert!(link.is_healthy());
+        // A half-written heartbeat marks the context connection broken.
+        link.ctx_broken.store(true, Ordering::Release);
+        assert!(!link.is_healthy(), "no record: the link is condemned");
+        // The record is claimed: the monitor may be serving it, so it is not killed.
+        link.claimed_ms.store(
+            link.born.elapsed().as_millis() as u64 + 1,
+            Ordering::Release,
+        );
+        assert!(link.is_healthy(), "record in flight");
+        // After the grace the record counts as used and the link is replaced.
+        std::thread::sleep(link.survived_grace + Duration::from_millis(100));
+        assert!(!link.is_healthy(), "grace over");
         t.join().unwrap();
     }
 
