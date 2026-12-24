@@ -4110,8 +4110,14 @@ mod imp {
                 }
                 let frame = slot.frame.load(Ordering::Acquire);
                 // SAFETY: the frame is above the current stack pointer, on this
-                // thread's own stack, which is mapped; a stale entry reads whatever
-                // the stack holds now, which is not the token.
+                // thread's own stack, which is mapped, so the read is safe. It is
+                // a best-effort test, not a proof: a stale entry (a host that left
+                // by `siglongjmp`) is excluded by position when the next signal runs
+                // at the same depth or shallower, and by its token when the stack
+                // has been reused; one left untouched far above a much deeper later
+                // signal can still read as live (a thread with no alternate stack).
+                // That is the existing `siglongjmp` limit: such a signal goes to the
+                // host without being recorded, as it already was.
                 frame != 0
                     && sp < frame
                     && frame - sp < NESTED_WINDOW
