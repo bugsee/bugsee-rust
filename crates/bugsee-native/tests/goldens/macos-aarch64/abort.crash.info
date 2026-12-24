@@ -4,5 +4,6 @@ address=0x<ADDR>
 time=<TIME>
 tid=<TID>
 sp=0x<ADDR>
+sent=1
 thread=<NAME>
 frame=0x<ADDR>

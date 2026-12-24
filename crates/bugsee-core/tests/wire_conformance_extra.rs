@@ -234,6 +234,12 @@ fn native_crash_json_matches_contract_4_14() {
 /// attributes (the crashing thread is not one of them: the document has no place
 /// for it).
 fn recover_native(text: &str) -> (Value, serde_json::Map<String, Value>) {
+    let (crash, attrs) = recover_native_document(text);
+    (crash["signal"].clone(), attrs)
+}
+
+/// The whole crash document of the report recovered from a marker.
+fn recover_native_document(text: &str) -> (Value, serde_json::Map<String, Value>) {
     let dir = TempDir::new();
     seed_alive_marker(&dir.path, 1);
     let gen_dir = common::crash_dir(&dir.path, 1);
@@ -243,7 +249,72 @@ fn recover_native(text: &str) -> (Value, serde_json::Map<String, Value>) {
     assert_eq!(pending.len(), 1);
     let report = build_report(&pending[0], 1_720_531_200_000);
     let crash: Value = serde_json::from_slice(&report.crash_json).expect("parse crash.json");
-    (crash["signal"].clone(), report.meta.attrs)
+    (crash, report.meta.attrs)
+}
+
+/// The fields of the document that name the crash (what a title is built from):
+/// not the free-text `cause`, nor the `code` details. The hedge of a sent or
+/// indeterminate signal lives only in `signal.cause`.
+fn crash_title_fields(doc: &Value) -> (Value, Value, Value) {
+    (
+        doc["exception_type"].clone(),
+        doc["signal"]["number"].clone(),
+        doc["signal"]["name"].clone(),
+    )
+}
+
+#[test]
+fn the_title_of_a_signal_is_the_same_sent_unproven_or_a_fault() {
+    // Apple: the same signal as a proven-sent one (arm64), an unproven one (x86_64,
+    // code 0) and a fault. The hedge goes in `signal.cause` only.
+    if !cfg!(target_vendor = "apple") {
+        return;
+    }
+    for (number, name, hedged) in [(6, "SIGABRT", true), (11, "SIGSEGV", false)] {
+        let sent = recover_native_document(&format!(
+            "signal={number}\ncode=0\naddress=0x0\ntid=3\nsent=1\n"
+        ))
+        .0;
+        let unproven =
+            recover_native_document(&format!("signal={number}\ncode=0\naddress=0x0\ntid=3\n")).0;
+        let fault = recover_native_document(&format!(
+            "signal={number}\ncode=2\naddress=0xdead0000\ntid=3\n"
+        ))
+        .0;
+        for doc in [&sent, &unproven, &fault] {
+            assert_eq!(doc["exception_type"], json!("native"));
+            assert_eq!(doc["signal"]["name"], json!(name));
+            assert_eq!(doc["signal"]["number"], json!(number));
+            // The hedge never reaches a title-like field.
+            let named = [&doc["exception_type"], &doc["signal"]["name"]];
+            for field in named {
+                let text = field.as_str().unwrap();
+                assert!(!text.contains("sent") && !text.contains("raise"), "{text}");
+            }
+        }
+        assert_eq!(crash_title_fields(&sent), crash_title_fields(&unproven));
+        assert_eq!(crash_title_fields(&sent), crash_title_fields(&fault));
+        if hedged {
+            assert_eq!(
+                sent["signal"]["cause"],
+                json!("SIGABRT sent by syscall (abort, raise or kill)")
+            );
+            assert_eq!(
+                unproven["signal"]["cause"],
+                json!("SIGABRT (abort, raise or kill)")
+            );
+        } else {
+            assert_eq!(
+                sent["signal"]["cause"],
+                json!("SIGSEGV sent by syscall (raise or kill)")
+            );
+            // A real fault: described as one, with its address and subcode, never hedged.
+            assert_eq!(
+                fault["signal"]["cause"],
+                json!("memory protection violation")
+            );
+        }
+    }
 }
 
 #[test]
@@ -359,7 +430,13 @@ fn native_abort_message_and_thread_identity() {
         s["abort_message"],
         json!("prog: a.c:3: main: Assertion `x' failed.")
     );
-    assert_eq!(s["cause"], json!("abort() or raise(SIGABRT) called"));
+    // Darwin gives `abort()`, `raise` and an external `kill` the same code 0.
+    let aborted = if cfg!(target_vendor = "apple") {
+        "SIGABRT (abort, raise or kill)"
+    } else {
+        "abort() or raise(SIGABRT) called"
+    };
+    assert_eq!(s["cause"], json!(aborted));
     assert!(attrs.is_empty(), "{attrs:?}");
     // No abort message recorded: none reported.
     let (s, attrs) = recover_native("signal=6\ncode=-6\naddress=0x0\n");

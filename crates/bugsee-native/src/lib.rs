@@ -1282,6 +1282,14 @@ mod imp {
         // `native_code` carries the real signal number where the marker records it
         // as another one (Apple), and is 0 otherwise.
         crash_info::identity(&mut b, ev.tid, ev.sp, 0, ev.native_code);
+        // Where `si_code` cannot say (Apple), the handler's own proof that the signal
+        // was sent. Elsewhere `si_code` is recorded and says it.
+        #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+        // SAFETY: `ctx` is the kernel's context for the signal being handled, valid
+        // for the call that received the event (or null).
+        if unsafe { apple_syscall_syndrome(ev.ctx) } {
+            crash_info::sent(&mut b);
+        }
         crash_info::thread_name_with(&mut b, thread_name_into);
         unsafe {
             let bytes = b.as_bytes();
@@ -2408,6 +2416,32 @@ mod imp {
         n
     }
 
+    /// Does the saved exception state of an arm64 Apple context hold the
+    /// syndrome of a supervisor call (class `0x15`)?
+    ///
+    /// # Safety
+    /// `uc` is null or the kernel's context for the signal being handled.
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+    #[inline(always)]
+    unsafe fn apple_syscall_syndrome(uc: *const libc::c_void) -> bool {
+        const EC_SVC64: u32 = 0x15;
+        if uc.is_null() {
+            return false;
+        }
+        // SAFETY: per the contract; the exception state is
+        // `{__far: u64, __esr: u32, __exception: u32}`, the first 16 bytes of the
+        // mcontext.
+        unsafe {
+            let mc = (*(uc as *const DarwinUcontext)).uc_mcontext;
+            if mc.is_null() {
+                return false;
+            }
+            let es = &(*mc).es;
+            let esr = u32::from_ne_bytes([es[8], es[9], es[10], es[11]]);
+            (esr >> 26) & 0x3f == EC_SVC64
+        }
+    }
+
     /// The interrupted `(pc, fp)` from the signal's saved register state.
     #[cfg(target_vendor = "apple")]
     unsafe fn context_regs(uc: *const DarwinUcontext) -> (usize, usize, usize) {
@@ -3007,33 +3041,10 @@ mod imp {
             }
             #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
             let _ = uc;
+            // Apple without the proof above (every x86_64, and an arm64 signal that
+            // did not leave a system call): Darwin gives `abort()`, `raise`, `kill` and
+            // a trap the code 0, so this is a guess there, not a proof.
             code <= 0
-        }
-
-        /// Does the saved exception state of an arm64 Apple context hold the
-        /// syndrome of a supervisor call (class `0x15`)?
-        ///
-        /// # Safety
-        /// `uc` is null or the kernel's context for the signal being handled.
-        #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
-        #[inline(always)]
-        unsafe fn apple_syscall_syndrome(uc: *const libc::c_void) -> bool {
-            const EC_SVC64: u32 = 0x15;
-            if uc.is_null() {
-                return false;
-            }
-            // SAFETY: per the contract; the exception state is
-            // `{__far: u64, __esr: u32, __exception: u32}`, the first 16 bytes of the
-            // mcontext.
-            unsafe {
-                let mc = (*(uc as *const DarwinUcontext)).uc_mcontext;
-                if mc.is_null() {
-                    return false;
-                }
-                let es = &(*mc).es;
-                let esr = u32::from_ne_bytes([es[8], es[9], es[10], es[11]]);
-                (esr >> 26) & 0x3f == EC_SVC64
-            }
         }
 
         fn gettid() -> i32 {
