@@ -206,3 +206,62 @@ fn early_start_honours_the_crash_signals_set_from_c() {
     unsafe { bugsee_options_free(options) };
     let _ = std::fs::remove_dir_all(&data);
 }
+
+const EXIT_CHILD_ENV: &str = "BUGSEE_FFI_EXIT_HOOK_CHILD";
+
+/// The child half of the exit-hook test: an early start through the C ABI, with
+/// the exit hook per the environment, then a plain process exit.
+#[test]
+fn exit_hook_child_entry() {
+    let Ok(mode) = std::env::var(EXIT_CHILD_ENV) else {
+        return;
+    };
+    let data = std::env::var("BUGSEE_FFI_EXIT_HOOK_DIR").expect("data dir");
+    let token = c("ffiExitHook");
+    let mut options: *mut BugseeOptions = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { bugsee_options_new(BUGSEE_ABI_VERSION, token.as_ptr(), &mut options) },
+        BugseeStatus::Ok
+    );
+    assert_eq!(
+        unsafe { bugsee_options_set_data_dir(options, c(&data).as_ptr()) },
+        BugseeStatus::Ok
+    );
+    if mode == "on" {
+        assert_eq!(
+            unsafe { bugsee_options_set_end_early_at_exit(options, 1) },
+            BugseeStatus::Ok
+        );
+    }
+    assert_eq!(unsafe { bugsee_start_early(options) }, BugseeStatus::Ok);
+    std::process::exit(0);
+}
+
+/// The C option reaches `bugsee_start_early`: with it, a plain exit ends the
+/// early session; without it, the marker is left behind.
+#[test]
+fn end_early_at_exit_through_the_c_abi() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (mode, markers) in [("on", 0), ("off", 1)] {
+        let data = std::env::temp_dir().join(format!(
+            "bugsee-ffi-exit-hook-{mode}-{}",
+            std::process::id()
+        ));
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "exit_hook_child_entry"])
+            .env(EXIT_CHILD_ENV, mode)
+            .env("BUGSEE_FFI_EXIT_HOOK_DIR", &data)
+            .output()
+            .expect("spawn child");
+        assert!(out.status.success(), "{mode}: {out:?}");
+        let live = std::fs::read_dir(data.join("capture").join("generations"))
+            .map(|d| {
+                d.flatten()
+                    .filter(|g| g.path().join("crash").join("alive.bgsmeta").exists())
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(live, markers, "{mode}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}

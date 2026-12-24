@@ -106,6 +106,25 @@ fn run_as_child_if_requested() {
             std::mem::forget(guard);
             std::process::exit(0);
         }
+        // Opted in; the process ends through the C runtime's `exit` (on Windows
+        // that is the CRT hook, not the `ExitProcess` one).
+        "hook_crt_exit" => {
+            extern "C" {
+                fn exit(code: std::os::raw::c_int) -> !;
+            }
+            let guard = Bugsee::start_early(&hooked(&dir)).expect("early start");
+            std::mem::forget(guard);
+            // SAFETY: the C runtime's `exit`, as a C host would call it.
+            unsafe { exit(0) };
+        }
+        // A hooked early start is stopped, then an unhooked one is started and
+        // the process just ends: the earlier opt-in does not carry over.
+        "hook_then_unhooked" => {
+            drop(Bugsee::start_early(&hooked(&dir)).expect("first"));
+            let guard = Bugsee::start_early(&options(&dir)).expect("second");
+            std::mem::forget(guard);
+            std::process::exit(0);
+        }
         // Opted in, but the host disarmed first: the hook finds nothing.
         "hook_after_stop" => {
             let guard = Bugsee::start_early(&hooked(&dir)).expect("early start");
@@ -248,6 +267,14 @@ fn hook_exit_child_entry() {
     run_as_child_if_requested();
 }
 #[test]
+fn hook_crt_exit_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
+fn hook_then_unhooked_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
 fn hook_after_stop_child_entry() {
     run_as_child_if_requested();
 }
@@ -350,6 +377,28 @@ fn the_exit_hook_ends_an_early_start_at_a_clean_exit() {
     let bundles = relaunch_and_collect(&dir);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(bundles.is_empty(), "the exit ended the session cleanly");
+}
+
+#[test]
+fn the_exit_hook_ends_an_early_start_through_the_c_runtime_exit() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("hook-crt");
+    let out = run_child("hook_crt_exit", &dir);
+    assert!(out.status.success(), "{:?}", out);
+    let bundles = relaunch_and_collect(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(bundles.is_empty());
+}
+
+#[test]
+fn an_earlier_opt_in_does_not_carry_over_to_a_later_early_start() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("hook-reset");
+    let out = run_child("hook_then_unhooked", &dir);
+    assert!(out.status.success(), "{:?}", out);
+    let bundles = relaunch_and_collect(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(bundles.len(), 1, "the unhooked start was left behind");
 }
 
 #[test]
