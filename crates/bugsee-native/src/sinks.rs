@@ -1001,9 +1001,13 @@ mod tests {
         };
         publish(make());
         let stop = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        // Counts completed entries across the readers, so the publisher can wait
+        // until readers are really inside sets before it starts replacing them.
+        let seen = Arc::new(core::sync::atomic::AtomicU64::new(0));
         let readers: Vec<_> = (0..3)
             .map(|_| {
                 let stop = stop.clone();
+                let seen = seen.clone();
                 std::thread::spawn(move || {
                     let ev = event();
                     let mut entered = 0u64;
@@ -1014,18 +1018,44 @@ mod tests {
                             let _ = set.begin(&ev);
                             set.leave();
                             entered += 1;
+                            seen.fetch_add(1, Ordering::SeqCst);
                         }
                     }
                     entered
                 })
             })
             .collect();
+        // Do not race the thread start-up: under load the readers may not have run
+        // at all by the time a fixed number of publishes is done. Wait, with a
+        // deadline, until at least one reader has entered a set and left it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while seen.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            if readers.iter().any(|r| r.is_finished()) {
+                break; // a reader died (a sink assertion): surface it at join
+            }
+            std::thread::yield_now();
+        }
+        // The publishes must overlap entries: publish the fixed number, then keep
+        // going (bounded by the same deadline) until a reader has completed an
+        // entry after the first replacement began.
+        let base = seen.load(Ordering::SeqCst);
         for _ in 0..3000 {
             publish(make());
         }
+        while seen.load(Ordering::SeqCst) == base
+            && std::time::Instant::now() < deadline
+            && !readers.iter().any(|r| r.is_finished())
+        {
+            publish(make());
+            std::thread::yield_now(); // every set leaks: do not outrun starved readers
+        }
         stop.store(true, Ordering::Relaxed);
         let total: u64 = readers.into_iter().map(|r| r.join().unwrap()).sum();
-        assert!(total > 0);
+        assert!(total > 0, "no reader entered a set within the deadline");
+        assert!(
+            seen.load(Ordering::SeqCst) > base,
+            "no entry completed while sets were being replaced"
+        );
         clean();
         take();
     }
