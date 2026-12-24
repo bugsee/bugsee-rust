@@ -74,7 +74,7 @@ pub use api::{Bugsee, EarlyGuard, LaunchGuard, ResultExt, ThreadStack};
 /// grows with the runtime selection that is not yet part of the facade.
 #[cfg(feature = "out-of-process")]
 pub use bugsee_monitor as monitor;
-pub use bugsee_native_api::{CrashSignals, DumpLevel};
+pub use bugsee_native_api::{CrashSignals, DumpLevel, HandlerCheck};
 pub use options::{DataDirSource, LaunchOptions, StorageStatus, DATA_DIR_ENV};
 pub use perf::{Span, Transaction};
 pub use report::Report;

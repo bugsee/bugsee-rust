@@ -27,6 +27,7 @@ use serde_json::{Map, Value};
 
 use crate::options::{DataDirResolution, DataDirSource, LaunchOptions, StorageStatus};
 use crate::report::Report;
+use crate::HandlerCheck;
 use bugsee_core::runtime::StorageMode;
 
 // A `Mutex` (not `RwLock`) because `mpsc::Sender` inside `Recorder` is `Send`
@@ -62,6 +63,18 @@ static RECORDER: ForkMutex<Option<Recorder>> = ForkMutex::ranked(|| None, RANK_R
 static PAUSED: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "native")]
 static NATIVE: ForkMutex<Option<bugsee_native::NativeHandler>> = ForkMutex::new(|| None);
+/// Whether the worker's housekeeping tick re-checks the crash handlers (the last
+/// launch's `auto_reassert_crash_handlers`).
+#[cfg(feature = "native")]
+static AUTO_REASSERT: AtomicBool = AtomicBool::new(true);
+
+/// The worker's housekeeping tick: see [`LaunchOptions::auto_reassert_crash_handlers`].
+#[cfg(feature = "native")]
+fn reassert_tick() {
+    if AUTO_REASSERT.load(Ordering::SeqCst) {
+        bugsee_native::reassert_crash_handlers_tick();
+    }
+}
 
 /// What reviving the recorder in a fork child needs beyond the recorder itself.
 #[derive(Clone, Copy)]
@@ -282,6 +295,12 @@ impl Bugsee {
             config.sampler = Some(Box::new(crate::telemetry::SysinfoSampler::new()));
         }
 
+        // Before anything that lets the housekeeping tick of an earlier launch run
+        // on: a relaunch that opts out must not be checked meanwhile.
+        #[cfg(feature = "native")]
+        let earlier_auto_reassert =
+            AUTO_REASSERT.swap(options.auto_reassert_crash_handlers, Ordering::SeqCst);
+
         // Take over crash capture armed ahead of this launch, if any. Until this
         // function returns, the slot says a launch is in progress, whatever way
         // it ends; a failed launch also disarms what was armed early, since its
@@ -293,6 +312,9 @@ impl Bugsee {
                 launching.disarm_early();
                 // The hook set on entry means nothing without a handler.
                 clear_prepare_hook_if_unhandled();
+                // The session that is still running keeps its own setting.
+                #[cfg(feature = "native")]
+                AUTO_REASSERT.store(earlier_auto_reassert, Ordering::SeqCst);
                 return Err(e);
             }
         };
@@ -430,6 +452,17 @@ impl Bugsee {
         // attempt-counted). Run outside every lock: it can call the host's
         // `before_send` on a helper thread, and waits at most the launch budget.
         recovery_handle.recover_on_launch_path();
+
+        // Check last, after anything the recovery pass above let run, that no
+        // other component has taken the handlers over since they were installed;
+        // from here on the worker's housekeeping tick does it.
+        #[cfg(feature = "native")]
+        {
+            bugsee_core::runtime::set_tick_hook(Some(reassert_tick));
+            if options.auto_reassert_crash_handlers {
+                let _ = bugsee_native::reassert_crash_handlers();
+            }
+        }
 
         Ok(LaunchGuard { _private: () })
     }
@@ -846,6 +879,37 @@ impl Bugsee {
         check_fork();
         #[cfg(feature = "native")]
         bugsee_native::refresh_modules();
+    }
+
+    /// Check now that the crash handlers are still the ones in force, and put
+    /// back any that another component replaced. See [`HandlerCheck`] for the
+    /// outcomes.
+    ///
+    /// On Windows a host or a library it loads can install its own
+    /// unhandled-exception filter (or CRT handler) after launch and, unless it
+    /// calls the one it displaced, the SDK stops seeing crashes. The SDK checks by
+    /// itself at the end of launch and every couple of seconds
+    /// ([`LaunchOptions::auto_reassert_crash_handlers`] turns that off); call this
+    /// to check at a moment of your own, such as right after loading a library that
+    /// installs handlers, or when automatic checks are off. What it finds is kept
+    /// as the handler the SDK's runs after itself, so the replacement still sees
+    /// every event and decides what happens to it. A replacement is noted on
+    /// stderr, a few lines at most, and is not added to any report.
+    ///
+    /// Valid at any time and from any thread; [`HandlerCheck::NotInstalled`]
+    /// before launch (unless [`Bugsee::start_early`] armed capture), after
+    /// [`Bugsee::stop`], when no crash kind is selected, and with no usable data
+    /// directory. Not for use inside a crash handler. Other targets, and a build
+    /// without the `native` feature, return [`HandlerCheck::Unsupported`].
+    pub fn reassert_crash_handlers() -> HandlerCheck {
+        #[cfg(feature = "native")]
+        {
+            bugsee_native::reassert_crash_handlers()
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            HandlerCheck::Unsupported
+        }
     }
 
     /// Whether the SDK is launched and not paused.

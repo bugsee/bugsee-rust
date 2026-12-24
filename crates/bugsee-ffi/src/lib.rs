@@ -44,7 +44,7 @@ pub enum BugseeStatus {
     /// library implements.
     AbiMismatch = 6,
     /// The call does nothing on this platform (see
-    /// `bugsee_prepare_current_thread`).
+    /// `bugsee_prepare_current_thread` and `bugsee_reassert_crash_handlers`).
     Unsupported = 7,
 }
 
@@ -291,6 +291,7 @@ pub struct BugseeOptions {
     /// The crash kinds, as raw `CrashSignals` bits; set by either of the two
     /// crash setters (the last call wins).
     crash_signals: Option<u16>,
+    auto_reassert_crash_handlers: Option<bool>,
     system_telemetry: Option<bool>,
     report_panics_from_hook: Option<bool>,
     scrubbing: Option<bool>,
@@ -314,6 +315,7 @@ impl BugseeOptions {
             app_package_id: None,
             app_debug: None,
             crash_signals: None,
+            auto_reassert_crash_handlers: None,
             system_telemetry: None,
             report_panics_from_hook: None,
             scrubbing: None,
@@ -349,6 +351,9 @@ impl BugseeOptions {
         }
         if let Some(bits) = self.crash_signals {
             o = o.crash_signals(bugsee::CrashSignals::from_bits(bits));
+        }
+        if let Some(v) = self.auto_reassert_crash_handlers {
+            o = o.auto_reassert_crash_handlers(v);
         }
         if let Some(v) = self.system_telemetry {
             o = o.system_telemetry(v);
@@ -613,6 +618,37 @@ pub unsafe extern "C" fn bugsee_options_set_crash_signals(
         let bits = u16::try_from(signals)
             .map_err(|_| invalid("crash signals must fit in 16 bits (at most 0xFFFF)"))?;
         options.crash_signals = Some(bits);
+        Ok(())
+    })
+}
+
+/// Keep the crash handlers in front of ones another component installs after
+/// launch. Default on; Windows only (no effect elsewhere).
+///
+/// A host or a library it loads can replace the unhandled-exception filter (or a
+/// CRT handler) after the SDK installed its own, and the SDK then no longer sees
+/// crashes unless the replacement calls the handler it displaced. With this on,
+/// the SDK checks at the end of `bugsee_launch*` and every couple of seconds, on
+/// a thread it already has, by putting its handler back; the replacement stays
+/// in the chain behind it and still decides what happens to each event. A
+/// replacement found is noted on stderr, a few lines at most, and added to no
+/// report. The SDK's handler runs first and takes the unhandled-exception filter
+/// it displaced to be terminal, as for one present at launch: a replacement that
+/// handles the exception and resumes afterwards leaves a crash report behind.
+/// Pass 0 for a host that wants its handlers left exactly as it set
+/// them; `bugsee_reassert_crash_handlers` still checks on demand. It does not
+/// apply to `bugsee_start_early`, which has no housekeeping thread.
+///
+/// # Safety
+/// `options` must be a live handle from `bugsee_options_new` that no other
+/// thread is using (NULL is `INVALID_ARGUMENT`). Any non-zero `enabled` is true.
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_options_set_auto_reassert_crash_handlers(
+    options: *mut BugseeOptions,
+    enabled: i32,
+) -> BugseeStatus {
+    guarded_result(|| {
+        unsafe { options_mut(options) }?.auto_reassert_crash_handlers = Some(enabled != 0);
         Ok(())
     })
 }
@@ -1276,6 +1312,58 @@ pub extern "C" fn bugsee_prepare_current_thread() -> BugseeStatus {
     })
 }
 
+/// Check now that the crash handlers are still the ones in force, and put back
+/// any that another component replaced (Windows: an unhandled-exception filter
+/// or CRT handler installed after launch). Writes how many had been replaced to
+/// `*out_replaced` (0: all were in place, or only a `SIGABRT` ignore was seen
+/// for the first time and is left until the next check); pass NULL to ignore
+/// it. A replacement stays in the chain behind the SDK's handler, so it still
+/// sees every event and decides what happens to it. The SDK also checks by itself (see
+/// `bugsee_options_set_auto_reassert_crash_handlers`); call this at a moment of
+/// your own, such as right after loading a library that installs handlers.
+///
+/// * `OK`: checked.
+/// * `NOT_LAUNCHED`: no crash handler is installed (before launch, unless
+///   `bugsee_start_early` armed capture; after `bugsee_stop`; with no crash kind
+///   selected; with no usable data directory; or when the handler could not be
+///   installed). `*out_replaced` is 0.
+/// * `UNSUPPORTED`: this target has no such check (anything but Windows); a
+///   harmless no-op, so treat it as success. `*out_replaced` is 0.
+///
+/// Valid at any time, from any thread; not for use inside a crash handler.
+///
+/// # Safety
+/// `out_replaced` must be NULL or a valid pointer to a writable `uint32_t`.
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_reassert_crash_handlers(out_replaced: *mut u32) -> BugseeStatus {
+    guarded_result(|| {
+        if !out_replaced.is_null() {
+            unsafe { *out_replaced = 0 };
+        }
+        match Bugsee::reassert_crash_handlers() {
+            bugsee::HandlerCheck::Checked { replaced } => {
+                if !out_replaced.is_null() {
+                    unsafe { *out_replaced = replaced };
+                }
+                Ok(())
+            }
+            bugsee::HandlerCheck::NotInstalled => Err(fail(
+                BugseeStatus::NotLaunched,
+                "no crash handler is installed",
+            )),
+            bugsee::HandlerCheck::Unsupported => Err(fail(
+                BugseeStatus::Unsupported,
+                "there is nothing to re-check on this platform",
+            )),
+            // `HandlerCheck` is non-exhaustive.
+            _ => Err(fail(
+                BugseeStatus::InternalError,
+                "unexpected handler check outcome",
+            )),
+        }
+    })
+}
+
 /// Opt in to a flush on `SIGTERM` / `SIGINT` (unix) or console control events
 /// (Windows), waiting up to `timeout_ms`. Never on by default and it never
 /// takes the signal from the host: the previous handler still runs. Idempotent
@@ -1772,6 +1860,23 @@ mod tests {
             assert_eq!(
                 bugsee_options_set_flush_at_exit_ms(handle, 2000),
                 BugseeStatus::Ok
+            );
+            assert!(opts(handle).auto_reassert_crash_handlers.is_none());
+            assert_eq!(
+                bugsee_options_set_auto_reassert_crash_handlers(handle, 0),
+                BugseeStatus::Ok
+            );
+            let o = opts(handle);
+            assert_eq!(o.auto_reassert_crash_handlers, Some(false));
+            let _ = o.to_launch_options();
+            assert_eq!(
+                bugsee_options_set_auto_reassert_crash_handlers(handle, 5),
+                BugseeStatus::Ok
+            );
+            assert_eq!(opts(handle).auto_reassert_crash_handlers, Some(true));
+            assert_eq!(
+                bugsee_options_set_auto_reassert_crash_handlers(std::ptr::null_mut(), 1),
+                BugseeStatus::InvalidArgument
             );
             let o = opts(handle);
             assert_eq!(o.data_dir.as_deref(), Some(std::path::Path::new("/data/x")));

@@ -6876,8 +6876,88 @@ mod unsupported {
 pub use unsupported::*;
 
 pub use bugsee_native_api::{
-    BackendConfig, BackendGuard, CrashBackend, CrashSignals, HANDLER_BUDGET_SECS,
+    BackendConfig, BackendGuard, CrashBackend, CrashSignals, HandlerCheck, HANDLER_BUDGET_SECS,
 };
+
+/// Check now that the crash handlers are still in force, and put back any that
+/// another component replaced.
+///
+/// On Windows a host or library can take over the unhandled-exception filter (or a
+/// CRT handler) after the SDK installed its own, and the system offers no way to
+/// read the current one, only to swap it. The check is that swap: each installed
+/// hook is set again, and whatever it displaced becomes what the hook runs after
+/// itself, exactly as if it had been there at install time (a replacement that
+/// chains back to the SDK's hook is not run twice). The SDK's hook only observes,
+/// so the replacement still sees every event, and its return value is the one the
+/// system gets. Only the hooks the crash selection installed are looked at.
+///
+/// The SDK makes this check itself at the end of launch and every couple of
+/// seconds, unless turned off; call it to check at a moment of your own, for
+/// example right after loading a library that is known to install handlers. A
+/// replacement found is noted on stderr (a few lines at most, however often
+/// it is checked). Does nothing on other targets.
+pub fn reassert_crash_handlers() -> HandlerCheck {
+    #[cfg(windows)]
+    {
+        match windows_hooks::reassert() {
+            None => HandlerCheck::NotInstalled,
+            Some(replaced) => {
+                if replaced != 0 {
+                    note_replaced(replaced, 0);
+                }
+                HandlerCheck::Checked {
+                    replaced: replaced.count_ones(),
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        HandlerCheck::Unsupported
+    }
+}
+
+/// The SDK's periodic check (see [`reassert_crash_handlers`]), backing off from a
+/// host that keeps replacing the handlers. For the SDK's own tick.
+pub fn reassert_crash_handlers_tick() {
+    #[cfg(windows)]
+    if let Some(tick) = windows_hooks::tick() {
+        if tick.replaced != 0 {
+            note_replaced(tick.replaced, tick.streak);
+        }
+    }
+}
+
+/// Say, a few times in a process's life, that a replacement was found. `streak` is
+/// how many periodic checks in a row found one (0: a manual check).
+#[cfg(windows)]
+fn note_replaced(replaced: u8, streak: u32) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NOTED: AtomicU32 = AtomicU32::new(0);
+    const MAX_LINES: u32 = 4;
+    // The first sight of one, and the point where checks start to back off.
+    if streak > 1 && streak != 3 {
+        return;
+    }
+    if NOTED.fetch_add(1, Ordering::Relaxed) >= MAX_LINES {
+        return;
+    }
+    let what = windows_hooks::describe(replaced);
+    let _ = if streak == 3 {
+        writeln!(
+            std::io::stderr(),
+            "bugsee: the {what} keeps being replaced by another component; \
+             checking less often"
+        )
+    } else {
+        writeln!(
+            std::io::stderr(),
+            "bugsee: another component replaced the {what}; the SDK's was put \
+             back in front, behind it the replacement is called as before"
+        )
+    };
+}
 
 use std::path::PathBuf;
 

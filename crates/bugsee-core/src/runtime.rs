@@ -2527,8 +2527,38 @@ fn worker_loop(
                 ensure_marker(&shared, marker);
                 touch_heartbeat(marker);
             }
+            run_tick_hook();
             next_heartbeat = Instant::now() + HEARTBEAT_EVERY;
         }
+    }
+}
+
+/// What a housekeeping hook looks like: runs on the worker thread, about every
+/// two seconds while a session runs, and must be quick.
+pub type TickHook = fn();
+
+/// Null = none; otherwise a `TickHook`.
+static TICK_HOOK: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Set (or clear) the hook the worker runs on its housekeeping tick, which keeps
+/// its cadence however large the rotation interval is. The facade uses it for
+/// the check that the native crash handlers are still in force. There is one hook
+/// per process, shared by every session; a panic in it is contained.
+pub fn set_tick_hook(hook: Option<TickHook>) {
+    TICK_HOOK.store(
+        hook.map_or(core::ptr::null_mut(), |f| f as *mut ()),
+        Ordering::SeqCst,
+    );
+}
+
+fn run_tick_hook() {
+    let raw = TICK_HOOK.load(Ordering::SeqCst);
+    if !raw.is_null() {
+        // SAFETY: the only non-null values stored are `TickHook` pointers (see
+        // `set_tick_hook`).
+        let hook = unsafe { core::mem::transmute::<*mut (), TickHook>(raw) };
+        let _ = std::panic::catch_unwind(hook);
     }
 }
 
@@ -3659,6 +3689,42 @@ mod tests {
         let recorder = Recorder::launch(RecorderConfig::new(&dir, "T"), transport).unwrap();
         // No hook configured: the breadcrumb passes through unchanged.
         assert!(recorder.before_breadcrumb(crumb("x")).is_some());
+        drop(recorder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_worker_runs_the_tick_hook_on_its_housekeeping_cadence_and_survives_a_panic() {
+        static TICKS: AtomicU64 = AtomicU64::new(0);
+        fn hook() {
+            // The first call panics: the worker must carry on and call it again.
+            if TICKS.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("a tick hook that panics");
+            }
+        }
+        let dir = tmp_dir();
+        let mut config = RecorderConfig::new(&dir, "T");
+        // A rotation interval far longer than the wait: the hook must not depend on it.
+        config.rotate_interval = Duration::from_secs(3600);
+        let recorder = Recorder::launch(config, Arc::new(MockTransport::default())).unwrap();
+        let before = TICKS.load(Ordering::SeqCst);
+        set_tick_hook(Some(hook));
+        let start = Instant::now();
+        while TICKS.load(Ordering::SeqCst) < before + 2 && start.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        set_tick_hook(None);
+        assert!(
+            TICKS.load(Ordering::SeqCst) >= before + 2,
+            "the hook was not run twice (a panic stopped it?)"
+        );
+        // Cleared: no more calls (a worker that had already read the pointer may
+        // still make one).
+        std::thread::sleep(Duration::from_millis(100));
+        let after = TICKS.load(Ordering::SeqCst);
+        std::thread::sleep(HEARTBEAT_EVERY + Duration::from_millis(500));
+        assert_eq!(TICKS.load(Ordering::SeqCst), after);
         drop(recorder);
         let _ = std::fs::remove_dir_all(&dir);
     }

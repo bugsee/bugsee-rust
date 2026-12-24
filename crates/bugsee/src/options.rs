@@ -37,6 +37,7 @@ pub struct LaunchOptions {
     pub(crate) endpoint: Option<String>,
     pub(crate) transport: Option<Arc<dyn Transport>>,
     pub(crate) crash_signals: crate::CrashSignals,
+    pub(crate) auto_reassert_crash_handlers: bool,
     pub(crate) report_panics_from_hook: bool,
     pub(crate) system_telemetry: bool,
     pub(crate) before_send: Option<BeforeSend>,
@@ -69,6 +70,7 @@ impl LaunchOptions {
             endpoint: None,
             transport: None,
             crash_signals: crate::CrashSignals::DEFAULT,
+            auto_reassert_crash_handlers: true,
             report_panics_from_hook: false,
             system_telemetry: true,
             before_send: None,
@@ -200,6 +202,40 @@ impl LaunchOptions {
     /// least 8 KiB left.
     pub fn crash_signals(mut self, signals: CrashSignals) -> Self {
         self.crash_signals = signals;
+        self
+    }
+
+    /// Keep the crash handlers in front of ones another component installs after
+    /// launch (default `true`). Windows only; no effect elsewhere.
+    ///
+    /// On Windows a host or a library it loads can call
+    /// `SetUnhandledExceptionFilter` (or replace the CRT's invalid-parameter,
+    /// pure-call or `SIGABRT` handler) after the SDK installed its own, and unless
+    /// it calls the one it displaced the SDK no longer sees crashes. The system
+    /// has no call to read the current handler, only to swap it, so the SDK
+    /// checks by putting its own back: at the end of [`launch`](crate::Bugsee::launch_with)
+    /// and every couple of seconds while it runs, on the thread it already has for
+    /// housekeeping. Whatever it finds is kept as the handler the SDK's runs
+    /// after itself, so the replacement still gets every event and decides what
+    /// the system does with it (the SDK never claims an event), and a replacement
+    /// that calls back into the SDK's handler is not looped on. A host that keeps
+    /// replacing the handlers is checked less and less often. Only the handlers
+    /// the [`crash_signals`](Self::crash_signals) selection installed are looked at.
+    /// A replacement found is noted on stderr, a few lines at most; it is not added to
+    /// any report.
+    ///
+    /// The SDK's handler runs first and takes the unhandled-exception filter it
+    /// displaced to be terminal (as it does for one that was there at launch): a
+    /// replacement that handles the exception and resumes execution afterwards
+    /// leaves a crash report behind.
+    ///
+    /// Pass `false` for a host that wants its handlers left exactly as it set them.
+    /// [`Bugsee::reassert_crash_handlers`](crate::Bugsee::reassert_crash_handlers)
+    /// still makes the check on demand. It does not apply to
+    /// [`Bugsee::start_early`](crate::Bugsee::start_early), which has no
+    /// housekeeping thread; `launch` makes the first check.
+    pub fn auto_reassert_crash_handlers(mut self, on: bool) -> Self {
+        self.auto_reassert_crash_handlers = on;
         self
     }
 
@@ -967,6 +1003,16 @@ mod tests {
         );
         let o = LaunchOptions::new("T").crash_signals(CrashSignals::ABRT | CrashSignals::ILL);
         assert_eq!(o.crash_signals.bits(), 0b1001);
+    }
+
+    #[test]
+    fn auto_reassert_default_and_setter() {
+        assert!(
+            LaunchOptions::new("T").auto_reassert_crash_handlers,
+            "on unless turned off"
+        );
+        let o = LaunchOptions::new("T").auto_reassert_crash_handlers(false);
+        assert!(!o.auto_reassert_crash_handlers);
     }
 
     fn scratch() -> PathBuf {
