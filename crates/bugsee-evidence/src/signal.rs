@@ -663,6 +663,17 @@ mod tests {
         assert_eq!(signal_code_name_for(12, 1, false), None);
     }
 
+    /// What the platform calls `SIGSYS` where it is not Apple: the OS's own number on
+    /// Linux and Android (12 on mips), 31 elsewhere.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn expected_linux_sigsys() -> i32 {
+        libc::SIGSYS
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn expected_linux_sigsys() -> i32 {
+        31
+    }
+
     #[test]
     fn optional_signal_causes() {
         let f = |number, code| FaultFacts {
@@ -693,14 +704,7 @@ mod tests {
         if cfg!(target_vendor = "apple") {
             assert_eq!(sigsys_number(true), 12);
         } else {
-            assert_eq!(
-                sigsys_number(false),
-                if cfg!(any(target_os = "linux", target_os = "android")) {
-                    libc::SIGSYS
-                } else {
-                    31
-                }
-            );
+            assert_eq!(sigsys_number(false), expected_linux_sigsys());
         }
         if cfg!(target_vendor = "apple") {
             assert_eq!(crash_cause(&f(12, 0)), Some("bad system call"));
