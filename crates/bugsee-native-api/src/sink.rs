@@ -58,9 +58,10 @@ pub unsafe trait EvidenceSink: Send + Sync {
     /// still ours.
     ///
     /// `tid` is the faulting thread of the event being retracted: exactly the
-    /// [`CrashEvent::tid`] that `begin`, `unwind` and `commit` got for that fault
-    /// (the thread that took it, not necessarily the one that calls `retract`: a
-    /// front-end may settle a recovered fault from another thread). The id tells
+    /// [`CrashEvent::tid`] that `begin` got for that fault, and that `unwind` and
+    /// `commit` would get (a retracted event is never committed). It names the
+    /// thread that took the fault, not necessarily the one that calls `retract`:
+    /// a front-end may settle a recovered fault from another thread. The id tells
     /// threads apart; the ticket still tells events apart (two events of one
     /// thread, a fault taken inside a host's handler for another, share the id).
     /// A sink that keeps records per thread matches on both and must not remove
