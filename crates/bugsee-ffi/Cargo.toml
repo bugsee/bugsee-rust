@@ -15,3 +15,6 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [dependencies]
 bugsee = { path = "../bugsee", version = "0.1.0" }
 serde_json = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

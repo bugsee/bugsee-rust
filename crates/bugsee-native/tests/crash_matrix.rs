@@ -733,9 +733,10 @@ fn a_stack_overflow_on_a_prepared_foreign_thread_is_captured() {
     assert!(c.status.signal().is_some(), "{:?}", c.status);
 }
 
-/// The documented limit, and the control for the test above. When something
-/// later covers such threads automatically (the facade, the C ABI, SDK-owned
-/// threads), this case is the one to flip or remove.
+/// The documented limit, and the control for the test above: a thread made
+/// outside Rust is only covered once something calls `prepare_current_thread` on
+/// it (the facade and C ABI expose that call, and the SDK's own threads make it
+/// themselves).
 ///
 /// Here: the same overflow
 /// on a thread that did not call `prepare_current_thread` has nowhere to run the

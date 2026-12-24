@@ -214,6 +214,9 @@ mod imp {
     }
 
     fn watcher(read_fd: c_int) {
+        // Valid before launch, when no launch has registered the thread hook yet.
+        #[cfg(feature = "native")]
+        let _ = bugsee_native::prepare_current_thread();
         let _alive = AliveGuard;
         let mut byte = 0u8;
         loop {
@@ -279,9 +282,8 @@ mod imp {
             libc::fcntl(w, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
         WATCHER_ALIVE.store(true, Ordering::SeqCst);
-        let spawned = std::thread::Builder::new()
-            .name("bugsee-termination".into())
-            .spawn(move || watcher(r));
+        let spawned =
+            bugsee_core::thread::spawn_sdk_thread("bugsee-termination", move || watcher(r));
         if let Err(e) = spawned {
             WATCHER_ALIVE.store(false, Ordering::SeqCst);
             // SAFETY: closing the descriptors created above.
