@@ -125,20 +125,23 @@ static REPORT_FROM_HOOK: AtomicBool = AtomicBool::new(false);
 /// Report panics **immediately, from inside the panic hook**, rather than the
 /// default mark-and-recover behaviour.
 ///
-/// Default (`false`): the hook only captures. An uncaught panic that kills the
-/// process is reported on the **next launch** by recovery, and a panic caught at
-/// a [`guard`] boundary is reported there as `handled`. The fault path stays
-/// minimal, which is the crash-time isolation rule the SDK is built around.
+/// Default (`false`): a panic on the **main** thread is only captured. An
+/// uncaught one that kills the process is reported on the **next launch** by
+/// recovery, and one caught at a [`guard`] boundary is reported there as
+/// `handled`. A panic that ends a **worker** (non-main) thread is reported from
+/// the hook in this mode too, as a non-fatal error naming the thread: it never
+/// unwinds out of `main`, so there is no process death for recovery to observe.
 ///
-/// Enabled (`true`): the hook additionally builds the report and hands it to the
-/// reporter straight away (the host then flushes synchronously). This is the
-/// only way to catch a panic that terminates a **non-main thread** — such a
-/// panic never unwinds out of `main`, so there is no process death for recovery
-/// to observe.
+/// Enabled (`true`): the hook also builds the report for a **main-thread** panic
+/// and hands it to the reporter straight away (the host then flushes
+/// synchronously), so delivery does not wait for a next launch. In both modes
+/// nothing is reported from the hook while a [`guard`] is on the stack, because
+/// the guard reports it.
 ///
-/// The trade-off is real: the reporting path then runs allocation, disk and
-/// network work on the panicking thread. Prefer the default unless you need
-/// immediate delivery or thread-panic coverage.
+/// The hook itself always allocates, captures a backtrace and writes a snapshot
+/// file. The trade-off of enabling this is that the report's own allocation,
+/// disk and network work then also runs on a thread that is about to die. Prefer
+/// the default unless you need immediate delivery of a main-thread panic.
 pub fn set_report_from_hook(enabled: bool) {
     REPORT_FROM_HOOK.store(enabled, Ordering::SeqCst);
 }
