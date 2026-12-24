@@ -394,8 +394,9 @@ BugseeStatus bugsee_options_set_crash_signals(BugseeOptions *options, uint32_t s
 BugseeStatus bugsee_options_set_system_telemetry(BugseeOptions *options, int32_t enabled);
 
 /*
- Report Rust panics from the panic hook, outside any guarded call.
- Default off.
+ Report a main-thread Rust panic from the panic hook, outside any guarded call,
+ instead of on the next launch. Default off. A panic on a non-main thread that
+ no guard covers is reported from the hook either way, as a non-fatal error.
 
  # Safety
  `options` must be a live handle from `bugsee_options_new` that no other

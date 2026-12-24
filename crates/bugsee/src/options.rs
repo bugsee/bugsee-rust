@@ -210,10 +210,10 @@ impl LaunchOptions {
     /// boundary is reported there as `handled`, and an uncaught one that
     /// terminates the process is reported on the **next launch** by recovery.
     /// The hook itself always allocates and captures a backtrace, and writes a
-    /// snapshot file when crash recovery is available; what the default avoids is the report's own allocation,
-    /// disk and network work on the panicking thread. A panic that ends a
-    /// non-main thread that no SDK guard covers is reported from the hook in this
-    /// mode as well, as a non-fatal error naming the thread: the process
+    /// snapshot file when crash recovery is available; what the default avoids is
+    /// the report's own allocation, disk and network work on the panicking thread.
+    /// A panic on a non-main thread that no SDK guard covers is reported from the
+    /// hook in this mode as well, as a non-fatal error naming the thread: the process
     /// normally survives it, so there is nothing for recovery to observe.
     ///
     /// Enable this to deliver a main-thread panic's report during the panic
@@ -530,8 +530,8 @@ impl LaunchOptions {
     /// `Stacks` (the narrower of the two applies). A minidump found in the
     /// session's own `crash/` directory is attached as before, whatever the
     /// level; the in-process handler writes none (it writes a marker), and the
-    /// out-of-process monitor has only a no-op dump engine so far. Choosing the level for the writer itself
-    /// arrives with the out-of-process monitor.
+    /// out-of-process monitor has only a no-op dump engine so far. Choosing the
+    /// level for the writer itself arrives with the out-of-process monitor.
     pub fn dump_level(mut self, level: DumpLevel) -> Self {
         self.dump_level = level;
         self

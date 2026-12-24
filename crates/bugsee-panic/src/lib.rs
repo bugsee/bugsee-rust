@@ -135,14 +135,14 @@ static REPORT_FROM_HOOK: AtomicBool = AtomicBool::new(false);
 ///
 /// Enabled (`true`): the hook also builds the report for a **main-thread** panic
 /// and hands it to the reporter straight away, so delivery does not wait for a
-/// next launch. In both modes
-/// nothing is reported from the hook while a [`guard`] is on the stack, because
-/// the guard reports it.
+/// next launch. In both modes nothing is reported from the hook while a
+/// [`guard`] is on the stack, because the guard reports it.
 ///
 /// The hook itself always allocates and captures a backtrace, and writes a
-/// snapshot file when the SDK has set a snapshot path. The trade-off of enabling this is that the report's own allocation,
-/// disk and network work then also runs on a thread that is about to die. Prefer
-/// the default unless you need immediate delivery of a main-thread panic.
+/// snapshot file when the SDK has set a snapshot path. The trade-off of enabling
+/// this is that the report's own allocation, disk and network work then also
+/// runs on a thread that is about to die. Prefer the default unless you need
+/// immediate delivery of a main-thread panic.
 pub fn set_report_from_hook(enabled: bool) {
     REPORT_FROM_HOOK.store(enabled, Ordering::SeqCst);
 }
