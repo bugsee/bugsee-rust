@@ -1581,8 +1581,14 @@ mod imp {
 
             /// The ring is process-wide: tests that hold slots take turns.
             static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            /// The test's turn, with every slot free (an earlier test may have left
+            /// some behind on purpose).
             fn exclusive() -> std::sync::MutexGuard<'static, ()> {
-                ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+                let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+                for s in &SLOTS {
+                    free_slot(s);
+                }
+                turn
             }
 
             #[test]
@@ -1674,15 +1680,25 @@ mod imp {
             fn a_slot_of_an_exited_thread_is_taken_back_when_the_ring_is_full() {
                 let _turn = exclusive();
                 ensure_ring();
-                // One thread per slot claims it and exits without giving it back.
-                let leaked: Vec<usize> = (0..RING_SLOTS)
-                    .map(|_| std::thread::spawn(|| claim(1000, 0x4000)).join().unwrap())
+                // One thread per slot claims it and exits without giving it back. They
+                // are alive together, so each has a thread id of its own.
+                let all_claimed = std::sync::Arc::new(std::sync::Barrier::new(RING_SLOTS));
+                let hs: Vec<_> = (0..RING_SLOTS)
+                    .map(|_| {
+                        let all_claimed = all_claimed.clone();
+                        std::thread::spawn(move || {
+                            let i = claim(1000, 0x4000);
+                            all_claimed.wait();
+                            i
+                        })
+                    })
                     .collect();
-                assert!(leaked.iter().all(|&i| i != NONE), "{leaked:?}");
+                let claimed: Vec<usize> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+                assert!(claimed.iter().all(|&i| i != NONE), "{claimed:?}");
                 // The ring now looks full, but every owner is gone.
                 let again = claim(1000, 0x5000);
                 assert_ne!(again, NONE, "dead owners' slots are reclaimed");
-                SLOTS[again].owner.store(0, Ordering::Release);
+                free_slot(&SLOTS[again]);
             }
 
             #[test]

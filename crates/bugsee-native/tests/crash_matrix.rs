@@ -1114,7 +1114,8 @@ mod small_altstack {
             c.status
         );
         let fr = frames(&c.marker);
-        assert!(!fr.is_empty(), "[{kind}] no frames: {:?}", c.marker);
+        // More than the faulting PC the header already carries: the unwind ran.
+        assert!(fr.len() > 1, "[{kind}] header only: {:?}", c.marker);
         if let Some(f) = crash_fn_from(&c.stdout) {
             assert!(
                 fr.iter().take(2).any(|pc| (f..f + 512).contains(pc)),
