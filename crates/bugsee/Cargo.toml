@@ -81,5 +81,10 @@ name = "crash_inflight"
 harness = false
 required-features = ["native"]
 
+# Exercises `bugsee::guard`, which only the `panic` feature provides.
+[[test]]
+name = "panic_channel"
+required-features = ["panic"]
+
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

@@ -105,6 +105,28 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: scripts/ffi-header.sh check
 
+  # Feature-gated code is only compiled by the default build above, so a lint or a
+  # test that needs a feature (or its absence) would go unnoticed. One Linux job
+  # covers the combinations; scripts/check-features.sh holds the list.
+  features:
+    name: feature combinations (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: features
+
+      - name: Lint and test feature combinations
+        run: scripts/check-features.sh
+
   # Licences, bans and sources of everything that ships in a host binary (policy
   # in deny.toml). Blocking: these only change when the dependency graph does.
   deny:

@@ -218,8 +218,7 @@ impl Bugsee {
                 {
                     #[cfg(feature = "native")]
                     clear_prepare_hook_if_unhandled();
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
+                    return Err(io::Error::other(
                         "no transport: enable the `net` feature or inject one via LaunchOptions::with_transport",
                     ));
                 }
