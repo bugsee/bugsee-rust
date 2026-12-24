@@ -2,7 +2,7 @@
 # Runs, on a developer's Mac, everything CI used to run on hosted macOS runners.
 #
 #   scripts/ci-macos.sh                     all sections
-#   scripts/ci-macos.sh --quick             skip release builds and the desktop sample
+#   scripts/ci-macos.sh --quick             skip release builds, the desktop sample and the feature tests
 #   scripts/ci-macos.sh --section <name>    one section: workspace | private-api | ios | sample
 #                                           (repeatable)
 #   scripts/ci-macos.sh --help

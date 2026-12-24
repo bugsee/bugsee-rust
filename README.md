@@ -103,7 +103,7 @@ macOS and iOS are verified locally with `scripts/ci-macos.sh` before merge:
 
 ```sh
 scripts/ci-macos.sh                  # everything CI used to run on macOS
-scripts/ci-macos.sh --quick          # skip release builds and the desktop sample
+scripts/ci-macos.sh --quick          # skip release builds, the desktop sample and the feature tests
 scripts/ci-macos.sh --section ios    # one of: workspace, private-api, ios, sample
 ```
 

@@ -73,6 +73,13 @@ jobs:
       - name: Lint with the out-of-process feature
         run: cargo clippy -p bugsee -p bugsee-monitor --features bugsee/out-of-process --all-targets -- -D warnings
 
+      # Lints only see the code the active cfg selects, and so only the active
+      # features: the other combinations run on Linux in the `features` job, but
+      # Windows-only code needs its own pass without the default features.
+      - name: Lint without the default features
+        if: matrix.os == 'windows-latest'
+        run: cargo clippy -p bugsee --no-default-features --all-targets -- -D warnings
+
       # Shipped builds are optimised, and the handler's stack footprint is what
       # decides whether a small alternate stack is enough; debug needs about twice
       # as much. Run the signal-handler suite in release too.

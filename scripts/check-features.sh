@@ -29,8 +29,13 @@ for f in "${lint_sets[@]}"; do
   cargo clippy -p bugsee --no-default-features --features "$f" --all-targets -- -D warnings
 done
 
-echo "=== clippy: crates that depend on bugsee without its defaults"
-cargo clippy -p bugsee-log -p bugsee-tracing -p bugsee-reqwest --all-targets -- -D warnings
+# Their dev-dependency on `bugsee` has the defaults on and cargo merges it into the
+# normal one under --all-targets, so only the library can be linted without them,
+# and one crate at a time so none leaks its features into another.
+for p in bugsee-log bugsee-tracing bugsee-reqwest; do
+  echo "=== clippy: $p library (bugsee without its defaults)"
+  cargo clippy -p "$p" --lib -- -D warnings
+done
 
 [ "$lint_only" = 1 ] && exit 0
 
