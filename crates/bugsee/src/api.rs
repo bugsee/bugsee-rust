@@ -148,9 +148,8 @@ impl Bugsee {
         check_fork();
         // Threads the SDK starts below (and later, and in a fork child) prepare
         // themselves for stack-overflow capture; see `Bugsee::prepare_current_thread`.
-        // (Turned off below, once the launch knows whether a handler is installed; a
-        // launch that fails leaves what it set here, which costs later SDK threads
-        // an unused stack at worst.)
+        // (Settled below, once the launch knows whether a handler is installed; a
+        // launch that fails clears it again unless a handler remains.)
         #[cfg(feature = "native")]
         if options.crash_signals.resolve() != crate::CrashSignals::NONE {
             bugsee_core::thread::set_prepare_hook(Some(bugsee_native::prepare_current_thread));
@@ -217,6 +216,8 @@ impl Bugsee {
                 }
                 #[cfg(not(feature = "net"))]
                 {
+                    #[cfg(feature = "native")]
+                    clear_prepare_hook_if_unhandled();
                     return Err(io::Error::new(
                         io::ErrorKind::Other,
                         "no transport: enable the `net` feature or inject one via LaunchOptions::with_transport",
@@ -1608,6 +1609,7 @@ fn revive_after_fork(epoch: u64) {
         if recorder.storage_mode() == StorageMode::Disk {
             if let Ok(handler) = install_native(recorder.crash_info_path(), info.crash_signals) {
                 *NATIVE.lock() = Some(handler);
+                bugsee_core::thread::set_prepare_hook(Some(bugsee_native::prepare_current_thread));
             }
         }
         // The inherited hook only makes sense while a handler is installed.
