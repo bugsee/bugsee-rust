@@ -137,6 +137,9 @@ mod signal_name_tests {
             (libc::SIGILL, "SIGILL"),
             (libc::SIGFPE, "SIGFPE"),
             (libc::SIGTRAP, "SIGTRAP"),
+            (libc::SIGSYS, "SIGSYS"),
+            (libc::SIGQUIT, "SIGQUIT"),
+            (libc::SIGPIPE, "SIGPIPE"),
         ] {
             assert_eq!(signal_name(sig), name);
         }

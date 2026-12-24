@@ -101,11 +101,29 @@ pub fn signal_name(number: i32) -> &'static str {
     signal_name_for(number, bsd)
 }
 
+/// The number `SIGSYS` has where `apple` selects the family: 12 on Apple/BSD, and
+/// on Linux/Android the platform's own (31 on most, 12 on mips, which numbers its
+/// signals the BSD way).
+fn sigsys_number(apple: bool) -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if !apple {
+        return libc::SIGSYS;
+    }
+    if apple {
+        12
+    } else {
+        31
+    }
+}
+
 /// [`signal_name`] with the numbering family explicit: `bsd` selects the
 /// Apple/BSD numbering (`SIGBUS` is `10`), otherwise the Linux/Windows one
 /// (`SIGBUS` is `7`).
 pub fn signal_name_for(number: i32, bsd: bool) -> &'static str {
     match number {
+        // `SIGQUIT` and `SIGPIPE` have one number everywhere; `SIGSYS` is 12 on
+        // Apple/BSD (where 31 is `SIGUSR2`) and 31 on Linux (where 12 is `SIGUSR2`).
+        3 => "SIGQUIT",
         4 => "SIGILL",
         5 => "SIGTRAP",
         6 => "SIGABRT",
@@ -113,6 +131,9 @@ pub fn signal_name_for(number: i32, bsd: bool) -> &'static str {
         8 => "SIGFPE",
         10 if bsd => "SIGBUS",
         11 => "SIGSEGV",
+        12 if bsd => "SIGSYS",
+        13 => "SIGPIPE",
+        31 if !bsd => "SIGSYS",
         _ => "UNKNOWN",
     }
 }
@@ -264,6 +285,12 @@ pub fn signal_code_name_for(number: i32, code: i32, apple: bool) -> Option<&'sta
             8 => Some("FPE_FLTSUB"),
             _ => None,
         },
+        // `SIGSYS` (12 on Apple/BSD, 31 on Linux/Android, where 12 is `SIGUSR2`).
+        n if n == sigsys_number(apple) => match code {
+            1 if !apple => Some("SYS_SECCOMP"),
+            2 if !apple => Some("SYS_USER_DISPATCH"),
+            _ => None,
+        },
         5 => match code {
             1 => Some("TRAP_BRKPT"),
             2 => Some("TRAP_TRACE"),
@@ -364,6 +391,39 @@ pub fn crash_cause(f: &FaultFacts) -> Option<&'static str> {
     // with `SI_KERNEL` and no address: a real fault, not a sent signal.
     if !apple && code == 0x80 && (number == 11 || number == bus) {
         return Some("invalid memory access");
+    }
+    // `SIGQUIT` means the same whoever sent it. `SIGPIPE` is a closed pipe unless its
+    // code says the process sent it: the kernel itself delivers it for a write to a
+    // closed pipe or socket (as `SI_USER` on Linux), so only a code that says
+    // "sent" tells otherwise.
+    if number == 13 {
+        // A write to a closed pipe is delivered by the kernel, which Linux and
+        // Darwin both give code 0. A signal that says it was sent (`raise` is
+        // `SI_TKILL` on Linux, an `SI_QUEUE`, or a Darwin `kill`'s `SI_USER`) was
+        // not that. A plain `kill` on Linux is `SI_USER` (0) as well: only the
+        // sender's pid could tell it apart, so it reads as the pipe.
+        let by_sender = if apple { code >= 0x1_0001 } else { code < 0 };
+        return Some(if by_sender {
+            "SIGPIPE sent to the process"
+        } else {
+            "write to a closed pipe or socket"
+        });
+    }
+    if number == 3 {
+        return Some("quit signal received");
+    }
+    let sys = sigsys_number(apple);
+    if number == sys {
+        // A `seccomp` filter's trap says so by its code. Elsewhere a `SIGSYS` that
+        // was not sent is a system call the kernel rejected (Darwin gives a missing
+        // one code 0, the same as `raise`, so a sent one cannot be told apart there).
+        return match (apple, code) {
+            (false, 1) => Some("system call blocked by a seccomp filter"),
+            (false, 2) => Some("system call intercepted by user dispatch"),
+            (false, _) if sent => None,
+            (true, c) if c >= 0x1_0001 => None,
+            _ => Some("bad system call"),
+        };
     }
     if sent {
         return None;
@@ -580,6 +640,92 @@ mod tests {
             assert_eq!(cause(&f(11, 0, 0, 0)), None);
         }
         assert_eq!(cause(&f(0, 0, 0, 0)), None);
+    }
+
+    #[test]
+    fn the_optional_signals_are_named_in_both_numbering_families() {
+        // The number the host calls SIGSYS where it is not Apple, and one that is not.
+        let sys = expected_linux_sigsys();
+        let not_sys = if sys == 31 { 12 } else { 31 };
+        for bsd in [false, true] {
+            assert_eq!(signal_name_for(3, bsd), "SIGQUIT");
+            assert_eq!(signal_name_for(13, bsd), "SIGPIPE");
+        }
+        // 12 and 31 swap meaning between the families: never confuse them.
+        assert_eq!(signal_name_for(31, false), "SIGSYS"); // the name table is by family
+        assert_eq!(signal_name_for(12, true), "SIGSYS");
+        assert_eq!(signal_name_for(12, false), "UNKNOWN");
+        assert_eq!(signal_name_for(31, true), "UNKNOWN");
+        assert_eq!(signal_code_name_for(sys, 1, false), Some("SYS_SECCOMP"));
+        assert_eq!(
+            signal_code_name_for(sys, 2, false),
+            Some("SYS_USER_DISPATCH")
+        );
+        assert_eq!(signal_code_name_for(sys, 0, false), Some("SI_USER"));
+        assert_eq!(signal_code_name_for(12, 0, true), None);
+        assert_eq!(signal_code_name_for(not_sys, 1, false), None);
+    }
+
+    /// What the platform calls `SIGSYS` where it is not Apple: the OS's own number on
+    /// Linux and Android (12 on mips), 31 elsewhere.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn expected_linux_sigsys() -> i32 {
+        libc::SIGSYS
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn expected_linux_sigsys() -> i32 {
+        31
+    }
+
+    #[test]
+    fn optional_signal_causes() {
+        let sys = expected_linux_sigsys();
+        let f = |number, code| FaultFacts {
+            number,
+            code,
+            ..FaultFacts::default()
+        };
+        // The kernel delivers SIGPIPE as `SI_USER` on Linux: still a broken pipe.
+        assert_eq!(
+            crash_cause(&f(13, 0)),
+            Some("write to a closed pipe or socket")
+        );
+        // One the process sent itself (`raise`, a queued one, a Darwin `kill`) is
+        // described as sent, never as a failed write.
+        let sent = if cfg!(target_vendor = "apple") {
+            0x1_0001
+        } else {
+            -6
+        };
+        assert_eq!(
+            crash_cause(&f(13, sent)),
+            Some("SIGPIPE sent to the process")
+        );
+        if !cfg!(target_vendor = "apple") {
+            assert_eq!(crash_cause(&f(13, -1)), Some("SIGPIPE sent to the process"));
+        }
+        assert_eq!(crash_cause(&f(3, 0)), Some("quit signal received"));
+        if cfg!(target_vendor = "apple") {
+            assert_eq!(sigsys_number(true), 12);
+        } else {
+            assert_eq!(sigsys_number(false), expected_linux_sigsys());
+        }
+        if cfg!(target_vendor = "apple") {
+            assert_eq!(crash_cause(&f(12, 0)), Some("bad system call"));
+            assert_eq!(crash_cause(&f(12, 0x1_0001)), None);
+        } else {
+            assert_eq!(
+                crash_cause(&f(sys, 1)),
+                Some("system call blocked by a seccomp filter")
+            );
+            assert_eq!(
+                crash_cause(&f(sys, 2)),
+                Some("system call intercepted by user dispatch")
+            );
+            // Sent with `kill` or `tkill`: nothing to say about a syscall.
+            assert_eq!(crash_cause(&f(sys, 0)), None);
+            assert_eq!(crash_cause(&f(sys, -6)), None);
+        }
     }
 
     #[test]

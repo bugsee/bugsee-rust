@@ -147,7 +147,8 @@ impl LaunchOptions {
     }
 
     /// Choose which native crash kinds the SDK intercepts (default
-    /// [`CrashSignals::DEFAULT`], which currently means every kind).
+    /// [`CrashSignals::DEFAULT`]: the six fault kinds, `ABRT` to `TRAP`, and
+    /// `SYS` on Unix).
     ///
     /// Leave out the kinds a host runtime uses itself, for example `SEGV` and
     /// `BUS` for a managed runtime that turns them into null-reference
@@ -156,14 +157,39 @@ impl LaunchOptions {
     /// native crash capture off, for a host that owns it; the SDK logs a warning.
     ///
     /// `DEFAULT` counts only when it is the sole bit set, bits for kinds the SDK
-    /// does not support yet are dropped (so `ALL` means every kind supported today,
-    /// and more as they are added), and a non-zero value with no supported bit
-    /// means every supported kind. See [`CrashSignals::resolve`]. The set is fixed once the handler is installed
+    /// does not support yet are dropped (so `ALL` means every default kind supported
+    /// today, and more as they are added; it leaves out the opt-in `QUIT` and
+    /// `PIPE`), and a non-zero value with no supported bit means every default
+    /// kind. A value that names only kinds with no meaning on the platform (`SYS`
+    /// alone on Windows) selects nothing there, like `NONE`. See
+    /// [`CrashSignals::resolve`]. The set is fixed once the handler is installed
     /// and it cannot be changed while the SDK is running; a new set takes effect
     /// only on a launch after the SDK was stopped.
     ///
     /// On Apple platforms memory-protection faults (a stack overflow, a write to
     /// read-only memory) arrive as `SIGBUS`: select `SEGV | BUS` together there.
+    ///
+    /// `SYS` (`SIGSYS`, Unix only) is in the default set. It is raised for a system
+    /// call a `seccomp` filter traps (and, on Apple, a call that does not exist); the
+    /// SDK does not install over another handler for it, which means a sandbox owns
+    /// the signal (on Android it chains to the platform's crash dumper instead). `SECCOMP_RET_KILL_PROCESS` ends the
+    /// process, and `SECCOMP_RET_KILL_THREAD` the calling thread, with `SIGSYS`
+    /// before any handler runs, so no in-process code can record those; they are
+    /// visible only as an exit status to a parent.
+    ///
+    /// `QUIT` (`SIGQUIT`) and `PIPE` (`SIGPIPE`) are opt-in (`CrashSignals::ALL |
+    /// CrashSignals::PIPE`, say): they are not in `DEFAULT` or `ALL`. A runtime often
+    /// owns `SIGQUIT` for thread dumps (the JVM, Mono, Go; `QUIT` is ignored on
+    /// Android, where ART owns it), and Rust's standard library sets `SIGPIPE` to
+    /// `SIG_IGN` before `main`, so `PIPE` only takes effect in a host that keeps or
+    /// restores the default action (a C or C++ program, or an interpreter embedding
+    /// the SDK through the C ABI). For all three, a signal whose disposition is
+    /// `SIG_IGN` when the SDK installs is left ignored, and a handler already
+    /// installed for `QUIT` or `PIPE` is chained to: that costs a small crash-marker
+    /// write and delete for every such signal, so an opt-in `PIPE` in a server that
+    /// takes many broken-pipe signals pays it each time.
+    /// A host handler that ends the process from inside itself (`_exit`, `exit`) leaves the crash marker the SDK wrote before calling it, so the next launch reports a crash: a host that uses QUIT or PIPE for a graceful shutdown by exiting in its handler should not select them. The three have no effect
+    /// on Windows. There is no `SIGHUP` kind.
     ///
     /// Leaving out `ABRT` also means the `abort()` that ends a stack overflow
     /// handled by Rust's own handler is not seen. On Unix that overflow report can

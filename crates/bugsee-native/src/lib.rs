@@ -78,6 +78,16 @@
 //! nothing recorded, and with `ABRT` clear the CRT hooks are not installed. `NONE`
 //! installs nothing. See [`CrashSignals::resolve`] for the value rules.
 //!
+//! Three more kinds are optional signals on Unix and nothing on Windows: `SYS`
+//! (in the default set) and the opt-in `QUIT` and `PIPE`. None is installed over
+//! `SIG_IGN`; `SYS` is also left alone when any other handler already owns it (a
+//! sandbox; on Android the handler is the platform's crash dumper and is chained
+//! to), while `QUIT` and `PIPE` are chained to like the fault signals; `QUIT`
+//! is ignored on Android, where the runtime owns it. A `seccomp` kill action ends
+//! the process (`SECCOMP_RET_KILL_PROCESS`) or the calling thread
+//! (`SECCOMP_RET_KILL_THREAD`) with `SIGSYS` before any handler runs, which no
+//! in-process code can observe.
+//!
 //! # Supported platforms
 //!
 //! Linux, Android, macOS and Windows. Unix targets use the SDK's own signal
@@ -215,7 +225,7 @@ mod imp {
         ) -> std::io::Result<Box<dyn bugsee_native_api::BackendGuard>> {
             // `NONE` installs nothing at all (the facade does not even ask), so the
             // configured sinks and observers are never called.
-            let signals = config.crash_signals.resolve();
+            let signals = crate::effective_signals(config.crash_signals.resolve());
             if signals == CrashSignals::NONE {
                 return Ok(Box::new(NoopGuard));
             }
@@ -2610,23 +2620,155 @@ mod imp {
             AtomicI32, AtomicPtr, AtomicU16, AtomicU64, AtomicUsize, Ordering,
         };
 
-        const SIGNALS: [libc::c_int; 6] = [
+        /// The signals the SDK can take over. The first six are the faults; the
+        /// last three (`SYS`, `QUIT`, `PIPE`) are the optional ones, which are
+        /// skipped under the rules of [`yields_to_owner`].
+        const SIGNALS: [libc::c_int; 9] = [
             libc::SIGABRT,
             libc::SIGBUS,
             libc::SIGFPE,
             libc::SIGILL,
             libc::SIGSEGV,
             libc::SIGTRAP,
+            libc::SIGSYS,
+            libc::SIGQUIT,
+            libc::SIGPIPE,
         ];
         /// The `CrashSignals` bit that selects each entry of [`SIGNALS`], in order.
-        const SIGNAL_BITS: [u16; 6] = [
+        const SIGNAL_BITS: [u16; 9] = [
             CrashSignals::ABRT.bits(),
             CrashSignals::BUS.bits(),
             CrashSignals::FPE.bits(),
             CrashSignals::ILL.bits(),
             CrashSignals::SEGV.bits(),
             CrashSignals::TRAP.bits(),
+            CrashSignals::SYS.bits(),
+            CrashSignals::QUIT.bits(),
+            CrashSignals::PIPE.bits(),
         ];
+        /// Index of the first optional signal in [`SIGNALS`].
+        const FIRST_OPTIONAL: usize = 6;
+
+        /// Should the SDK leave signal `i` alone, given what owns it now?
+        ///
+        /// Only the optional signals ever yield; a fault signal is always taken
+        /// over and chained to, whatever owns it.
+        ///
+        /// * `SIG_IGN` (any optional signal): the application or its runtime asked
+        ///   for the signal to be ignored, which means the process survives it.
+        ///   Installing a handler would turn that into a recorded, fatal death (Rust
+        ///   sets `SIGPIPE` to `SIG_IGN` before `main` for exactly this reason).
+        /// * `SIGSYS` with any handler other than the default: a sandbox or a
+        ///   runtime owns it. A `seccomp` trap handler emulates or diagnoses the
+        ///   blocked call and resumes, and it expects to run first, with its own
+        ///   register edits intact; chaining through us would only add a recorded
+        ///   "fault" that is retracted again. So it is skipped, not chained.
+        ///   Android is the exception for ONE handler: from API 26 its system linker
+        ///   puts the platform's crash dumper on `SIGSYS` (with the fault signals) in
+        ///   every process, and `SIGSYS` is chained to that like the faults are (this is
+        ///   also where the app `seccomp` policy raises `SIGSYS`, so skipping it
+        ///   would defeat the bit). Any other handler, an app's own `seccomp` trap
+        ///   handler included, is skipped as everywhere else.
+        ///
+        /// `SIGQUIT` and `SIGPIPE` with a handler are NOT skipped: they are chained
+        /// to like the fault signals (the SDK records, calls the handler, and drops
+        /// the record if the process lives), so a runtime's thread-dump or
+        /// broken-pipe handler keeps working.
+        fn yields_to_owner(i: usize, cur: &libc::sigaction) -> bool {
+            if i < FIRST_OPTIONAL {
+                return false;
+            }
+            let h = cur.sa_sigaction;
+            h == libc::SIG_IGN
+                || (SIGNALS[i] == libc::SIGSYS && h != libc::SIG_DFL && !is_platform_dumper(h))
+        }
+
+        /// Is `handler` the platform's own crash dumper rather than an app's?
+        ///
+        /// Only Android answers yes: from API 26 the system linker puts its dumper
+        /// on `SIGSYS` (beside the fault signals) in every process, and the handler
+        /// lives in the linker's own image (before API 26 nothing is installed for
+        /// `SIGSYS`, so there is nothing to ask). `SIGSYS` is chained to that like
+        /// the faults are (this is also where the app `seccomp` policy raises
+        /// `SIGSYS`). A handler from anywhere else, an app's own `seccomp` trap
+        /// handler included, is not the platform's and is left alone.
+        ///
+        /// The linker is identified by its load address (`AT_BASE`, the program
+        /// interpreter's base) and the `PT_LOAD` ranges of the ELF image there, not
+        /// by `dladdr`, which knows nothing about the linker's own image. If the
+        /// image cannot be read the answer is no, which errs toward not touching the
+        /// signal (the platform still writes its own report).
+        fn is_platform_dumper(handler: usize) -> bool {
+            #[cfg(target_os = "android")]
+            {
+                // The ELF header up to the program-header fields (libc does not export
+                // it for Android).
+                #[cfg(target_pointer_width = "64")]
+                #[repr(C)]
+                struct Ehdr {
+                    e_ident: [u8; 16],
+                    e_type: u16,
+                    e_machine: u16,
+                    e_version: u32,
+                    e_entry: u64,
+                    e_phoff: u64,
+                    e_shoff: u64,
+                    e_flags: u32,
+                    e_ehsize: u16,
+                    e_phentsize: u16,
+                    e_phnum: u16,
+                }
+                #[cfg(target_pointer_width = "32")]
+                #[repr(C)]
+                struct Ehdr {
+                    e_ident: [u8; 16],
+                    e_type: u16,
+                    e_machine: u16,
+                    e_version: u32,
+                    e_entry: u32,
+                    e_phoff: u32,
+                    e_shoff: u32,
+                    e_flags: u32,
+                    e_ehsize: u16,
+                    e_phentsize: u16,
+                    e_phnum: u16,
+                }
+                #[cfg(target_pointer_width = "64")]
+                type Phdr = libc::Elf64_Phdr;
+                #[cfg(target_pointer_width = "32")]
+                type Phdr = libc::Elf32_Phdr;
+                // SAFETY: `AT_BASE` is the address the kernel mapped the interpreter
+                // at, whose first page holds its ELF header and program headers (the
+                // first `PT_LOAD` maps the file from offset 0). Checked for the ELF
+                // magic before anything else is read; runs at install only.
+                unsafe {
+                    let base = libc::getauxval(libc::AT_BASE) as usize;
+                    if base == 0 {
+                        return false;
+                    }
+                    let eh = &*(base as *const Ehdr);
+                    if eh.e_ident[..4] != *b"\x7fELF"
+                        || eh.e_phentsize as usize != core::mem::size_of::<Phdr>()
+                    {
+                        return false;
+                    }
+                    let ph = (base + eh.e_phoff as usize) as *const Phdr;
+                    (0..eh.e_phnum as usize).any(|i| {
+                        let p = &*ph.add(i);
+                        let start = base.wrapping_add(p.p_vaddr as usize);
+                        p.p_type == libc::PT_LOAD
+                            && handler >= start
+                            && handler - start < p.p_memsz as usize
+                    })
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = handler;
+                false
+            }
+        }
+
         /// Which entries of [`SIGNALS`] the SDK has taken over and not handed back:
         /// `PREVIOUS` is valid for these. Written under `STATE`; read by the crash path.
         static ARMED_MASK: AtomicU16 = AtomicU16::new(0);
@@ -2657,7 +2799,7 @@ mod imp {
         /// handler we called" rather than a fresh signal on a reused stack.
         const NESTED_WINDOW: usize = 1 << 20;
 
-        struct Previous(UnsafeCell<MaybeUninit<[libc::sigaction; 6]>>);
+        struct Previous(UnsafeCell<MaybeUninit<[libc::sigaction; SIGNALS.len()]>>);
         // SAFETY: each entry is written by `install` (read with `sigaction(NULL)`
         // and stored before the handler is installed for its signal, and rewritten
         // only when the saved disposition really changed), and only read by the
@@ -2847,6 +2989,15 @@ mod imp {
         unsafe fn is_sent(info: *const libc::siginfo_t, uc: *const libc::c_void) -> bool {
             // SAFETY: per the contract.
             let code = unsafe { (*info).si_code };
+            // `SIGQUIT` and `SIGPIPE` are never a fault of the interrupted
+            // instruction: a terminal's Ctrl-\ arrives with a kernel code (`SI_KERNEL`
+            // on Linux) and a broken pipe with whatever the kernel gives it, so the
+            // code says nothing. They count as sent: the host's handler returning
+            // is the end of them, never a retry that faults again.
+            // SAFETY: per the contract.
+            if matches!(unsafe { (*info).si_signo }, libc::SIGQUIT | libc::SIGPIPE) {
+                return true;
+            }
             #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
             {
                 // SAFETY: per the contract.
@@ -3146,6 +3297,7 @@ mod imp {
                 libc::sigemptyset(&mut sa.sa_mask);
                 sa.sa_sigaction = handler as *const () as usize;
                 sa.sa_flags = libc::SA_ONSTACK | libc::SA_SIGINFO;
+                let base_flags = sa.sa_flags;
                 let before = ARMED_MASK.load(Ordering::Acquire);
                 let selected_before = SELECTED_MASK.load(Ordering::Acquire);
                 let mut now = before;
@@ -3158,10 +3310,6 @@ mod imp {
                     if mask & bit == 0 || before & bit != 0 {
                         continue;
                     }
-                    // Selected before it is armed: the handler cannot run for this
-                    // signal until the call below installs it, and from then on a
-                    // fault must be recorded, not passed on. (Rolled back on failure.)
-                    SELECTED_MASK.fetch_or(bit, Ordering::AcqRel);
                     // Save the disposition to chain to BEFORE installing ours: the
                     // kernel installs the new handler before it copies the old one
                     // out, so letting `sigaction` fill the slot leaves a window in
@@ -3172,7 +3320,27 @@ mod imp {
                     let mut cur: libc::sigaction = core::mem::zeroed();
                     libc::sigaction(*sig, core::ptr::null(), &mut cur);
                     let filled = FILLED_MASK.load(Ordering::Acquire) & bit != 0;
-                    if cur.sa_sigaction == handler as *const () as usize && filled {
+                    let ours = cur.sa_sigaction == handler as *const () as usize && filled;
+                    // An optional signal something else already owns is not ours to
+                    // take: never selected, never armed, never touched.
+                    if !ours && yields_to_owner(i, &cur) {
+                        continue;
+                    }
+                    // Selected before it is armed: the handler cannot run for this
+                    // signal until the call below installs it, and from then on a
+                    // fault must be recorded, not passed on. (Rolled back on failure.)
+                    SELECTED_MASK.fetch_or(bit, Ordering::AcqRel);
+                    // The optional signals arrive asynchronously and interrupt
+                    // blocking calls, so the chained host's `SA_RESTART` is kept:
+                    // without it a `read` or `accept` its handler would have
+                    // restarted fails with `EINTR` once we sit in front of it.
+                    sa.sa_flags = base_flags
+                        | if i >= FIRST_OPTIONAL {
+                            cur.sa_flags & libc::SA_RESTART
+                        } else {
+                            0
+                        };
+                    if ours {
                         // Already ours (a host that sat on top put it back): keep
                         // the saved disposition, or the handler would chain to
                         // itself.
@@ -3183,6 +3351,18 @@ mod imp {
                         }
                         let mut old: libc::sigaction = core::mem::zeroed();
                         if libc::sigaction(*sig, &sa, &mut old) == 0 {
+                            // Something took the signal between the read above and
+                            // this call (a sandbox starting on another thread):
+                            // put it back, and stay out of it. The slot is pointed at the
+                            // owner before the restore, which narrows the window in
+                            // which a signal that reaches us is judged against the stale
+                            // default; `sigaction` cannot close it entirely.
+                            if !same_disposition(&old, &cur) && yields_to_owner(i, &old) {
+                                *prev.add(i) = old;
+                                libc::sigaction(*sig, &old, core::ptr::null_mut());
+                                SELECTED_MASK.fetch_and(!bit, Ordering::AcqRel);
+                                continue;
+                            }
                             installed |= bit;
                             if !same_disposition(&old, &*prev.add(i)) {
                                 *prev.add(i) = old;
@@ -3893,6 +4073,155 @@ mod imp {
             }
         }
 
+        /// One entry per thread that is inside a host handler called for `SIGQUIT` or
+        /// `SIGPIPE`: who, which signal, and where a token lives on that call's
+        /// stack frame. The token is how a stale entry (a host that left its handler
+        /// by `siglongjmp`, so the entry was never cleared) is told from a live one:
+        /// the frame it names has been reused, so the token is gone.
+        struct AsyncHostSlot {
+            tid: AtomicI32,
+            sig: AtomicI32,
+            frame: AtomicUsize,
+            token: AtomicU64,
+        }
+        const ASYNC_HOST_SLOTS: usize = 16;
+        static ASYNC_HOST: [AsyncHostSlot; ASYNC_HOST_SLOTS] = [const {
+            AsyncHostSlot {
+                tid: AtomicI32::new(0),
+                sig: AtomicI32::new(0),
+                frame: AtomicUsize::new(0),
+                token: AtomicU64::new(0),
+            }
+        }; ASYNC_HOST_SLOTS];
+        static ASYNC_TOKENS: AtomicU64 = AtomicU64::new(1);
+
+        /// Is this `SIGQUIT`/`SIGPIPE` delivered while this thread is inside the
+        /// host handler that [`call_async_host`] is running for the same signal,
+        /// above the current stack pointer, with its token intact? That happens when
+        /// the host asked for `SA_NODEFER` (or unblocked it) and raised it again from
+        /// its own handler: the nested entry belongs to the host.
+        #[inline(never)]
+        fn async_reentered(tid: i32, sig: libc::c_int, sp: usize) -> bool {
+            ASYNC_HOST.iter().any(|slot| {
+                if slot.tid.load(Ordering::Acquire) != tid
+                    || slot.sig.load(Ordering::Acquire) != sig
+                {
+                    return false;
+                }
+                let frame = slot.frame.load(Ordering::Acquire);
+                // SAFETY: the address is probed with the kernel before it is read
+                // (a stale entry's stack may be gone: its thread exited), so the read
+                // cannot fault. It is a best-effort test, not a proof: a stale entry (a host that left
+                // by `siglongjmp`) is excluded by position when the next signal runs
+                // at the same depth or shallower, and by its token when the stack
+                // has been reused; one left untouched far above a much deeper later
+                // signal can still read as live (a thread with no alternate stack).
+                // That is the existing `siglongjmp` limit: such a signal goes to the
+                // host without being recorded, as it already was.
+                frame != 0
+                    && sp < frame
+                    && frame - sp < NESTED_WINDOW
+                    && unsafe { !unreadable(frame) && !unreadable(frame + 7) }
+                    && unsafe { core::ptr::read_volatile(frame as *const u64) }
+                        == slot.token.load(Ordering::Acquire)
+            })
+        }
+
+        /// Run a saved `SIGQUIT`/`SIGPIPE` handler as the kernel would have: its
+        /// `sa_mask` blocked, the signal itself let through again when it asked for
+        /// `SA_NODEFER`, and the mask put back afterwards. (The fault signals keep
+        /// the plain `call_host` path.)
+        #[inline(never)]
+        unsafe fn run_async_host(
+            prev: &libc::sigaction,
+            sig: libc::c_int,
+            info: *mut libc::siginfo_t,
+            uc: *mut libc::c_void,
+        ) {
+            // SAFETY: `prev.sa_sigaction` was a valid handler of the recorded kind
+            // when saved; the other calls are async-signal-safe.
+            unsafe {
+                let mut saved: libc::sigset_t = core::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, &prev.sa_mask, &mut saved);
+                if prev.sa_flags & libc::SA_NODEFER != 0
+                    && libc::sigismember(&prev.sa_mask, sig) != 1
+                {
+                    let mut unblock: libc::sigset_t = core::mem::zeroed();
+                    libc::sigemptyset(&mut unblock);
+                    libc::sigaddset(&mut unblock, sig);
+                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &unblock, core::ptr::null_mut());
+                }
+                if prev.sa_flags & libc::SA_SIGINFO != 0 {
+                    let f: unsafe extern "C" fn(
+                        libc::c_int,
+                        *mut libc::siginfo_t,
+                        *mut libc::c_void,
+                    ) = core::mem::transmute(prev.sa_sigaction);
+                    f(sig, info, uc);
+                } else {
+                    let f: unsafe extern "C" fn(libc::c_int) =
+                        core::mem::transmute(prev.sa_sigaction);
+                    f(sig);
+                }
+                libc::pthread_sigmask(libc::SIG_SETMASK, &saved, core::ptr::null_mut());
+            }
+        }
+
+        /// The `SIGQUIT`/`SIGPIPE` counterpart of [`call_host`]: they are never a
+        /// fault (the outcome is always `Unknown`), so there is nothing to record
+        /// for a nested abort and no register state to compare; what it adds is the
+        /// registration that lets [`async_reentered`] recognise a re-entry.
+        #[inline(never)]
+        unsafe fn call_async_host(
+            prev: &libc::sigaction,
+            tid: i32,
+            sig: libc::c_int,
+            info: *mut libc::siginfo_t,
+            uc: *mut libc::c_void,
+        ) -> HostOutcome {
+            // The frame token this call's entry points at.
+            let token = ASYNC_TOKENS.fetch_add(1, Ordering::Relaxed);
+            let frame = token;
+            let frame_addr = core::ptr::addr_of!(frame) as usize;
+            // An entry of this thread for this signal is stale (a host that left by
+            // `siglongjmp`; a live one never gets here, it is re-entered): reuse it.
+            let slot = ASYNC_HOST
+                .iter()
+                .find(|s| {
+                    s.tid.load(Ordering::Acquire) == tid && s.sig.load(Ordering::Acquire) == sig
+                })
+                .or_else(|| {
+                    ASYNC_HOST.iter().find(|s| {
+                        s.tid
+                            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    })
+                });
+            if let Some(slot) = slot {
+                slot.sig.store(sig, Ordering::Release);
+                slot.token.store(token, Ordering::Release);
+                slot.frame.store(frame_addr, Ordering::Release);
+            }
+            // SAFETY: see `run_async_host`.
+            unsafe {
+                if prev.sa_flags & libc::SA_RESETHAND != 0 {
+                    let mut dfl: libc::sigaction = core::mem::zeroed();
+                    dfl.sa_sigaction = libc::SIG_DFL;
+                    libc::sigemptyset(&mut dfl.sa_mask);
+                    libc::sigaction(sig, &dfl, core::ptr::null_mut());
+                }
+                run_async_host(prev, sig, info, uc);
+            }
+            // Keep `frame` alive to here.
+            let _ = core::hint::black_box(&frame);
+            if let Some(slot) = slot {
+                slot.frame.store(0, Ordering::Release);
+                slot.sig.store(0, Ordering::Release);
+                slot.tid.store(0, Ordering::Release);
+            }
+            HostOutcome::Unknown
+        }
+
         /// Call the previous handler the way the kernel would have. Reports whether
         /// it demonstrably did NOTHING about the fault — the saved registers
         /// are unchanged and the faulting address is still unreadable — so the
@@ -3965,7 +4294,11 @@ mod imp {
                 }
                 // A signal that was only sent is swallowed by doing nothing, and a
                 // breakpoint resumes after itself: neither refaults.
-                if is_sent(info, uc) || sig == libc::SIGTRAP || before.len == 0 {
+                // A trapped system call is not retried either: the call just returns.
+                if is_sent(info, uc)
+                    || matches!(sig, libc::SIGTRAP | libc::SIGSYS)
+                    || before.len == 0
+                {
                     return HostOutcome::Unknown;
                 }
                 let after = snapshot(uc);
@@ -4226,9 +4559,18 @@ mod imp {
             };
             // SAFETY (the calls below): async-signal-safe, on kernel-provided
             // `info`/`uc` and leaked, process-lifetime statics.
+            // `SIGQUIT` and `SIGPIPE` are not faults of this thread: a host may
+            // handle them, so wherever we cannot record one they are passed on to
+            // whoever owned them, which ends the process only if that was the
+            // default action.
+            let async_sig = matches!(sig, libc::SIGQUIT | libc::SIGPIPE);
             if ARMED.load(Ordering::Acquire) == 0 {
                 // Uninstalled while a signal was in flight.
-                unsafe { die_of(sig, info) };
+                if async_sig {
+                    unsafe { pass_through(idx, sig, info, uc) };
+                } else {
+                    unsafe { die_of(sig, info) };
+                }
                 return;
             }
             if SELECTED_MASK.load(Ordering::Acquire) & SIGNAL_BITS[idx] == 0 {
@@ -4238,9 +4580,33 @@ mod imp {
                 unsafe { pass_through(idx, sig, info, uc) };
                 return;
             }
+            // The host's handler (called with the signal let through again when it
+            // asked for `SA_NODEFER`) raised the same signal again from inside: that
+            // is the host's own business, so it goes straight back to it.
+            // The handler's own frame is the reference point: a live entry's frame is
+            // always above it, while one left at the same depth by a host that left
+            // by `siglongjmp` is below it, and so excluded by position alone.
+            if async_sig && async_reentered(tid, sig, core::ptr::addr_of!(tid) as usize) {
+                let prev = unsafe {
+                    &*(*PREVIOUS.0.get())
+                        .as_ptr()
+                        .cast::<libc::sigaction>()
+                        .add(idx)
+                };
+                if prev.sa_sigaction != libc::SIG_DFL && prev.sa_sigaction != libc::SIG_IGN {
+                    unsafe { run_async_host(prev, sig, info, uc) };
+                } else {
+                    unsafe { pass_through(idx, sig, info, uc) };
+                }
+                return;
+            }
             // A fault while WE are writing the marker: nothing more can be done.
             if WRITER.holds_latch(tid) {
-                unsafe { die_of(sig, info) };
+                if async_sig {
+                    unsafe { pass_through(idx, sig, info, uc) };
+                } else {
+                    unsafe { die_of(sig, info) };
+                }
                 return;
             }
             // A SIGABRT inside the host handler we called is, nearly always, that
@@ -4289,7 +4655,9 @@ mod imp {
                 unsafe { die_of(sig, info) };
                 return;
             }
-            let outcome = if h != libc::SIG_IGN {
+            let outcome = if h != libc::SIG_IGN && async_sig {
+                unsafe { call_async_host(prev, tid, sig, info, uc) }
+            } else if h != libc::SIG_IGN {
                 unsafe { call_host(prev, tid, sig, info, uc, regs, sinks, &t) }
             } else {
                 HostOutcome::Unknown
@@ -4338,6 +4706,43 @@ mod imp {
             // pins the one set this fault entered (a bounded, documented limit; the
             // design note allows at most one retained endpoint per such fault).
             sinks.leave();
+        }
+
+        #[cfg(test)]
+        mod async_host_tests {
+            use super::*;
+
+            /// A live entry (its frame still holds the token) is a re-entry; one the
+            /// stack has since reused (a host that left by `siglongjmp`) is not, so
+            /// a later real signal on the thread is recorded as usual.
+            #[test]
+            fn a_stale_entry_is_not_a_reentry() {
+                let tid = gettid();
+                let slot = &ASYNC_HOST[ASYNC_HOST_SLOTS - 1];
+                let mut frame = 0xABCD_u64;
+                let addr = core::ptr::addr_of_mut!(frame) as usize;
+                let here = 0u8;
+                // The checker's own frame is below this one, as in the handler.
+                let sp = (core::ptr::addr_of!(here) as usize).min(addr) - 64;
+                // The entry must sit above the checker's stack pointer: the test's
+                // own frame is, being further up the stack.
+                slot.sig.store(libc::SIGQUIT, Ordering::Release);
+                slot.token.store(0xABCD, Ordering::Release);
+                slot.frame.store(addr, Ordering::Release);
+                slot.tid.store(tid, Ordering::Release);
+                assert!(async_reentered(tid, libc::SIGQUIT, sp), "live entry");
+                assert!(!async_reentered(tid, libc::SIGPIPE, sp), "another signal");
+                assert!(
+                    !async_reentered(tid + 1, libc::SIGQUIT, sp),
+                    "another thread"
+                );
+                // The frame is reused: the token is gone.
+                // SAFETY: `frame` is a live local.
+                unsafe { core::ptr::write_volatile(&mut frame, 0x1234) };
+                assert!(!async_reentered(tid, libc::SIGQUIT, sp), "stale entry");
+                slot.tid.store(0, Ordering::Release);
+                slot.frame.store(0, Ordering::Release);
+            }
         }
     }
 
@@ -4548,6 +4953,24 @@ pub use bugsee_native_api::{
 
 use std::path::PathBuf;
 
+/// The part of a resolved selection that means something on this target.
+///
+/// `SYS`, `QUIT` and `PIPE` are POSIX signals: on Windows they are dropped (the
+/// six fault kinds keep their meaning). `QUIT` is dropped on Android too, where
+/// the runtime (ART) owns `SIGQUIT` for thread dumps and a handler of ours would
+/// compete with it. A selection that is left with nothing installs nothing, as
+/// `NONE` does; it is not widened to every kind the way a value with no
+/// supported bit is. The facade uses this to warn about such a selection.
+pub fn effective_signals(resolved: CrashSignals) -> CrashSignals {
+    #[cfg(windows)]
+    let bits = resolved.bits() & 0x3F;
+    #[cfg(target_os = "android")]
+    let bits = resolved.bits() & !CrashSignals::QUIT.bits();
+    #[cfg(not(any(windows, target_os = "android")))]
+    let bits = resolved.bits();
+    CrashSignals::from_bits(bits)
+}
+
 /// Keeps the native crash handler installed for its lifetime.
 pub struct NativeHandler {
     _guard: Box<dyn BackendGuard>,
@@ -4585,6 +5008,34 @@ mod backend_plumbing_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    /// What a resolved selection means on this target: the POSIX-only kinds vanish
+    /// on Windows (a selection of only those is empty, like `NONE`), `QUIT` on
+    /// Android, and nothing is dropped elsewhere.
+    #[test]
+    fn effective_signals_follow_the_target() {
+        let default = CrashSignals::DEFAULT.resolve();
+        let all_kinds = CrashSignals::from_bits(0xFFFF).resolve();
+        for only in [CrashSignals::SYS, CrashSignals::QUIT, CrashSignals::PIPE] {
+            let e = effective_signals(only.resolve());
+            if cfg!(windows) || (cfg!(target_os = "android") && only == CrashSignals::QUIT) {
+                assert_eq!(e, CrashSignals::NONE, "{only:?}");
+            } else {
+                assert_eq!(e, only, "{only:?}");
+            }
+        }
+        if cfg!(windows) {
+            assert_eq!(effective_signals(default).bits(), 0x3F);
+            assert_eq!(effective_signals(all_kinds).bits(), 0x3F);
+        } else {
+            assert_eq!(effective_signals(default), default);
+        }
+        assert_eq!(
+            effective_signals(all_kinds).contains(CrashSignals::QUIT),
+            !cfg!(any(windows, target_os = "android"))
+        );
+        assert_eq!(effective_signals(CrashSignals::NONE), CrashSignals::NONE);
+    }
 
     struct Recorded(Arc<AtomicBool>);
     impl BackendGuard for Recorded {}

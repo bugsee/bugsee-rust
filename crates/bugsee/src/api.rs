@@ -254,12 +254,17 @@ impl Bugsee {
         // Replace under a brief lock, then drop the OLD handler outside it.
         #[cfg(feature = "native")]
         {
-            let none = options.crash_signals.resolve() == crate::CrashSignals::NONE;
+            // What is left of the selection on this target: a value naming only
+            // kinds that mean nothing here (`SYS` alone on Windows, `QUIT` alone on
+            // Android) installs nothing, the same as `NONE`.
+            let none = bugsee_native::effective_signals(options.crash_signals.resolve())
+                == crate::CrashSignals::NONE;
             if none {
                 static WARNED: AtomicBool = AtomicBool::new(false);
                 bugsee_core::util::warn_once(
                     &WARNED,
-                    "crash signals are NONE; native crashes will not be reported",
+                    "crash signals are NONE, or name only kinds that do not apply on this \
+                     platform; native crashes will not be reported",
                 );
             }
             if !none && persistent {

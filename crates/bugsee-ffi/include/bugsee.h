@@ -96,6 +96,75 @@
 #define BUGSEE_STORAGE_MAY_BE_EPHEMERAL (1 << 3)
 
 /*
+ Crash kind for `bugsee_options_set_crash_signals`: `SIGABRT` (`abort()`; on
+ Windows the CRT abort, invalid-parameter, purecall and heap-corruption paths).
+ */
+#define BUGSEE_CRASH_SIGNAL_ABRT (1 << 0)
+
+/*
+ Crash kind: `SIGSEGV` (on Windows access violations and stack overflow).
+ */
+#define BUGSEE_CRASH_SIGNAL_SEGV (1 << 1)
+
+/*
+ Crash kind: `SIGBUS`. On Apple platforms memory-protection faults arrive as
+ `SIGBUS`, so select `SEGV | BUS` together there.
+ */
+#define BUGSEE_CRASH_SIGNAL_BUS (1 << 2)
+
+/*
+ Crash kind: `SIGILL`.
+ */
+#define BUGSEE_CRASH_SIGNAL_ILL (1 << 3)
+
+/*
+ Crash kind: `SIGFPE`.
+ */
+#define BUGSEE_CRASH_SIGNAL_FPE (1 << 4)
+
+/*
+ Crash kind: `SIGTRAP`.
+ */
+#define BUGSEE_CRASH_SIGNAL_TRAP (1 << 5)
+
+/*
+ Crash kind: `SIGSYS` (Unix only; part of the default set). A system call a
+ seccomp filter traps, or a call that does not exist (Apple). Not installed over
+ another handler for the signal (a sandbox owns it), or when it is ignored;
+ Android is the exception, where the platform's crash dumper is chained to.
+ `SECCOMP_RET_KILL_*` ends the process (or thread) with no handler run and
+ cannot be seen.
+ */
+#define BUGSEE_CRASH_SIGNAL_SYS (1 << 6)
+
+/*
+ Crash kind: `SIGQUIT` (Unix only; OPT IN: not part of the default set or of
+ `BUGSEE_CRASH_SIGNAL_ALL`). Runtimes use it for thread dumps: a handler already
+ installed is chained to, an ignored signal is left ignored, and the bit has no
+ effect on Android, where the runtime owns the signal.
+ */
+#define BUGSEE_CRASH_SIGNAL_QUIT (1 << 8)
+
+/*
+ Crash kind: `SIGPIPE` (Unix only; OPT IN: not part of the default set or of
+ `BUGSEE_CRASH_SIGNAL_ALL`). Rust's runtime ignores `SIGPIPE`, and many hosts
+ do, so this only takes effect where the signal still has its default action.
+ An ignored signal is left ignored; an installed handler is chained to.
+ */
+#define BUGSEE_CRASH_SIGNAL_PIPE (1 << 9)
+
+/*
+ Every default crash kind (everything but the opt-in `QUIT` and `PIPE`),
+ including kinds added later (0x7CFF). Add the opt-in kinds with `|`.
+ */
+#define BUGSEE_CRASH_SIGNAL_ALL 31999
+
+/*
+ "The SDK chooses": the default set. Counts only when it is the only bit set.
+ */
+#define BUGSEE_CRASH_SIGNAL_DEFAULT (1 << 15)
+
+/*
  Result of an FFI call. Callers must treat any value they do not know as an
  error: new codes may be added without an ABI version bump.
  */
@@ -270,11 +339,45 @@ BugseeStatus bugsee_options_set_app_package_id(BugseeOptions *options, const cha
  Native crash capture (signal / exception handlers). Default on. A managed
  host (JVM, V8, CLR, PHP) that owns native crash handling should turn it off.
 
+ On is the SDK's choice of kinds (`BUGSEE_CRASH_SIGNAL_DEFAULT`), off is none;
+ to choose kinds use `bugsee_options_set_crash_signals`. Whichever of the two
+ is called last wins.
+
  # Safety
  `options` must be a live handle from `bugsee_options_new` that no other
  thread is using (NULL is `INVALID_ARGUMENT`). Any non-zero `enabled` is true.
  */
 BugseeStatus bugsee_options_set_native_crash_capture(BugseeOptions *options, int32_t enabled);
+
+/*
+ Choose which native crash kinds the SDK intercepts: a bit set of the
+ `BUGSEE_CRASH_SIGNAL_*` values. Default: `BUGSEE_CRASH_SIGNAL_DEFAULT`, which
+ is the six fault kinds (ABRT, SEGV, BUS, ILL, FPE, TRAP) and SYS.
+
+ * `0` turns native crash capture off, like
+   `bugsee_options_set_native_crash_capture(options, 0)`. Leave out the kinds a
+   host runtime handles itself (SEGV and BUS for a managed runtime), or turn
+   capture off, when the host owns native crash handling.
+ * `BUGSEE_CRASH_SIGNAL_DEFAULT` counts only when it is the only bit set.
+   `BUGSEE_CRASH_SIGNAL_ALL` is every default kind; add the opt-in kinds
+   `BUGSEE_CRASH_SIGNAL_QUIT` and `BUGSEE_CRASH_SIGNAL_PIPE` with `|`.
+ * Bits the SDK does not know are dropped; a non-zero value left with no known
+   bit means the default set, so a typo never turns capture off.
+ * Values above 0xFFFF are `INVALID_ARGUMENT`.
+ * The optional kinds (SYS, QUIT, PIPE) are skipped when the signal is ignored
+   (`SIG_IGN`) at launch, SYS also when another handler owns it (on Android it
+   chains to the platform's crash dumper instead), and QUIT and PIPE chain to an
+   existing handler (a host handler that exits the process from inside itself
+   leaves the crash marker written before it was called, so such a host should
+   not select them). They have no effect on Windows, and QUIT none on Android.
+
+ The set is fixed once the SDK has launched.
+
+ # Safety
+ `options` must be a live handle from `bugsee_options_new` that no other
+ thread is using (NULL is `INVALID_ARGUMENT`).
+ */
+BugseeStatus bugsee_options_set_crash_signals(BugseeOptions *options, uint32_t signals);
 
 /*
  System telemetry sampling (battery, memory, network, ...). Default on.
