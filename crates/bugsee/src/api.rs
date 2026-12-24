@@ -39,8 +39,24 @@ use bugsee_core::runtime::StorageMode;
 // recorder (whose own locks rank after all of these). The fork `prepare` step
 // takes locks in this order, so it can never invert a caller.
 const RANK_REVIVING: u16 = 10;
+// The early-start slot sits between them: the fork revival (REVIVING) looks at
+// it, and it is held across a look at the recorder slot.
+const RANK_EARLY: u16 = 12;
 const RANK_RECORDER: u16 = 20;
 const RANK_RESOLUTION: u16 = 30;
+
+/// The state of the optional early start (see [`Bugsee::start_early`]).
+enum EarlySlot {
+    /// Nothing is started early.
+    Idle,
+    /// Crash capture is armed ahead of `launch`, writing into this session.
+    Armed(bugsee_core::early::EarlySession),
+    /// This many launches have taken the early session over (or found none) and
+    /// have not finished. Holds off an early start until the last has published
+    /// its recorder.
+    Launching(u32),
+}
+static EARLY: ForkMutex<EarlySlot> = ForkMutex::ranked(|| EarlySlot::Idle, RANK_EARLY);
 
 static RECORDER: ForkMutex<Option<Recorder>> = ForkMutex::ranked(|| None, RANK_RECORDER);
 static PAUSED: AtomicBool = AtomicBool::new(false);
@@ -121,43 +137,53 @@ impl Bugsee {
 
     /// Launch with explicit [`LaunchOptions`].
     ///
-    /// No crash handler is installed before this runs, so a crash earlier in the
-    /// process is not reported: call it as early as the host allows, ideally the
+    /// No crash handler is installed before this runs (unless
+    /// [`Bugsee::start_early`] armed them), so a crash earlier in the process is
+    /// not reported: call it as early as the host allows, ideally the
     /// first statement of `main`. Anything that runs before `main` is not
     /// covered.
-    pub fn launch_with(options: LaunchOptions) -> io::Result<LaunchGuard> {
+    pub fn launch_with(mut options: LaunchOptions) -> io::Result<LaunchGuard> {
         bugsee_core::fork::install_fork_hook();
-        // Nested globals register now, not on first use under another lock: a
-        // registration waits on the registry lock a forking thread holds while it
-        // waits for the very lock we would be holding.
-        RECORDER.ensure_registered();
-        RESOLUTION.ensure_registered();
-        // Locked under RECORDER at publication and under REVIVING at revival.
-        REVIVE_INFO.ensure_registered();
-        // `revive_after_fork` locks NATIVE under REVIVING; register it here so
-        // that lock is never first-registered while another is held.
-        #[cfg(feature = "native")]
-        NATIVE.ensure_registered();
+        register_locks();
         check_fork();
         // Threads the SDK starts below (and later, and in a fork child) prepare
         // themselves for stack-overflow capture; see `Bugsee::prepare_current_thread`.
-        // (Turned off below, once the launch knows whether a handler is installed; a
-        // launch that fails leaves what it set here, which costs later SDK threads
-        // an unused stack at worst.)
+        // (Settled below, once the launch knows whether a handler is installed; a
+        // launch that fails clears it again unless a handler remains.)
         #[cfg(feature = "native")]
         if options.crash_signals.resolve() != crate::CrashSignals::NONE {
             bugsee_core::thread::set_prepare_hook(Some(bugsee_native::prepare_current_thread));
+        }
+        let mut env_spelled = false;
+        // An armed early start whose data directory was spelled the same way: the
+        // launch means that directory even if the working directory changed since
+        // (a relative path would otherwise resolve, and be created, elsewhere).
+        if let EarlySlot::Armed(early) = &*EARLY.lock() {
+            let spelled = options.data_dir.clone().or_else(|| {
+                std::env::var_os(crate::options::DATA_DIR_ENV)
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+            });
+            if spelled.as_deref() == Some(early.requested_dir()) {
+                env_spelled = options.data_dir.is_none();
+                options.data_dir = Some(early.data_dir().to_path_buf());
+            }
         }
         // No writable directory is not an error: the recorder runs in memory so
         // handled errors still go out (see `DataDirSource`).
         let DataDirResolution {
             dir,
-            source,
+            mut source,
             skipped,
             explicit_rejected,
             recovery_dirs,
             legacy_dir,
         } = options.resolve_data_dir();
+        // The directory came from the environment variable, whatever was substituted
+        // for it above.
+        if env_spelled && source == DataDirSource::Explicit {
+            source = DataDirSource::Environment;
+        }
         let memory_only = dir.is_none().then(|| {
             explicit_rejected
                 .clone()
@@ -190,6 +216,8 @@ impl Bugsee {
                 }
                 #[cfg(not(feature = "net"))]
                 {
+                    #[cfg(feature = "native")]
+                    clear_prepare_hook_if_unhandled();
                     return Err(io::Error::new(
                         io::ErrorKind::Other,
                         "no transport: enable the `net` feature or inject one via LaunchOptions::with_transport",
@@ -255,7 +283,20 @@ impl Bugsee {
             config.sampler = Some(Box::new(crate::telemetry::SysinfoSampler::new()));
         }
 
-        let recorder = Recorder::launch(config, transport)?;
+        // Take over crash capture armed ahead of this launch, if any. Until this
+        // function returns, the slot says a launch is in progress, whatever way
+        // it ends; a failed launch also disarms what was armed early, since its
+        // session is gone.
+        let mut launching = LaunchingGuard::take(&mut config);
+        let recorder = match Recorder::launch(config, transport) {
+            Ok(recorder) => recorder,
+            Err(e) => {
+                launching.disarm_early();
+                // The hook set on entry means nothing without a handler.
+                clear_prepare_hook_if_unhandled();
+                return Err(e);
+            }
+        };
         // Nothing can be recovered without a disk, so crash markers and panic
         // snapshots have nowhere to go.
         let persistent = recorder.storage_mode() == StorageMode::Disk;
@@ -291,16 +332,38 @@ impl Bugsee {
                      platform; native crashes will not be reported",
                 );
             }
+            // Windows keeps one set of hooks per process, so a second install fails
+            // while the early one is in place: take the early handler out first.
+            #[cfg(windows)]
+            if launching.took_early {
+                drop(NATIVE.lock().take());
+            }
             if !none && persistent {
-                if let Ok(handler) =
-                    install_native(recorder.crash_info_path(), options.crash_signals)
-                {
-                    let old = NATIVE.lock().replace(handler);
-                    drop(old);
-                } else if NATIVE.lock().is_none() {
-                    // No handler to reach (an earlier launch's, if any, is still
-                    // armed and keeps the hook): SDK threads need no alternate stack.
-                    bugsee_core::thread::set_prepare_hook(None);
+                match install_native(recorder.crash_info_path(), options.crash_signals) {
+                    Ok(handler) => {
+                        let old = NATIVE.lock().replace(handler);
+                        drop(old);
+                        // A stop meanwhile may have cleared what was set on entry.
+                        bugsee_core::thread::set_prepare_hook(Some(
+                            bugsee_native::prepare_current_thread,
+                        ));
+                    }
+                    Err(e) => {
+                        if NATIVE.lock().is_none() {
+                            // No handler to reach (an earlier launch's, if any, is
+                            // still armed and keeps the hook): SDK threads need no
+                            // alternate stack.
+                            bugsee_core::thread::set_prepare_hook(None);
+                        }
+                        // Said once; the launch goes on. Where the platform allows
+                        // only one handler (Windows), an early start's was taken
+                        // out first, so this process may have no native capture.
+                        static WARNED: AtomicBool = AtomicBool::new(false);
+                        bugsee_core::util::warn_once(
+                            &WARNED,
+                            &format!("native crash handler could not be installed: {e}"),
+                        );
+                    }
                 }
             } else {
                 bugsee_core::thread::set_prepare_hook(None);
@@ -322,7 +385,11 @@ impl Bugsee {
         // The resolution and revive info are published under the same lock as the
         // recorder, so `storage_status` and a fork child never pair one launch's
         // recorder with another's.
+        // Under the early lock (it ranks first), so a `stop` sees this launch either
+        // still in progress with no recorder yet, or finished with the recorder
+        // and the panic path in place.
         let old = {
+            let mut early_slot = EARLY.lock();
             let mut slot = RECORDER.lock();
             *RESOLUTION.lock() = Some(resolved);
             // The revive info goes in under the same lock too, so a fork never
@@ -333,7 +400,19 @@ impl Bugsee {
                 #[cfg(feature = "native")]
                 crash_signals: options.crash_signals,
             });
-            slot.replace(recorder)
+            let old = slot.replace(recorder);
+            // Persist panic snapshots so an aborting panic correlates with its
+            // SIGABRT on the next launch — and so an uncaught UNWINDING panic is
+            // recovered as a fatal panic (the marker is kept because
+            // `Recorder::drop` sees `thread::panicking()`).
+            #[cfg(feature = "panic")]
+            if persistent {
+                bugsee_panic::set_snapshot_path(panic_info_path);
+            } else {
+                bugsee_panic::clear_snapshot_path();
+            }
+            launching.finish(&mut early_slot);
+            old
         };
         drop(old);
         PAUSED.store(false, Ordering::SeqCst);
@@ -341,15 +420,6 @@ impl Bugsee {
         #[cfg(feature = "panic")]
         {
             bugsee_panic::install(std::sync::Arc::new(PanicSink));
-            // Persist panic snapshots so an aborting panic correlates with its
-            // SIGABRT on the next launch — and so an uncaught UNWINDING panic is
-            // recovered as a fatal panic (the marker is kept because
-            // `Recorder::drop` sees `thread::panicking()`).
-            if persistent {
-                bugsee_panic::set_snapshot_path(panic_info_path);
-            } else {
-                bugsee_panic::clear_snapshot_path();
-            }
             // Opt-in: report immediately from the hook instead of via recovery.
             bugsee_panic::set_report_from_hook(options.report_panics_from_hook);
         }
@@ -363,6 +433,157 @@ impl Bugsee {
         recovery_handle.recover_on_launch_path();
 
         Ok(LaunchGuard { _private: () })
+    }
+
+    /// Arm crash capture before [`Bugsee::launch`]: an opt-in early start.
+    ///
+    /// Call it first thing in the process, ahead of the work that can crash
+    /// before the host is ready to launch. It arms only what writes local
+    /// evidence, nothing that talks to the network:
+    ///
+    /// - the native crash handlers ([`LaunchOptions::crash_signals`]), and
+    /// - the panic observer, so an uncaught panic is remembered.
+    ///
+    /// It starts a session in the data directory, with the application identity
+    /// from `options` ([`LaunchOptions::app_version`] and friends), and the
+    /// handlers write into it. If the process dies before `launch`, the next
+    /// launch recovers that session like any other and reports the crash. Nothing
+    /// else starts: no capture, no uploader, no recovery of earlier crashes, and
+    /// there is no buffer of what happens before `launch` (handled errors,
+    /// events and breadcrumbs reported before it are dropped).
+    ///
+    /// `options` is the same value you will pass to [`Bugsee::launch_with`]; only
+    /// the data directory, the app token (which names the default directory),
+    /// the application identity and `crash_signals` are read. The upload
+    /// settings, callbacks and every other option take effect at `launch`, which
+    /// recovers and uploads a crash from the early window with them. Launch with
+    /// the same data directory: `launch` takes the early session over, so the
+    /// crash handlers stay armed across the handover. A different directory ends
+    /// the early session and begins a new one there, with a short window in which
+    /// a crash is not recorded, and the early directory is not recovered from.
+    ///
+    /// Needs a writable data directory (without one there is nowhere to record
+    /// the evidence, and this returns an error). Calling it again, after
+    /// `launch`, or while a launch is under way, is a no-op that returns `Ok`;
+    /// only the first call's guard ends the early start.
+    ///
+    /// If `launch` never comes, drop the guard (or call [`Bugsee::stop_early`] or
+    /// [`Bugsee::stop`]) on every clean exit path, including an early return or
+    /// an error exit; `flush_at_exit` does not apply to an early start (an optional exit hook is
+    /// tracked in #217). A process that ends without any of them
+    /// leaves the session behind, and the next launch reports one abnormal exit,
+    /// as it does for a launched SDK that was not stopped. A forked child does
+    /// not inherit the early start: it runs uncovered until it starts one itself.
+    pub fn start_early(options: &LaunchOptions) -> io::Result<EarlyGuard> {
+        bugsee_core::fork::install_fork_hook();
+        register_locks();
+        // The native install registers a `pthread_atfork` hook on its first use,
+        // which takes the C library's fork lock: not while `EARLY` is held, or a
+        // fork on another thread (its prepare step wants `EARLY`) and this call
+        // would wait for each other.
+        #[cfg(feature = "native")]
+        bugsee_native::prepare_fork_hook();
+        check_fork();
+
+        let mut slot = EARLY.lock();
+        if !matches!(*slot, EarlySlot::Idle) || RECORDER.lock().is_some() {
+            return Ok(EarlyGuard { session: None });
+        }
+        let DataDirResolution { dir, .. } = options.resolve_data_dir();
+        let Some(dir) = dir else {
+            return Err(io::Error::other(
+                "no usable data directory: crash capture before launch needs somewhere to \
+                 write its evidence",
+            ));
+        };
+        // The identity a launch would report, platform fallbacks included (the
+        // executable name as package id, the bundle's version on Apple), so the
+        // crash is reported for the release that crashed in full.
+        let identity = bugsee_core::model::environment::AppIdentity {
+            package_id: options.app_package_id.clone(),
+            version: options.app_version.clone(),
+            build: options.app_build.clone(),
+            debug: options.app_debug,
+        };
+        // Only the platform's identity facts, not every host fact a launch
+        // gathers: this runs first thing in the process, and a forked child may
+        // run it again.
+        #[cfg(feature = "telemetry")]
+        let facts = {
+            let platform = crate::hostinfo::platform_app();
+            bugsee_core::model::environment::HostFacts {
+                platform_app: bugsee_core::model::environment::AppIdentity {
+                    package_id: platform.package_id,
+                    version: platform.version,
+                    build: platform.build,
+                    debug: None,
+                },
+                app_extension: platform.extension,
+                dt_xcode: platform.dt_xcode,
+                dt_sdk_name: platform.dt_sdk_name,
+                ..Default::default()
+            }
+        };
+        #[cfg(not(feature = "telemetry"))]
+        let facts = bugsee_core::model::environment::HostFacts::default();
+        let app = bugsee_core::model::environment::Environment::detect_with(
+            env!("CARGO_PKG_VERSION"),
+            &facts,
+            &identity,
+        )
+        .app;
+        // Absolute, so a later `chdir` cannot move where the session lives; the
+        // spelling given is kept to recognise the same options at launch.
+        let requested = dir.clone();
+        let dir = std::path::absolute(&dir).unwrap_or(dir);
+        let early = bugsee_core::early::EarlySession::begin(&dir, &requested, app)?;
+
+        #[cfg(feature = "native")]
+        {
+            // What is left of the selection on this target, as in `launch_with`.
+            let none = bugsee_native::effective_signals(options.crash_signals.resolve())
+                == crate::CrashSignals::NONE;
+            if none {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                bugsee_core::util::warn_once(
+                    &WARNED,
+                    "crash signals are NONE, or name only kinds that do not apply on this \
+                     platform; native crashes will not be reported",
+                );
+            } else {
+                match install_native(early.crash_info_path(), options.crash_signals) {
+                    Ok(handler) => {
+                        let old = NATIVE.lock().replace(handler);
+                        drop(old);
+                        // Threads the SDK starts from now on prepare themselves.
+                        bugsee_core::thread::set_prepare_hook(Some(
+                            bugsee_native::prepare_current_thread,
+                        ));
+                    }
+                    Err(e) => {
+                        early.end();
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "panic")]
+        {
+            bugsee_panic::install(std::sync::Arc::new(PanicSink));
+            bugsee_panic::set_snapshot_path(early.panic_info_path());
+        }
+        let session = (early.data_dir().to_path_buf(), early.generation());
+        *slot = EarlySlot::Armed(early);
+        Ok(EarlyGuard {
+            session: Some(session),
+        })
+    }
+
+    /// Disarm what [`Bugsee::start_early`] armed and end its session cleanly.
+    /// A no-op when nothing was started early, and after `launch` has taken the
+    /// early start over (use [`Bugsee::stop`] to stop a launched SDK). Idempotent.
+    pub fn stop_early() {
+        stop_early_matching(None);
     }
 
     /// Where the SDK is keeping its state, or `None` before `launch`.
@@ -414,7 +635,9 @@ impl Bugsee {
     }
 
     /// Stop the SDK: persist everything captured so far, then end the session
-    /// cleanly. Idempotent, and a no-op when not launched. Never uploads.
+    /// cleanly. Idempotent, and a no-op when nothing is running. Also ends an
+    /// early start ([`Bugsee::start_early`]) that no launch took over. Never
+    /// uploads.
     ///
     /// # The shutdown contract
     ///
@@ -443,19 +666,53 @@ impl Bugsee {
     /// handler (use [`Bugsee::install_termination_flush`]). In a `fork` child
     /// it acts on that child's own recorder.
     pub fn stop() {
+        register_locks();
         check_fork();
-        #[cfg(feature = "native")]
-        {
-            let handler = NATIVE.lock().take();
-            drop(handler);
-            // No handler to reach any more.
-            bugsee_core::thread::set_prepare_hook(None);
-        }
-        // Take the recorder out and RELEASE the lock before dropping it — its
-        // Drop joins the worker/uploader threads and must never run while the
+        // Everything is decided and taken under the early lock, which a launch
+        // also holds while it publishes its recorder, and which a concurrent
+        // `start_early` holds while it arms: a stop sees an early start either
+        // armed or not, and a launch either not yet published (the handlers are
+        // left to it, or the rest of that launch would run uncovered) or
+        // finished.
+        // The recorder is taken out and the locks RELEASED before it is dropped:
+        // its Drop joins the worker/uploader threads and must never run while a
         // global lock is held (that would deadlock every concurrent capture call
         // if a thread were wedged).
-        let recorder = RECORDER.lock().take();
+        let (early_session, recorder) = {
+            let mut early = EARLY.lock();
+            let session = match std::mem::replace(&mut *early, EarlySlot::Idle) {
+                EarlySlot::Armed(session) => Some(session),
+                other => {
+                    *early = other;
+                    None
+                }
+            };
+            // The early start's handlers go with its session; otherwise the
+            // handlers are taken unless a launch is in progress.
+            if session.is_some() {
+                disarm_early_handlers();
+            }
+            #[cfg(feature = "native")]
+            let handler = if matches!(*early, EarlySlot::Launching(_)) {
+                None
+            } else {
+                // No handler to reach any more (a launch in progress keeps the
+                // hook it set, and decides it itself).
+                bugsee_core::thread::set_prepare_hook(None);
+                NATIVE.lock().take()
+            };
+            let recorder = RECORDER.lock().take();
+            #[cfg(feature = "native")]
+            let recorder = (handler, recorder);
+            (session, recorder)
+        };
+        #[cfg(feature = "native")]
+        let (handler, recorder) = recorder;
+        if let Some(session) = early_session {
+            session.end();
+        }
+        #[cfg(feature = "native")]
+        drop(handler);
         drop(recorder);
     }
 
@@ -1028,6 +1285,173 @@ mod windows_exit {
     }
 }
 
+/// [`Bugsee::stop_early`], limited to the early session `only` when given: a
+/// guard ends the start it was returned for, not a later one.
+fn stop_early_matching(only: Option<(&std::path::Path, bugsee_core::layout::GenerationId)>) {
+    register_locks();
+    check_fork();
+    let mut slot = EARLY.lock();
+    let EarlySlot::Armed(current) = &*slot else {
+        return;
+    };
+    if only.is_some_and(|(dir, g)| g != current.generation() || dir != current.data_dir()) {
+        return;
+    }
+    let EarlySlot::Armed(early) = std::mem::replace(&mut *slot, EarlySlot::Idle) else {
+        return;
+    };
+    // Still under the early lock: a launch that wants the session waits for it,
+    // and finds nothing to take over.
+    disarm_early_handlers();
+    clear_prepare_hook_if_unhandled();
+    early.end();
+}
+
+/// Register every global lock of the facade with the fork protocol now, not on
+/// first use under another lock: a registration waits on the registry lock a
+/// forking thread holds while it waits for the very lock we would be holding.
+/// Every entry point that nests these locks calls it first.
+fn register_locks() {
+    RECORDER.ensure_registered();
+    RESOLUTION.ensure_registered();
+    // Locked under RECORDER at publication and under REVIVING at revival.
+    REVIVE_INFO.ensure_registered();
+    EARLY.ensure_registered();
+    // Locked by `revive_after_fork` under REVIVING, and under `EARLY`.
+    #[cfg(feature = "panic")]
+    bugsee_panic::ensure_registered();
+    #[cfg(feature = "native")]
+    NATIVE.ensure_registered();
+}
+
+/// Stop SDK threads preparing themselves once no native handler is installed
+/// (the hook is set whenever one is armed, see `launch_with` and `start_early`).
+/// Not called where a launch decides the hook itself.
+fn clear_prepare_hook_if_unhandled() {
+    #[cfg(feature = "native")]
+    if NATIVE.lock().is_none() {
+        bugsee_core::thread::set_prepare_hook(None);
+    }
+}
+
+/// Remove the handlers an early start armed.
+fn disarm_early_handlers() {
+    #[cfg(feature = "native")]
+    {
+        let handler = NATIVE.lock().take();
+        drop(handler);
+    }
+    #[cfg(feature = "panic")]
+    bugsee_panic::clear_snapshot_path();
+}
+
+/// Marks a launch in progress in [`EARLY`] and carries the early session in.
+struct LaunchingGuard {
+    /// Whether this launch adopted an early start (read on Windows, where the
+    /// early handler is taken out before the install).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    took_early: bool,
+    /// Whether this launch has already left the slot's `Launching` count.
+    finished: bool,
+}
+
+impl LaunchingGuard {
+    /// Move an armed early session into `config` for the recorder to adopt, and
+    /// mark the launch as running.
+    fn take(config: &mut RecorderConfig) -> LaunchingGuard {
+        let mut slot = EARLY.lock();
+        let (next, took_early) = match std::mem::replace(&mut *slot, EarlySlot::Idle) {
+            EarlySlot::Armed(early) => {
+                let key =
+                    |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+                // The same directory: by the spelling given (surviving a `chdir`)
+                // or by where both resolve now.
+                let same = config.memory_only.is_none()
+                    && (early.requested_dir() == config.data_dir.as_path()
+                        || key(early.data_dir()) == key(&config.data_dir));
+                if same {
+                    // The session lives at the absolute path.
+                    config.data_dir = early.data_dir().to_path_buf();
+                    config.adopt_session = Some(early.into_session());
+                    (1, true)
+                } else {
+                    // Not adoptable (another directory, or memory only): stop
+                    // the handlers writing into it BEFORE it goes, then remove it.
+                    disarm_early_handlers();
+                    early.end_and_remove();
+                    (1, false)
+                }
+            }
+            EarlySlot::Launching(n) => (n.saturating_add(1), false),
+            EarlySlot::Idle => (1, false),
+        };
+        *slot = EarlySlot::Launching(next);
+        LaunchingGuard {
+            took_early,
+            finished: false,
+        }
+    }
+
+    /// Leave the `Launching` count, with the slot's lock already held by the
+    /// caller (the launch published its recorder under it).
+    fn finish(&mut self, slot: &mut EarlySlot) {
+        if !self.finished {
+            self.finished = true;
+            Self::leave(slot);
+        }
+    }
+
+    fn leave(slot: &mut EarlySlot) {
+        if let EarlySlot::Launching(n) = slot {
+            *n -= 1;
+            if *n == 0 {
+                *slot = EarlySlot::Idle;
+            }
+        }
+    }
+
+    /// The launch failed after taking the early session: it is gone, so the
+    /// handlers that wrote into it must go too.
+    fn disarm_early(&self) {
+        // Only when this is the one launch in progress, decided and done under
+        // the early lock (a launch starting meanwhile waits for it): another
+        // launch may already have installed handlers of its own. Handlers are
+        // left armed only while a recorder is running to own them: a recorder
+        // another launch published meanwhile owns them, and a `stop` that took it
+        // leaves nothing to write their evidence for.
+        let slot = EARLY.lock();
+        if matches!(*slot, EarlySlot::Launching(1)) && RECORDER.lock().is_none() {
+            disarm_early_handlers();
+            clear_prepare_hook_if_unhandled();
+        }
+    }
+}
+
+impl Drop for LaunchingGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            LaunchingGuard::leave(&mut EARLY.lock());
+        }
+    }
+}
+
+/// Returned by [`Bugsee::start_early`]. Dropping it ends an early start that no
+/// `launch` has taken over; after the launch it does nothing.
+#[must_use = "dropping the guard disarms the early start; keep it until launch"]
+pub struct EarlyGuard {
+    /// The early session this guard was returned for (its data directory and
+    /// generation); `None` for a no-op call.
+    session: Option<(std::path::PathBuf, bugsee_core::layout::GenerationId)>,
+}
+
+impl Drop for EarlyGuard {
+    fn drop(&mut self) {
+        if let Some((dir, generation)) = &self.session {
+            stop_early_matching(Some((dir, *generation)));
+        }
+    }
+}
+
 /// If this process was `fork()`ed since the SDK last looked, rebuild what the
 /// fork did not carry over. Cheap on the hot path: one atomic load.
 ///
@@ -1055,6 +1479,9 @@ const MAX_REVIVE_ATTEMPTS: u32 = 3;
 /// forking thread before the fork and released them in the child, so none is
 /// held by a thread that no longer exists.
 fn revive_after_fork(epoch: u64) {
+    // The locks nested below, registered before the first of them is held (the
+    // child runs single-threaded here, so this cannot wait on a forking thread).
+    register_locks();
     // Serialise revival: a second thread calling in meanwhile waits for it rather
     // than carrying on against a half-built SDK. The value counts failed attempts.
     static REVIVING: ForkMutex<u32> = ForkMutex::ranked(|| 0, RANK_REVIVING);
@@ -1075,9 +1502,42 @@ fn revive_after_fork(epoch: u64) {
             // A recorder without its info cannot be revived, and dropping it would
             // try to join threads that do not exist: leak it.
             std::mem::forget(recorder);
+            // An early start belongs to the parent: its session, its lock and the
+            // handlers wired to it. The child lets go of all three without ending
+            // anything, and runs uncovered until it starts one of its own.
+            {
+                let mut early = EARLY.lock();
+                // `Launching` is the same case: the launch that took the session
+                // does not exist in this child, and the handlers are still wired
+                // to the parent's session.
+                let had_early = match std::mem::replace(&mut *early, EarlySlot::Idle) {
+                    EarlySlot::Armed(session) => {
+                        session.forget();
+                        true
+                    }
+                    EarlySlot::Launching(_) => true,
+                    EarlySlot::Idle => false,
+                };
+                if had_early {
+                    // SAFETY: a fork child's first SDK call, every lock free, as in
+                    // the recorder's own revival.
+                    unsafe { bugsee_core::runtime::reset_claim_registry_once_per_epoch(epoch) };
+                    #[cfg(feature = "native")]
+                    {
+                        drop(old_native);
+                        // The parent's handler is not the child's.
+                        bugsee_core::thread::set_prepare_hook(None);
+                    }
+                    #[cfg(feature = "panic")]
+                    bugsee_panic::clear_snapshot_path();
+                    SEEN_FORK_EPOCH.store(epoch, Ordering::SeqCst);
+                    return;
+                }
+            }
             #[cfg(feature = "native")]
             {
                 *NATIVE.lock() = old_native;
+                clear_prepare_hook_if_unhandled();
             }
             SEEN_FORK_EPOCH.store(epoch, Ordering::SeqCst);
             return;
@@ -1108,6 +1568,14 @@ fn revive_after_fork(epoch: u64) {
         if *failures >= MAX_REVIVE_ATTEMPTS {
             SEEN_FORK_EPOCH.store(epoch, Ordering::SeqCst);
             *failures = 0;
+            // The parent's early-start state is not this child's: leave the slot
+            // idle, so an early start here arms instead of reading `Launching`.
+            // Every state goes back to `Idle` (the `replace`); only a session
+            // needs letting go of.
+            let previous = std::mem::replace(&mut *EARLY.lock(), EarlySlot::Idle);
+            if let EarlySlot::Armed(session) = previous {
+                session.forget();
+            }
         }
         #[cfg(feature = "native")]
         {
@@ -1115,6 +1583,18 @@ fn revive_after_fork(epoch: u64) {
         }
         *RECORDER.lock() = Some(recorder);
         return;
+    }
+
+    // Whatever early-start state the parent had is the parent's: forget its
+    // session (never end it) and mark the slot idle.
+    {
+        // Every state goes back to `Idle` (the `replace`), `Launching(_)` included:
+        // the launch that counted it is not in this child. Only a session needs
+        // letting go of.
+        let previous = std::mem::replace(&mut *EARLY.lock(), EarlySlot::Idle);
+        if let EarlySlot::Armed(session) = previous {
+            session.forget();
+        }
     }
 
     // The crash handler is process-global and was inherited wired to the PARENT's
@@ -1131,12 +1611,16 @@ fn revive_after_fork(epoch: u64) {
         if recorder.storage_mode() == StorageMode::Disk {
             if let Ok(handler) = install_native(recorder.crash_info_path(), info.crash_signals) {
                 *NATIVE.lock() = Some(handler);
+                bugsee_core::thread::set_prepare_hook(Some(bugsee_native::prepare_current_thread));
             }
         }
         // The inherited hook only makes sense while a handler is installed.
         if NATIVE.lock().is_none() {
             bugsee_core::thread::set_prepare_hook(None);
         }
+    } else {
+        // No handler was inherited: nothing for the inherited hook to reach.
+        clear_prepare_hook_if_unhandled();
     }
     #[cfg(feature = "panic")]
     if recorder.storage_mode() == StorageMode::Disk {

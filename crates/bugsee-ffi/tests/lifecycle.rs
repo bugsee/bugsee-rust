@@ -12,12 +12,16 @@ use std::ffi::CString;
 
 use bugsee_ffi::*;
 
+/// The SDK is process-global: the tests in this file take turns.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn c(s: &str) -> CString {
     CString::new(s).unwrap()
 }
 
 #[test]
 fn full_c_abi_lifecycle() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let token = c(&format!("ffiLifecycle{}", std::process::id()));
     let endpoint = c("http://127.0.0.1:1"); // connection refused; offline-safe
 
@@ -90,4 +94,115 @@ fn full_c_abi_lifecycle() {
     assert_eq!(bugsee_is_active(), 0, "stopped is not active");
 
     let _ = std::fs::remove_dir_all(data);
+}
+
+#[test]
+fn early_start_through_the_c_abi() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let data = std::env::temp_dir().join(format!("bugsee-ffi-early-{}", std::process::id()));
+    let token = c(&format!("ffiEarly{}", std::process::id()));
+    let mut options: *mut BugseeOptions = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { bugsee_options_new(BUGSEE_ABI_VERSION, token.as_ptr(), &mut options) },
+        BugseeStatus::Ok
+    );
+    assert_eq!(
+        unsafe { bugsee_options_set_data_dir(options, c(data.to_str().unwrap()).as_ptr()) },
+        BugseeStatus::Ok
+    );
+    assert_eq!(
+        unsafe { bugsee_options_set_endpoint(options, c("http://127.0.0.1:1").as_ptr()) },
+        BugseeStatus::Ok
+    );
+    assert_eq!(
+        unsafe { bugsee_start_early(std::ptr::null()) },
+        BugseeStatus::InvalidArgument
+    );
+    assert_eq!(unsafe { bugsee_start_early(options) }, BugseeStatus::Ok);
+    // Again: a no-op.
+    assert_eq!(unsafe { bugsee_start_early(options) }, BugseeStatus::Ok);
+    assert_eq!(bugsee_is_active(), 0, "armed, not launched");
+    assert_eq!(
+        unsafe { bugsee_launch_with_options(options) },
+        BugseeStatus::Ok
+    );
+    assert_eq!(bugsee_is_active(), 1);
+    assert_eq!(bugsee_stop(), BugseeStatus::Ok);
+    unsafe { bugsee_options_free(options) };
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn shutdown_ends_an_early_start_that_was_never_launched() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let data = std::env::temp_dir().join(format!("bugsee-ffi-early-sd-{}", std::process::id()));
+    let token = c(&format!("ffiEarlySd{}", std::process::id()));
+    let mut options: *mut BugseeOptions = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { bugsee_options_new(BUGSEE_ABI_VERSION, token.as_ptr(), &mut options) },
+        BugseeStatus::Ok
+    );
+    assert_eq!(
+        unsafe { bugsee_options_set_data_dir(options, c(data.to_str().unwrap()).as_ptr()) },
+        BugseeStatus::Ok
+    );
+    assert_eq!(unsafe { bugsee_start_early(options) }, BugseeStatus::Ok);
+    let live = || {
+        std::fs::read_dir(data.join("capture").join("generations"))
+            .map(|d| {
+                d.flatten()
+                    .filter(|g| g.path().join("crash").join("alive.bgsmeta").exists())
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    assert_eq!(live(), 1);
+    assert_eq!(bugsee_shutdown(100), BugseeStatus::NotLaunched);
+    assert_eq!(live(), 0, "the early session was ended");
+    unsafe { bugsee_options_free(options) };
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Whether `signal` has a handler installed (not the default or ignore).
+#[cfg(unix)]
+fn handled(signal: libc::c_int) -> bool {
+    let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::sigaction(signal, std::ptr::null(), &mut old) },
+        0
+    );
+    old.sa_sigaction != libc::SIG_DFL && old.sa_sigaction != libc::SIG_IGN
+}
+
+/// `bugsee_start_early` honours `bugsee_options_set_crash_signals`: only the
+/// kinds chosen are intercepted.
+#[cfg(unix)]
+#[test]
+fn early_start_honours_the_crash_signals_set_from_c() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let data = std::env::temp_dir().join(format!("bugsee-ffi-early-sig-{}", std::process::id()));
+    let token = c(&format!("ffiEarlySig{}", std::process::id()));
+    let mut options: *mut BugseeOptions = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { bugsee_options_new(BUGSEE_ABI_VERSION, token.as_ptr(), &mut options) },
+        BugseeStatus::Ok
+    );
+    assert_eq!(
+        unsafe { bugsee_options_set_data_dir(options, c(data.to_str().unwrap()).as_ptr()) },
+        BugseeStatus::Ok
+    );
+    // A kind the SDK also covers on Apple (where SEGV and BUS go together) is
+    // avoided: ILL alone leaves SIGFPE untouched.
+    assert_eq!(
+        unsafe { bugsee_options_set_crash_signals(options, BUGSEE_CRASH_SIGNAL_ILL) },
+        BugseeStatus::Ok
+    );
+    assert!(!handled(libc::SIGFPE) && !handled(libc::SIGILL));
+    assert_eq!(unsafe { bugsee_start_early(options) }, BugseeStatus::Ok);
+    assert!(handled(libc::SIGILL), "the chosen kind is intercepted");
+    assert!(!handled(libc::SIGFPE), "a kind left out is untouched");
+    assert_eq!(bugsee_stop(), BugseeStatus::Ok);
+    assert!(!handled(libc::SIGILL), "stop restores it");
+    unsafe { bugsee_options_free(options) };
+    let _ = std::fs::remove_dir_all(&data);
 }

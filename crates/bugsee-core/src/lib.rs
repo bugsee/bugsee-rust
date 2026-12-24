@@ -21,6 +21,7 @@ pub mod capture;
 pub mod claim;
 pub mod context;
 pub mod crash_flush;
+pub mod early;
 pub mod errors;
 pub mod fork;
 #[doc(hidden)]

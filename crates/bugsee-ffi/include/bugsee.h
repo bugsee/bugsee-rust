@@ -493,6 +493,40 @@ BugseeStatus bugsee_options_set_flush_at_exit_ms(BugseeOptions *options, uint32_
 BugseeStatus bugsee_launch_with_options(const BugseeOptions *options);
 
 /*
+ Arm crash capture before `bugsee_launch_with_options`, from the same
+ `options` handle. Call it first thing in the host process (an interpreter
+ calls it as it loads the extension), ahead of anything that can crash before
+ the host is ready to launch.
+
+ It arms only what writes local evidence: the native crash handlers and, for a
+ Rust host, the panic observer. Nothing else starts; there is no network
+ activity, no capture and no buffering of events logged before the launch. Only
+ the options that decide where and how a crash is recorded are read: the data
+ directory (and the app token that names the default one), the application
+ identity and the crash signal set. Everything else takes effect at launch.
+
+ A crash between this call and the launch is reported by the next launch, as
+ the release described here. Launch with the same data directory: the launch
+ takes the early session over. On Unix the handlers stay armed across the
+ handover; on Windows the early native handler is removed first, so a fault
+ during that swap has no native handler.
+ If the launch never comes, call `bugsee_stop` on every clean exit path, an
+ early return or an error exit included: it disarms the early start, and a
+ process that ends without it is reported once as an abnormal exit by the next
+ launch. `flush_at_exit` does not apply to an early start (an optional exit
+ hook is tracked in #217).
+ Calling it again, or after the launch, is a no-op that returns `OK`. It
+ returns `INTERNAL_ERROR` when there is no writable data directory or the
+ session or the handlers cannot be set up. A forked
+ child does not inherit the early start.
+
+ # Safety
+ `options` must be a live handle from `bugsee_options_new` that no other
+ thread is modifying during the call (NULL is `INVALID_ARGUMENT`).
+ */
+BugseeStatus bugsee_start_early(const BugseeOptions *options);
+
+/*
  Launch the SDK with default options for `app_token`.
 
  # Safety
@@ -513,7 +547,8 @@ BugseeStatus bugsee_launch(const char *app_token);
 BugseeStatus bugsee_launch_with_endpoint(const char *app_token, const char *endpoint);
 
 /*
- Stop the SDK, flushing pending work.
+ Stop the SDK, flushing pending work. Also ends an early start
+ (`bugsee_start_early`) that no launch has taken over.
  */
 BugseeStatus bugsee_stop(void);
 
@@ -619,7 +654,8 @@ BugseeStatus bugsee_flush(uint32_t timeout_ms);
  `timeout_ms` for captured work to be persisted and the queue to drain, then
  stops the SDK whatever the outcome. Returns `OK` if everything was delivered,
  `TIMEOUT` if not (undelivered reports stay in the durable queue for the next
- launch in disk mode; the SDK is stopped either way), or `NOT_LAUNCHED`.
+ launch in disk mode; the SDK is stopped either way), or `NOT_LAUNCHED` (an
+ early start (`bugsee_start_early`) that no launch took over is ended too).
  Worst-case blocking time is `timeout_ms` plus about 4 seconds.
  */
 BugseeStatus bugsee_shutdown(uint32_t timeout_ms);

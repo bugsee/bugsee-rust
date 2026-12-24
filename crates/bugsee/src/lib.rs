@@ -69,7 +69,7 @@ macro_rules! app_package_id {
     };
 }
 
-pub use api::{Bugsee, LaunchGuard, ResultExt, ThreadStack};
+pub use api::{Bugsee, EarlyGuard, LaunchGuard, ResultExt, ThreadStack};
 /// The out-of-process crash monitor (feature `out-of-process`). Unstable: it
 /// grows with the runtime selection that is not yet part of the facade.
 #[cfg(feature = "out-of-process")]

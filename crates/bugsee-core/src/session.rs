@@ -249,6 +249,11 @@ impl Session {
         std::mem::forget(self._lock.take());
     }
 
+    /// The data directory this session lives in.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     /// This session's generation id.
     pub fn generation(&self) -> GenerationId {
         self.generation
@@ -274,11 +279,15 @@ impl Session {
     /// Mark a clean shutdown: remove this session's liveness marker. The
     /// generation directory stays for the next launch's orphan sweep.
     pub fn end(&self) {
-        let _ = std::fs::remove_file(Session::marker_path(&self.data_dir, self.generation));
-        let _ = std::fs::remove_file(Session::lock_path(&self.data_dir, self.generation));
+        Session::end_generation(&self.data_dir, self.generation);
+    }
+
+    /// [`Session::end`] for a generation whose `Session` was consumed.
+    pub(crate) fn end_generation(data_dir: &Path, generation: GenerationId) {
+        let _ = std::fs::remove_file(Session::marker_path(data_dir, generation));
+        let _ = std::fs::remove_file(Session::lock_path(data_dir, generation));
         let _ = std::fs::remove_file(crate::recovery::heartbeat_path(&Session::marker_path(
-            &self.data_dir,
-            self.generation,
+            data_dir, generation,
         )));
     }
 }
