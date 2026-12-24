@@ -1,0 +1,446 @@
+//
+//  early_start.rs
+//  bugsee
+//
+//  Copyright © 2026 Bugsee. All rights reserved.
+//
+//! Crash capture armed before `launch` (`Bugsee::start_early`).
+//!
+//! Each crash scenario runs a real child process that dies of a real fault; the
+//! parent then launches over the same data directory and checks what is
+//! delivered. The in-process tests cover the state machine (idempotence, the
+//! guard, `stop`), serialised because the SDK is process-global.
+
+#![cfg(all(feature = "native", any(unix, windows)))]
+
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bugsee::core::MockTransport;
+use bugsee::{Bugsee, CrashSignals, LaunchOptions};
+use zip::ZipArchive;
+
+const CHILD_ENV: &str = "BUGSEE_EARLY_E2E_CHILD";
+const DIR_ENV: &str = "BUGSEE_EARLY_E2E_DIR";
+const VERSION: &str = "9.8.7-early";
+const PACKAGE: &str = "com.example.early";
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn options(dir: &Path) -> LaunchOptions {
+    LaunchOptions::new("APP_TOKEN")
+        .data_dir(dir)
+        .app_version(VERSION)
+        .app_package_id(PACKAGE)
+        .crash_signals(CrashSignals::DEFAULT)
+        .with_transport(Arc::new(MockTransport::default()))
+}
+
+fn fault() -> ! {
+    unsafe {
+        let p: *mut u8 = std::hint::black_box(std::ptr::null_mut());
+        std::ptr::write_volatile(p, 1);
+    }
+    // The platform failed to fault: end cleanly so the parent says so.
+    std::process::exit(0);
+}
+
+/// The child half. `scenario` says how far the SDK got before the fault.
+fn run_as_child_if_requested() {
+    let Ok(scenario) = std::env::var(CHILD_ENV) else {
+        return;
+    };
+    let dir = PathBuf::from(std::env::var(DIR_ENV).expect("data dir"));
+    match scenario.as_str() {
+        // Dies between the early start and any launch.
+        "before_launch" => {
+            let guard = Bugsee::start_early(&options(&dir)).expect("early start");
+            std::mem::forget(guard);
+            fault();
+        }
+        // Early start, launch (adopting it), then dies.
+        "after_launch" => {
+            let guard = Bugsee::start_early(&options(&dir)).expect("early start");
+            let _launched = Bugsee::launch_with(options(&dir)).expect("launch");
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(300));
+            fault();
+        }
+        // Early start in one directory, launch into another, then dies: the launch's
+        // own handlers must be the ones armed.
+        "after_launch_other_dir" => {
+            let other = dir.join("other");
+            let guard = Bugsee::start_early(&options(&dir)).expect("early start");
+            let _launched = Bugsee::launch_with(options(&other)).expect("launch");
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(300));
+            fault();
+        }
+        // An uncaught panic while the early start is armed (the guard unwinds).
+        "panic_before_launch" => {
+            let _guard = Bugsee::start_early(&options(&dir)).expect("early start");
+            panic!("early boom");
+        }
+        // Early start with the guard dropped at a clean end: no launch ever came.
+        "never_launched_clean" => {
+            let guard = Bugsee::start_early(&options(&dir)).expect("early start");
+            drop(guard);
+            std::process::exit(0);
+        }
+        // Early start, the process just ends without disarming.
+        "never_launched_unclean" => {
+            let guard = Bugsee::start_early(&options(&dir)).expect("early start");
+            std::mem::forget(guard);
+            std::process::exit(0);
+        }
+        other => panic!("unknown scenario {other}"),
+    }
+}
+
+fn run_child(scenario: &str, dir: &Path) -> std::process::Output {
+    std::process::Command::new(std::env::current_exe().expect("test exe"))
+        .arg("--exact")
+        .arg(format!("{scenario}_child_entry"))
+        .env(CHILD_ENV, scenario)
+        .env(DIR_ENV, dir)
+        .output()
+        .expect("spawn child")
+}
+
+/// Launch over `dir`, let recovery run, and return the delivered bundles.
+fn relaunch_and_collect(dir: &Path) -> Vec<Vec<u8>> {
+    let mock = Arc::new(MockTransport::default());
+    let guard = Bugsee::launch_with(
+        LaunchOptions::new("APP_TOKEN")
+            .data_dir(dir)
+            .app_version("1.0.0-later")
+            .crash_signals(CrashSignals::NONE)
+            .with_transport(mock.clone()),
+    )
+    .expect("relaunch");
+    std::thread::sleep(Duration::from_millis(1500));
+    Bugsee::flush(Duration::from_secs(10));
+    let bundles = mock.uploaded_bundles.lock().unwrap().clone();
+    drop(guard);
+    bundles
+}
+
+fn entry(bundle: &[u8], name: &str) -> Option<Vec<u8>> {
+    let mut zip = ZipArchive::new(Cursor::new(bundle)).expect("bundle is a zip");
+    for i in 0..zip.len() {
+        let mut e = zip.by_index(i).expect("zip entry");
+        if e.name().is_ok_and(|n| n == name) {
+            let mut raw = Vec::new();
+            e.read_to_end(&mut raw).expect("read entry");
+            return Some(raw);
+        }
+    }
+    None
+}
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "bugsee-early-{tag}-{}",
+        bugsee::core::util::random_hex(8)
+    ));
+    std::fs::create_dir_all(&dir).expect("create data dir");
+    dir
+}
+
+// The child entry points: each one only dispatches to the scenario the parent set.
+#[test]
+fn before_launch_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
+fn after_launch_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
+fn after_launch_other_dir_child_entry() {
+    run_as_child_if_requested();
+}
+#[cfg(feature = "panic")]
+#[test]
+fn panic_before_launch_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
+fn never_launched_clean_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
+fn never_launched_unclean_child_entry() {
+    run_as_child_if_requested();
+}
+
+#[test]
+fn a_crash_before_launch_is_reported_on_the_next_launch() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("before");
+    let out = run_child("before_launch", &dir);
+    assert!(!out.status.success(), "the child should die of the fault");
+
+    let bundles = relaunch_and_collect(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(bundles.len(), 1, "exactly one report for the crash");
+    let crash: serde_json::Value =
+        serde_json::from_slice(&entry(&bundles[0], "crash.json").expect("crash.json")).unwrap();
+    assert_eq!(crash["signal"]["name"], "SIGSEGV", "{crash}");
+    assert!(
+        crash["frames"].as_array().is_some_and(|f| !f.is_empty()),
+        "the crash carries a stack"
+    );
+    // The release that crashed, not the one that recovered it.
+    let all: Vec<u8> = ["request.json", "crash.json"]
+        .iter()
+        .filter_map(|n| entry(&bundles[0], n))
+        .flatten()
+        .collect();
+    let text = String::from_utf8_lossy(&all);
+    assert!(
+        text.contains(VERSION) && text.contains(PACKAGE) && !text.contains("1.0.0-later"),
+        "the report carries the early session's app identity"
+    );
+}
+
+#[test]
+fn a_crash_after_the_launch_that_adopted_the_early_start_is_one_report() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("after");
+    let out = run_child("after_launch", &dir);
+    assert!(!out.status.success(), "the child should die of the fault");
+
+    let bundles = relaunch_and_collect(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        bundles.len(),
+        1,
+        "one crash is one report, not one per generation the process started"
+    );
+    let crash: serde_json::Value =
+        serde_json::from_slice(&entry(&bundles[0], "crash.json").expect("crash.json")).unwrap();
+    assert_eq!(crash["signal"]["name"], "SIGSEGV", "{crash}");
+}
+
+#[test]
+fn an_early_start_that_is_dropped_at_a_clean_exit_reports_nothing() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("clean");
+    let out = run_child("never_launched_clean", &dir);
+    assert!(out.status.success(), "{:?}", out);
+    let bundles = relaunch_and_collect(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(bundles.is_empty(), "a clean end is not an abnormal exit");
+}
+
+#[test]
+fn an_early_start_that_is_never_disarmed_reads_as_one_abnormal_exit() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("unclean");
+    let out = run_child("never_launched_unclean", &dir);
+    assert!(out.status.success(), "{:?}", out);
+    let bundles = relaunch_and_collect(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(bundles.len(), 1, "the session that was left behind");
+}
+
+#[test]
+fn starting_early_is_idempotent_and_the_guard_disarms_it() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("idem");
+    let first = Bugsee::start_early(&options(&dir)).expect("first");
+    let second = Bugsee::start_early(&options(&dir)).expect("second is a no-op");
+    let sessions = || {
+        std::fs::read_dir(dir.join("capture").join("generations"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    assert_eq!(sessions(), 1, "only the first call starts a session");
+    drop(second);
+    assert_eq!(sessions(), 1, "a no-op guard disarms nothing");
+    Bugsee::stop_early();
+    Bugsee::stop_early();
+    drop(first);
+    // Disarmed cleanly: no live marker left for the next launch to report.
+    assert!(relaunch_and_collect(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn launch_takes_the_early_start_over_and_a_late_guard_drop_is_harmless() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("adopt");
+    let early = Bugsee::start_early(&options(&dir)).expect("early");
+    let launched = Bugsee::launch_with(options(&dir)).expect("launch");
+    assert!(Bugsee::is_active());
+    // Dropping the early guard after the launch must leave the launched SDK be.
+    drop(early);
+    assert!(Bugsee::is_active());
+    // Starting early again while launched is a no-op.
+    drop(Bugsee::start_early(&options(&dir)).expect("no-op"));
+    assert_eq!(
+        std::fs::read_dir(dir.join("capture").join("generations"))
+            .unwrap()
+            .count(),
+        1,
+        "the launch continued the early session"
+    );
+    drop(launched);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stop_also_ends_an_early_start() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("stop");
+    let early = Bugsee::start_early(&options(&dir)).expect("early");
+    Bugsee::stop();
+    drop(early);
+    assert!(relaunch_and_collect(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_early_start_without_a_usable_data_directory_is_an_error() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("nodir");
+    let file = dir.join("a-file");
+    std::fs::write(&file, b"x").unwrap();
+    // A path under a regular file can never be created.
+    let result = Bugsee::start_early(&options(&file.join("sub")));
+    assert!(result.is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_launch_with_a_different_data_directory_ends_the_early_session() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let a = tmp_dir("a");
+    let b = tmp_dir("b");
+    let early = Bugsee::start_early(&options(&a)).expect("early");
+    let launched = Bugsee::launch_with(options(&b)).expect("launch");
+    drop(early);
+    drop(launched);
+    // The early session ended cleanly: nothing left to report from `a`.
+    assert!(relaunch_and_collect(&a).is_empty());
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
+}
+
+/// A forked child does not inherit the early start, and leaves the parent's
+/// session alone: ending the early start in the child must not end the parent's.
+#[cfg(unix)]
+#[test]
+fn a_forked_child_lets_go_of_the_parents_early_start() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("fork");
+    let early = Bugsee::start_early(&options(&dir)).expect("early");
+    let marker = || {
+        std::fs::read_dir(dir.join("capture").join("generations"))
+            .unwrap()
+            .flatten()
+            .map(|g| g.path().join("crash").join("alive.bgsmeta"))
+            .filter(|m| m.exists())
+            .count()
+    };
+    assert_eq!(marker(), 1);
+    // SAFETY: the child only calls the SDK, then `_exit`s.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        Bugsee::stop_early();
+        unsafe { libc::_exit(0) };
+    }
+    let mut status = 0;
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    assert_eq!(marker(), 1, "the child did not end the parent's session");
+    drop(early);
+    assert_eq!(marker(), 0, "the parent's guard ends it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_crash_after_launching_into_another_directory_is_reported_from_there() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("other");
+    let out = run_child("after_launch_other_dir", &dir);
+    let leftovers = std::fs::read_dir(dir.join("capture").join("generations"))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(leftovers, 0, "the early directory keeps no generation");
+    assert!(!out.status.success(), "the child should die of the fault");
+    let bundles = relaunch_and_collect(&dir.join("other"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(bundles.len(), 1, "the launch's own handlers recorded it");
+}
+
+#[test]
+fn an_old_guard_does_not_end_a_later_early_start() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("oldguard");
+    let first = Bugsee::start_early(&options(&dir)).expect("first");
+    let launched = Bugsee::launch_with(options(&dir)).expect("launch");
+    drop(launched);
+    let second = Bugsee::start_early(&options(&dir)).expect("second");
+    drop(first);
+    let live = std::fs::read_dir(dir.join("capture").join("generations"))
+        .unwrap()
+        .flatten()
+        .filter(|g| g.path().join("crash").join("alive.bgsmeta").exists())
+        .count();
+    assert_eq!(live, 1, "the second start is still armed");
+    drop(second);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "panic")]
+#[test]
+fn an_uncaught_panic_before_launch_is_reported_as_the_cause() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("panic");
+    let out = run_child("panic_before_launch", &dir);
+    assert!(!out.status.success());
+    let bundles = relaunch_and_collect(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(bundles.len(), 1, "one report");
+    let crash = String::from_utf8_lossy(&entry(&bundles[0], "crash.json").unwrap()).into_owned();
+    assert!(
+        crash.contains("early boom"),
+        "the panic is the cause: {crash}"
+    );
+}
+
+/// The same options with a relative data directory still mean the same
+/// directory after the process changed its working directory.
+#[test]
+fn a_chdir_between_the_early_start_and_the_launch_keeps_the_adoption() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let base = tmp_dir("chdir");
+    let sub = base.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let previous = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&base).unwrap();
+    let opts = options(Path::new("rel-data"));
+    let early = Bugsee::start_early(&opts).expect("early");
+    std::env::set_current_dir(&sub).unwrap();
+    let launched = Bugsee::launch_with(opts).expect("launch");
+    std::env::set_current_dir(&previous).unwrap();
+    let generations = std::fs::read_dir(base.join("rel-data").join("capture").join("generations"))
+        .unwrap()
+        .count();
+    assert_eq!(
+        generations, 1,
+        "the early session was adopted, not replaced"
+    );
+    assert!(
+        !sub.join("rel-data").exists(),
+        "nothing was created under the new working directory"
+    );
+    drop(early);
+    drop(launched);
+    let _ = std::fs::remove_dir_all(&base);
+}

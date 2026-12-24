@@ -106,6 +106,13 @@ pub fn set_snapshot_path(path: PathBuf) {
     *SNAPSHOT_PATH.lock() = Some((path, bugsee_core::fork::fork_epoch()));
 }
 
+/// Register the snapshot-path lock with the fork protocol now, so a caller that
+/// holds another registered lock never registers it first (a registration waits
+/// for the lock a forking thread holds while it waits for ours).
+pub fn ensure_registered() {
+    SNAPSHOT_PATH.ensure_registered();
+}
+
 /// Clear the persisted-snapshot path.
 pub fn clear_snapshot_path() {
     *SNAPSHOT_PATH.lock() = None;

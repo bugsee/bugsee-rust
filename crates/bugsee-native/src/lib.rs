@@ -788,6 +788,17 @@ mod imp {
     /// a `false` return is a failure to set the stack up.
     pub const THREAD_PREPARE_SUPPORTED: bool = cfg!(unix);
 
+    /// Register the fork hook the handler needs, without installing the handler.
+    ///
+    /// The first install registers it with `pthread_atfork`, which takes the C
+    /// library's fork lock: a caller that holds a lock a forking thread's prepare
+    /// step also wants calls this first, so the registration never happens under
+    /// it. Idempotent; a no-op on Windows.
+    pub fn prepare_fork_hook() {
+        #[cfg(unix)]
+        install_fork_hook();
+    }
+
     /// The loaded-module map, exposed for tests only.
     ///
     /// Lets a test cross-check the identity this crate reports at crash time
@@ -4951,6 +4962,9 @@ mod unsupported {
     pub fn prepare_current_thread() -> bool {
         false
     }
+
+    /// Nothing to register on an unsupported target.
+    pub fn prepare_fork_hook() {}
 
     /// No modules are enumerated on an unsupported target.
     #[doc(hidden)]

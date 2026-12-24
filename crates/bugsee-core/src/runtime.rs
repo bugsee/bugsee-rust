@@ -223,6 +223,13 @@ pub struct RecorderConfig {
     /// writer recorded [`recovery::DumpLevel::Stacks`] **and** this is still
     /// `Stacks`. The default, [`recovery::DumpLevel::Minimal`], bundles none.
     pub dump_level: recovery::DumpLevel,
+    /// A session started before the launch (see [`crate::early`]): the recorder
+    /// takes it over instead of starting its own, so the crash evidence an early
+    /// handler may already be writing stays under the session that continues.
+    /// Used only when it lives in [`RecorderConfig::data_dir`] and the run is not
+    /// [`RecorderConfig::memory_only`]; otherwise it is ended cleanly and the
+    /// recorder begins a session of its own.
+    pub adopt_session: Option<Session>,
 }
 
 impl RecorderConfig {
@@ -254,6 +261,7 @@ impl RecorderConfig {
             extra_data_dirs: Vec::new(),
             release_health: false,
             dump_level: recovery::DumpLevel::default(),
+            adopt_session: None,
         }
     }
 }
@@ -699,6 +707,27 @@ impl Recorder {
     /// calls after installing its crash handlers (see there). Whatever it does not
     /// cover is recovered by the worker thread.
     pub fn launch(config: RecorderConfig, transport: Arc<dyn Transport>) -> std::io::Result<Self> {
+        let adopted = config
+            .adopt_session
+            .as_ref()
+            .map(|s| (s.data_dir().to_path_buf(), s.generation()));
+        let result = Self::launch_inner(config, transport);
+        if result.is_err() {
+            // The session handed in was dropped with the failed launch, which
+            // leaves its liveness marker: end it, or the next launch would report
+            // an abnormal exit that never happened.
+            if let Some((dir, generation)) = adopted {
+                Session::end_generation(&dir, generation);
+            }
+        }
+        result
+    }
+
+    fn launch_inner(
+        mut config: RecorderConfig,
+        transport: Arc<dyn Transport>,
+    ) -> std::io::Result<Self> {
+        let adopt = config.adopt_session.take();
         let mut env = Environment::detect_with(
             &config.sdk_version,
             &config.host_facts,
@@ -710,9 +739,12 @@ impl Recorder {
         // because a volume is read-only or full. Decided before the environment
         // is serialized, so the options it carries say where reports live.
         let (disk, storage_reason) = if let Some(reason) = config.memory_only.clone() {
+            if let Some(early) = &adopt {
+                early.end();
+            }
             (None, Some(reason))
         } else {
-            match open_disk(&config.data_dir, config.caps) {
+            match open_disk_adopting(&config.data_dir, config.caps, adopt) {
                 Ok(disk) => (Some(disk), None),
                 Err(e) => (None, Some(format!("{}: {e}", config.data_dir.display()))),
             }
@@ -1606,6 +1638,38 @@ fn distinct_extra_dirs(data_dir: &Path, extra: Vec<PathBuf>) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// [`open_disk`], taking over `early` when it lives in `data_dir`; otherwise
+/// `early` is ended cleanly and a session of its own begins.
+fn open_disk_adopting(
+    data_dir: &Path,
+    caps: WindowCaps,
+    early: Option<Session>,
+) -> std::io::Result<(Session, PartStore)> {
+    let Some(early) = early else {
+        return open_disk(data_dir, caps);
+    };
+    let key = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    if key(early.data_dir()) != key(data_dir) {
+        // Never had a recorder or parts: end it and remove it, or a host that
+        // always starts early in one directory and launches in another would
+        // leave one directory behind per run.
+        let dir = early.generation_dir();
+        early.end();
+        // Drop it first: its lock handle must be closed before the directory goes
+        // (Windows refuses to delete under an open lock file).
+        drop(early);
+        let _ = std::fs::remove_dir_all(dir);
+        return open_disk(data_dir, caps);
+    }
+    match PartStore::new(&early.generation_dir(), caps) {
+        Ok(store) => Ok((early, store)),
+        Err(e) => {
+            early.end();
+            Err(e)
+        }
+    }
 }
 
 /// Claim a session and open its part store, or fail without leaving a liveness
