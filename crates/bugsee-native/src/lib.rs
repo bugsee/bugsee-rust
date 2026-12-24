@@ -4435,10 +4435,22 @@ mod imp {
             sig: libc::c_int,
             info: *const libc::siginfo_t,
             uc: *const libc::c_void,
+            host_nodefer: bool,
         ) -> bool {
             // SAFETY: kernel-provided siginfo and context.
-            if sig == libc::SIGTRAP || unsafe { is_sent(info, uc) } {
+            // (An `abort()` is a signal sent to oneself, but it is a crash all the
+            // same, and the one such a host most often ends the process with.)
+            let abort_for_nodefer_host = host_nodefer && sig == libc::SIGABRT;
+            if sig == libc::SIGTRAP || (unsafe { is_sent(info, uc) } && !abort_for_nodefer_host) {
                 return false;
+            }
+            // A host that asked for `SA_NODEFER` is called with the signal
+            // unblocked, so the usual way a host ends a fault it does not recover
+            // (put the default back and `raise` it again, as Python's fault handler
+            // does) kills the process inside the host, before this handler could
+            // finish the report: complete it first, on any stack that has room.
+            if host_nodefer {
+                return alt_stack_headroom().is_none_or(|left| left >= MIN_UNWIND_HEADROOM);
             }
             // Only when the unwind will fit: with less left it would overflow
             // here, ahead of the host, and turn a fault the host recovers into a
@@ -4520,11 +4532,6 @@ mod imp {
             let regs = unsafe { regs_of(uc) };
             let t = unsafe { begin_phase(sinks, tid, sig, info, uc, regs) };
             let generation = t.get(0).raw();
-            let early = generation != 0 && must_complete_before_host(sig, info, uc);
-            if early {
-                unsafe { unwind_phase(sinks, &t, tid, sig, info, uc, regs) };
-            }
-
             // `PREVIOUS[idx]` is initialised before its handler can run.
             let prev = unsafe {
                 &*(*PREVIOUS.0.get())
@@ -4532,6 +4539,14 @@ mod imp {
                     .cast::<libc::sigaction>()
                     .add(idx)
             };
+            let host_nodefer = prev.sa_flags & libc::SA_NODEFER != 0
+                && prev.sa_sigaction != libc::SIG_DFL
+                && prev.sa_sigaction != libc::SIG_IGN;
+            let early = generation != 0 && must_complete_before_host(sig, info, uc, host_nodefer);
+            if early {
+                unsafe { unwind_phase(sinks, &t, tid, sig, info, uc, regs) };
+            }
+
             let h = prev.sa_sigaction;
             if h == libc::SIG_DFL || (h == libc::SIG_IGN && !unsafe { is_sent(info, uc) }) {
                 // Nobody else handles it: the process dies of this fault.

@@ -446,6 +446,27 @@ extern "C" fn masked_host(_: libc::c_int) {
     SURVIVOR_RAN.store(true, SeqCst);
 }
 
+/// A host that gives up on a fault the way Python's fault handler does: it asked
+/// for `SA_NODEFER`, puts the default back and raises the signal again.
+#[cfg(unix)]
+extern "C" fn dfl_raise_host(sig: libc::c_int) {
+    // SAFETY: async-signal-safe calls.
+    unsafe {
+        let mut dfl: libc::sigaction = std::mem::zeroed();
+        dfl.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut dfl.sa_mask);
+        libc::sigaction(sig, &dfl, std::ptr::null_mut());
+        libc::raise(sig);
+    }
+}
+
+/// A host that aborts from inside its handler on a fault it does not recover.
+#[cfg(unix)]
+extern "C" fn aborting_host(_: libc::c_int) {
+    // SAFETY: abort never returns.
+    unsafe { libc::abort() }
+}
+
 /// Put the optional signals into the state a child's `PRE_ENV` asks for.
 #[cfg(unix)]
 fn apply_pre(pre: &str) {
@@ -456,7 +477,7 @@ fn apply_pre(pre: &str) {
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             libc::sigemptyset(&mut sa.sa_mask);
-            if what == "nodefer" {
+            if what == "nodefer" || what == "dflraise" || what == "nodeferabort" {
                 sa.sa_flags = libc::SA_NODEFER;
             }
             if what == "masked" {
@@ -471,6 +492,8 @@ fn apply_pre(pre: &str) {
             }
             sa.sa_sigaction = match what {
                 "nodefer" => nodefer_host as *const () as usize,
+                "dflraise" => dfl_raise_host as *const () as usize,
+                "nodeferabort" => aborting_host as *const () as usize,
                 "masked" => masked_host as *const () as usize,
                 "ign" => libc::SIG_IGN,
                 "dfl" => libc::SIG_DFL,
@@ -1311,6 +1334,50 @@ fn a_host_sa_nodefer_re_raise_is_delivered_inside_it() {
         );
         assert_not_recorded(&o, kind, "the host handled it, nested or not");
     }
+}
+
+/// A host that asked for `SA_NODEFER` and ends a fault it does not recover by
+/// putting the default back and raising it again kills the process INSIDE its own
+/// handler (the signal is unblocked for it): the report has to be finished before
+/// that, frames included.
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn a_host_that_re_raises_the_default_inside_its_handler_leaves_a_full_report() {
+    for kind in ["segv", "abrt"] {
+        let o = run_child_pre(
+            "crash",
+            kind,
+            CrashSignals::ALL.bits(),
+            false,
+            &format!("dflraise:{kind}"),
+        );
+        assert_recorded(&o, kind, "host re-raised the default");
+        let marker = o.marker.as_deref().unwrap_or_default();
+        // The interrupted PC alone is one `frame=` line: an unwound stack has more.
+        let frames = marker.lines().filter(|l| l.starts_with("frame=")).count();
+        assert!(
+            frames >= 2,
+            "{kind}: header only, {frames} frame: {marker:?}"
+        );
+    }
+}
+
+/// The same host aborting from its handler instead: one report, for the fault.
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn a_nodefer_host_that_aborts_inside_its_handler_leaves_one_report_for_the_fault() {
+    let o = run_child_pre(
+        "crash",
+        "segv",
+        CrashSignals::ALL.bits(),
+        false,
+        "nodeferabort:segv",
+    );
+    let marker = o.marker.as_deref().unwrap_or_default();
+    assert!(marker.contains("signal=11\n"), "{marker:?}; {}", o.output);
+    assert_eq!(marker.matches("signal=").count(), 1, "{marker:?}");
+    let frames = marker.lines().filter(|l| l.starts_with("frame=")).count();
+    assert!(frames >= 2, "{frames} frame: {marker:?}");
 }
 
 /// The host's `sa_mask` is blocked while its handler runs, and the mask is as it
