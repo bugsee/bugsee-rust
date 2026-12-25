@@ -249,7 +249,7 @@ fn claim_this_process() -> Claim {
 
 /// Serve as the monitor until the host is gone. Returns the process exit code.
 fn serve(role: Role) -> i32 {
-    sys::lower_priority();
+    sys::set_priority();
     // The endpoint exists before the host is told the role was taken, so a host
     // that sees "ready" can connect at once. A monitor that cannot create it
     // (no private directory, a path too long) is not a monitor: it ends, and the

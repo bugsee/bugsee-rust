@@ -50,11 +50,10 @@ use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
     GetProcessId, InitializeProcThreadAttributeList, SetPriorityClass, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS,
-    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
-    EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-    PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+    NORMAL_PRIORITY_CLASS, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
 use crate::role::{RoleEnv, ROLE_ENV};
@@ -344,7 +343,9 @@ pub(crate) fn spawn(plan: &SpawnPlan) -> io::Result<Child> {
                 | CREATE_UNICODE_ENVIRONMENT
                 | CREATE_NO_WINDOW
                 | CREATE_NEW_PROCESS_GROUP
-                | BELOW_NORMAL_PRIORITY_CLASS,
+                // Named, never left out: a child inherits an idle or below-normal
+                // class from its creator unless the flags say otherwise.
+                | NORMAL_PRIORITY_CLASS,
             block.as_ptr() as *const c_void,
             null(),
             &si.StartupInfo as *const STARTUPINFOW,
@@ -518,7 +519,14 @@ pub(crate) fn signal_ready(env: &RoleEnv) -> io::Result<()> {
     r
 }
 
-pub(crate) fn lower_priority() {
-    // SAFETY: this process's own pseudo handle.
-    unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) };
+/// The monitor runs at normal priority, whatever class the host has. A child
+/// inherits an idle or below-normal class from its creator unless the creation
+/// flags name one, so `spawn` names `NORMAL_PRIORITY_CLASS`; this repeats it for a
+/// process started some other way (the monitor binary run by hand or by a
+/// supervisor). Below normal, a monitor on a machine whose cores are all busy was
+/// starved past its start and acknowledgement deadlines, and it is blocked on I/O
+/// whenever it has nothing to do, so normal priority costs an idle machine nothing.
+pub(crate) fn set_priority() {
+    // SAFETY: this process's own pseudo handle; a failure is ignored.
+    unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) };
 }
