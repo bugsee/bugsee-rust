@@ -6595,8 +6595,10 @@ mod imp {
         #[test]
         fn a_short_reserve_is_retried_and_reports_the_same_modules() {
             let full = snapshot_modules();
-            assert!(full.len() > 1);
-            for reserve in [0, 1, full.len() / 2] {
+            assert!(!full.is_empty());
+            // A zero reserve overflows whatever the process holds (a static
+            // executable lists only itself).
+            for reserve in [0, full.len() / 2] {
                 let got = snapshot_modules_reserving(reserve);
                 assert_eq!(got.len(), full.len(), "reserve {reserve}");
                 assert_eq!(got, full, "reserve {reserve}");
@@ -6608,12 +6610,13 @@ mod imp {
         #[test]
         fn the_callback_never_grows_its_storage() {
             let mut walk = Walk {
-                out: Vec::with_capacity(1),
+                out: Vec::new(),
                 seen: 0,
             };
             walk_modules(&mut walk);
-            assert_eq!(walk.out.len(), walk.out.capacity());
-            assert!(walk.seen > walk.out.capacity());
+            assert_eq!(walk.out.len(), 0);
+            assert_eq!(walk.out.capacity(), 0);
+            assert!(walk.seen > 0);
         }
 
         #[test]
