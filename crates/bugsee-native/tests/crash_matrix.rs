@@ -127,6 +127,11 @@ fn run_as_child_if_requested() {
             libc::SIGABRT
         });
     }
+    if kind == "survived_abort_then_segv" {
+        extern "C" fn swallow(_: libc::c_int) {}
+        // SAFETY: a plain handler that does nothing, installed before the SDK's.
+        unsafe { libc::signal(libc::SIGABRT, swallow as *const () as usize) };
+    }
     if kind == "second_fault_after_end" {
         install_releasing_host();
         tap_second_fault_phases();
@@ -344,6 +349,14 @@ fn run_as_child_if_requested() {
                 .unwrap();
             let _ = first.join();
             let _ = second.join();
+        }
+        // A sent `SIGABRT` the host swallows is decided fatal (it cannot be told from
+        // an `abort()`), yet the process lives: the real crash after it is reported.
+        "survived_abort_then_segv" => {
+            // SAFETY: a sent signal at this thread.
+            unsafe { libc::raise(libc::SIGABRT) };
+            println!("SURVIVED_ABORT");
+            fault_null();
         }
         // A sent `SIGSEGV` that the host swallows. Rust's own handler is the host here:
         // it resets the default action and returns, which for a sent signal does not
@@ -1619,6 +1632,22 @@ mod second_fault {
         );
         assert!(written.contains("thread=second-fault"), "{written:?}");
         assert!(frames(&written).len() > 1, "no frames: {written:?}");
+    }
+
+    /// A sent `SIGABRT` that a host swallows is decided fatal (it cannot be told from
+    /// an `abort()`) and leaves a complete report, but the process lives: the crash
+    /// that follows must replace it, not be dropped for it.
+    #[test]
+    fn a_crash_after_a_swallowed_abort_is_still_reported() {
+        let c = crash("survived_abort_then_segv");
+        assert!(c.stdout.contains("SURVIVED_ABORT"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGSEGV), "{:?}", c.status);
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGSEGV),
+            "{:?}",
+            c.marker
+        );
     }
 
     /// The first fault's flight is over with its report complete, and the process is
