@@ -75,6 +75,9 @@ pub(crate) fn host_gone(_env: &RoleEnv, _host_pid: u32) -> bool {
     true
 }
 pub(crate) fn set_priority() {}
+pub(crate) fn terminate_now(code: i32) -> ! {
+    std::process::exit(code)
+}
 
 // ----------------------------------------------------------------------------
 // The endpoint: nothing to connect to on these targets

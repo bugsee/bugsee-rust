@@ -356,8 +356,9 @@ fn serve(role: Role, engine: Box<dyn OopEngine>) -> i32 {
     // threads have. A dump wedged in an engine would keep them (and so the process
     // and its lock) for ever, and nothing else ends a monitor whose host died; so
     // from that moment a deadline stands, after which the process ends without a
-    // done marker, which recovery reads as a monitor that died. It is past the
-    // ceiling at which recovery stops waiting for a held lock.
+    // done marker, which recovery reads as a monitor that died. It is longer than
+    // the ceiling at which recovery stops waiting for a held lock, so it never ends
+    // a monitor sooner than a recovery that began at the host's death would give up.
     let armed = std::sync::atomic::AtomicBool::new(false);
     let arm = || {
         if !armed.swap(true, std::sync::atomic::Ordering::AcqRel) {
@@ -365,7 +366,11 @@ fn serve(role: Role, engine: Box<dyn OopEngine>) -> i32 {
                 .name("bugsee-monitor-deadline".into())
                 .spawn(|| {
                     std::thread::sleep(WIND_DOWN_DEADLINE);
-                    std::process::exit(EXIT_FAILED);
+                    // Not `exit`: its handlers and loader work can wait on the very
+                    // thread that is wedged. The endpoint of this monitor stays
+                    // behind (the next bind sweeps it on Unix); the kernel releases
+                    // the lock and the claim.
+                    sys::terminate_now(EXIT_FAILED);
                 });
         }
     };
@@ -408,8 +413,9 @@ pub fn run_if_monitor_with_engine(engine: impl FnOnce() -> Box<dyn OopEngine>) {
 /// The `main` of the separate monitor executable. Started by hand (no valid
 /// session) it explains itself and exits with status 2. A monitor that serves
 /// returns 0 when its host is gone; 1 when it could not start (no endpoint, no
-/// lock, the host already gone), 3 when another monitor already holds the session,
-/// and 4 when the host's SDK is another version than this executable.
+/// lock, the host already gone, or it was still winding down 45 seconds after its
+/// host died), 3 when another monitor already holds the session, and 4 when the
+/// host's SDK is another version than this executable.
 pub fn run_monitor_executable() -> i32 {
     match claim_this_process() {
         Claim::Yes(role) => serve(role, Box::new(NoopEngine)),

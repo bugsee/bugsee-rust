@@ -84,6 +84,10 @@ pub struct SpawnOptions {
     /// Skip the preferred spawn mechanism and use `std::process::Command` (tests).
     #[doc(hidden)]
     pub force_fallback: bool,
+    /// Start even when a monitor holds the session's lock, as a start that raced
+    /// one would (tests of the monitor's own refusal).
+    #[doc(hidden)]
+    pub skip_busy_probe: bool,
 }
 
 impl SpawnOptions {
@@ -96,6 +100,7 @@ impl SpawnOptions {
             dump_level: DumpLevel::default(),
             dump_cap: DumpSizeCap::default(),
             force_fallback: false,
+            skip_busy_probe: false,
         }
     }
 }
@@ -142,8 +147,10 @@ pub enum SpawnError {
     HandshakeTimeout,
     /// The process ended before it confirmed the role.
     ExitedEarly(Option<ExitStatus>),
-    /// A live monitor already holds this session's lock: nothing was changed and
-    /// nothing was started (never two monitors on one session).
+    /// A live monitor already holds this session's lock (never two monitors on one
+    /// session): nothing was started. A start that raced a live one may have
+    /// refreshed its reservation file; one that found the lock held first changed
+    /// nothing.
     Busy,
     /// This process carries the reserved role variable, so it was itself started
     /// as a monitor and never diverted (a re-exec host without the
@@ -296,7 +303,9 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
     let lock = opts
         .crash_dir
         .join(bugsee_evidence::layout::MONITOR_LOCK_NAME);
-    if bugsee_evidence::lock::probe(&lock) == bugsee_evidence::lock::Probe::Held {
+    if !opts.skip_busy_probe
+        && bugsee_evidence::lock::probe(&lock) == bugsee_evidence::lock::Probe::Held
+    {
         return Err(SpawnError::Busy);
     }
 
@@ -392,17 +401,25 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
     // the attempt.
     child.kill_tree();
     let status = child.wait_timeout(Duration::from_secs(2));
+    // Two starts that raced: the monitor itself found the session held. Taken as
+    // that only when its exit code says so and the lock is held now (a program that
+    // merely exits with that status is a failed start like any other).
+    let raced = matches!(failure, SpawnError::ExitedEarly(_))
+        && status == Some(ExitStatus::Code(crate::role::EXIT_DUPLICATE))
+        && bugsee_evidence::lock::probe(
+            &opts
+                .crash_dir
+                .join(bugsee_evidence::layout::MONITOR_LOCK_NAME),
+        ) == bugsee_evidence::lock::Probe::Held;
     let failure = match failure {
-        // Two starts that raced: the monitor itself found the session held.
-        SpawnError::ExitedEarly(_)
-            if status == Some(ExitStatus::Code(crate::role::EXIT_DUPLICATE)) =>
-        {
-            SpawnError::Busy
-        }
+        _ if raced => SpawnError::Busy,
         SpawnError::ExitedEarly(_) => SpawnError::ExitedEarly(status),
         other => other,
     };
-    store::remove_monitor_start(&opts.crash_dir);
+    if !raced {
+        // The reservation of a start that raced is the live monitor's.
+        store::remove_monitor_start(&opts.crash_dir);
+    }
     sys::remove_endpoint(&endpoint);
     Err(failure)
 }

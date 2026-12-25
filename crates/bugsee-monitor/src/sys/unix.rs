@@ -855,6 +855,13 @@ pub(crate) fn host_gone(env: &RoleEnv, host_pid: u32) -> bool {
     super::ipc_unix::host_gone_fd(fd_of(env.token), host_pid)
 }
 
+/// End this process at once, without running exit handlers of the host application
+/// (atexit hooks, static destructors) that another, wedged thread may block.
+pub(crate) fn terminate_now(code: i32) -> ! {
+    // SAFETY: `_exit` takes no pointers and does not return.
+    unsafe { libc::_exit(code) }
+}
+
 /// A monitor that is busy writing a dump must not compete with the host's own
 /// recovery (or with whatever else the machine is doing).
 pub(crate) fn set_priority() {

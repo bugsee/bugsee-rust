@@ -527,6 +527,16 @@ pub(crate) fn signal_ready(env: &RoleEnv) -> io::Result<()> {
 /// (measured: many seconds against a 3 s default), and starvation of its
 /// acknowledgement is a risk when it has real work to do. It is blocked on I/O
 /// whenever it has nothing to do, so normal priority costs an idle machine nothing.
+/// End this process at once, without the loader-lock work of `ExitProcess`, which
+/// a wedged thread of the process may block.
+pub(crate) fn terminate_now(code: i32) -> ! {
+    // SAFETY: the pseudo-handle of the current process, and no pointers.
+    unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    // Not reached: the process is gone. Should the call fail, stop in a way no
+    // handler can intercept.
+    std::process::abort()
+}
+
 pub(crate) fn set_priority() {
     // SAFETY: this process's own pseudo handle; a failure is ignored.
     unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) };

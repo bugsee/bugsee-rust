@@ -717,8 +717,7 @@ mod imp {
 
     /// Two monitors never serve one session: a second start for a session whose
     /// monitor is alive is refused before it touches anything of the first one's
-    /// files. (A monitor process that does get as far as the lock, because two
-    /// starts raced, refuses itself: that is the unit test of `Session::open`.)
+    /// files. (Two starts that raced: `a_raced_second_monitor_refuses_itself`.)
     fn a_second_monitor_for_one_session_is_refused() {
         let f = Fixture::new("two");
         let host = f.start("progress");
@@ -757,6 +756,33 @@ mod imp {
             .dump_dir()
             .join(layout::CRASH_DONE_NAME)
             .is_file()));
+        assert!(host.shutdown(PATIENT));
+    }
+
+    /// Two starts that raced: the second monitor process finds the lock held,
+    /// exits with its own code, and the host side reports `Busy` and leaves the
+    /// first monitor's reservation and work alone.
+    fn a_raced_second_monitor_refuses_itself() {
+        let f = Fixture::new("raced");
+        let host = f.start("progress");
+        let commit = commit_in_background(&host, 1);
+        assert!(wait_for(PATIENT, || f.started().exists()));
+        let before = f.counter();
+        let mut opts = SpawnOptions::new(&f.crash, LaunchModel::ReExec);
+        opts.handshake_deadline = PATIENT;
+        opts.skip_busy_probe = true;
+        match spawn_monitor(&opts) {
+            Err(SpawnError::Busy) => {}
+            other => panic!("the raced monitor must refuse itself: {other:?}"),
+        }
+        assert_eq!(f.lock(), Probe::Held);
+        assert!(
+            f.crash.join(layout::MONITOR_START_NAME).is_file(),
+            "the live monitor's reservation stays"
+        );
+        assert!(wait_for(PATIENT, || f.counter() > before));
+        f.open_gate();
+        acked_or_late(commit.join().unwrap());
         assert!(host.shutdown(PATIENT));
     }
 
@@ -999,6 +1025,10 @@ mod imp {
                 a_second_monitor_for_one_session_is_refused,
             ),
             (
+                "a_raced_second_monitor_refuses_itself",
+                a_raced_second_monitor_refuses_itself,
+            ),
+            (
                 "a_replacement_monitor_reuses_the_lock_and_the_counter",
                 a_replacement_monitor_reuses_the_lock_and_the_counter,
             ),
@@ -1050,6 +1080,9 @@ mod imp {
             }
         }
         let failed = failed.into_inner().unwrap();
+        if let Some(path) = std::env::var_os(CONFIG) {
+            let _ = std::fs::remove_file(path);
+        }
         if !failed.is_empty() {
             eprintln!("failed: {failed:?}");
             std::process::exit(1);
