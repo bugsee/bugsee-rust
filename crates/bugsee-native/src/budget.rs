@@ -1,7 +1,5 @@
 //! The crash handler's time budget: the per-platform `Watchdog` that ends the
 //! process when the handler overruns [`HANDLER_BUDGET_SECS`].
-//!
-//! Moved out of `lib.rs` unchanged.
 
 #[cfg(windows)]
 use crate::imp::win32;
@@ -16,8 +14,9 @@ const ITIMER_REAL: libc::c_int = 0;
 /// calls (`sigaction`, `pthread_sigmask`, `sigpending`, `sigwait`, `setitimer`) are
 /// used.
 ///
-/// The host's own `SIGALRM` disposition, thread signal mask and remaining
-/// `ITIMER_REAL` time are saved and restored by [`Watchdog::disarm`], because the
+/// The host's own `SIGALRM` disposition, whether `SIGALRM` was blocked on the thread
+/// and the remaining `ITIMER_REAL` time are saved and restored by
+/// [`Watchdog::disarm`] (the rest of the mask is left as it is then), because the
 /// handler can return and the process can go on living (a signal that was
 /// *sent* rather than faulted, swallowed by a previous handler) — the host's
 /// timers must survive that.
@@ -96,16 +95,49 @@ impl Watchdog {
     pub(crate) fn disarm(self) {
         // SAFETY: as in `arm`.
         unsafe {
-            // Put the host's timer back exactly (this also cancels ours).
-            libc::setitimer(ITIMER_REAL as _, &self.timer, core::ptr::null_mut());
+            // `arm` left SIGALRM unblocked (so the deadline can fire): block it again
+            // before the host's disposition comes back, so that a host tick that
+            // expires in these few calls waits for the mask restored below rather
+            // than running the host's handler right here.
+            let mut alarm: libc::sigset_t = core::mem::zeroed();
+            libc::sigemptyset(&mut alarm);
+            libc::sigaddset(&mut alarm, libc::SIGALRM);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &alarm, core::ptr::null_mut());
+            // Our deadline is cancelled first. It may have expired already, and then
+            // it is pending (blocked now): it is OURS, the host's timer having been
+            // replaced by it while we were armed, and the handler overran its budget.
+            // So it ends the process now, as it would have a moment earlier, instead
+            // of being handed to the host's handler below. (A `SIGALRM`
+            // pending here is taken for ours: one raised from outside while we were
+            // armed would have ended the process as well, unless every thread had it
+            // blocked, and then the few calls before this are all that is left of
+            // that chance.)
+            let off: libc::itimerval = core::mem::zeroed();
+            libc::setitimer(ITIMER_REAL as _, &off, core::ptr::null_mut());
+            let mut pending: libc::sigset_t = core::mem::zeroed();
+            libc::sigemptyset(&mut pending);
+            if libc::sigpending(&mut pending) == 0
+                && libc::sigismember(&pending, libc::SIGALRM) == 1
+            {
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &alarm, core::ptr::null_mut());
+            }
+            // The host's disposition first, then its timer back exactly: a timer
+            // with little time left must not fire while the default is in place.
             libc::sigaction(libc::SIGALRM, &self.previous, core::ptr::null_mut());
+            libc::setitimer(ITIMER_REAL as _, &self.timer, core::ptr::null_mut());
             if self.consumed {
                 // SIGALRM is still blocked here, so this stays pending and is
                 // delivered to the host's handler once the mask is restored:
                 // the tick we swallowed is not lost.
                 libc::raise(libc::SIGALRM);
             }
-            libc::pthread_sigmask(libc::SIG_SETMASK, &self.old_mask, core::ptr::null_mut());
+            // Only SIGALRM's own state goes back: the mask as a whole may be someone
+            // else's to keep (on a pivot, everything is blocked, and a signal chain
+            // such as Android's would drop the claimed signals from a whole-mask
+            // request).
+            if libc::sigismember(&self.old_mask, libc::SIGALRM) != 1 {
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &alarm, core::ptr::null_mut());
+            }
         }
     }
 }
@@ -226,5 +258,51 @@ impl Watchdog {
         if !done.is_null() {
             unsafe { win32::SetEvent(done) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use super::*;
+
+    /// `disarm` gives back SIGALRM's own state and leaves the rest of the mask as
+    /// the code between `arm` and `disarm` made it (on a pivot, everything blocked):
+    /// putting the whole mask back would reopen what that code closed.
+    #[cfg(unix)]
+    #[test]
+    fn disarm_restores_sigalrm_alone() {
+        std::thread::spawn(|| {
+            // SAFETY: signal-mask calls on this thread, which is not handling any.
+            unsafe {
+                let mask = |sig| {
+                    let mut set: libc::sigset_t = core::mem::zeroed();
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, sig);
+                    set
+                };
+                let blocked = |sig| {
+                    let mut now: libc::sigset_t = core::mem::zeroed();
+                    libc::pthread_sigmask(libc::SIG_BLOCK, core::ptr::null(), &mut now);
+                    libc::sigismember(&now, sig) == 1
+                };
+                libc::pthread_sigmask(libc::SIG_BLOCK, &mask(libc::SIGUSR2), core::ptr::null_mut());
+                libc::pthread_sigmask(
+                    libc::SIG_UNBLOCK,
+                    &mask(libc::SIGALRM),
+                    core::ptr::null_mut(),
+                );
+                let wd = Watchdog::arm();
+                assert!(!blocked(libc::SIGALRM), "armed: the deadline can fire");
+                // What the code in between did to the mask.
+                libc::pthread_sigmask(libc::SIG_BLOCK, &mask(libc::SIGUSR1), core::ptr::null_mut());
+                wd.disarm();
+                assert!(blocked(libc::SIGUSR1), "not reopened by the disarm");
+                assert!(blocked(libc::SIGUSR2));
+                assert!(!blocked(libc::SIGALRM), "back as it was");
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

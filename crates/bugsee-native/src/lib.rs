@@ -270,6 +270,8 @@ mod imp {
                 crate::modules::fork_child();
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 track::fork_child();
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                pivot::fork_child();
                 crate::sinks::fork_child();
             }
             // SAFETY: registers a plain `extern "C"` fn that only does atomic
@@ -1000,9 +1002,11 @@ mod imp {
             ".cfi_offset rbp, -16",
             "mov rbp, rsp",
             ".cfi_def_cfa_register rbp",
+            "mov rax, rsi",
             "mov rsp, rdi",
             "mov rdi, rdx",
-            "call rsi",
+            "mov rsi, rbp",
+            "call rax",
             "mov rsp, rbp",
             "pop rbp",
             ".cfi_def_cfa rsp, 8",
@@ -1026,9 +1030,11 @@ mod imp {
             ".cfi_offset x30, -8",
             "mov x29, sp",
             ".cfi_def_cfa_register x29",
+            "mov x16, x1",
             "mov sp, x0",
             "mov x0, x2",
-            "blr x1",
+            "mov x1, x29",
+            "blr x16",
             "mov sp, x29",
             "ldp x29, x30, [sp], #16",
             ".cfi_def_cfa sp, 0",
@@ -1038,10 +1044,13 @@ mod imp {
         );
 
         extern "C" {
-            /// Call `f(arg)` with `sp = new_sp`, then switch back.
+            /// Call `f(arg, old_sp)` with `sp = new_sp`, then switch back. `old_sp`
+            /// is the stack pointer the switch saved the caller's frame at: the
+            /// caller's stack is free below it, so a second switch to it runs code
+            /// on the original stack again (see [`on_host_stack`]).
             fn bugsee_native_switch_stack(
                 new_sp: usize,
-                f: extern "C" fn(*mut core::ffi::c_void),
+                f: extern "C" fn(*mut core::ffi::c_void, usize),
                 arg: *mut core::ffi::c_void,
             );
         }
@@ -1051,7 +1060,7 @@ mod imp {
             regs: Regs,
         }
 
-        extern "C" fn trampoline(arg: *mut core::ffi::c_void) {
+        extern "C" fn trampoline(arg: *mut core::ffi::c_void, _old_sp: usize) {
             // SAFETY: `arg` is the `Job` `run` keeps alive across the switch.
             let job = unsafe { &*arg.cast::<Job<'_>>() };
             capture_and_append(job.path, job.regs);
@@ -1061,6 +1070,7 @@ mod imp {
         /// install, outside any signal handler. A failure leaves `TOP` at 0 and
         /// the unwind falls back to keeping the header alone.
         pub(super) fn ensure() {
+            ensure_ring();
             if TOP.load(Ordering::Acquire) != 0 {
                 return;
             }
@@ -1129,6 +1139,791 @@ mod imp {
                 libc::pthread_sigmask(libc::SIG_SETMASK, &old, core::ptr::null_mut());
             }
         }
+
+        // ---- The entry pivot (#223) -------------------------------------------------
+        //
+        // A thread's alternate signal stack is whatever its creator gave it, and
+        // Rust's `std` gives a spawned thread 8 KiB. The kernel's signal frame takes
+        // 2-4 KiB of that (more with wide vector state), and the handler's first
+        // phases need a few KiB more, so on such a thread the handler overflowed
+        // before it had written anything and the process died with no report.
+        //
+        // So when the stack the handler was entered on has less than
+        // `PIVOT_BELOW` left, the whole handler runs on a stack of the SDK's: one of
+        // `RING_SLOTS` pivot stacks mapped at install (a guard page below each),
+        // claimed by compare-and-swap. The host's handler is the exception: it runs
+        // on the thread's own alternate stack, as it would without us, never on a
+        // pivot (see [`on_host_stack`]). When every slot is taken the handler runs
+        // where it was entered, exactly as before.
+        //
+        // The `ucontext` and `siginfo` stay where the kernel put them, on the original
+        // stack, so register capture and unwinding read them as they always did.
+        //
+        // While the handler is on a pivot its `sp` is outside the thread's alternate
+        // stack, so the kernel would build the frame of any further `SA_ONSTACK` signal
+        // over the live one at the TOP of that stack: over the siginfo, ucontext and
+        // entry frame the outer activation still reads and returns through. So every
+        // signal is blocked for that time (the mask is the host's again while its
+        // handler runs). That includes the fault signals and `SIGABRT`, which can be
+        // SENT to a thread (`pthread_kill`, `tgkill`): one sent then is held back
+        // and delivered once the mask opens again, which is on the original stack
+        // (when the host's handler is about to run, or as the pivot is left), where
+        // a host that swallows it still does, with the room that stack then has, as
+        // without the SDK. (A `SIGABRT` is the exception: reaching us while the host's
+        // handler is about to run, it is taken for that host's own `abort()` and ends
+        // the process of `SIGABRT`, see `aborting_inside_host`.) A signal that is
+        // blocked when the thread faults
+        // synchronously is not deferred: the kernel ends the process with its
+        // default action. So a fault in the SDK's own code on a pivot kills the
+        // process outright, as does a `SIGSYS` trap of a seccomp sandbox on a call
+        // the SDK makes there, and a breakpoint instruction in that code (under a
+        // debugger it still stops there, but `SIGTRAP` is then reset to its default
+        // action for the rest of the process). A fault
+        // there ended the process before (the latch for one while writing the marker,
+        // the overwritten frames for the rest), and what is already on disk stays:
+        // the header is written before anything that can fault. SIGALRM, the
+        // watchdog's, is blocked too; it unblocks it itself while it is armed.
+        //
+        // The mask is changed with the system call, not libc's wrapper: on Android a
+        // runtime's signal chain (ART's) wraps `sigprocmask` and `pthread_sigmask`
+        // and, outside its own handler, drops the signals it has claimed (the faults)
+        // from a request to block them, which would leave exactly those deliverable.
+        //
+        // Known limits. A host that leaves its handler by `siglongjmp` keeps the slot
+        // it was running under until that thread pivots again at the same depth, or
+        // exits: the ring is sized for that (8 slots), and once it is used up the
+        // handler runs where it was entered, as before. Signals left unblocked (on
+        // glibc its reserved real-time signals: cancellation and the setuid
+        // broadcast, whose handlers do not run on the alternate stack), and the
+        // `abort()` of the SDK's own code (which unblocks `SIGABRT` itself), would
+        // still build their frame over the live one when handled `SA_ONSTACK`. Which
+        // threads pivot depends on the room left, not on who made the stack: any
+        // alternate stack with under 16 KiB left once the kernel's frame is on it
+        // (Rust's 8 KiB, and where `SIGSTKSZ` is 16 KiB the whole stack), while a
+        // larger one is not pivoted. A stack armed with `SS_AUTODISARM` reads as
+        // disabled inside the handler, so it is not pivoted either (nor does it need
+        // the blocking: a nested signal is built below `sp`).
+        //
+        // The code that needs the pivot to be a legal stack switch: CFI in the asm
+        // keeps unwinders working across it; a shadow stack (CET) follows call and
+        // return, not `sp`, and both are balanced; BTI and pointer authentication
+        // need nothing, the asm is entered by a direct call and the indirect call
+        // lands on a function that carries its own landing pad and signs its own
+        // return address.
+
+        /// Pivot stacks in the ring.
+        const RING_SLOTS: usize = 8;
+        /// The handler is moved off an alternate stack with less than this left.
+        /// Above the unwinder's own need (`MIN_UNWIND_HEADROOM`) because the other
+        /// phases and the frames of the code that calls them come first.
+        const PIVOT_BELOW: usize = 16 * 1024;
+        /// "No slot": the handler stays where it was entered.
+        pub(super) const NONE: usize = usize::MAX;
+
+        /// Change the calling thread's signal mask by system call (see the entry
+        /// pivot's note on why not through libc). The kernel's set is the first 8
+        /// bytes of a `sigset_t`.
+        ///
+        /// # Safety
+        /// `set` and `old` are null or point to a `sigset_t`.
+        unsafe fn set_mask(how: libc::c_int, set: *const libc::sigset_t, old: *mut libc::sigset_t) {
+            // SAFETY: the caller's pointers; no libc state is touched.
+            unsafe { libc::syscall(libc::SYS_rt_sigprocmask, how, set, old, 8usize) };
+        }
+
+        struct Cell<T>(core::cell::UnsafeCell<T>);
+        // SAFETY: `BLOCK_SET` is written once before any handler is armed; a slot's
+        // `mask` is written only by the thread that owns the slot.
+        unsafe impl<T> Sync for Cell<T> {}
+
+        struct Slot {
+            /// `pthread_self` of the thread running on the slot; 0 when free.
+            owner: AtomicUsize,
+            /// Its kernel thread id (set just after the claim; 0 until then).
+            tid: core::sync::atomic::AtomicI32,
+            /// Where the owner's activation entered (an address on its original
+            /// alternate stack), and the base of that stack: a later activation of
+            /// the same thread at the same depth or higher proves this one is dead
+            /// (the host left its handler by `siglongjmp`).
+            entry_sp: AtomicUsize,
+            alt_lo: AtomicUsize,
+            /// Where the original stack is free again (below the handler's entry).
+            host_sp: AtomicUsize,
+            /// The signal mask the handler was entered with.
+            mask: Cell<libc::sigset_t>,
+        }
+        static SLOTS: [Slot; RING_SLOTS] = [const {
+            Slot {
+                owner: AtomicUsize::new(0),
+                tid: core::sync::atomic::AtomicI32::new(0),
+                entry_sp: AtomicUsize::new(0),
+                alt_lo: AtomicUsize::new(0),
+                host_sp: AtomicUsize::new(0),
+                // SAFETY: an all-zero `sigset_t` is valid (and overwritten before use).
+                mask: Cell(core::cell::UnsafeCell::new(unsafe { core::mem::zeroed() })),
+            }
+        }; RING_SLOTS];
+        /// What is blocked while the handler is on a pivot.
+        static BLOCK_SET: Cell<libc::sigset_t> =
+            // SAFETY: as above; filled by `ensure_ring`.
+            Cell(core::cell::UnsafeCell::new(unsafe { core::mem::zeroed() }));
+        /// Start of the ring mapping, 0 until it is mapped.
+        static RING_BASE: AtomicUsize = AtomicUsize::new(0);
+        static RING_PAGE: AtomicUsize = AtomicUsize::new(0);
+
+        /// Distance between two slots: a guard page, then the stack.
+        fn stride(page: usize) -> usize {
+            page + STACK_BYTES
+        }
+
+        /// Map the ring (every slot with a guard page below it) and prepare the
+        /// blocked set. Idempotent; at install, outside any handler; a failure
+        /// leaves the ring unused and the handler runs where it is entered.
+        fn ensure_ring() {
+            if RING_BASE.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            // SAFETY: anonymous mapping, leaked on purpose (a handler may be
+            // running on it for as long as the process lives); `BLOCK_SET` is not
+            // read before `RING_BASE` is published.
+            unsafe {
+                let page = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize;
+                let len = RING_SLOTS * stride(page);
+                let map = libc::mmap(
+                    core::ptr::null_mut(),
+                    len,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                );
+                if map == libc::MAP_FAILED {
+                    return;
+                }
+                for i in 0..RING_SLOTS {
+                    let usable = (map as usize + i * stride(page) + page) as *mut libc::c_void;
+                    if libc::mprotect(usable, STACK_BYTES, libc::PROT_READ | libc::PROT_WRITE) != 0
+                    {
+                        libc::munmap(map, len);
+                        return;
+                    }
+                }
+                // Everything (see the entry pivot's note): a signal sent to the thread
+                // while the handler is on a pivot waits, whatever it is. Except, on
+                // glibc, its reserved real-time signals (cancellation, the setuid
+                // broadcast): those are its to take, and its handlers for them do
+                // not run on the alternate stack. musl's do, and so do Android's
+                // (the runtime's, the debugger's): their senders wait, bounded by
+                // the handler, so they are blocked too. (musl's `sigfillset` leaves
+                // them out, so the bits are set in the kernel's word directly.)
+                libc::sigfillset(BLOCK_SET.0.get());
+                #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+                for sig in 32..libc::SIGRTMIN() {
+                    *BLOCK_SET.0.get().cast::<u64>() |= 1u64 << (sig - 1);
+                }
+                RING_PAGE.store(page, Ordering::Release);
+                RING_BASE.store(map as usize, Ordering::Release);
+            }
+        }
+
+        /// The slot whose stack `sp` is on, if any.
+        fn slot_of(sp: usize) -> Option<usize> {
+            let base = RING_BASE.load(Ordering::Acquire);
+            if base == 0 || sp < base {
+                return None;
+            }
+            let page = RING_PAGE.load(Ordering::Acquire);
+            let (i, within) = ((sp - base) / stride(page), (sp - base) % stride(page));
+            (i < RING_SLOTS && within >= page).then_some(i)
+        }
+
+        /// Top of slot `i`'s stack, 16-aligned.
+        fn top_of(i: usize) -> usize {
+            let page = RING_PAGE.load(Ordering::Acquire);
+            RING_BASE.load(Ordering::Acquire) + i * stride(page) + page + STACK_BYTES
+        }
+
+        /// Claim a free slot for this thread, first giving back the ones an earlier
+        /// activation of it left behind.
+        fn claim(entry_sp: usize, alt_lo: usize) -> usize {
+            // SAFETY: reads this thread's own id.
+            let me = unsafe { libc::pthread_self() } as usize;
+            for s in &SLOTS {
+                let theirs = s.entry_sp.load(Ordering::Acquire);
+                // (`theirs == 0`: still being set up by an activation of this thread
+                // that a signal interrupted between its claim and its stores, which
+                // is live, not dead.)
+                if s.owner.load(Ordering::Acquire) == me
+                    && theirs != 0
+                    && s.alt_lo.load(Ordering::Acquire) == alt_lo
+                    && theirs <= entry_sp
+                {
+                    // A live outer activation of this thread entered ABOVE this one;
+                    // one at or below it is dead (left by `siglongjmp`). (No signal
+                    // can arrive over a live pivot activation but the ones left
+                    // unblocked, see the entry pivot's limits.) Marked first, as the
+                    // reaper does: a slot of a dead thread whose `pthread_t` this
+                    // thread has (stacks are cached and reused) may be in its hands
+                    // at the same moment, and only one of them may clear it.
+                    if s.owner
+                        .compare_exchange(me, CLEARING, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        free_slot(s);
+                    }
+                }
+            }
+            // SAFETY: plain syscall.
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+            for pass in 0..2 {
+                for (i, s) in SLOTS.iter().enumerate() {
+                    if s.owner
+                        .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        // The thread id first: a slot left half set up (a host that
+                        // leaves a nested handler by `siglongjmp` in these few stores)
+                        // can then only be one that has no id yet, which is a single
+                        // store's window, instead of three.
+                        s.tid.store(tid, Ordering::Release);
+                        s.entry_sp.store(entry_sp, Ordering::Release);
+                        s.alt_lo.store(alt_lo, Ordering::Release);
+                        return i;
+                    }
+                }
+                // Full: give back the slots of threads that no longer exist (one that
+                // left its host handler by `siglongjmp` and then exited).
+                if pass == 0 {
+                    reap_dead_threads();
+                }
+            }
+            NONE
+        }
+
+        /// Owner value of a slot being emptied: not free, and no thread's.
+        const CLEARING: usize = usize::MAX;
+
+        /// Empty a slot: its fields go first, so that whoever claims it next never
+        /// meets the last owner's.
+        fn free_slot(s: &Slot) {
+            s.entry_sp.store(0, Ordering::Release);
+            s.tid.store(0, Ordering::Release);
+            s.owner.store(0, Ordering::Release);
+        }
+
+        /// Free every slot whose owner thread has exited.
+        fn reap_dead_threads() {
+            for s in &SLOTS {
+                let (owner, tid) = (
+                    s.owner.load(Ordering::Acquire),
+                    s.tid.load(Ordering::Acquire),
+                );
+                if owner == 0 || owner == CLEARING || tid == 0 {
+                    continue;
+                }
+                // SAFETY: signal 0 only checks that the thread exists.
+                let gone = unsafe {
+                    libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, 0) == -1
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                };
+                // Marked first, so that nobody claims the slot (or reaps it again)
+                // while its fields are cleared.
+                if gone
+                    && s.owner
+                        .compare_exchange(owner, CLEARING, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    // A thread id can be reused: if the slot was freed and claimed anew
+                    // between the reads above and the swap, its `tid` is not the one
+                    // that was checked, and it is live. Put it back, but only if it
+                    // is still marked: that activation may have returned and freed
+                    // the slot in the meantime, and the owner must not come back
+                    // over that.
+                    if s.tid.load(Ordering::Acquire) == tid {
+                        free_slot(s);
+                    } else {
+                        let _ = s.owner.compare_exchange(
+                            CLEARING,
+                            owner,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                }
+            }
+        }
+
+        /// Called first thing by the handler, on whatever stack it was entered:
+        /// does this entry need a pivot, and is a slot free for it? Returns the slot,
+        /// or `NONE`. Deliberately tiny, and out of line: its frame is the only
+        /// stack the handler spends before the switch.
+        #[inline(never)]
+        pub(super) fn enter() -> usize {
+            if RING_BASE.load(Ordering::Acquire) == 0 {
+                return NONE;
+            }
+            let here = 0u8;
+            let sp = core::ptr::addr_of!(here) as usize;
+            // SAFETY: sigaltstack query into a zeroed struct.
+            let (lo, size, flags) = unsafe {
+                let mut cur: libc::stack_t = core::mem::zeroed();
+                if libc::sigaltstack(core::ptr::null(), &mut cur) != 0 {
+                    return NONE;
+                }
+                (cur.ss_sp as usize, cur.ss_size, cur.ss_flags)
+            };
+            // Not on the alternate stack (the thread's own stack has room), or no
+            // alternate stack to measure.
+            if flags & libc::SS_DISABLE != 0 || sp < lo || sp >= lo + size {
+                return NONE;
+            }
+            if sp - lo >= PIVOT_BELOW {
+                return NONE;
+            }
+            claim(sp, lo)
+        }
+
+        /// What the handler body is called with across the switch.
+        struct Entry {
+            body: unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void, usize),
+            sig: libc::c_int,
+            info: *mut libc::siginfo_t,
+            uc: *mut libc::c_void,
+            slot: usize,
+        }
+
+        extern "C" fn entry_trampoline(arg: *mut core::ffi::c_void, old_sp: usize) {
+            // SAFETY: `arg` is the `Entry` `run_on_slot` keeps alive across the switch.
+            let e = unsafe { &*arg.cast::<Entry>() };
+            SLOTS[e.slot].host_sp.store(old_sp, Ordering::Release);
+            // SAFETY: the handler's own arguments, as the kernel gave them.
+            unsafe { (e.body)(e.sig, e.info, e.uc, old_sp) };
+        }
+
+        /// Run the handler body on slot `slot`'s stack, then give the slot back.
+        ///
+        /// # Safety
+        /// `slot` came from `enter` on this thread; the rest are the handler's own
+        /// arguments.
+        #[inline(never)]
+        pub(super) unsafe fn run_on_slot(
+            slot: usize,
+            body: unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void, usize),
+            sig: libc::c_int,
+            info: *mut libc::siginfo_t,
+            uc: *mut libc::c_void,
+        ) {
+            let mut e = Entry {
+                body,
+                sig,
+                info,
+                uc,
+                slot,
+            };
+            // SAFETY: async-signal-safe calls; the slot is this thread's.
+            unsafe {
+                set_mask(libc::SIG_BLOCK, BLOCK_SET.0.get(), SLOTS[slot].mask.0.get());
+                bugsee_native_switch_stack(
+                    top_of(slot) & !15,
+                    entry_trampoline,
+                    core::ptr::addr_of_mut!(e).cast::<core::ffi::c_void>(),
+                );
+            }
+            // Back on the original stack, the pivot no longer in use: the slot goes
+            // back before the mask opens (a host that leaves a nested handler by
+            // `siglongjmp` then cannot strand it), and the mask the handler was
+            // entered with is put back, so a caller that does not return through
+            // `sigreturn` is not left blocked. (The mask is read first: a slot that is
+            // free may be claimed, and its mask written, by another thread.)
+            // The kernel's mask is the first 8 bytes of the set: a word is all it
+            // takes, and little stack is left here to spend.
+            let mut entry_mask = 0u64;
+            // SAFETY: 8 bytes out of the slot's set into a word.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    SLOTS[slot].mask.0.get().cast::<u8>(),
+                    core::ptr::addr_of_mut!(entry_mask).cast::<u8>(),
+                    8,
+                );
+            }
+            free_slot(&SLOTS[slot]);
+            // SAFETY: the word is a kernel-format mask, as `set_mask` reads it.
+            unsafe {
+                set_mask(
+                    libc::SIG_SETMASK,
+                    core::ptr::addr_of!(entry_mask).cast(),
+                    core::ptr::null_mut(),
+                )
+            };
+        }
+
+        /// Run `f` where the handler was entered when the handler is on a pivot: the
+        /// host's handler (and the code that calls it) must see the stack and the
+        /// signal mask it would have without the SDK, and a nested signal in it is
+        /// then told apart from a fresh one by position on that stack. On the stack
+        /// the handler was entered on, `f` simply runs.
+        pub(super) fn on_host_stack<R, F: FnOnce() -> R>(f: F) -> R {
+            // `slot_of` of a local: the frame is on the pivot or it is not.
+            let here = 0u8;
+            let Some(slot) = slot_of(core::ptr::addr_of!(here) as usize) else {
+                return f();
+            };
+            struct Hop<F, R> {
+                f: Option<F>,
+                out: Option<R>,
+                mask: *const libc::sigset_t,
+            }
+            extern "C" fn hop<F: FnOnce() -> R, R>(arg: *mut core::ffi::c_void, _old_sp: usize) {
+                // SAFETY: `arg` is the `Hop` below, alive across the switch.
+                let h = unsafe { &mut *arg.cast::<Hop<F, R>>() };
+                if let Some(f) = h.f.take() {
+                    // Both mask changes happen here, on the original stack: while
+                    // `sp` is still on the pivot an unblocked signal would build its
+                    // frame at the top of the alternate stack, over the live one.
+                    // SAFETY: the mask is the one the kernel entered the handler with.
+                    unsafe {
+                        set_mask(libc::SIG_SETMASK, h.mask, core::ptr::null_mut());
+                    }
+                    h.out = Some(f());
+                    // SAFETY: as above.
+                    unsafe {
+                        set_mask(libc::SIG_BLOCK, BLOCK_SET.0.get(), core::ptr::null_mut());
+                    }
+                }
+            }
+            let s = &SLOTS[slot];
+            let mut h = Hop {
+                f: Some(f),
+                out: None,
+                mask: s.mask.0.get(),
+            };
+            // SAFETY: the original stack is free below `host_sp`.
+            unsafe {
+                bugsee_native_switch_stack(
+                    s.host_sp.load(Ordering::Acquire) & !15,
+                    hop::<F, R>,
+                    core::ptr::addr_of_mut!(h).cast::<core::ffi::c_void>(),
+                );
+            }
+            match h.out.take() {
+                Some(r) => r,
+                // Not reachable: `hop` always runs `f` to completion.
+                None => unsafe { libc::_exit(1) },
+            }
+        }
+
+        /// Is the caller's frame on a pivot stack?
+        pub(super) fn on_pivot() -> bool {
+            let here = 0u8;
+            slot_of(core::ptr::addr_of!(here) as usize).is_some()
+        }
+
+        /// For a frame at `here`: where the host's frames will be (see
+        /// [`on_host_stack`]), which is `here` unless it is on a pivot.
+        pub(super) fn host_stack_ref(here: usize) -> usize {
+            match slot_of(here) {
+                Some(i) => SLOTS[i].host_sp.load(Ordering::Acquire) & !15,
+                None => here,
+            }
+        }
+
+        /// In a fork child only the forking thread exists: every slot another thread
+        /// held is free again, and the child's own is kept if it forked from inside
+        /// the handler.
+        pub(super) fn fork_child() {
+            // SAFETY: reads this thread's own ids.
+            let (me, tid) = unsafe {
+                (
+                    libc::pthread_self() as usize,
+                    libc::syscall(libc::SYS_gettid),
+                )
+            };
+            for s in &SLOTS {
+                if s.owner.load(Ordering::Acquire) != me {
+                    free_slot(s);
+                } else {
+                    // The slot holds the PARENT's thread id: `reap_dead_threads` would
+                    // look for that one in this process, not find it, and free a slot
+                    // that is live.
+                    s.tid.store(tid as i32, Ordering::Release);
+                }
+            }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            /// The ring is process-wide: tests that hold slots take turns.
+            static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            /// The test's turn, with every slot free (an earlier test may have left
+            /// some behind on purpose).
+            fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+                let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+                for s in &SLOTS {
+                    free_slot(s);
+                }
+                turn
+            }
+
+            #[test]
+            fn the_ring_is_claimed_released_and_exhausted() {
+                let _turn = exclusive();
+                ensure_ring();
+                assert_ne!(RING_BASE.load(Ordering::Acquire), 0);
+                // All the slots held by distinct threads: one more finds none.
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+                let go_rx = std::sync::Arc::new(std::sync::Mutex::new(go_rx));
+                let mut hs = vec![];
+                for _ in 0..RING_SLOTS {
+                    let (tx, go) = (tx.clone(), go_rx.clone());
+                    hs.push(std::thread::spawn(move || {
+                        let i = claim(1000, 0x1000);
+                        tx.send(i).unwrap();
+                        let _ = go.lock().unwrap().recv();
+                        SLOTS[i].owner.store(0, Ordering::Release);
+                    }));
+                }
+                let mut got: Vec<usize> = (0..RING_SLOTS).map(|_| rx.recv().unwrap()).collect();
+                got.sort();
+                assert_eq!(got, (0..RING_SLOTS).collect::<Vec<_>>());
+                assert_eq!(claim(1000, 0x1000), NONE, "ring exhausted");
+                for _ in 0..RING_SLOTS {
+                    go_tx.send(()).unwrap();
+                }
+                for h in hs {
+                    h.join().unwrap();
+                }
+                let i = claim(1000, 0x1000);
+                assert_ne!(i, NONE, "released slots are claimable again");
+                SLOTS[i].owner.store(0, Ordering::Release);
+            }
+
+            #[test]
+            fn a_dead_activation_of_this_thread_is_reclaimed_a_live_one_is_not() {
+                let _turn = exclusive();
+                ensure_ring();
+                std::thread::spawn(|| {
+                    // An outer activation entered at 5000 is live while an inner one
+                    // enters at 4000 (deeper: lower address) ...
+                    let outer = claim(5000, 0x2000);
+                    let inner = claim(4000, 0x2000);
+                    assert_ne!(outer, inner);
+                    assert_eq!(SLOTS[outer].owner.load(Ordering::Acquire), unsafe {
+                        libc::pthread_self() as usize
+                    });
+                    // ... but a later one at 5000 or above proves both dead.
+                    let again = claim(5000, 0x2000);
+                    assert_ne!(again, NONE);
+                    let me = unsafe { libc::pthread_self() } as usize;
+                    assert_eq!(
+                        SLOTS
+                            .iter()
+                            .filter(|s| s.owner.load(Ordering::Acquire) == me)
+                            .count(),
+                        1,
+                        "only the new activation holds a slot"
+                    );
+                    SLOTS[again].owner.store(0, Ordering::Release);
+                })
+                .join()
+                .unwrap();
+            }
+
+            #[test]
+            fn a_slot_still_being_set_up_is_not_taken_for_a_dead_one() {
+                let _turn = exclusive();
+                ensure_ring();
+                std::thread::spawn(|| {
+                    // As if a signal arrived between the claim and its stores.
+                    let me = unsafe { libc::pthread_self() } as usize;
+                    SLOTS[0].alt_lo.store(0x6000, Ordering::Release);
+                    SLOTS[0].entry_sp.store(0, Ordering::Release);
+                    SLOTS[0].owner.store(me, Ordering::Release);
+                    let nested = claim(2000, 0x6000);
+                    assert_ne!(nested, 0, "the half-made slot stays with its owner");
+                    assert_ne!(nested, NONE);
+                    SLOTS[nested].owner.store(0, Ordering::Release);
+                    SLOTS[0].owner.store(0, Ordering::Release);
+                })
+                .join()
+                .unwrap();
+            }
+
+            #[test]
+            fn a_slot_of_an_exited_thread_is_taken_back_when_the_ring_is_full() {
+                let _turn = exclusive();
+                ensure_ring();
+                // One thread per slot claims it and exits without giving it back. They
+                // are alive together, so each has a thread id of its own.
+                let all_claimed = std::sync::Arc::new(std::sync::Barrier::new(RING_SLOTS));
+                let hs: Vec<_> = (0..RING_SLOTS)
+                    .map(|_| {
+                        let all_claimed = all_claimed.clone();
+                        std::thread::spawn(move || {
+                            let i = claim(1000, 0x4000);
+                            all_claimed.wait();
+                            i
+                        })
+                    })
+                    .collect();
+                let claimed: Vec<usize> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+                assert!(claimed.iter().all(|&i| i != NONE), "{claimed:?}");
+                // The ring now looks full, but every owner is gone.
+                let again = claim(1000, 0x5000);
+                assert_ne!(again, NONE, "dead owners' slots are reclaimed");
+                free_slot(&SLOTS[again]);
+            }
+
+            /// What the handler blocks on a pivot is everything: a fault signal or
+            /// `SIGABRT` sent to the thread then would be built over the live frame.
+            #[test]
+            fn every_signal_is_blocked_while_on_a_pivot() {
+                let _turn = exclusive();
+                ensure_ring();
+                for sig in [
+                    libc::SIGSEGV,
+                    libc::SIGBUS,
+                    libc::SIGILL,
+                    libc::SIGFPE,
+                    libc::SIGTRAP,
+                    libc::SIGSYS,
+                    libc::SIGABRT,
+                    libc::SIGALRM,
+                    libc::SIGQUIT,
+                    libc::SIGPIPE,
+                    libc::SIGUSR1,
+                    // musl's and Android's reserved real-time signals (glibc's are left
+                    // to it, see `ensure_ring`).
+                    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+                    33,
+                ] {
+                    // SAFETY: reads the set `ensure_ring` filled.
+                    let blocked = unsafe { libc::sigismember(BLOCK_SET.0.get(), sig) };
+                    assert_eq!(blocked, 1, "signal {sig} must be blocked on a pivot");
+                }
+            }
+
+            /// A fork child's kept slot must carry the CHILD's thread id: with the
+            /// parent's, the first reap in the child finds no such thread and frees a
+            /// slot that is live.
+            #[test]
+            fn a_fork_childs_slot_is_reaped_by_its_own_thread_id_only() {
+                let _turn = exclusive();
+                ensure_ring();
+                // SAFETY: plain syscall.
+                let parent_tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+                let slot = claim(5000, 0x7000);
+                assert_ne!(slot, NONE);
+                assert_eq!(SLOTS[slot].tid.load(Ordering::Acquire), parent_tid);
+                // SAFETY: the child only does atomics and syscalls, then `_exit`s (the
+                // test process is multi-threaded, so nothing that allocates or locks).
+                let pid = unsafe { libc::fork() };
+                if pid == 0 {
+                    fork_child();
+                    // SAFETY: plain syscall.
+                    let own = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+                    let mut code = 0;
+                    if SLOTS[slot].tid.load(Ordering::Acquire) != own {
+                        code = 1;
+                    }
+                    reap_dead_threads();
+                    if SLOTS[slot].owner.load(Ordering::Acquire)
+                        != unsafe { libc::pthread_self() } as usize
+                    {
+                        code = 2;
+                    }
+                    // SAFETY: ends the child without running the test harness.
+                    unsafe { libc::_exit(code) };
+                }
+                assert!(pid > 0, "fork");
+                let mut status = 0;
+                // SAFETY: waits for the child just forked.
+                unsafe { libc::waitpid(pid, &mut status, 0) };
+                free_slot(&SLOTS[slot]);
+                assert!(libc::WIFEXITED(status), "child status {status:#x}");
+                assert_eq!(
+                    libc::WEXITSTATUS(status),
+                    0,
+                    "1: the child's slot kept the parent's tid; 2: a live slot was reaped"
+                );
+            }
+
+            #[test]
+            fn a_slot_is_found_from_a_stack_address_inside_it_only() {
+                let _turn = exclusive();
+                ensure_ring();
+                let top = top_of(2);
+                assert_eq!(slot_of(top - 16), Some(2));
+                assert_eq!(slot_of(top - STACK_BYTES), Some(2));
+                // The guard page below the slot belongs to no slot.
+                assert_eq!(slot_of(top - STACK_BYTES - 1), None);
+                assert_eq!(slot_of(0x1000), None);
+            }
+
+            #[test]
+            fn work_runs_on_a_slots_stack_and_hops_back_to_the_original() {
+                let _turn = exclusive();
+                ensure_ring();
+                let slot = claim(usize::MAX - 1, 0x3000);
+                assert_ne!(slot, NONE);
+                struct Out(usize, usize, bool, bool, bool);
+                let mut out = Out(0, 0, false, false, false);
+                unsafe extern "C" fn body(
+                    _sig: libc::c_int,
+                    _info: *mut libc::siginfo_t,
+                    uc: *mut libc::c_void,
+                    _old_sp: usize,
+                ) {
+                    let out = &mut *uc.cast::<Out>();
+                    let here = 0u8;
+                    out.0 = core::ptr::addr_of!(here) as usize;
+                    out.1 = on_host_stack(|| {
+                        // The host sees the mask the handler was entered with.
+                        let mut seen: libc::sigset_t = core::mem::zeroed();
+                        set_mask(libc::SIG_BLOCK, core::ptr::null(), &mut seen);
+                        out.4 = [libc::SIGSEGV, libc::SIGBUS, libc::SIGABRT, libc::SIGILL]
+                            .iter()
+                            .all(|&sig| libc::sigismember(&seen, sig) == 0);
+                        let there = 0u8;
+                        core::ptr::addr_of!(there) as usize
+                    });
+                    out.2 = slot_of(out.0).is_some() && slot_of(out.1).is_none();
+                    // What the kernel holds as the thread's mask on the pivot.
+                    let mut now: libc::sigset_t = core::mem::zeroed();
+                    set_mask(libc::SIG_BLOCK, core::ptr::null(), &mut now);
+                    out.3 = [libc::SIGSEGV, libc::SIGBUS, libc::SIGABRT, libc::SIGILL]
+                        .iter()
+                        .all(|&sig| libc::sigismember(&now, sig) == 1);
+                }
+                let before = 0u8;
+                let origin = core::ptr::addr_of!(before) as usize;
+                // SAFETY: a slot claimed above; `out` outlives the call.
+                unsafe {
+                    run_on_slot(
+                        slot,
+                        body,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::addr_of_mut!(out).cast(),
+                    )
+                };
+                assert!(
+                    out.2,
+                    "body on the pivot, host work off it: {:x?}",
+                    (out.0, out.1)
+                );
+                // The hop lands just below the caller's frame, on the test's own stack.
+                assert!(origin.abs_diff(out.1) < 64 * 1024);
+                assert!(out.3, "the fault signals and SIGABRT blocked on the pivot");
+                assert!(
+                    out.4,
+                    "the entry mask (nothing blocked here) in the host's hop"
+                );
+                assert_eq!(SLOTS[slot].owner.load(Ordering::Acquire), 0, "given back");
+            }
+        }
     }
 
     /// No pivot on this target: a signal stack too small to unwind keeps the
@@ -1139,8 +1934,30 @@ mod imp {
     ))]
     mod pivot {
         use super::{PathChar, Regs};
+        pub(super) const NONE: usize = usize::MAX;
         pub(super) fn ensure() {}
         pub(super) fn run(_: &[PathChar], _: Regs) {}
+        pub(super) fn enter() -> usize {
+            NONE
+        }
+        pub(super) unsafe fn run_on_slot(
+            _: usize,
+            _: unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void, usize),
+            _: libc::c_int,
+            _: *mut libc::siginfo_t,
+            _: *mut libc::c_void,
+        ) {
+        }
+        pub(super) fn on_host_stack<R>(f: impl FnOnce() -> R) -> R {
+            f()
+        }
+        pub(super) fn fork_child() {}
+        pub(super) fn host_stack_ref(here: usize) -> usize {
+            here
+        }
+        pub(super) fn on_pivot() -> bool {
+            false
+        }
     }
 
     /// Stack the frame unwinder needs to run safely: measured at ~5.4 KiB on
@@ -5026,7 +5843,7 @@ mod imp {
                         regs,
                         sinks,
                         t,
-                        core::ptr::addr_of!(here) as usize,
+                        host_stack_ref(core::ptr::addr_of!(here) as usize),
                     )
                 };
             }
@@ -5042,21 +5859,26 @@ mod imp {
                     libc::sigemptyset(&mut dfl.sa_mask);
                     libc::sigaction(sig, &dfl, core::ptr::null_mut());
                 }
-                let mut saved: libc::sigset_t = core::mem::zeroed();
-                libc::pthread_sigmask(libc::SIG_BLOCK, &prev.sa_mask, &mut saved);
-                if prev.sa_flags & libc::SA_SIGINFO != 0 {
-                    let f: unsafe extern "C" fn(
-                        libc::c_int,
-                        *mut libc::siginfo_t,
-                        *mut libc::c_void,
-                    ) = core::mem::transmute(prev.sa_sigaction);
-                    f(sig, info, uc);
-                } else {
-                    let f: unsafe extern "C" fn(libc::c_int) =
-                        core::mem::transmute(prev.sa_sigaction);
-                    f(sig);
-                }
-                libc::pthread_sigmask(libc::SIG_SETMASK, &saved, core::ptr::null_mut());
+                // Only the call itself runs on the host's own stack (the rest of this
+                // function is the SDK's, and the frame it takes is not the host's to
+                // spare on a small alternate stack).
+                on_host_stack(|| {
+                    let mut saved: libc::sigset_t = core::mem::zeroed();
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &prev.sa_mask, &mut saved);
+                    if prev.sa_flags & libc::SA_SIGINFO != 0 {
+                        let f: unsafe extern "C" fn(
+                            libc::c_int,
+                            *mut libc::siginfo_t,
+                            *mut libc::c_void,
+                        ) = core::mem::transmute(prev.sa_sigaction);
+                        f(sig, info, uc);
+                    } else {
+                        let f: unsafe extern "C" fn(libc::c_int) =
+                            core::mem::transmute(prev.sa_sigaction);
+                        f(sig);
+                    }
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &saved, core::ptr::null_mut());
+                });
                 if let Some(slot) = slot {
                     // Cleared before the slot is given up: a stale set pointer must
                     // never be read by a later nested abort on this thread.
@@ -5210,13 +6032,15 @@ mod imp {
         /// Is this `SIGABRT` raised from inside the host handler we called? Returns
         /// the chain slot of the fault that called it.
         #[inline(never)]
-        fn aborting_inside_host(tid: i32, sig: libc::c_int) -> Option<&'static ChainSlot> {
+        fn aborting_inside_host(
+            tid: i32,
+            sig: libc::c_int,
+            sp: usize,
+        ) -> Option<&'static ChainSlot> {
             if sig != libc::SIGABRT {
                 return None;
             }
             let slot = find_chain(tid)?;
-            let here = 0u8;
-            let sp = core::ptr::addr_of!(here) as usize;
             let chain_sp = slot.sp.load(Ordering::Acquire);
             (chain_sp != 0 && sp < chain_sp && chain_sp - sp < NESTED_WINDOW).then_some(slot)
         }
@@ -5312,6 +6136,17 @@ mod imp {
             if sig == libc::SIGTRAP || unsafe { is_sent(info, uc) } {
                 return false;
             }
+            // On a pivot the entry stack was too small for the phases, and the
+            // pivot has all the room the unwind needs: the host that then aborts
+            // from its handler, or a second thread whose fault ends the process
+            // first, finds the report complete. The price is that a fault the host
+            // recovers on such a thread also pays an unwind and a marker append
+            // (deleted again afterwards), as it already did on a larger alternate
+            // stack; a thread whose stack was too small even for that used to skip
+            // it, and with it the report.
+            if on_pivot() {
+                return true;
+            }
             // Only when the unwind will fit: with less left it would overflow
             // here, ahead of the host, and turn a fault the host recovers into a
             // crash. Those faults keep the old behaviour (the report is completed
@@ -5320,12 +6155,91 @@ mod imp {
                 && alt_stack_headroom().is_some_and(|left| left >= MIN_UNWIND_HEADROOM)
         }
 
+        /// The signal handler. It does one thing before anything else: when the
+        /// stack it was entered on is too small to run the SDK's phases (a spawned
+        /// thread's 8 KiB alternate stack), it moves the whole body onto a stack of
+        /// the SDK's (see `pivot`). Its own frame is a few words and it stays that
+        /// way: nothing is inlined into it, so no large frame comes before the
+        /// check, in a debug build either.
+        #[inline(never)]
         unsafe extern "C" fn handler(
             sig: libc::c_int,
             info: *mut libc::siginfo_t,
             uc: *mut libc::c_void,
         ) {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let slot = super::pivot::enter();
+                if slot != super::pivot::NONE {
+                    // SAFETY: `slot` was just claimed for this thread; the arguments
+                    // are the kernel's.
+                    unsafe { super::pivot::run_on_slot(slot, handler_body, sig, info, uc) };
+                    return;
+                }
+            }
+            // SAFETY: the kernel's arguments, run where the handler was entered.
+            unsafe { handler_body(sig, info, uc, 0) };
+        }
+
+        /// What runs on a host's handler's stack: `f` where the handler was entered
+        /// (a no-op unless the body was moved to a pivot).
+        #[inline(always)]
+        fn on_host_stack<R>(f: impl FnOnce() -> R) -> R {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                super::pivot::on_host_stack(f)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                f()
+            }
+        }
+
+        /// Is the body running on a pivot stack?
+        #[inline(always)]
+        fn on_pivot() -> bool {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                super::pivot::on_pivot()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                false
+            }
+        }
+
+        /// Where the host's frames of this fault will be, as a stack address: `here`
+        /// itself, or the original stack's position when the body runs on a pivot
+        /// (nested signals of the host land below it).
+        #[inline(always)]
+        fn host_stack_ref(here: usize) -> usize {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                super::pivot::host_stack_ref(here)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                here
+            }
+        }
+
+        /// The handler proper. `entry_sp` is where the handler was entered when it
+        /// runs on a pivot (an address on the original stack, which is where nested
+        /// signals of a host handler land), else 0 and the body's own frame stands in.
+        #[inline(never)]
+        unsafe extern "C" fn handler_body(
+            sig: libc::c_int,
+            info: *mut libc::siginfo_t,
+            uc: *mut libc::c_void,
+            entry_sp: usize,
+        ) {
             let tid = gettid();
+            // The reference point for telling a nested signal from a fresh one.
+            let ref_sp = if entry_sp != 0 {
+                entry_sp
+            } else {
+                core::ptr::addr_of!(tid) as usize
+            };
             let Some(idx) = SIGNALS.iter().position(|&s| s == sig) else {
                 return;
             };
@@ -5339,7 +6253,7 @@ mod imp {
             if ARMED.load(Ordering::Acquire) == 0 {
                 // Uninstalled while a signal was in flight.
                 if async_sig {
-                    unsafe { pass_through(idx, sig, info, uc) };
+                    on_host_stack(|| unsafe { pass_through(idx, sig, info, uc) });
                 } else {
                     unsafe { die_of(sig, info) };
                 }
@@ -5349,7 +6263,7 @@ mod imp {
                 // Reached through a host's handler after a relaunch deselected it
                 // (we could not hand it back from under that host): not ours to
                 // record, so give it to whoever owned it before us.
-                unsafe { pass_through(idx, sig, info, uc) };
+                on_host_stack(|| unsafe { pass_through(idx, sig, info, uc) });
                 return;
             }
             // The host's handler (called with the signal let through again when it
@@ -5358,7 +6272,7 @@ mod imp {
             // The handler's own frame is the reference point: a live entry's frame is
             // always above it, while one left at the same depth by a host that left
             // by `siglongjmp` is below it, and so excluded by position alone.
-            if async_sig && async_reentered(tid, sig, core::ptr::addr_of!(tid) as usize) {
+            if async_sig && async_reentered(tid, sig, ref_sp) {
                 let prev = unsafe {
                     &*(*PREVIOUS.0.get())
                         .as_ptr()
@@ -5366,16 +6280,16 @@ mod imp {
                         .add(idx)
                 };
                 if prev.sa_sigaction != libc::SIG_DFL && prev.sa_sigaction != libc::SIG_IGN {
-                    unsafe { run_async_host(prev, sig, info, uc) };
+                    on_host_stack(|| unsafe { run_async_host(prev, sig, info, uc) });
                 } else {
-                    unsafe { pass_through(idx, sig, info, uc) };
+                    on_host_stack(|| unsafe { pass_through(idx, sig, info, uc) });
                 }
                 return;
             }
             // A fault while WE are writing the marker: nothing more can be done.
             if WRITER.holds_latch(tid) {
                 if async_sig {
-                    unsafe { pass_through(idx, sig, info, uc) };
+                    on_host_stack(|| unsafe { pass_through(idx, sig, info, uc) });
                 } else {
                     unsafe { die_of(sig, info) };
                 }
@@ -5386,7 +6300,7 @@ mod imp {
             // recovering, whose report is still missing its frames. It ends of
             // SIGABRT right here, as `abort()` would a moment later, so nothing is
             // swallowed.
-            if let Some(slot) = aborting_inside_host(tid, sig) {
+            if let Some(slot) = aborting_inside_host(tid, sig, ref_sp) {
                 unsafe { report_nested(slot, tid, sig, info, uc) };
                 unsafe { die_of(sig, info) };
                 return;
@@ -5428,7 +6342,7 @@ mod imp {
                 return;
             }
             let outcome = if h != libc::SIG_IGN && async_sig {
-                unsafe { call_async_host(prev, tid, sig, info, uc) }
+                on_host_stack(|| unsafe { call_async_host(prev, tid, sig, info, uc) })
             } else if h != libc::SIG_IGN {
                 unsafe { call_host(prev, tid, sig, info, uc, regs, sinks, &t) }
             } else {
