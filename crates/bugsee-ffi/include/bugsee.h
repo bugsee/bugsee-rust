@@ -705,6 +705,18 @@ BugseeStatus bugsee_prepare_current_thread(void);
 BugseeStatus bugsee_install_termination_flush(uint32_t timeout_ms);
 
 /*
+ Bring the module list of the native crash handler up to date now. Call it
+ right after loading a library the process may crash inside at once (an
+ interpreter importing an extension module, a plugin host); the handler
+ keeps the list current by itself, but on Linux and Android only twice a
+ second, so a crash in the first half second after a load could not be
+ attributed to that library. Does nothing on Apple and Windows (the loader
+ reports every load and unload) and while no native handler is installed.
+ Call it from ordinary code, never from a signal handler. Valid at any time.
+ */
+BugseeStatus bugsee_refresh_modules(void);
+
+/*
  Where the SDK keeps its state, as a bit set of `BUGSEE_STORAGE_*` flags
  written to `*out_flags`; `NOT_LAUNCHED` (and `*out_flags` = 0) before launch.
  Use it to confirm a deployment can recover from a crash: it needs

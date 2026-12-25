@@ -821,6 +821,23 @@ impl Bugsee {
         }
     }
 
+    /// Bring the module list the native crash handler records up to date now.
+    ///
+    /// The handler writes the list of loaded libraries with every native report,
+    /// and it keeps that list current by itself: Apple and Windows are told of each
+    /// load and unload, and Linux and Android are checked twice a second. A host
+    /// that loads a library and could fault inside it within that half second (an
+    /// interpreter importing an extension module, a plugin host) calls this right
+    /// after the load, on the loading thread. Does nothing where the platform
+    /// reports loads itself, without the `native` feature, and while no native
+    /// handler is installed. Cheap when nothing has loaded since the last call.
+    /// Not async-signal-safe.
+    pub fn refresh_native_modules() {
+        check_fork();
+        #[cfg(feature = "native")]
+        bugsee_native::refresh_modules();
+    }
+
     /// Whether the SDK is launched and not paused.
     pub fn is_active() -> bool {
         check_fork();

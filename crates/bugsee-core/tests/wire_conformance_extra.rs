@@ -799,7 +799,7 @@ fn legacy_module_map_formats_still_recover() {
 #[test]
 fn native_signature_skips_pc_outside_every_module_range() {
     // A PC that falls outside every module's [base, base+size) range (e.g. a
-    // frame from a module dlopen'd after the install-time snapshot) must be
+    // frame from a module that did not fit the handler's table) must be
     // SKIPPED, not misattributed to the nearest-below module with a bogus,
     // ASLR-unstable offset (F25).
     let module_map = "1000\t1000\tMyApp\n"; // MyApp spans [0x1000, 0x2000)
