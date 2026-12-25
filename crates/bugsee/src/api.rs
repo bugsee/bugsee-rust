@@ -478,7 +478,13 @@ impl Bugsee {
                         // this launch replaces does. Its handler stays where the
                         // install keeps the running one on failure (Unix): it still
                         // covers the process, and writes to this launch's marker.
-                        let old_monitor = NATIVE.lock().as_mut().and_then(|a| a.monitor.take());
+                        let old_monitor = NATIVE.lock().as_mut().and_then(|a| {
+                            // Its status now says why this launch has no monitor.
+                            a.token = 0;
+                            a.reason =
+                                Some(format!("native crash handler could not be installed: {e}"));
+                            a.monitor.take()
+                        });
                         #[allow(clippy::drop_non_drop)]
                         drop(old_monitor);
                         if NATIVE.lock().is_none() {
