@@ -608,8 +608,9 @@ impl LaunchOptions {
     /// directory of the host's own executable. A host that embeds the SDK as a
     /// shared library (an interpreter) ships `bugsee-monitor` next to the library
     /// and names that directory here; the C API fills it in with the library's
-    /// own directory when the host sets no [`monitor_path`](Self::monitor_path). A
-    /// relative path is ignored.
+    /// own directory when the host sets no [`monitor_path`](Self::monitor_path) (not
+    /// when the library was loaded by a relative path, whose directory the loader
+    /// does not report as an absolute one). A relative path is ignored.
     pub fn monitor_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.monitor_dir = Some(dir.into());
         self

@@ -86,7 +86,8 @@ to a crash report, never replace what the in-process handler writes.
 - **Packaging.** The monitor is a separate executable built from the `bugsee-monitor`
   crate, of the same version as the library. Cargo does not install a dependency's
   binaries, so ship it yourself: next to your executable, or (for a host that loads
-  the C library, such as an interpreter) next to the shared library, or point at it
+  the C library, such as an interpreter) next to the shared library (loaded by an
+  absolute path: for a relative one set `monitor_path` or `BUGSEE_MONITOR`), or point at it
   with `monitor_path` / `BUGSEE_MONITOR`. It is looked for nowhere else (never on
   `PATH`, never in the current directory unless a relative path you gave is read against it). A missing, non-executable or
   other-version file means the in-process handler.

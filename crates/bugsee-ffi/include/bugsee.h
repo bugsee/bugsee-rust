@@ -578,7 +578,9 @@ BugseeStatus bugsee_options_set_end_early_at_exit(BugseeOptions *options, int32_
  process cannot re-execute itself, so a monitor is always the separate
  `bugsee-monitor` executable of the same version as the library. It is looked
  for at the path from `bugsee_options_set_monitor_path`, else in the directory
- of this library, else next to the host's executable, else at the path in the
+ of this library (not when the library was loaded by a relative path: the loader
+ then reports no absolute directory, and such a host sets the path or
+ `BUGSEE_MONITOR`), else next to the host's executable, else at the path in the
  `BUGSEE_MONITOR` environment variable; never on `PATH`, and never in the current
  directory unless a relative path you gave is read against it. Not found, or any failure to start it, means the in-process handler
  alone (`SEPARATE_BINARY` logs that once; `AUTO` says nothing); `bugsee_launch*`
