@@ -316,7 +316,10 @@ fn validation_error_on_http_200_surfaces_the_server_message() {
     );
     match err {
         TransportError::Permanent(detail) => {
-            assert!(detail.contains('1'), "keeps the code: {detail}");
+            assert!(
+                detail.contains("server error 1"),
+                "keeps the code: {detail}"
+            );
             assert!(
                 detail.contains("bad \"input\" at field_x"),
                 "keeps the server's own words — the only account of why the \
