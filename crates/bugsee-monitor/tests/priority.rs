@@ -39,6 +39,9 @@ mod imp {
     };
 
     const RECORD: &str = "BGS_PRIORITY_RECORD";
+    /// Set: the child drops itself to idle right after recording, so only the
+    /// monitor's own `serve` can bring it back to normal.
+    const LOWER: &str = "BGS_PRIORITY_LOWER";
 
     fn class_of_self() -> u32 {
         // SAFETY: this process's own pseudo handle.
@@ -70,6 +73,10 @@ mod imp {
         // anything of the monitor ran, then become the monitor.
         if let Ok(path) = std::env::var(RECORD) {
             let _ = std::fs::write(&path, class_of_self().to_string());
+            if std::env::var_os(LOWER).is_some() {
+                // SAFETY: this process's own pseudo handle.
+                unsafe { SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS) };
+            }
             run_if_monitor();
             return;
         }
@@ -79,12 +86,19 @@ mod imp {
         std::fs::create_dir_all(&dir).unwrap();
         let original = class_of_self();
         let mut failures = 0;
-        for host in [
-            NORMAL_PRIORITY_CLASS,
-            BELOW_NORMAL_PRIORITY_CLASS,
-            IDLE_PRIORITY_CLASS,
+        for (host, lower) in [
+            (NORMAL_PRIORITY_CLASS, false),
+            (BELOW_NORMAL_PRIORITY_CLASS, false),
+            (IDLE_PRIORITY_CLASS, false),
+            // A monitor started at a lower class by some other route.
+            (NORMAL_PRIORITY_CLASS, true),
         ] {
-            let record = dir.join(format!("class-{host}.txt"));
+            let record = dir.join(format!("class-{host}-{lower}.txt"));
+            if lower {
+                std::env::set_var(LOWER, "1");
+            } else {
+                std::env::remove_var(LOWER);
+            }
             std::env::set_var(RECORD, &record);
             // SAFETY: this process's own pseudo handle.
             assert_ne!(
@@ -105,14 +119,15 @@ mod imp {
             for (what, got) in [("created", at_start), ("serving", serving)] {
                 let ok = got == NORMAL_PRIORITY_CLASS;
                 println!(
-                    "{} host {}: monitor {what} {}",
+                    "{} host {}{}: monitor {what} {}",
                     if ok { "ok  " } else { "FAIL" },
                     name(host),
+                    if lower { " (child lowered itself)" } else { "" },
                     name(got)
                 );
                 failures += usize::from(!ok);
             }
-            drop(monitor);
+            monitor.shutdown(Duration::from_secs(5));
         }
         // SAFETY: restores this process's own class.
         unsafe { SetPriorityClass(GetCurrentProcess(), original) };
