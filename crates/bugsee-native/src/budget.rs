@@ -1,7 +1,5 @@
 //! The crash handler's time budget: the per-platform `Watchdog` that ends the
 //! process when the handler overruns [`HANDLER_BUDGET_SECS`].
-//!
-//! Moved out of `lib.rs` unchanged.
 
 #[cfg(windows)]
 use crate::imp::win32;
@@ -16,8 +14,9 @@ const ITIMER_REAL: libc::c_int = 0;
 /// calls (`sigaction`, `pthread_sigmask`, `sigpending`, `sigwait`, `setitimer`) are
 /// used.
 ///
-/// The host's own `SIGALRM` disposition, thread signal mask and remaining
-/// `ITIMER_REAL` time are saved and restored by [`Watchdog::disarm`], because the
+/// The host's own `SIGALRM` disposition, whether `SIGALRM` was blocked on the thread
+/// and the remaining `ITIMER_REAL` time are saved and restored by
+/// [`Watchdog::disarm`] (the rest of the mask is left as it is then), because the
 /// handler can return and the process can go on living (a signal that was
 /// *sent* rather than faulted, swallowed by a previous handler) — the host's
 /// timers must survive that.
@@ -108,9 +107,11 @@ impl Watchdog {
             // it is pending (blocked now): it is OURS, the host's timer having been
             // replaced by it while we were armed, and the handler overran its budget.
             // So it ends the process now, as it would have a moment earlier, instead
-            // of being handed to the host's handler below. (Any `SIGALRM` pending
-            // here is taken for ours: one raised at the process by anything else
-            // while we were armed would have ended it as well.)
+            // of being handed to the host's handler below. (A `SIGALRM`
+            // pending here is taken for ours: one raised from outside while we were
+            // armed would have ended the process as well, unless every thread had it
+            // blocked, and then the few calls before this are all that is left of
+            // that chance.)
             let off: libc::itimerval = core::mem::zeroed();
             libc::setitimer(ITIMER_REAL as _, &off, core::ptr::null_mut());
             let mut pending: libc::sigset_t = core::mem::zeroed();

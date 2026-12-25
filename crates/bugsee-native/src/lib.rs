@@ -1359,8 +1359,16 @@ mod imp {
                     // A live outer activation of this thread entered ABOVE this one;
                     // one at or below it is dead (left by `siglongjmp`). (No signal
                     // can arrive over a live pivot activation but the ones left
-                    // unblocked, see the entry pivot's limits.)
-                    free_slot(s);
+                    // unblocked, see the entry pivot's limits.) Marked first, as the
+                    // reaper does: a slot of a dead thread whose `pthread_t` this
+                    // thread has (stacks are cached and reused) may be in its hands
+                    // at the same moment, and only one of them may clear it.
+                    if s.owner
+                        .compare_exchange(me, CLEARING, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        free_slot(s);
+                    }
                 }
             }
             // SAFETY: plain syscall.
@@ -1373,7 +1381,8 @@ mod imp {
                     {
                         // The thread id first: a slot left half set up (a host that
                         // leaves a nested handler by `siglongjmp` in these few stores)
-                        // is then still taken back once the thread has exited.
+                        // can then only be one that has no id yet, which is a single
+                        // store's window, instead of three.
                         s.tid.store(tid, Ordering::Release);
                         s.entry_sp.store(entry_sp, Ordering::Release);
                         s.alt_lo.store(alt_lo, Ordering::Release);
