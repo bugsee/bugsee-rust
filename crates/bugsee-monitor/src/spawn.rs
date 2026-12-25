@@ -294,9 +294,7 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
     let session = role::random_hex().map_err(SpawnError::Spawn)?;
     let token = Token::generate().map_err(SpawnError::Spawn)?;
     // The monitor learns where to hold its lock and write from the frame: an
-    // absolute path, since the monitor's working directory is not the host's. A
-    // directory that cannot be named in the frame (not UTF-8, too long) means no
-    // monitor; that is checked with the trial frame below, before any file is touched.
+    // absolute path, since the monitor's working directory is not the host's.
     let crash_dir = std::path::absolute(&opts.crash_dir).map_err(SpawnError::Spawn)?;
 
     // A session that has a live monitor gets no second one, and nothing of its

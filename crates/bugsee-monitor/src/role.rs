@@ -259,7 +259,8 @@ pub(crate) enum Claim {
 
 /// Whether `bytes` are a frame of another version of this protocol.
 pub(crate) fn is_other_version(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"BGSMON") && !bytes.starts_with(FRAME_MAGIC.as_bytes())
+    bytes.starts_with(b"BGSMON")
+        && bytes.split(|b| *b == b'\n').next() != Some(FRAME_MAGIC.as_bytes())
 }
 
 /// Decide whether this process was started as a monitor.
@@ -448,10 +449,12 @@ pub fn run_if_monitor_with_engine(engine: impl FnOnce() -> Box<dyn OopEngine>) {
 
 /// The `main` of the separate monitor executable. Started by hand (no valid
 /// session) it explains itself and exits with status 2. A monitor that serves
-/// returns 0 when its host is gone; 1 when it could not start (no endpoint, no
-/// lock, the host already gone, or it was wedged, its progress at a standstill, or still
-/// working ten minutes, after its host died), 3 when another monitor already holds the session, and 4 when the
-/// host's SDK is another version than this executable.
+/// returns 0 when its host has ended; 1 when it could not start (no endpoint, no
+/// lock, the host already gone); 3 when another monitor already holds the
+/// session; 4 when the host's SDK is another version than this executable. A
+/// monitor still wedged after its host died (its progress still for 20 seconds,
+/// or ten minutes in all) is ended by the process with status 1, without
+/// returning.
 pub fn run_monitor_executable() -> i32 {
     match claim_this_process() {
         Claim::Yes(role) => serve(role, Box::new(NoopEngine)),
