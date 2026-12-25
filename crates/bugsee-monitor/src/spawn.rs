@@ -142,6 +142,9 @@ pub enum SpawnError {
     HandshakeTimeout,
     /// The process ended before it confirmed the role.
     ExitedEarly(Option<ExitStatus>),
+    /// A live monitor already holds this session's lock: nothing was changed and
+    /// nothing was started (never two monitors on one session).
+    Busy,
     /// This process carries the reserved role variable, so it was itself started
     /// as a monitor and never diverted (a re-exec host without the
     /// `run_if_monitor` call). Spawning from it would start another copy of the
@@ -156,6 +159,7 @@ impl fmt::Display for SpawnError {
             SpawnError::HelperNotFound => f.write_str("monitor executable not found"),
             SpawnError::Reservation(e) => write!(f, "monitor start reservation failed: {e}"),
             SpawnError::Spawn(e) => write!(f, "monitor spawn failed: {e}"),
+            SpawnError::Busy => f.write_str("a monitor already serves this session"),
             SpawnError::HandshakeTimeout => f.write_str("monitor did not confirm its role in time"),
             SpawnError::ExitedEarly(s) => write!(f, "monitor exited before its handshake: {s:?}"),
             SpawnError::NestedMonitor => {
@@ -286,6 +290,15 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
     // directory that cannot be named in the frame (not UTF-8, too long) means no
     // monitor; that is found below, and gives the reservation back.
     let crash_dir = std::path::absolute(&opts.crash_dir).map_err(SpawnError::Spawn)?;
+
+    // A session that has a live monitor gets no second one, and nothing of its
+    // files is touched on the way to finding that out.
+    let lock = opts
+        .crash_dir
+        .join(bugsee_evidence::layout::MONITOR_LOCK_NAME);
+    if bugsee_evidence::lock::probe(&lock) == bugsee_evidence::lock::Probe::Held {
+        return Err(SpawnError::Busy);
+    }
 
     // A done marker of a monitor that ended in this session would tell recovery,
     // while the lock is held, that the monitor has finished. The monitor removes it

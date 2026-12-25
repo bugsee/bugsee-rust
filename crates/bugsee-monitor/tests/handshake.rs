@@ -15,12 +15,14 @@
 //! and the tests take turns because they set the engine and the gate in the
 //! environment the monitor inherits.
 //!
-//! Engines (chosen by `BGS_HS_ENGINE`):
+//! Engines (chosen by the config file the path of which is in `BGS_HS_CONFIG`,
+//! set once when the test binary starts and so inherited by every monitor; each
+//! test rewrites the file before it starts one):
 //!
 //! * `noop`: writes nothing;
 //! * `dump`: writes a small dump at once;
 //! * `progress`: writes a first chunk, then waits for the gate file (the path in
-//!   `BGS_HS_GATE`) ticking the progress stamp as it waits, then finishes;
+//!   config file) ticking the progress stamp as it waits, then finishes;
 //! * `wedge`: writes a first chunk, then waits for the gate file without ticking
 //!   (a dump call that is blocked).
 //!
@@ -51,15 +53,24 @@ mod imp {
     use bugsee_evidence::parse::{self, MonitorStart, StallRecord};
     use bugsee_evidence::store;
     use bugsee_monitor::{
-        run_if_monitor_with_engine, spawn_monitor, DumpDest, DumpRequest, EngineError, ExitStatus,
-        LaunchModel, LinkOptions, MonitorHost, OopEngine, SpawnError, SpawnOptions, Tick,
+        run_if_monitor_with_engine, spawn_monitor, DumpDest, DumpRequest, EngineError, LaunchModel,
+        LinkOptions, MonitorHost, OopEngine, SpawnError, SpawnOptions, Tick,
     };
     use bugsee_native_api::{
         CrashEvent, DumpLevel, EventKind, EvidenceSink, FrameDemand, Origin, Outcome, Ticket,
     };
 
-    const ENGINE: &str = "BGS_HS_ENGINE";
-    const GATE: &str = "BGS_HS_GATE";
+    const CONFIG: &str = "BGS_HS_CONFIG";
+
+    /// The engine mode and the gate path of the test that is running: two lines in
+    /// the file `BGS_HS_CONFIG` names.
+    fn config() -> (String, PathBuf) {
+        let path = std::env::var_os(CONFIG).expect("a config path");
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let mut lines = text.lines();
+        let mode = lines.next().unwrap_or("noop").to_owned();
+        (mode, PathBuf::from(lines.next().unwrap_or("")))
+    }
 
     /// Several times the monitor's progress write interval.
     const PROGRESS_QUIET: Duration = Duration::from_millis(
@@ -80,7 +91,7 @@ mod imp {
 
     impl TestEngine {
         fn gate() -> PathBuf {
-            PathBuf::from(std::env::var(GATE).expect("a gate"))
+            config().1
         }
     }
 
@@ -126,9 +137,7 @@ mod imp {
     }
 
     fn engine_from_env() -> Box<dyn OopEngine> {
-        Box::new(TestEngine {
-            mode: std::env::var(ENGINE).unwrap_or_else(|_| "noop".into()),
-        })
+        Box::new(TestEngine { mode: config().0 })
     }
 
     // ------------------------------------------------------------------------
@@ -249,8 +258,11 @@ mod imp {
 
         /// [`Fixture::start`] with the spawn options changed first.
         fn start_with(&self, engine: &str, change: impl FnOnce(&mut SpawnOptions)) -> MonitorHost {
-            std::env::set_var(ENGINE, engine);
-            std::env::set_var(GATE, &self.gate);
+            std::fs::write(
+                std::env::var_os(CONFIG).expect("a config path"),
+                format!("{engine}\n{}\n", self.gate.display()),
+            )
+            .unwrap();
             let mut spawn = SpawnOptions::new(&self.crash, LaunchModel::ReExec);
             spawn.handshake_deadline = PATIENT;
             change(&mut spawn);
@@ -342,6 +354,31 @@ mod imp {
         Recorder::launch(RecorderConfig::new(data, "T"), transport.clone()).unwrap()
     }
 
+    /// A launch whose recovery attaches a dump the monitor made at level `Stacks`.
+    fn launch_attaching(data: &Path, transport: &Arc<MockTransport>) -> Recorder {
+        let mut config = RecorderConfig::new(data, "T");
+        config.dump_level = recovery::DumpLevel::Stacks;
+        Recorder::launch(config, transport.clone()).unwrap()
+    }
+
+    /// The `type` of every file in an uploaded bundle's manifest.
+    fn bundle_types(bundle: &[u8]) -> Vec<String> {
+        use std::io::Read;
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bundle.to_vec())).unwrap();
+        let mut bytes = Vec::new();
+        zip.by_name("manifest.json")
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["type"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
     fn uploads(t: &MockTransport) -> usize {
         t.uploaded_bundles.lock().unwrap().len()
     }
@@ -423,7 +460,7 @@ mod imp {
     /// monitor made, after the monitor ended. Both sides are the real code.
     fn a_relaunch_waits_for_a_monitor_that_is_alive_and_progressing() {
         let f = Fixture::new("relaunch");
-        let host = f.start("progress");
+        let host = f.start_with("progress", |s| s.dump_level = DumpLevel::Stacks);
         let commit = commit_in_background(&host, 1);
         assert!(wait_for(PATIENT, || f.started().exists()));
 
@@ -452,7 +489,7 @@ mod imp {
         // The host is gone (this fixture's marker names a dead owner); a relaunch
         // finds the session, and the monitor is waited for.
         let transport = Arc::new(MockTransport::default());
-        let recorder = launch(&f.data, &transport);
+        let recorder = launch_attaching(&f.data, &transport);
         std::thread::sleep(Duration::from_millis(1500));
         assert_eq!(uploads(&transport), 0, "a live monitor is waited for");
         assert!(f.marker().exists(), "nothing was released or deleted");
@@ -471,6 +508,10 @@ mod imp {
         assert!(wait_for(PATIENT, || f.done() && f.lock() == Probe::Free));
 
         assert!(wait_for(PATIENT, || uploads(&transport) == 1));
+        // The report carries the dump the monitor made while recovery waited for it,
+        // not only the header evidence a recovery that gave up would have used.
+        let types = bundle_types(&transport.uploaded_bundles.lock().unwrap()[0]);
+        assert!(types.iter().any(|t| t == "minidump"), "{types:?}");
         drop(recorder);
         assert!(!f.marker().exists(), "delivered once, then released");
         // A second launch does not deliver it again.
@@ -674,27 +715,35 @@ mod imp {
         }
     }
 
-    /// Two monitors never serve one session: a second one for a session whose
-    /// monitor is alive refuses to start, and changes nothing of the first one's
-    /// (its reservation file is rewritten and removed by the host side of the
-    /// failed spawn; recovery reads that only when the lock is not held).
+    /// Two monitors never serve one session: a second start for a session whose
+    /// monitor is alive is refused before it touches anything of the first one's
+    /// files. (A monitor process that does get as far as the lock, because two
+    /// starts raced, refuses itself: that is the unit test of `Session::open`.)
     fn a_second_monitor_for_one_session_is_refused() {
         let f = Fixture::new("two");
         let host = f.start("progress");
         let commit = commit_in_background(&host, 1);
         assert!(wait_for(PATIENT, || f.started().exists()));
         let before = f.counter();
+        let reservation = std::fs::read(f.crash.join(layout::MONITOR_START_NAME)).unwrap();
         let mut opts = SpawnOptions::new(&f.crash, LaunchModel::ReExec);
         opts.handshake_deadline = PATIENT;
         match spawn_monitor(&opts) {
-            Err(SpawnError::ExitedEarly(Some(ExitStatus::Code(3)))) => {}
+            Err(SpawnError::Busy) => {}
             other => panic!("a second monitor must be refused: {other:?}"),
         }
-        // The first is untouched: still holding the lock, not marked done, still
-        // working, and finishes its dump.
+        // The first is untouched: still holding the lock, its reservation as it
+        // was, not marked done, still working, and finishes its dump.
         assert_eq!(f.lock(), Probe::Held);
+        assert_eq!(
+            std::fs::read(f.crash.join(layout::MONITOR_START_NAME)).unwrap(),
+            reservation
+        );
         assert!(!f.done());
-        assert!(f.counter() >= before);
+        assert!(
+            wait_for(PATIENT, || f.counter() > before),
+            "the first monitor is still working"
+        );
         f.open_gate();
         acked_or_late(commit.join().unwrap());
         assert!(wait_for(PATIENT, || f
@@ -735,6 +784,8 @@ mod imp {
             "the host replaces the killed monitor"
         );
         assert_eq!(f.lock(), Probe::Held);
+        // (Removed by the host on its way to the spawn, and again by the monitor as
+        // soon as it holds the lock; the second is the unit test of `Session::open`.)
         assert!(!f.done(), "the dead monitor's done marker is gone");
         assert_eq!(f.counter(), Some(7), "starting writes no counter");
         assert_eq!(host.sink().commit(&event(1), Ticket::NONE), Outcome::Done);
@@ -909,6 +960,12 @@ mod imp {
     }
 
     pub fn main() {
+        // The one place the environment is written: before any thread exists, and
+        // inherited by every monitor the tests start (the child finds it set).
+        if std::env::var_os(CONFIG).is_none() {
+            let path = std::env::temp_dir().join(format!("bgs-hs-config-{}", std::process::id()));
+            std::env::set_var(CONFIG, path);
+        }
         // The re-executed child: become the monitor, with the engine the host chose.
         run_if_monitor_with_engine(engine_from_env);
 

@@ -22,6 +22,7 @@
 
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -78,6 +79,9 @@ pub struct MonitorHost {
     /// Held for the whole of a restart, so two threads calling `tick` cannot both
     /// start a monitor.
     respawning: Mutex<()>,
+    /// A monitor that survived a kill is still held: waited for briefly from then
+    /// on, so that a tick does not block its caller for the full wait every time.
+    stuck: AtomicBool,
     owner_pid: u32,
 }
 
@@ -163,6 +167,7 @@ impl MonitorHost {
             process: Mutex::new(Some(process)),
             budget: Mutex::new(RespawnBudget::new()),
             respawning: Mutex::new(()),
+            stuck: AtomicBool::new(false),
             owner_pid: std::process::id(),
         })
     }
@@ -296,7 +301,13 @@ impl MonitorHost {
             // Wait for it to be gone (it was just killed, so this is brief): it is
             // reaped, no zombie is left, and its endpoint can be removed, which a
             // killed monitor cannot do itself.
-            if old.wait_timeout(Duration::from_secs(5)).is_none() {
+            let wait = if self.stuck.load(Ordering::Acquire) {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(5)
+            };
+            if old.wait_timeout(wait).is_none() {
+                self.stuck.store(true, Ordering::Release);
                 // Still there after the kill (uninterruptible I/O): another monitor
                 // now would be a second one on the session, which on a filesystem
                 // without locks nothing else prevents. It is kept, killed again and
@@ -304,6 +315,7 @@ impl MonitorHost {
                 *self.process.lock().unwrap_or_else(|e| e.into_inner()) = Some(old);
                 return Tick::Down;
             }
+            self.stuck.store(false, Ordering::Release);
             crate::sys::remove_endpoint(old.endpoint());
         }
         if !self

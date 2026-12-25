@@ -238,7 +238,9 @@ dependencies = [
  "bugsee-native-api",
  "getrandom 0.4.4",
  "libc",
+ "serde_json",
  "windows-sys 0.61.2",
+ "zip 9.9.0",
 ]
 
 [[package]]

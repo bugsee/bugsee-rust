@@ -63,3 +63,5 @@ harness = false
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 bugsee-core = { workspace = true }
+serde_json = { workspace = true }
+zip = { version = "9.8", default-features = false, features = ["zstd"] }

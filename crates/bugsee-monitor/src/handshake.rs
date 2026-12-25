@@ -21,19 +21,24 @@
 //! * **`monitor_progress.bgsmeta`**, a counter that moves only when the monitor
 //!   does work ([`Session::progress`] is the [`Progress`] a dump reports into: the
 //!   capped writer ticks it on every write, and an engine ticks it per thread or
-//!   memory chunk). It is never driven by a timer, so a dump that is wedged stops
-//!   it, and recovery, which gives up on a lock whose counter stood still for ten
-//!   seconds, stops waiting. Writes of the file are rate limited, never the
-//!   counter, so a long dump costs a few writes a second.
+//!   memory chunk), and a death handled without a dump moves it once. It is never
+//!   driven by a timer, so a dump that is wedged stops it, and recovery, which
+//!   gives up on a lock whose counter stood still for ten seconds (and in any case
+//!   thirty seconds after it first saw the lock held), stops waiting. Writes of the
+//!   file are rate limited, never the counter, so a long dump costs a few writes a
+//!   second.
 //! * **`monitor_done.bgsmeta`**, written by [`Session::finish`] as the very last
-//!   write, after every artifact; the lock is released after it. A monitor that
+//!   write, after every artifact; the lock is released after it. A write that
+//!   follows it is refused ([`WriteError::Finished`]). A monitor that
 //!   dies, or is stopped before that, leaves none: recovery reads that as a monitor
 //!   that did not finish.
 //!
-//! Nothing here creates a directory. Every write goes through [`Session::write`] or
-//! the dump, which first check that the session directory still exists (a dump
-//! checks again while it writes, and ends at its next write through the capped
-//! writer once the directory is gone, see [`Progress::aborted`]): recovery
+//! Nothing here creates a directory. Every artifact is written through
+//! [`Session::write`] or the dump, which first check that the session directory
+//! still exists (a dump checks again while it writes, and ends at its next write
+//! through the capped writer once the directory is gone, see
+//! [`Progress::aborted`]; the progress counter and the heartbeat are rewritten
+//! files that cannot create the directory, and are not checked): recovery
 //! may have collected it while the monitor was wedged, and a late write must not
 //! bring a dead session back (the monitor's late evidence is simply not reported).
 //! A session that recovery only *released* (its pending marker removed, the
@@ -61,7 +66,7 @@ use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bugsee_evidence::layout;
@@ -137,6 +142,8 @@ impl std::error::Error for OpenError {}
 pub enum WriteError {
     /// The session directory is gone (recovery collected it): nothing was written.
     SessionGone,
+    /// The session already finished: nothing is written after the done marker.
+    Finished,
     /// The write failed.
     Io(io::Error),
 }
@@ -145,6 +152,7 @@ impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WriteError::SessionGone => f.write_str("the session directory is gone"),
+            WriteError::Finished => f.write_str("the session already finished"),
             WriteError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -176,6 +184,8 @@ pub enum DumpResult {
     Unavailable,
     /// The session directory is gone: nothing was written.
     SessionGone,
+    /// The session already finished: nothing is written after the done marker.
+    Finished,
     /// The engine or a write failed.
     Failed(String),
 }
@@ -189,6 +199,8 @@ struct Stamp {
     last: Mutex<Option<Instant>>,
     /// Set once the session directory was found gone, and never cleared.
     gone: AtomicBool,
+    /// Set when the session finished: nothing is written after the done marker.
+    closed: AtomicBool,
     /// When the session directory was last looked for.
     checked: Mutex<Option<Instant>>,
 }
@@ -196,9 +208,9 @@ struct Stamp {
 impl Stamp {
     fn publish(&self, force: bool) {
         // One writer at a time; a tick that finds another writing leaves the work
-        // to it (the counter is read after the lock is taken, so that writer
-        // publishes the latest value). A tick suppressed by the interval is only
-        // published by a later tick, or by the forced write that ends a dump.
+        // to it. A tick suppressed by the interval, or by another writer, is only
+        // published by a later tick, or by the forced write that ends a dump: what
+        // recovery needs is a counter that moves while work goes on, not every value.
         let mut last = if force {
             self.last.lock().unwrap_or_else(|e| e.into_inner())
         } else {
@@ -211,8 +223,9 @@ impl Stamp {
         if !force && last.is_some_and(|t| t.elapsed() < PROGRESS_WRITE_INTERVAL) {
             return;
         }
-        if self.gone.load(Ordering::Acquire) {
-            // Nothing will read it, and nothing is recreated.
+        if self.gone.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
+            // Nothing will read it, and nothing is recreated or written after the
+            // done marker.
             return;
         }
         let counter = self.counter.load(Ordering::Acquire);
@@ -280,7 +293,10 @@ fn remove_stale_done(crash: &Path) -> Result<(), OpenError> {
 /// One monitor's hold on one session's `crash/` directory.
 pub struct Session {
     crash: PathBuf,
-    claim: Mutex<Option<Claim>>,
+    /// The monitor lock. Every write holds it for reading, and [`Session::finish`]
+    /// takes it for writing, so the done marker waits for writes in flight and no
+    /// write follows it.
+    claim: RwLock<Option<Claim>>,
     os_locked: bool,
     stamp: Stamp,
 }
@@ -318,7 +334,7 @@ impl Session {
         let os_locked = claim.is_os_locked();
         let session = Session {
             crash: crash.to_path_buf(),
-            claim: Mutex::new(Some(claim)),
+            claim: RwLock::new(Some(claim)),
             os_locked,
             stamp: Stamp {
                 crash: crash.to_path_buf(),
@@ -326,6 +342,7 @@ impl Session {
                 beat: !os_locked,
                 last: Mutex::new(None),
                 gone: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
                 checked: Mutex::new(None),
             },
         };
@@ -360,16 +377,28 @@ impl Session {
         &self.stamp
     }
 
+    /// Run `f` while the lock is held and the session has not finished, so that a
+    /// write cannot follow the done marker. `None` when it has finished.
+    fn while_open<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let claim = self.claim.read().unwrap_or_else(|e| e.into_inner());
+        claim.as_ref().map(|_| f())
+    }
+
     /// The monitor starts handling a death: the counter moves once, at once, so
     /// recovery sees a monitor that has begun even before its first chunk.
     pub fn begin(&self) {
-        self.stamp.advance(true);
+        let _ = self.while_open(|| self.stamp.advance(true));
     }
 
     /// Run `f` on the `crash/` directory, if it still exists. `f` must create files
     /// by atomic rename of a temporary name, as [`store`] does, and must not create
     /// the directory.
     pub fn write<T>(&self, f: impl FnOnce(&Path) -> io::Result<T>) -> Result<T, WriteError> {
+        self.while_open(|| self.write_inner(f))
+            .unwrap_or(Err(WriteError::Finished))
+    }
+
+    fn write_inner<T>(&self, f: impl FnOnce(&Path) -> io::Result<T>) -> Result<T, WriteError> {
         if !self.exists() {
             return Err(WriteError::SessionGone);
         }
@@ -385,8 +414,11 @@ impl Session {
     /// Write `crash_exit.bgsfile` (the evidence of a death that left no crash), as
     /// one atomic file, and move the counter.
     pub fn write_exit(&self, record: &ExitRecord) -> Result<(), WriteError> {
-        self.begin();
-        self.write(|dir| store::write_crash_exit(dir, record))
+        self.while_open(|| {
+            self.stamp.advance(true);
+            self.write_inner(|dir| store::write_crash_exit(dir, record))
+        })
+        .unwrap_or(Err(WriteError::Finished))
     }
 
     /// Take the dump of this generation and write it.
@@ -405,10 +437,20 @@ impl Session {
         if req.level == DumpLevel::Off {
             return DumpResult::Skipped;
         }
+        self.while_open(|| self.dump_inner(engine, req, cap))
+            .unwrap_or(DumpResult::Finished)
+    }
+
+    fn dump_inner(
+        &self,
+        engine: &mut dyn OopEngine,
+        req: &DumpRequest,
+        cap: DumpSizeCap,
+    ) -> DumpResult {
         if !self.exists() {
             return DumpResult::SessionGone;
         }
-        self.begin();
+        self.stamp.advance(true);
         let failed = |e: io::Error, this: &Session| {
             if e.kind() == io::ErrorKind::NotFound && !this.exists() {
                 DumpResult::SessionGone
@@ -465,16 +507,18 @@ impl Session {
     }
 
     /// The monitor's last act: write `monitor_done.bgsmeta` (when the session
-    /// directory still exists), then release the lock. Call it only when no other
-    /// thread of the monitor is writing. Returns whether the marker was written.
-    /// A second call does nothing.
+    /// directory still exists), then release the lock. It waits for any write in
+    /// flight, and every write after it is refused ([`WriteError::Finished`]), so
+    /// the marker is the last write whichever threads are still working. Returns
+    /// whether the marker was written. A second call does nothing.
     pub fn finish(&self) -> bool {
-        let mut claim = self.claim.lock().unwrap_or_else(|e| e.into_inner());
+        let mut claim = self.claim.write().unwrap_or_else(|e| e.into_inner());
         if claim.is_none() {
             return false;
         }
-        let written = self.write(store::write_monitor_done).is_ok();
-        // Released after the marker, never before.
+        let written = self.write_inner(store::write_monitor_done).is_ok();
+        // No tick publishes after the marker; the lock goes after it, never before.
+        self.stamp.closed.store(true, Ordering::Release);
         *claim = None;
         written
     }
@@ -624,6 +668,97 @@ mod tests {
         assert_eq!(probe(&lock), Probe::Free);
         assert!(!s.finish(), "a second finish does nothing");
         drop(Session::open(&t.0).unwrap());
+    }
+
+    #[test]
+    fn nothing_is_written_after_the_done_marker() {
+        let t = Tmp::new("after-done");
+        let s = Session::open(&t.0).unwrap();
+        s.begin();
+        assert!(s.finish());
+        let at = counter_on_disk(&t.0);
+        assert!(matches!(
+            s.write_exit(&ExitRecord {
+                time: 1,
+                ..Default::default()
+            }),
+            Err(WriteError::Finished)
+        ));
+        assert!(!t.0.join(layout::CRASH_EXIT_NAME).exists());
+        assert!(matches!(s.write(|_| Ok(())), Err(WriteError::Finished)));
+        let r = s.dump(
+            &mut Writes { chunks: 1, size: 8 },
+            &req(),
+            DumpSizeCap::default(),
+        );
+        assert!(matches!(r, DumpResult::Finished), "{r:?}");
+        s.begin();
+        s.progress().tick();
+        assert_eq!(counter_on_disk(&t.0), at, "no stamp after the marker");
+        for entry in std::fs::read_dir(&t.0).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with(layout::DUMP_PREFIX), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_finish_waits_for_a_dump_in_flight_and_comes_after_it() {
+        let t = Tmp::new("finish-waits");
+        let s = Arc::new(Session::open(&t.0).unwrap());
+        // An engine that holds the dump until the test says so.
+        struct Holds(Arc<std::sync::atomic::AtomicBool>);
+        impl OopEngine for Holds {
+            fn name(&self) -> &'static str {
+                "holds"
+            }
+            fn write_dump(
+                &mut self,
+                _: &DumpRequest,
+                dest: &mut DumpDest<'_>,
+            ) -> Result<(), EngineError> {
+                let mut out = dest.writer();
+                out.write_all(b"a")?;
+                while !self.0.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                out.write_all(b"b")?;
+                Ok(())
+            }
+        }
+        let release = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (s, release) = (s.clone(), release.clone());
+            std::thread::spawn(move || s.dump(&mut Holds(release), &req(), DumpSizeCap::default()))
+        };
+        assert!(wait_until(|| s.counter() >= 1));
+        let finisher = {
+            let s = s.clone();
+            std::thread::spawn(move || s.finish())
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !t.0.join(layout::MONITOR_DONE_NAME).exists(),
+            "the done marker waits for the dump in flight"
+        );
+        release.store(true, Ordering::Release);
+        let r = worker.join().unwrap();
+        assert!(matches!(r, DumpResult::Published { .. }), "{r:?}");
+        assert!(finisher.join().unwrap());
+        assert!(layout::dump_dir(&t.0, layout::MONITOR_CLAIMANT)
+            .join(layout::CRASH_DONE_NAME)
+            .is_file());
+        assert!(t.0.join(layout::MONITOR_DONE_NAME).is_file());
+    }
+
+    fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < end {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
     }
 
     #[test]
