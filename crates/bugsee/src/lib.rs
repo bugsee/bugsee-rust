@@ -29,6 +29,7 @@ mod api;
 mod frames;
 #[cfg(feature = "telemetry")]
 mod hostinfo;
+mod oop;
 mod options;
 mod perf;
 mod report;
@@ -70,12 +71,15 @@ macro_rules! app_package_id {
 }
 
 pub use api::{Bugsee, EarlyGuard, LaunchGuard, ResultExt, ThreadStack};
-/// The out-of-process crash monitor (feature `out-of-process`). Unstable: it
-/// grows with the runtime selection that is not yet part of the facade.
+/// The out-of-process crash monitor (feature `out-of-process`). Unstable: use
+/// [`LaunchOptions::monitor_mode`] to choose it; this is for the one thing the
+/// options cannot do, a host that re-executes itself calling
+/// `monitor::run_if_monitor()` first in `main`.
 #[cfg(feature = "out-of-process")]
 pub use bugsee_monitor as monitor;
 pub use bugsee_native_api::{CrashSignals, DumpLevel};
-pub use options::{DataDirSource, LaunchOptions, StorageStatus, DATA_DIR_ENV};
+pub use oop::{CrashBackend, CrashBackendStatus};
+pub use options::{DataDirSource, LaunchOptions, MonitorMode, StorageStatus, DATA_DIR_ENV};
 pub use perf::{Span, Transaction};
 pub use report::Report;
 

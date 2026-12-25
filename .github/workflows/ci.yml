@@ -72,6 +72,8 @@ jobs:
       # it with the feature on, on every OS (it is a stub where it cannot run).
       - name: Lint with the out-of-process feature
         run: cargo clippy -p bugsee -p bugsee-monitor --features bugsee/out-of-process --all-targets -- -D warnings
+      - name: Lint the C API with the out-of-process feature
+        run: cargo clippy -p bugsee-ffi --features out-of-process --all-targets -- -D warnings
 
       # Lints only see the code the active cfg selects, and so only the active
       # features: the other combinations run on Linux in the `features` job, but
@@ -273,7 +275,9 @@ jobs:
       # The monitor does not run on Android: with the feature on it must still
       # compile, as the unsupported stub.
       - name: Check with the out-of-process feature
-        run: cargo check --target "$TARGET" -p bugsee --features out-of-process
+        run: |
+          cargo check --target "$TARGET" -p bugsee --features out-of-process
+          cargo check --target "$TARGET" -p bugsee-ffi --features out-of-process
 
       # Linking the cdylib proves the whole dependency graph (including the C
       # code in zstd-sys) cross-compiles, which clippy alone does not.
@@ -307,7 +311,9 @@ jobs:
         run: cargo clippy --target ${{ matrix.target }} -p bugsee-evidence -p bugsee-core -p bugsee-native -p bugsee-monitor -p bugsee-ffi --all-targets -- -D warnings
 
       - name: Check with the out-of-process feature
-        run: cargo check --target ${{ matrix.target }} -p bugsee --features out-of-process
+        run: |
+          cargo check --target ${{ matrix.target }} -p bugsee --features out-of-process
+          cargo check --target ${{ matrix.target }} -p bugsee-ffi --features out-of-process
 
       - name: Build C ABI (staticlib)
         run: cargo build --release --target ${{ matrix.target }} -p bugsee-ffi

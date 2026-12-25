@@ -18,6 +18,8 @@ use std::time::Duration;
 
 use bugsee_core::errors::{self, Cause};
 use bugsee_core::fork::ForkMutex;
+
+use crate::oop::{CrashBackend, CrashBackendStatus};
 use bugsee_core::model::entry::{CaptureEntry, EventEntry, LogEntry, TraceEntry};
 use bugsee_core::model::enums::{LogLevel, LogSource, Severity};
 use bugsee_core::reporting::{manual_upload_meta, ReportMeta};
@@ -61,7 +63,19 @@ static EARLY: ForkMutex<EarlySlot> = ForkMutex::ranked(|| EarlySlot::Idle, RANK_
 static RECORDER: ForkMutex<Option<Recorder>> = ForkMutex::ranked(|| None, RANK_RECORDER);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "native")]
-static NATIVE: ForkMutex<Option<bugsee_native::NativeHandler>> = ForkMutex::new(|| None);
+static NATIVE: ForkMutex<Option<NativeArmed>> = ForkMutex::new(|| None);
+
+/// The installed native handler and, when one runs, its monitor. Dropped in field
+/// order: the handler comes out first, then the monitor says goodbye, so a fault
+/// during the stop never reaches a monitor that is going away.
+#[cfg(feature = "native")]
+struct NativeArmed {
+    #[allow(dead_code)] // held for its Drop: it uninstalls the handler
+    handler: bugsee_native::NativeHandler,
+    monitor: Option<crate::oop::MonitorGuard>,
+    /// Why no monitor runs (see [`CrashBackendStatus`]).
+    reason: Option<String>,
+}
 
 /// What reviving the recorder in a fork child needs beyond the recorder itself.
 #[derive(Clone, Copy)]
@@ -77,14 +91,26 @@ static REVIVE_INFO: ForkMutex<Option<ReviveInfo>> = ForkMutex::new(|| None);
 
 /// Install the native crash handler for a session, intercepting `crash_signals`.
 /// Shared by launch and the fork-child revive so both arm the same set.
+///
+/// With a `monitor` request the out-of-process monitor is started first and joins
+/// the handler as a secondary sink. The in-process handler is installed in every
+/// case: a monitor that cannot start, or that dies later, costs nothing but itself.
 #[cfg(feature = "native")]
 fn install_native(
     crash_info_path: std::path::PathBuf,
     crash_signals: crate::CrashSignals,
-) -> std::io::Result<bugsee_native::NativeHandler> {
+    monitor: Option<&crate::oop::MonitorRequest>,
+) -> std::io::Result<NativeArmed> {
     let config =
         bugsee_native::BackendConfig::new(crash_info_path).with_crash_signals(crash_signals);
-    bugsee_native::install_with(&*bugsee_native::default_backend(), config)
+    let armed = crate::oop::arm(monitor, config);
+    // On an error the monitor guard is dropped here, which ends the monitor.
+    let handler = bugsee_native::install_with(&*bugsee_native::default_backend(), armed.config)?;
+    Ok(NativeArmed {
+        handler,
+        monitor: armed.guard,
+        reason: armed.reason,
+    })
 }
 
 /// How the current launch resolved its data directory, for `storage_status`.
@@ -227,6 +253,8 @@ impl Bugsee {
 
         // Before the callbacks are moved out of `options` below.
         let sdk_options = options.effective_options(source);
+        #[cfg(feature = "native")]
+        let monitor_request = crate::oop::MonitorRequest::from_options(&options);
         let mut config = RecorderConfig::new(data_dir, options.app_token.clone());
         config.memory_only = memory_only;
         config.legacy_data_dir = legacy_dir;
@@ -338,8 +366,14 @@ impl Bugsee {
                 drop(NATIVE.lock().take());
             }
             if !none && persistent {
-                match install_native(recorder.crash_info_path(), options.crash_signals) {
+                match install_native(
+                    recorder.crash_info_path(),
+                    options.crash_signals,
+                    Some(&monitor_request),
+                ) {
                     Ok(handler) => {
+                        // The old handler (and its monitor, which says goodbye as
+                        // it goes) is dropped before the old recorder is, below.
                         let old = NATIVE.lock().replace(handler);
                         drop(old);
                         // A stop meanwhile may have cleared what was set on entry.
@@ -558,7 +592,9 @@ impl Bugsee {
                      platform; native crashes will not be reported",
                 );
             } else {
-                match install_native(early.crash_info_path(), options.crash_signals) {
+                // No monitor before launch: the early window is covered by the
+                // in-process handler alone, and `launch` starts the monitor.
+                match install_native(early.crash_info_path(), options.crash_signals, None) {
                     Ok(handler) => {
                         let old = NATIVE.lock().replace(handler);
                         drop(old);
@@ -618,6 +654,38 @@ impl Bugsee {
             explicit_rejected: resolved.explicit_rejected.clone(),
             reason: recorder.storage_reason().map(String::from),
             degraded: recorder.is_degraded(),
+        })
+    }
+
+    /// Which crash handler the current launch runs, or `None` before `launch`.
+    ///
+    /// The in-process handler is installed in every case; this says whether a
+    /// monitor process runs beside it and, when none does, why (see
+    /// [`MonitorMode`](crate::MonitorMode)). In a `fork` child it describes the child:
+    /// the in-process handler only.
+    pub fn crash_backend() -> Option<CrashBackendStatus> {
+        check_fork();
+        RECORDER.lock().as_ref()?;
+        #[cfg(feature = "native")]
+        {
+            let native = NATIVE.lock();
+            if let Some(armed) = native.as_ref() {
+                let pid = armed.monitor.as_ref().and_then(|m| m.pid());
+                return Some(CrashBackendStatus {
+                    backend: if armed.monitor.is_some() {
+                        CrashBackend::OutOfProcess
+                    } else {
+                        CrashBackend::InProcess
+                    },
+                    monitor_pid: pid,
+                    fallback_reason: armed.reason.clone(),
+                });
+            }
+        }
+        Some(CrashBackendStatus {
+            backend: CrashBackend::InProcess,
+            monitor_pid: None,
+            fallback_reason: Some("native crash capture is not installed".to_string()),
         })
     }
 
@@ -1747,7 +1815,14 @@ fn revive_after_fork(epoch: u64) {
         // (A launch whose set resolved to NONE never installed a handler, so
         // `old_native` is `None` and nothing is installed here either.)
         if recorder.storage_mode() == StorageMode::Disk {
-            if let Ok(handler) = install_native(recorder.crash_info_path(), info.crash_signals) {
+            // The child gets the in-process handler only: its parent's monitor
+            // belongs to the parent, and a monitor of its own per child would put
+            // a process behind every worker a pre-forking server starts.
+            if let Ok(mut handler) =
+                install_native(recorder.crash_info_path(), info.crash_signals, None)
+            {
+                handler.reason =
+                    Some("a forked child uses the in-process handler only".to_string());
                 *NATIVE.lock() = Some(handler);
                 bugsee_core::thread::set_prepare_hook(Some(bugsee_native::prepare_current_thread));
             }

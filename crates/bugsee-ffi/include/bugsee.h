@@ -165,6 +165,51 @@
 #define BUGSEE_CRASH_SIGNAL_DEFAULT (1 << 15)
 
 /*
+ Crash handler for `bugsee_options_set_monitor_mode`: use the out-of-process
+ monitor where it is supported and worthwhile, and fall back to the in-process
+ handler silently where it is not. The default.
+ */
+#define BUGSEE_MONITOR_AUTO 0
+
+/*
+ Crash handler: the in-process handler only; never start a monitor.
+ */
+#define BUGSEE_MONITOR_IN_PROCESS 1
+
+/*
+ Crash handler: start the separate `bugsee-monitor` executable. If it cannot be
+ found or started the SDK runs in-process; the launch does not fail.
+ */
+#define BUGSEE_MONITOR_SEPARATE_BINARY 2
+
+/*
+ Dump level for `bugsee_options_set_dump_level`: no dump of any kind.
+ */
+#define BUGSEE_DUMP_LEVEL_OFF 0
+
+/*
+ Dump level: frames, thread names, exception record and module list; no
+ memory leaves the machine. The default.
+ */
+#define BUGSEE_DUMP_LEVEL_MINIMAL 1
+
+/*
+ Dump level: a small dump with stack memory and all registers, which is
+ uploaded.
+ */
+#define BUGSEE_DUMP_LEVEL_STACKS 2
+
+/*
+ Result of `bugsee_crash_backend`: the in-process handler only.
+ */
+#define BUGSEE_CRASH_BACKEND_IN_PROCESS 1
+
+/*
+ Result of `bugsee_crash_backend`: the in-process handler and a monitor process.
+ */
+#define BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS 2
+
+/*
  Result of an FFI call. Callers must treat any value they do not know as an
  error: new codes may be added without an ABI version bump.
  */
@@ -518,6 +563,95 @@ BugseeStatus bugsee_options_set_flush_at_exit_ms(BugseeOptions *options, uint32_
  thread is using (NULL is `INVALID_ARGUMENT`).
  */
 BugseeStatus bugsee_options_set_end_early_at_exit(BugseeOptions *options, int32_t enabled);
+
+/*
+ Choose the crash handler (default `BUGSEE_MONITOR_AUTO`): one of
+ `BUGSEE_MONITOR_AUTO`, `BUGSEE_MONITOR_IN_PROCESS` or
+ `BUGSEE_MONITOR_SEPARATE_BINARY`.
+
+ The out-of-process monitor is a small companion process that outlives the
+ host, so a crash that leaves the host unable to write anything can still be
+ recorded. It exists only in a library built with the cargo feature
+ `out-of-process` (off by default) and only runs on Linux, macOS and Windows.
+ The in-process handler is installed in every mode and stays the safety net: a
+ monitor adds to it and never replaces it. A host that is a C or interpreter
+ process cannot re-execute itself, so a monitor is always the separate
+ `bugsee-monitor` executable of the same version as the library. It is looked
+ for at the path from `bugsee_options_set_monitor_path`, else in the directory
+ of this library, else next to the host's executable, else at the path in the
+ `BUGSEE_MONITOR` environment variable; never on `PATH` and never in the current
+ directory. Not found, or any failure to start it, means the in-process handler
+ alone (`SEPARATE_BINARY` logs that once; `AUTO` says nothing); `bugsee_launch*`
+ does not fail for it. `bugsee_crash_backend` says which one a launch got.
+
+ `AUTO` starts the monitor only when the dump level is not `OFF` and the monitor
+ has an engine that writes real dumps, which this release does not: until one
+ ships, `AUTO` is the in-process handler and `SEPARATE_BINARY` runs the monitor.
+ A monitor is one extra process per launch, which a short-lived host (a command
+ line tool, a request-per-process script) pays every time.
+
+ Returns `UNSUPPORTED` for `SEPARATE_BINARY` in a library built without the
+ feature, and `INVALID_ARGUMENT` for any other value.
+
+ # Safety
+ `options` must be a live handle from `bugsee_options_new` that no other
+ thread is using (NULL is `INVALID_ARGUMENT`).
+ */
+BugseeStatus bugsee_options_set_monitor_mode(BugseeOptions *options, int32_t mode);
+
+/*
+ The path of the `bugsee-monitor` executable. When set it is the only place
+ looked at (a wrong path means no monitor, never a search elsewhere). NULL =
+ look in the default places (see `bugsee_options_set_monitor_mode`). The path
+ is copied.
+
+ # Safety
+ `options` must be a live handle from `bugsee_options_new` that no other
+ thread is using (NULL is `INVALID_ARGUMENT`). `value` must be NULL or a valid
+ NUL-terminated UTF-8 string; invalid UTF-8 is `INVALID_ARGUMENT`.
+ */
+BugseeStatus bugsee_options_set_monitor_path(BugseeOptions *options, const char *value);
+
+/*
+ The crash dump level (default `BUGSEE_DUMP_LEVEL_MINIMAL`): `OFF`, `MINIMAL`
+ or `STACKS`. `OFF` is today's evidence only; `MINIMAL` adds every thread's
+ frames, thread names, the exception record, the module list and the crashed
+ thread's registers, with nothing from memory uploaded; `STACKS` adds a small
+ dump with stack memory and all registers, capped at 2 MiB (see
+ `bugsee_options_set_dump_size_cap`), which is uploaded and cannot be redacted.
+ A full-memory dump is never offered. The level is also given to the monitor,
+ which writes nothing at `OFF`. `INVALID_ARGUMENT` for any other value.
+
+ # Safety
+ `options` must be a live handle from `bugsee_options_new` that no other
+ thread is using (NULL is `INVALID_ARGUMENT`).
+ */
+BugseeStatus bugsee_options_set_dump_level(BugseeOptions *options, int32_t level);
+
+/*
+ The largest size of one crash dump the monitor writes, in bytes (default
+ 2 MiB). A dump over the cap is dropped and the rest of the crash evidence is
+ kept. Read only when a monitor runs.
+
+ # Safety
+ `options` must be a live handle from `bugsee_options_new` that no other
+ thread is using (NULL is `INVALID_ARGUMENT`).
+ */
+BugseeStatus bugsee_options_set_dump_size_cap(BugseeOptions *options, uint64_t bytes);
+
+/*
+ Which crash handler the launch runs, written to `*out_backend` as
+ `BUGSEE_CRASH_BACKEND_IN_PROCESS` or `BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS`
+ (the in-process handler is installed in both; the second also has a monitor
+ process, which may have died since: crashes are then recorded by the
+ in-process handler alone). `NOT_LAUNCHED` (and `*out_backend` = 0) before
+ launch. Unknown values must be treated as in-process.
+
+ # Safety
+ `out_backend` must be a valid pointer to a writable `int32_t` (NULL is
+ `INVALID_ARGUMENT`).
+ */
+BugseeStatus bugsee_crash_backend(int32_t *out_backend);
 
 /*
  Launch the SDK with the settings in `options`. The handle is only read, not

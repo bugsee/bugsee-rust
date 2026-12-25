@@ -16,5 +16,18 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 bugsee = { path = "../bugsee", version = "0.1.0" }
 serde_json = { workspace = true }
 
+[features]
+# The out-of-process crash monitor (see `bugsee_options_set_monitor_mode`). Off by
+# default: a library built without it has no monitor code and no extra
+# dependencies. The monitor is a separate executable (`bugsee-monitor`, built from
+# the `bugsee-monitor` crate) that has to ship next to the library.
+out-of-process = ["bugsee/out-of-process", "dep:libc", "dep:windows-sys"]
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

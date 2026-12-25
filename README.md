@@ -64,6 +64,38 @@ never come, or the next launch reports one abnormal exit; or opt in to
 which ends the early session when the process exits. Nothing logged before
 `launch` is buffered, and there is no load-time constructor for the C library.
 
+## Out-of-process monitor (opt-in)
+
+A build with the cargo feature `out-of-process` (off by default; with it off nothing
+of it is compiled and no dependency is added) can run a small companion process, the
+**monitor**, that outlives the host. The in-process crash handler is always
+installed and stays the safety net; the monitor is an extra sink, so it can only add
+to a crash report, never replace what the in-process handler writes.
+
+- `LaunchOptions::monitor_mode` (C: `bugsee_options_set_monitor_mode`) chooses:
+  `Auto` (the default: use the monitor where the target supports it, the executable
+  is found and it has something to do, otherwise the in-process handler, silently),
+  `InProcess` (never), `SeparateBinary` (the `bugsee-monitor` executable; asks for it
+  by name and logs once when it cannot start) and, for Rust hosts only,
+  `ReExec` (the host's own binary again, which needs `bugsee::monitor::run_if_monitor()`
+  first in `main`; `Auto` never picks it). `Bugsee::crash_backend()` (C:
+  `bugsee_crash_backend`) says which one a launch got.
+- **The monitor has no dump engine yet** (only a no-op one), so it adds a process and
+  no crash data: until one ships, `Auto` stays in-process and the monitor runs only
+  when asked for with `SeparateBinary`.
+- **Packaging.** The monitor is a separate executable built from the `bugsee-monitor`
+  crate, of the same version as the library. Cargo does not install a dependency's
+  binaries, so ship it yourself: next to your executable, or (for a host that loads
+  the C library, such as an interpreter) next to the shared library, or point at it
+  with `monitor_path` / `BUGSEE_MONITOR`. It is looked for nowhere else (never on
+  `PATH`, never in the current directory). A missing, non-executable or
+  other-version file means the in-process handler.
+- **Cost.** One extra process per launch, started by `launch` and ended by `stop`
+  (about 35 ms to start and 100 ms to stop in a debug build): worth knowing for hosts
+  that run many short-lived processes, such as command-line tools or one-process-per-request
+  scripts. A forked child runs with the in-process handler only, and an early start
+  (`start_early`) is covered in-process until `launch` starts the monitor.
+
 ## Crates
 
 | Crate | Role |
@@ -73,7 +105,7 @@ which ends the early session when the process exits. Nothing logged before
 | `bugsee-evidence` | On-disk crash evidence contract: file names, readers, renderers, signal vocabulary. |
 | `bugsee-panic` | Panic observer and `catch_unwind` boundary guards. |
 | `bugsee-native`, `bugsee-native-api` | Native fatal-crash handler and its backend contract. |
-| `bugsee-monitor` | Out-of-process crash monitor (opt-in `out-of-process` feature of `bugsee`; under construction). |
+| `bugsee-monitor` | Out-of-process crash monitor (opt-in `out-of-process` feature of `bugsee`; no dump engine yet, see above). |
 | `bugsee-reqwest` | `reqwest` network-capture middleware. |
 | `bugsee-tracing`, `bugsee-log` | `tracing` layer and `log` adapter. |
 | `bugsee-ffi` | C ABI for embedding in iOS, Android and other hosts. |

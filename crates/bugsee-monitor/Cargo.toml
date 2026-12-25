@@ -61,7 +61,18 @@ name = "handshake"
 path = "tests/handshake.rs"
 harness = false
 
+# The facade tests launch the real SDK with the monitor, die for real, and recover:
+# the one place this crate depends on the facade, and only for tests (a
+# dev-dependency cycle cargo allows).
+[[test]]
+name = "facade"
+path = "tests/facade/main.rs"
+harness = false
+
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+bugsee = { path = "../bugsee", default-features = false, features = ["native", "panic", "out-of-process"] }
+# The C API cases of the facade tests launch the SDK through the C functions.
+bugsee-ffi = { path = "../bugsee-ffi", features = ["out-of-process"] }
 bugsee-core = { workspace = true }
 serde_json = { workspace = true }
 zip = { version = "9.8", default-features = false, features = ["zstd"] }

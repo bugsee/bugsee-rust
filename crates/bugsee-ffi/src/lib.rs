@@ -114,6 +114,30 @@ pub const BUGSEE_CRASH_SIGNAL_ALL: u32 = 0x7CFF;
 /// "The SDK chooses": the default set. Counts only when it is the only bit set.
 pub const BUGSEE_CRASH_SIGNAL_DEFAULT: u32 = 1 << 15;
 
+/// Crash handler for `bugsee_options_set_monitor_mode`: use the out-of-process
+/// monitor where it is supported and worthwhile, and fall back to the in-process
+/// handler silently where it is not. The default.
+pub const BUGSEE_MONITOR_AUTO: i32 = 0;
+/// Crash handler: the in-process handler only; never start a monitor.
+pub const BUGSEE_MONITOR_IN_PROCESS: i32 = 1;
+/// Crash handler: start the separate `bugsee-monitor` executable. If it cannot be
+/// found or started the SDK runs in-process; the launch does not fail.
+pub const BUGSEE_MONITOR_SEPARATE_BINARY: i32 = 2;
+
+/// Dump level for `bugsee_options_set_dump_level`: no dump of any kind.
+pub const BUGSEE_DUMP_LEVEL_OFF: i32 = 0;
+/// Dump level: frames, thread names, exception record and module list; no
+/// memory leaves the machine. The default.
+pub const BUGSEE_DUMP_LEVEL_MINIMAL: i32 = 1;
+/// Dump level: a small dump with stack memory and all registers, which is
+/// uploaded.
+pub const BUGSEE_DUMP_LEVEL_STACKS: i32 = 2;
+
+/// Result of `bugsee_crash_backend`: the in-process handler only.
+pub const BUGSEE_CRASH_BACKEND_IN_PROCESS: i32 = 1;
+/// Result of `bugsee_crash_backend`: the in-process handler and a monitor process.
+pub const BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS: i32 = 2;
+
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
 }
@@ -300,6 +324,10 @@ pub struct BugseeOptions {
     launch_recovery_budget: Option<Duration>,
     flush_at_exit: Option<Duration>,
     end_early_at_exit: Option<bool>,
+    monitor_mode: Option<i32>,
+    monitor_path: Option<PathBuf>,
+    dump_level: Option<i32>,
+    dump_size_cap: Option<u64>,
 }
 
 impl BugseeOptions {
@@ -323,6 +351,10 @@ impl BugseeOptions {
             launch_recovery_budget: None,
             flush_at_exit: None,
             end_early_at_exit: None,
+            monitor_mode: None,
+            monitor_path: None,
+            dump_level: None,
+            dump_size_cap: None,
         }
     }
 
@@ -376,6 +408,34 @@ impl BugseeOptions {
         }
         if let Some(v) = self.end_early_at_exit {
             o = o.end_early_at_exit(v);
+        }
+        if let Some(v) = self.monitor_mode {
+            o = o.monitor_mode(match v {
+                BUGSEE_MONITOR_IN_PROCESS => bugsee::MonitorMode::InProcess,
+                BUGSEE_MONITOR_SEPARATE_BINARY => bugsee::MonitorMode::SeparateBinary,
+                _ => bugsee::MonitorMode::Auto,
+            });
+        }
+        if let Some(v) = &self.monitor_path {
+            o = o.monitor_path(v.clone());
+        }
+        if let Some(v) = self.dump_level {
+            o = o.dump_level(match v {
+                BUGSEE_DUMP_LEVEL_OFF => bugsee::DumpLevel::Off,
+                BUGSEE_DUMP_LEVEL_STACKS => bugsee::DumpLevel::Stacks,
+                _ => bugsee::DumpLevel::Minimal,
+            });
+        }
+        if let Some(v) = self.dump_size_cap {
+            o = o.dump_size_cap(v);
+        }
+        // A host that embeds the library has the monitor next to it, not next to
+        // its own executable (an interpreter's).
+        #[cfg(feature = "out-of-process")]
+        if self.monitor_path.is_none() {
+            if let Some(dir) = library_dir() {
+                o = o.monitor_dir(dir);
+            }
         }
         o
     }
@@ -825,6 +885,213 @@ pub unsafe extern "C" fn bugsee_options_set_end_early_at_exit(
         unsafe { options_mut(options) }?.end_early_at_exit = Some(enabled != 0);
         Ok(())
     })
+}
+
+/// Choose the crash handler (default `BUGSEE_MONITOR_AUTO`): one of
+/// `BUGSEE_MONITOR_AUTO`, `BUGSEE_MONITOR_IN_PROCESS` or
+/// `BUGSEE_MONITOR_SEPARATE_BINARY`.
+///
+/// The out-of-process monitor is a small companion process that outlives the
+/// host, so a crash that leaves the host unable to write anything can still be
+/// recorded. It exists only in a library built with the cargo feature
+/// `out-of-process` (off by default) and only runs on Linux, macOS and Windows.
+/// The in-process handler is installed in every mode and stays the safety net: a
+/// monitor adds to it and never replaces it. A host that is a C or interpreter
+/// process cannot re-execute itself, so a monitor is always the separate
+/// `bugsee-monitor` executable of the same version as the library. It is looked
+/// for at the path from `bugsee_options_set_monitor_path`, else in the directory
+/// of this library, else next to the host's executable, else at the path in the
+/// `BUGSEE_MONITOR` environment variable; never on `PATH` and never in the current
+/// directory. Not found, or any failure to start it, means the in-process handler
+/// alone (`SEPARATE_BINARY` logs that once; `AUTO` says nothing); `bugsee_launch*`
+/// does not fail for it. `bugsee_crash_backend` says which one a launch got.
+///
+/// `AUTO` starts the monitor only when the dump level is not `OFF` and the monitor
+/// has an engine that writes real dumps, which this release does not: until one
+/// ships, `AUTO` is the in-process handler and `SEPARATE_BINARY` runs the monitor.
+/// A monitor is one extra process per launch, which a short-lived host (a command
+/// line tool, a request-per-process script) pays every time.
+///
+/// Returns `UNSUPPORTED` for `SEPARATE_BINARY` in a library built without the
+/// feature, and `INVALID_ARGUMENT` for any other value.
+///
+/// # Safety
+/// `options` must be a live handle from `bugsee_options_new` that no other
+/// thread is using (NULL is `INVALID_ARGUMENT`).
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_options_set_monitor_mode(
+    options: *mut BugseeOptions,
+    mode: i32,
+) -> BugseeStatus {
+    guarded_result(|| {
+        let options = unsafe { options_mut(options) }?;
+        match mode {
+            BUGSEE_MONITOR_AUTO | BUGSEE_MONITOR_IN_PROCESS => {}
+            BUGSEE_MONITOR_SEPARATE_BINARY => {
+                if !cfg!(feature = "out-of-process") {
+                    return Err(fail(
+                        BugseeStatus::Unsupported,
+                        "this library was built without the out-of-process monitor",
+                    ));
+                }
+            }
+            _ => return Err(invalid("unknown monitor mode")),
+        }
+        options.monitor_mode = Some(mode);
+        Ok(())
+    })
+}
+
+/// The path of the `bugsee-monitor` executable. When set it is the only place
+/// looked at (a wrong path means no monitor, never a search elsewhere). NULL =
+/// look in the default places (see `bugsee_options_set_monitor_mode`). The path
+/// is copied.
+///
+/// # Safety
+/// `options` must be a live handle from `bugsee_options_new` that no other
+/// thread is using (NULL is `INVALID_ARGUMENT`). `value` must be NULL or a valid
+/// NUL-terminated UTF-8 string; invalid UTF-8 is `INVALID_ARGUMENT`.
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_options_set_monitor_path(
+    options: *mut BugseeOptions,
+    value: *const c_char,
+) -> BugseeStatus {
+    guarded_result(|| {
+        let options = unsafe { options_mut(options) }?;
+        let value = unsafe { cstr_optional(value, "monitor_path") }?;
+        options.monitor_path = value.map(PathBuf::from);
+        Ok(())
+    })
+}
+
+/// The crash dump level (default `BUGSEE_DUMP_LEVEL_MINIMAL`): `OFF`, `MINIMAL`
+/// or `STACKS`. `OFF` is today's evidence only; `MINIMAL` adds every thread's
+/// frames, thread names, the exception record, the module list and the crashed
+/// thread's registers, with nothing from memory uploaded; `STACKS` adds a small
+/// dump with stack memory and all registers, capped at 2 MiB (see
+/// `bugsee_options_set_dump_size_cap`), which is uploaded and cannot be redacted.
+/// A full-memory dump is never offered. The level is also given to the monitor,
+/// which writes nothing at `OFF`. `INVALID_ARGUMENT` for any other value.
+///
+/// # Safety
+/// `options` must be a live handle from `bugsee_options_new` that no other
+/// thread is using (NULL is `INVALID_ARGUMENT`).
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_options_set_dump_level(
+    options: *mut BugseeOptions,
+    level: i32,
+) -> BugseeStatus {
+    guarded_result(|| {
+        let options = unsafe { options_mut(options) }?;
+        if !matches!(
+            level,
+            BUGSEE_DUMP_LEVEL_OFF | BUGSEE_DUMP_LEVEL_MINIMAL | BUGSEE_DUMP_LEVEL_STACKS
+        ) {
+            return Err(invalid("unknown dump level"));
+        }
+        options.dump_level = Some(level);
+        Ok(())
+    })
+}
+
+/// The largest size of one crash dump the monitor writes, in bytes (default
+/// 2 MiB). A dump over the cap is dropped and the rest of the crash evidence is
+/// kept. Read only when a monitor runs.
+///
+/// # Safety
+/// `options` must be a live handle from `bugsee_options_new` that no other
+/// thread is using (NULL is `INVALID_ARGUMENT`).
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_options_set_dump_size_cap(
+    options: *mut BugseeOptions,
+    bytes: u64,
+) -> BugseeStatus {
+    guarded_result(|| {
+        unsafe { options_mut(options) }?.dump_size_cap = Some(bytes);
+        Ok(())
+    })
+}
+
+/// Which crash handler the launch runs, written to `*out_backend` as
+/// `BUGSEE_CRASH_BACKEND_IN_PROCESS` or `BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS`
+/// (the in-process handler is installed in both; the second also has a monitor
+/// process, which may have died since: crashes are then recorded by the
+/// in-process handler alone). `NOT_LAUNCHED` (and `*out_backend` = 0) before
+/// launch. Unknown values must be treated as in-process.
+///
+/// # Safety
+/// `out_backend` must be a valid pointer to a writable `int32_t` (NULL is
+/// `INVALID_ARGUMENT`).
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_crash_backend(out_backend: *mut i32) -> BugseeStatus {
+    guarded_result(|| {
+        if out_backend.is_null() {
+            return Err(invalid("out_backend must not be NULL"));
+        }
+        unsafe { *out_backend = 0 };
+        let Some(status) = Bugsee::crash_backend() else {
+            return Err(fail(BugseeStatus::NotLaunched, "the SDK is not launched"));
+        };
+        unsafe {
+            *out_backend = match status.backend {
+                bugsee::CrashBackend::OutOfProcess => BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS,
+                _ => BUGSEE_CRASH_BACKEND_IN_PROCESS,
+            }
+        };
+        Ok(())
+    })
+}
+
+/// The directory of the loaded library (or of the executable, when the SDK is
+/// linked statically), where a packager puts `bugsee-monitor`.
+#[cfg(all(feature = "out-of-process", unix))]
+fn library_dir() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: `dladdr` reads the address of a function of this library and fills
+    // a plain struct; `dli_fname` is a NUL-terminated string owned by the loader,
+    // copied before anything else runs.
+    let path = unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        let here = library_dir as *const () as *const libc::c_void;
+        if libc::dladdr(here, &mut info) == 0 || info.dli_fname.is_null() {
+            return None;
+        }
+        std::ffi::OsStr::from_bytes(CStr::from_ptr(info.dli_fname).to_bytes()).to_owned()
+    };
+    let path = PathBuf::from(path);
+    // A relative name (the loader reports the name it was given) is read against
+    // the current directory, which is not to be trusted.
+    path.is_absolute()
+        .then(|| path.parent().map(PathBuf::from))?
+}
+
+#[cfg(all(feature = "out-of-process", windows))]
+fn library_dir() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
+    // SAFETY: the flags make the address a pointer into this module, and the buffer
+    // is as long as the length passed.
+    let path = unsafe {
+        let mut module = std::ptr::null_mut();
+        if GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            library_dir as *const () as *const u16,
+            &mut module,
+        ) == 0
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; 32768];
+        let n = GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) as usize;
+        if n == 0 || n >= buf.len() {
+            return None;
+        }
+        std::ffi::OsString::from_wide(&buf[..n])
+    };
+    PathBuf::from(path).parent().map(PathBuf::from)
 }
 
 /// Launch the SDK with the settings in `options`. The handle is only read, not
@@ -1868,6 +2135,130 @@ mod tests {
             assert_eq!(opts(handle).crash_signals, Some(0x100));
             bugsee_options_free(handle);
         }
+    }
+
+    #[test]
+    fn monitor_and_dump_setters_store_and_validate() {
+        let handle = new_options(c"tok");
+        unsafe {
+            assert_eq!(
+                bugsee_options_set_monitor_mode(handle, BUGSEE_MONITOR_IN_PROCESS),
+                BugseeStatus::Ok
+            );
+            assert_eq!(opts(handle).monitor_mode, Some(BUGSEE_MONITOR_IN_PROCESS));
+            assert_eq!(
+                bugsee_options_set_monitor_mode(handle, BUGSEE_MONITOR_AUTO),
+                BugseeStatus::Ok
+            );
+            // A mode the library does not know, in either direction.
+            for bad in [-1, 3, i32::MAX] {
+                assert_eq!(
+                    bugsee_options_set_monitor_mode(handle, bad),
+                    BugseeStatus::InvalidArgument,
+                    "mode {bad}"
+                );
+            }
+            // The separate binary needs a library built with the feature; without
+            // it the host is told at the call, not left guessing at launch.
+            let separate = bugsee_options_set_monitor_mode(handle, BUGSEE_MONITOR_SEPARATE_BINARY);
+            if cfg!(feature = "out-of-process") {
+                assert_eq!(separate, BugseeStatus::Ok);
+                assert_eq!(
+                    opts(handle).monitor_mode,
+                    Some(BUGSEE_MONITOR_SEPARATE_BINARY)
+                );
+            } else {
+                assert_eq!(separate, BugseeStatus::Unsupported);
+                assert_eq!(opts(handle).monitor_mode, Some(BUGSEE_MONITOR_AUTO));
+                assert!(last_error().unwrap().contains("out-of-process"));
+            }
+
+            assert_eq!(
+                bugsee_options_set_monitor_path(handle, c"/opt/bugsee/bugsee-monitor".as_ptr()),
+                BugseeStatus::Ok
+            );
+            assert_eq!(
+                opts(handle).monitor_path.as_deref(),
+                Some(std::path::Path::new("/opt/bugsee/bugsee-monitor"))
+            );
+            assert_eq!(
+                bugsee_options_set_monitor_path(handle, c"\xff".as_ptr()),
+                BugseeStatus::InvalidArgument
+            );
+            assert_eq!(
+                bugsee_options_set_monitor_path(handle, std::ptr::null()),
+                BugseeStatus::Ok
+            );
+            assert!(opts(handle).monitor_path.is_none());
+
+            for c in [
+                BUGSEE_DUMP_LEVEL_OFF,
+                BUGSEE_DUMP_LEVEL_MINIMAL,
+                BUGSEE_DUMP_LEVEL_STACKS,
+            ] {
+                assert_eq!(bugsee_options_set_dump_level(handle, c), BugseeStatus::Ok);
+                assert_eq!(opts(handle).dump_level, Some(c));
+            }
+            for bad in [-1, 3] {
+                assert_eq!(
+                    bugsee_options_set_dump_level(handle, bad),
+                    BugseeStatus::InvalidArgument
+                );
+            }
+            assert_eq!(opts(handle).dump_level, Some(BUGSEE_DUMP_LEVEL_STACKS));
+            assert_eq!(
+                bugsee_options_set_dump_size_cap(handle, 4096),
+                BugseeStatus::Ok
+            );
+            assert_eq!(opts(handle).dump_size_cap, Some(4096));
+            // Null handles.
+            assert_eq!(
+                bugsee_options_set_monitor_mode(std::ptr::null_mut(), 0),
+                BugseeStatus::InvalidArgument
+            );
+            assert_eq!(
+                bugsee_options_set_dump_level(std::ptr::null_mut(), 1),
+                BugseeStatus::InvalidArgument
+            );
+            // The values reach the Rust options without panicking.
+            let _ = opts(handle).to_launch_options();
+            bugsee_options_free(handle);
+        }
+        // The constants are part of the ABI: pin them.
+        assert_eq!(
+            [
+                BUGSEE_MONITOR_AUTO,
+                BUGSEE_MONITOR_IN_PROCESS,
+                BUGSEE_MONITOR_SEPARATE_BINARY
+            ],
+            [0, 1, 2]
+        );
+        assert_eq!(
+            [
+                BUGSEE_DUMP_LEVEL_OFF,
+                BUGSEE_DUMP_LEVEL_MINIMAL,
+                BUGSEE_DUMP_LEVEL_STACKS
+            ],
+            [0, 1, 2]
+        );
+        assert_eq!(
+            [
+                BUGSEE_CRASH_BACKEND_IN_PROCESS,
+                BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS
+            ],
+            [1, 2]
+        );
+        // `bugsee_crash_backend` before launch.
+        let mut backend = 77;
+        assert_eq!(
+            unsafe { bugsee_crash_backend(&mut backend) },
+            BugseeStatus::NotLaunched
+        );
+        assert_eq!(backend, 0);
+        assert_eq!(
+            unsafe { bugsee_crash_backend(std::ptr::null_mut()) },
+            BugseeStatus::InvalidArgument
+        );
     }
 
     #[test]

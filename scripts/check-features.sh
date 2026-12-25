@@ -21,15 +21,20 @@ case "${1:-}" in
 esac
 
 # "" is --no-default-features alone. (`out-of-process` is also linted with the
-# defaults by its own CI step.)
-lint_sets=("" net panic native telemetry out-of-process "native,panic")
-# Tests: no features at all, and the two that gate the most code.
-test_sets=("" native panic)
+# defaults by its own CI step.) `out-of-process` implies `native`; "out-of-process,panic"
+# is the monitor with the panic observer, the combination the monitor's own tests use.
+lint_sets=("" net panic native telemetry out-of-process "native,panic" "out-of-process,panic")
+# Tests: no features at all, the two that gate the most code, and the monitor.
+test_sets=("" native panic out-of-process)
 
 for f in "${lint_sets[@]}"; do
   echo "=== clippy: --no-default-features --features '$f'"
   cargo clippy -p bugsee --no-default-features --features "$f" --all-targets -- -D warnings
 done
+
+# The C API with the monitor compiled in (its default build is the workspace job).
+echo "=== clippy: bugsee-ffi --features out-of-process"
+cargo clippy -p bugsee-ffi --features out-of-process --all-targets -- -D warnings
 
 # Their dev-dependency on `bugsee` has the defaults on and cargo merges it into the
 # normal one under --all-targets, so only the library can be linted without them,
@@ -45,3 +50,9 @@ for f in "${test_sets[@]}"; do
   echo "=== test: --no-default-features --features '$f'"
   cargo test -p bugsee --no-default-features --features "$f"
 done
+
+# The monitor's own tests, and the facade tests that launch the SDK with it, die for
+# real and recover, run in the workspace test job (`bugsee-monitor` carries them: it
+# owns the executable they run). The C API's setters are checked with it compiled in.
+echo "=== test: bugsee-ffi --features out-of-process"
+cargo test -p bugsee-ffi --features out-of-process --lib

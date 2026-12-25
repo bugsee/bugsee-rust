@@ -1,0 +1,409 @@
+//
+//  oop.rs
+//  bugsee
+//
+//  Copyright © 2026 Bugsee. All rights reserved.
+//
+//! The facade's side of the out-of-process monitor: choosing it, starting it,
+//! keeping it alive and ending it, and saying honestly which crash handler a
+//! launch ended up with.
+//!
+//! The monitor is never the only handler. The in-process handler is installed
+//! whatever happens here, and the monitor joins it as a secondary evidence sink
+//! (`BackendConfig::with_sink`), so any failure in this file leaves the host with
+//! exactly the capture it has without the feature.
+//!
+//! Without the cargo feature `out-of-process` this file only holds the status types
+//! and a no-op `arm`, so the rest of the facade has no `cfg` around it.
+
+// Without native capture there is no handler to attach a monitor to and none of
+// the arming code is reached; the status types stay for the public API.
+#![cfg_attr(not(feature = "native"), allow(dead_code))]
+
+use std::path::PathBuf;
+
+use bugsee_native_api::{BackendConfig, DumpLevel};
+
+use crate::options::{LaunchOptions, MonitorMode};
+
+/// Which crash handler is running, as reported by
+/// [`Bugsee::crash_backend`](crate::Bugsee::crash_backend).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CrashBackend {
+    /// The SDK's own signal handlers or Windows exception hooks only.
+    InProcess,
+    /// The in-process handler plus a monitor process that this launch started.
+    OutOfProcess,
+}
+
+/// The crash handler a launch ended up with, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CrashBackendStatus {
+    /// What runs now. [`CrashBackend::OutOfProcess`] means a monitor was started
+    /// for this launch; the in-process handler is installed in either case.
+    pub backend: CrashBackend,
+    /// The monitor's process id while it is running. `None` for
+    /// [`CrashBackend::InProcess`], and for an out-of-process launch whose monitor
+    /// has died and is not (or not yet) restarted: crashes are then recorded by
+    /// the in-process handler alone.
+    pub monitor_pid: Option<u32>,
+    /// Why no monitor runs, when one was asked for or would have been chosen and
+    /// none was started. `None` when the mode is [`MonitorMode::InProcess`] or the
+    /// monitor runs. Meant for logs and diagnostics, not for display to users.
+    pub fallback_reason: Option<String>,
+}
+
+/// What a launch asks of the monitor, copied out of the options so a fork child
+/// and a relaunch decide from the same values.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "out-of-process"), allow(dead_code))]
+pub(crate) struct MonitorRequest {
+    mode: MonitorMode,
+    path: Option<PathBuf>,
+    dir: Option<PathBuf>,
+    dump_level: DumpLevel,
+    dump_cap: Option<u64>,
+    auto_without_engine: bool,
+}
+
+impl MonitorRequest {
+    pub(crate) fn from_options(o: &LaunchOptions) -> Self {
+        MonitorRequest {
+            mode: o.monitor_mode,
+            path: o.monitor_path.clone(),
+            dir: o.monitor_dir.clone(),
+            dump_level: o.dump_level,
+            dump_cap: o.dump_size_cap,
+            auto_without_engine: o.monitor_auto_without_engine,
+        }
+    }
+}
+
+/// The outcome of [`arm`].
+pub(crate) struct Armed {
+    /// The configuration to install the native handler with (the monitor's sink
+    /// added when one runs).
+    pub(crate) config: BackendConfig,
+    /// The running monitor, to keep for as long as the handler is installed.
+    pub(crate) guard: Option<MonitorGuard>,
+    /// Why there is none, for [`CrashBackendStatus::fallback_reason`].
+    pub(crate) reason: Option<String>,
+}
+
+#[cfg(not(feature = "out-of-process"))]
+#[allow(unused_imports)]
+pub(crate) use off::{arm, MonitorGuard};
+#[cfg(feature = "out-of-process")]
+pub(crate) use on::{arm, MonitorGuard};
+
+#[cfg(not(feature = "out-of-process"))]
+mod off {
+    use super::*;
+
+    /// Nothing runs a monitor in this build.
+    pub(crate) struct MonitorGuard(());
+
+    impl MonitorGuard {
+        pub(crate) fn pid(&self) -> Option<u32> {
+            None
+        }
+    }
+
+    pub(crate) fn arm(req: Option<&MonitorRequest>, config: BackendConfig) -> Armed {
+        let explicit = req
+            .is_some_and(|r| matches!(r.mode, MonitorMode::SeparateBinary | MonitorMode::ReExec));
+        Armed {
+            config,
+            guard: None,
+            reason: explicit.then(|| {
+                "this build has no out-of-process monitor (feature `out-of-process`)".into()
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "out-of-process")]
+pub(super) mod on {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    use bugsee_monitor::{
+        LaunchModel, LinkOptions, MonitorHost, SpawnOptions, Tick, DUMP_ENGINE_AVAILABLE,
+    };
+
+    use super::*;
+
+    /// How long the crash path waits for the monitor's acknowledgement while the
+    /// monitor has only the no-op engine, which answers at once. The sinks run the
+    /// monitor's before the in-process handler completes its frames, so a monitor
+    /// that is stopped or wedged delays them by this long; keep it small. A real
+    /// engine needs a longer wait and the engine step sets it.
+    const NOOP_ENGINE_ACK: Duration = Duration::from_millis(250);
+
+    /// How often the monitor is checked, and a heartbeat sent.
+    const TICK: Duration = Duration::from_secs(1);
+
+    /// How long a clean stop gives the monitor to finish after the goodbye.
+    const STOP_GRACE: Duration = Duration::from_secs(2);
+
+    /// A running monitor and the thread that keeps it alive. Dropping it says
+    /// goodbye and waits for the monitor to end, so it must be dropped before
+    /// the session's directory is removed (the monitor holds a lock file in it).
+    pub(crate) struct MonitorGuard {
+        host: Option<Arc<MonitorHost>>,
+        stop: Arc<(Mutex<bool>, Condvar)>,
+        ticker: Option<JoinHandle<()>>,
+        owner_pid: u32,
+    }
+
+    impl MonitorGuard {
+        pub(crate) fn pid(&self) -> Option<u32> {
+            self.host.as_ref().and_then(|h| h.monitor_pid())
+        }
+    }
+
+    impl Drop for MonitorGuard {
+        fn drop(&mut self) {
+            if std::process::id() != self.owner_pid {
+                // A fork child holds a copy of its parent's guard: the monitor, its
+                // connection and the thread belong to the parent. Say nothing to
+                // the monitor, join nothing (the thread does not exist here) and
+                // close nothing (the descriptors may have been reused).
+                std::mem::forget(self.host.take());
+                std::mem::forget(self.ticker.take());
+                return;
+            }
+            {
+                let (flag, cv) = &*self.stop;
+                *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cv.notify_all();
+            }
+            if let Some(t) = self.ticker.take() {
+                let _ = t.join();
+            }
+            if let Some(host) = self.host.take().and_then(|h| Arc::try_unwrap(h).ok()) {
+                host.shutdown(STOP_GRACE);
+            }
+        }
+    }
+
+    fn explicit_mode(mode: MonitorMode) -> bool {
+        matches!(mode, MonitorMode::SeparateBinary | MonitorMode::ReExec)
+    }
+
+    pub(crate) fn arm(req: Option<&MonitorRequest>, config: BackendConfig) -> Armed {
+        let Some(req) = req else {
+            return Armed {
+                config,
+                guard: None,
+                reason: None,
+            };
+        };
+        let mut config = config.with_dump_level(req.dump_level);
+        let say = |why: String| {
+            // Said once, and only when the host asked for the monitor by name.
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if explicit_mode(req.mode) {
+                bugsee_core::util::warn_once(
+                    &WARNED,
+                    &format!(
+                        "out-of-process monitor not started ({why}); using the in-process handler"
+                    ),
+                );
+            }
+            why
+        };
+        let fell_back = |config: BackendConfig, why: String| Armed {
+            config,
+            guard: None,
+            reason: Some(say(why)),
+        };
+
+        if req.mode == MonitorMode::InProcess {
+            return Armed {
+                config,
+                guard: None,
+                reason: None,
+            };
+        }
+        if let bugsee_monitor::Support::Unsupported(why) = bugsee_monitor::support() {
+            return fell_back(config, why.to_string());
+        }
+        let model = match req.mode {
+            MonitorMode::ReExec => LaunchModel::ReExec,
+            _ => LaunchModel::SeparateBinary {
+                helper: req.path.clone(),
+            },
+        };
+        if req.mode == MonitorMode::Auto {
+            // Auto starts a monitor only when it can be expected to help, and
+            // otherwise costs nothing: no probe of the disk beyond the lookup, no
+            // process. Each reason is a plain fact for the status.
+            if !DUMP_ENGINE_AVAILABLE && !req.auto_without_engine {
+                return fell_back(config, "the monitor has no dump engine yet".into());
+            }
+            if req.dump_level == DumpLevel::Off {
+                return fell_back(config, "dump level is Off".into());
+            }
+            if bugsee_monitor::locate::locate_helper(req.path.as_deref(), req.dir.as_deref())
+                .is_none()
+            {
+                return fell_back(config, "the monitor executable was not found".into());
+            }
+        }
+        let Some(spawn) = spawn_options(req, &config, model) else {
+            return fell_back(
+                config,
+                "no crash directory to hold the monitor's session".into(),
+            );
+        };
+        let mut link = LinkOptions::default();
+        if !DUMP_ENGINE_AVAILABLE {
+            link.ack_timeout = NOOP_ENGINE_ACK;
+        }
+        let host = match MonitorHost::start(spawn, link) {
+            Ok(h) => Arc::new(h),
+            Err(e) => return fell_back(config, e.to_string()),
+        };
+        config = host.attach(config);
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let ticker = {
+            let host = host.clone();
+            let stop = stop.clone();
+            bugsee_core::thread::spawn_sdk_thread("bugsee-monitor", move || tick_loop(&host, &stop))
+                .ok()
+        };
+        Armed {
+            config,
+            guard: Some(MonitorGuard {
+                host: Some(host),
+                stop,
+                ticker,
+                owner_pid: std::process::id(),
+            }),
+            reason: None,
+        }
+    }
+
+    /// What the monitor is started with: the session's crash directory, the dump
+    /// level and cap the host chose, and where to look for the executable.
+    pub(super) fn spawn_options(
+        req: &MonitorRequest,
+        config: &BackendConfig,
+        model: LaunchModel,
+    ) -> Option<SpawnOptions> {
+        let mut spawn = SpawnOptions::from_config(config, model)?;
+        spawn.dump_level = req.dump_level;
+        if let Some(cap) = req.dump_cap {
+            spawn.dump_cap = bugsee_monitor::DumpSizeCap::new(cap);
+        }
+        spawn.search_dir = req.dir.clone();
+        Some(spawn)
+    }
+
+    /// Check the monitor and send a heartbeat every [`TICK`] until told to stop.
+    /// A monitor that died is restarted by `tick` within its budget; past the
+    /// budget the sender fails at once and the in-process handler alone records.
+    fn tick_loop(host: &MonitorHost, stop: &(Mutex<bool>, Condvar)) {
+        let (flag, cv) = stop;
+        let mut stopped = flag.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let (guard, _) = cv
+                .wait_timeout_while(stopped, TICK, |s| !*s)
+                .unwrap_or_else(|e| e.into_inner());
+            stopped = guard;
+            if *stopped {
+                return;
+            }
+            drop(stopped);
+            if host.tick() == Tick::Down {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                bugsee_core::util::warn_once(
+                    &WARNED,
+                    "the out-of-process monitor stopped and is not being restarted; crashes are \
+                     recorded by the in-process handler alone",
+                );
+            } else {
+                host.heartbeat(0, 0, 0);
+            }
+            stopped = flag.lock().unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+#[cfg(all(test, feature = "out-of-process"))]
+mod tests {
+    use super::on::spawn_options;
+    use super::*;
+    use bugsee_monitor::LaunchModel;
+
+    fn request(f: impl FnOnce(&mut MonitorRequest)) -> MonitorRequest {
+        let mut r = MonitorRequest::from_options(&LaunchOptions::new("t"));
+        f(&mut r);
+        r
+    }
+
+    fn model() -> LaunchModel {
+        LaunchModel::SeparateBinary { helper: None }
+    }
+
+    #[test]
+    fn the_real_level_cap_and_directories_reach_the_spawn_options() {
+        let config = BackendConfig::new("/data/capture/generations/1-2/crash/crash_info.bgsfile");
+        let r = request(|r| {
+            r.dump_level = DumpLevel::Stacks;
+            r.dump_cap = Some(12345);
+            r.dir = Some(PathBuf::from("/opt/lib"));
+        });
+        let s = spawn_options(&r, &config, model()).unwrap();
+        assert_eq!(s.dump_level, DumpLevel::Stacks);
+        assert_eq!(s.dump_cap.bytes(), 12345);
+        assert_eq!(
+            s.search_dir.as_deref(),
+            Some(std::path::Path::new("/opt/lib"))
+        );
+        assert_eq!(
+            s.crash_dir,
+            PathBuf::from("/data/capture/generations/1-2/crash")
+        );
+    }
+
+    #[test]
+    fn the_defaults_are_minimal_and_two_mebibytes() {
+        let config = BackendConfig::new("/d/crash/crash_info.bgsfile");
+        let s = spawn_options(&request(|_| {}), &config, model()).unwrap();
+        assert_eq!(s.dump_level, DumpLevel::Minimal);
+        assert_eq!(s.dump_cap.bytes(), 2 * 1024 * 1024);
+        assert_eq!(s.search_dir, None);
+    }
+
+    #[test]
+    fn a_marker_path_with_no_directory_gives_no_monitor() {
+        let config = BackendConfig::new("crash_info.bgsfile");
+        assert!(spawn_options(&request(|_| {}), &config, model()).is_none());
+    }
+
+    #[test]
+    fn in_process_mode_and_no_request_never_start_anything() {
+        let config = BackendConfig::new("/d/crash/crash_info.bgsfile");
+        let a = on::arm(None, config.clone());
+        assert!(a.guard.is_none() && a.reason.is_none());
+        let r = request(|r| r.mode = MonitorMode::InProcess);
+        let a = on::arm(Some(&r), config);
+        assert!(a.guard.is_none() && a.reason.is_none());
+    }
+
+    #[test]
+    fn auto_is_in_process_until_a_dump_engine_exists() {
+        // The engine gate: Auto costs nothing now. (When an engine ships this test
+        // is the one to change: it must then start a monitor.)
+        let config = BackendConfig::new("/d/crash/crash_info.bgsfile");
+        let a = on::arm(Some(&request(|_| {})), config);
+        assert!(a.guard.is_none());
+        assert!(a.reason.unwrap().contains("no dump engine"));
+    }
+}

@@ -21,6 +21,38 @@ use bugsee_core::transport::Transport;
 
 use crate::{CrashSignals, DumpLevel};
 
+/// Which crash handler the SDK runs, chosen with [`LaunchOptions::monitor_mode`].
+///
+/// The in-process handler (the SDK's own signal handlers and Windows exception
+/// hooks) is always installed and is the safety net: a monitor adds to it, never
+/// replaces it. The monitor is a small companion process that outlives the host,
+/// so a crash that leaves the host unable to write anything can still be recorded.
+/// It exists only in a build with the cargo feature `out-of-process`, and runs only
+/// on Linux, macOS and Windows; everywhere else, and in a build without the
+/// feature, every mode behaves as [`InProcess`](Self::InProcess).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum MonitorMode {
+    /// Use the monitor where it is supported and worthwhile, and fall back to the
+    /// in-process handler without a word where it is not: the target cannot run
+    /// it, the monitor executable is not found, or there is nothing yet for it to
+    /// do (see [`LaunchOptions::monitor_mode`]). Never re-executes the host.
+    #[default]
+    Auto,
+    /// Never start a monitor: the in-process handler alone, as a build without the
+    /// feature behaves.
+    InProcess,
+    /// Start the separate `bugsee-monitor` executable. If it cannot be found or
+    /// started the SDK logs that once and runs in-process; the launch never
+    /// fails. The only monitor an FFI host can use.
+    SeparateBinary,
+    /// Start the host's own executable again as the monitor. **Rust hosts only,
+    /// and only when the host's `main` calls `bugsee::monitor::run_if_monitor()`
+    /// before anything else**: a host whose `main` does not would start a second
+    /// copy of the application. [`Auto`](Self::Auto) never chooses this.
+    ReExec,
+}
+
 /// Configuration passed to [`crate::Bugsee::launch_with`].
 pub struct LaunchOptions {
     pub(crate) app_token: String,
@@ -49,6 +81,12 @@ pub struct LaunchOptions {
     pub(crate) launch_recovery_budget: Duration,
     pub(crate) release_health: bool,
     pub(crate) dump_level: crate::DumpLevel,
+    pub(crate) monitor_mode: MonitorMode,
+    pub(crate) monitor_path: Option<PathBuf>,
+    pub(crate) monitor_dir: Option<PathBuf>,
+    pub(crate) dump_size_cap: Option<u64>,
+    /// Tests only: let `Auto` use a monitor that has no real dump engine.
+    pub(crate) monitor_auto_without_engine: bool,
 }
 
 impl LaunchOptions {
@@ -81,6 +119,11 @@ impl LaunchOptions {
             launch_recovery_budget: bugsee_core::runtime::DEFAULT_LAUNCH_RECOVERY_BUDGET,
             release_health: false,
             dump_level: crate::DumpLevel::default(),
+            monitor_mode: MonitorMode::default(),
+            monitor_path: None,
+            monitor_dir: None,
+            dump_size_cap: None,
+            monitor_auto_without_engine: false,
         }
     }
 
@@ -513,6 +556,72 @@ impl LaunchOptions {
         self
     }
 
+    /// Which crash handler runs (default [`MonitorMode::Auto`]). See
+    /// [`MonitorMode`] for the choices; [`Bugsee::crash_backend`](crate::Bugsee::crash_backend)
+    /// says which one a launch ended up with.
+    ///
+    /// In a build with the cargo feature `out-of-process`, `Auto` starts the
+    /// separate `bugsee-monitor` executable when all of these hold: the target
+    /// can run it, the executable is found (see
+    /// [`monitor_path`](Self::monitor_path)), the dump level is not
+    /// [`DumpLevel::Off`], and the monitor has a dump engine that writes real
+    /// dumps. **That last condition is false in this release**: the monitor
+    /// only has a no-op engine, which would add a process to the host and
+    /// nothing to a crash report, so `Auto` stays in-process until an engine
+    /// ships. Ask for [`MonitorMode::SeparateBinary`] to run the monitor now.
+    ///
+    /// Whatever the mode, the in-process handler stays installed and writes the
+    /// crash evidence exactly as it does without a monitor. Without the feature
+    /// every mode behaves as [`MonitorMode::InProcess`].
+    ///
+    /// A monitor costs one extra process per launch (a short-lived host, such as a
+    /// command-line tool or a request-per-process script, pays that every time),
+    /// started during `launch` and ended by `stop`.
+    pub fn monitor_mode(mut self, mode: MonitorMode) -> Self {
+        self.monitor_mode = mode;
+        self
+    }
+
+    /// The path of the monitor executable, for [`MonitorMode::SeparateBinary`]
+    /// and [`MonitorMode::Auto`]. When set it is the only place looked at: a wrong
+    /// path means no monitor (the SDK runs in-process), never a search elsewhere.
+    ///
+    /// Without it the executable is looked for, in this order, in the directory
+    /// set by [`monitor_dir`](Self::monitor_dir), next to the host's own
+    /// executable, and at the path in the `BUGSEE_MONITOR` environment variable.
+    /// Never on `PATH` and never in the current directory. It must be the
+    /// executable of the same SDK version as the library: another version refuses
+    /// to start and the SDK runs in-process.
+    pub fn monitor_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.monitor_path = Some(path.into());
+        self
+    }
+
+    /// An absolute directory to look for the monitor executable in, before the
+    /// directory of the host's own executable. A host that embeds the SDK as a
+    /// shared library (an interpreter) ships `bugsee-monitor` next to the library
+    /// and names that directory here; the C API fills it in with the library's
+    /// own directory when the host does not set it. A relative path is ignored.
+    pub fn monitor_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.monitor_dir = Some(dir.into());
+        self
+    }
+
+    /// The largest size of one crash dump the monitor writes, in bytes (default
+    /// 2 MiB, which is also what [`DumpLevel::Stacks`] is specified at). A dump
+    /// over the cap is dropped and the rest of the crash evidence is kept. Read
+    /// only when a monitor runs.
+    pub fn dump_size_cap(mut self, bytes: u64) -> Self {
+        self.dump_size_cap = Some(bytes);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn __monitor_auto_without_engine(mut self, enabled: bool) -> Self {
+        self.monitor_auto_without_engine = enabled;
+        self
+    }
+
     /// The crash dump level (default [`DumpLevel::Minimal`]).
     ///
     /// * `Off`: today's evidence only.
@@ -529,8 +638,8 @@ impl LaunchOptions {
     /// `Stacks` (the narrower of the two applies). A minidump found in the
     /// session's own `crash/` directory is attached as before, whatever the
     /// level; the in-process handler writes none (it writes a marker), and the
-    /// out-of-process monitor has only a no-op dump engine so far. Choosing the
-    /// level for the writer itself arrives with the out-of-process monitor.
+    /// out-of-process monitor has only a no-op dump engine so far. The level is
+    /// also handed to the monitor when one runs, which writes nothing at `Off`.
     pub fn dump_level(mut self, level: DumpLevel) -> Self {
         self.dump_level = level;
         self

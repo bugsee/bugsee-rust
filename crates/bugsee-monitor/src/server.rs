@@ -32,8 +32,10 @@ use crate::sys;
 
 /// How long a new connection has to present a valid first message.
 pub const HELLO_DEADLINE: Duration = Duration::from_secs(2);
-/// How often a connection thread looks at the stop flag.
-const POLL: Duration = Duration::from_millis(250);
+/// How often the accept loop looks at its own stop conditions (the host is gone, or
+/// said goodbye): a clean stop of the host waits for this at most once, so it is also
+/// what a short-lived host pays at exit.
+const POLL: Duration = Duration::from_millis(50);
 /// The most admitted connections: one per channel. Threads of connections that are
 /// still waiting for their first message are bounded separately.
 const MAX_CONNECTIONS: usize = 2;

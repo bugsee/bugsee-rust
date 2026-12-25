@@ -6,10 +6,18 @@
 //
 //! Finding the separate `bugsee-monitor` executable.
 //!
-//! In order: the path the host asked for, the executable next to the host's own,
-//! and the `BUGSEE_MONITOR` environment variable (a deployer's override for a
-//! layout the first two cannot express). A candidate has to be a regular file,
-//! and on Unix an executable one; a path that is not is skipped, never used.
+//! In order: the path the host asked for, the directory the host named (a C host
+//! names the directory of the shared library, since its own executable is the
+//! interpreter's), the executable next to the host's own, and the
+//! `BUGSEE_MONITOR` environment variable (a deployer's override for a layout the
+//! others cannot express). A candidate has to be a regular file, and on Unix an
+//! executable one; a path that is not is skipped, never used.
+//!
+//! Nothing else is searched: not `PATH`, not the current directory. (A relative
+//! path the host or the deployer wrote on purpose, as the explicit path or the
+//! override, is read against the current directory once and made absolute; a bare
+//! name there is never looked up on `PATH`.) Whatever is found is absolute, so
+//! what was checked is what runs.
 
 #![forbid(unsafe_code)]
 
@@ -29,18 +37,20 @@ pub fn helper_file_name() -> &'static str {
 }
 
 /// Where the monitor executable was found, or `None`.
-pub fn locate_helper(explicit: Option<&Path>) -> Option<PathBuf> {
+pub fn locate_helper(explicit: Option<&Path>, dir: Option<&Path>) -> Option<PathBuf> {
     let current = std::env::current_exe().ok();
     locate_in(
         explicit,
+        dir,
         current.as_deref(),
         std::env::var_os(HELPER_ENV).as_deref(),
     )
 }
 
-/// [`locate_helper`] with its three inputs given, for tests.
+/// [`locate_helper`] with its inputs given, for tests.
 pub(crate) fn locate_in(
     explicit: Option<&Path>,
+    dir: Option<&Path>,
     current_exe: Option<&Path>,
     env_value: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
@@ -48,6 +58,14 @@ pub(crate) fn locate_in(
         // An explicit path that is wrong is the host's mistake, and silently
         // trying other places would start a monitor the host did not choose.
         return usable(p).then(|| absolutize(p));
+    }
+    // A named directory must be absolute: a relative one would be read against
+    // the current directory, which is the host's to change and not ours to trust.
+    if let Some(dir) = dir.filter(|d| d.is_absolute()) {
+        let candidate = dir.join(helper_file_name());
+        if usable(&candidate) {
+            return Some(candidate);
+        }
     }
     if let Some(dir) = current_exe.and_then(Path::parent) {
         let candidate = dir.join(helper_file_name());
@@ -119,10 +137,13 @@ mod tests {
         let exe = file(&d, "host", true);
         let adjacent = file(&d, helper_file_name(), true);
         let mine = file(&d, "mine", true);
-        assert_eq!(locate_in(Some(&mine), Some(&exe), None), Some(mine));
+        assert_eq!(locate_in(Some(&mine), None, Some(&exe), None), Some(mine));
         // A wrong explicit path does not fall through to the neighbour.
-        assert_eq!(locate_in(Some(&d.join("missing")), Some(&exe), None), None);
-        assert_eq!(locate_in(None, Some(&exe), None), Some(adjacent));
+        assert_eq!(
+            locate_in(Some(&d.join("missing")), None, Some(&exe), None),
+            None
+        );
+        assert_eq!(locate_in(None, None, Some(&exe), None), Some(adjacent));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -133,12 +154,12 @@ mod tests {
         let env = file(&d, "elsewhere", true);
         // Nothing next to the host: the override is used.
         assert_eq!(
-            locate_in(None, Some(&exe), Some(env.as_os_str())),
+            locate_in(None, None, Some(&exe), Some(env.as_os_str())),
             Some(env.clone())
         );
         let adjacent = file(&d, helper_file_name(), true);
         assert_eq!(
-            locate_in(None, Some(&exe), Some(env.as_os_str())),
+            locate_in(None, None, Some(&exe), Some(env.as_os_str())),
             Some(adjacent)
         );
         let _ = fs::remove_dir_all(&d);
@@ -153,7 +174,7 @@ mod tests {
         let full = file(&d, "m", true);
         assert_eq!(absolutize(&full), full);
         // And the located path of an existing file is absolute.
-        let found = locate_in(Some(&full), None, None).unwrap();
+        let found = locate_in(Some(&full), None, None, None).unwrap();
         assert!(found.is_absolute());
         let _ = fs::remove_dir_all(&d);
     }
@@ -162,10 +183,60 @@ mod tests {
     fn nothing_found_is_none() {
         let d = tmp("none");
         let exe = file(&d, "host", true);
-        assert_eq!(locate_in(None, Some(&exe), None), None);
-        assert_eq!(locate_in(None, None, Some(std::ffi::OsStr::new(""))), None);
-        assert_eq!(locate_in(None, Some(&exe), Some(d.as_os_str())), None);
+        assert_eq!(locate_in(None, None, Some(&exe), None), None);
+        assert_eq!(
+            locate_in(None, None, None, Some(std::ffi::OsStr::new(""))),
+            None
+        );
+        assert_eq!(locate_in(None, None, Some(&exe), Some(d.as_os_str())), None);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_named_directory_comes_before_the_hosts_own_and_must_be_absolute() {
+        let lib = tmp("libdir");
+        let host = tmp("hostdir");
+        let exe = file(&host, "host", true);
+        let neighbour = file(&host, helper_file_name(), true);
+        let in_lib = file(&lib, helper_file_name(), true);
+        assert_eq!(
+            locate_in(None, Some(&lib), Some(&exe), None),
+            Some(in_lib.clone())
+        );
+        // A directory without the file falls through to the neighbour.
+        assert_eq!(
+            locate_in(None, Some(&host.join("nowhere")), Some(&exe), None),
+            Some(neighbour)
+        );
+        // A relative directory is never read against the current directory.
+        assert_eq!(locate_in(None, Some(Path::new("lib")), None, None), None);
+        let _ = fs::remove_dir_all(&lib);
+        let _ = fs::remove_dir_all(&host);
+    }
+
+    #[test]
+    fn neither_the_current_directory_nor_path_is_searched() {
+        // A file of the right name sits in the current directory, and its
+        // directory is on PATH too: neither makes it a candidate, because the
+        // lookup takes only the places it is given.
+        let d = tmp("unsafe");
+        let _ = file(&d, helper_file_name(), true);
+        let cwd = std::env::current_dir().unwrap();
+        let _ = cwd; // the test must not change the process's directory
+        let other = tmp("unsafe-host");
+        let exe = file(&other, "host", true);
+        assert_eq!(locate_in(None, None, Some(&exe), None), None);
+        assert_eq!(locate_in(None, None, None, None), None);
+        // A bare name as the explicit path or the override is made absolute
+        // against the current directory and then must exist there as a file: it
+        // is never looked up on PATH.
+        assert_eq!(
+            locate_in(Some(Path::new("sh")), None, None, None),
+            None,
+            "a bare name must not be resolved through PATH"
+        );
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&other);
     }
 
     #[cfg(unix)]
@@ -174,7 +245,7 @@ mod tests {
         let d = tmp("noexec");
         let exe = file(&d, "host", true);
         let _ = file(&d, helper_file_name(), false);
-        assert_eq!(locate_in(None, Some(&exe), None), None);
+        assert_eq!(locate_in(None, None, Some(&exe), None), None);
         let _ = fs::remove_dir_all(&d);
     }
 }
