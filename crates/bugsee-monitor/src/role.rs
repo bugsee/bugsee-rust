@@ -25,7 +25,12 @@
 
 use std::ffi::OsString;
 use std::fmt;
+use std::sync::Arc;
 
+use bugsee_native_api::DumpLevel;
+
+use crate::engine::{DumpSizeCap, NoopEngine, OopEngine};
+use crate::handshake::{EngineHandler, OpenError, Session};
 use crate::sys;
 
 /// The reserved environment variable. Its value is `v1:<session>:<a>:<b>:<c>`,
@@ -36,8 +41,11 @@ pub const ROLE_ENV: &str = "BUGSEE_MONITOR_ROLE";
 /// The hidden command-line argument, `--bugsee-monitor-child=<session>`.
 pub const ROLE_ARG: &str = "--bugsee-monitor-child";
 
-const FRAME_MAGIC: &str = "BGSMON2";
-const FRAME_MAX: usize = 256;
+const FRAME_MAGIC: &str = "BGSMON3";
+/// The most a frame may hold. The spawner writes it into an empty pipe before the
+/// monitor exists, so it must fit the smallest pipe buffer, and the monitor reads
+/// it in one call.
+pub(crate) const FRAME_MAX: usize = 1024;
 
 /// The session's secret. It travels only on the inherited descriptor, never in an
 /// argument, the environment or a name, and it is not printed by `Debug`.
@@ -130,28 +138,43 @@ fn session_from_args(args: &[OsString]) -> Option<String> {
         .find_map(|a| a.to_str()?.strip_prefix(&prefix).map(str::to_owned))
 }
 
-/// The frame the host writes on the token descriptor.
-pub(crate) fn encode_frame(
-    session: &str,
-    token: &Token,
-    host_pid: u32,
-    endpoint: &std::path::Path,
-) -> Vec<u8> {
-    format!(
-        "{FRAME_MAGIC}\n{session}\n{}\n{host_pid}\n{}\n",
-        token.as_str(),
-        endpoint.display()
-    )
-    .into_bytes()
-}
-
-/// A decoded frame.
+/// What the host tells the monitor, once, on the token descriptor.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Frame {
     pub session: String,
     pub token: Token,
     pub host_pid: u32,
     pub endpoint: std::path::PathBuf,
+    /// The generation's `crash/` directory, where the monitor holds its lock and
+    /// writes its evidence.
+    pub crash_dir: std::path::PathBuf,
+    /// How much of a dump to take.
+    pub level: DumpLevel,
+    /// The per-dump size cap in bytes.
+    pub cap: u64,
+}
+
+/// A path that survives the line-based frame: UTF-8, absolute, one line.
+fn frame_path(p: &std::path::Path) -> Option<&str> {
+    let s = p.to_str()?;
+    (p.is_absolute() && !s.contains(['\n', '\r'])).then_some(s)
+}
+
+/// The frame the host writes on the token descriptor, or `None` when it does not
+/// fit (a path that is not UTF-8, is not absolute, or is too long).
+pub(crate) fn encode_frame(frame: &Frame) -> Option<Vec<u8>> {
+    let bytes = format!(
+        "{FRAME_MAGIC}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        frame.session,
+        frame.token.as_str(),
+        frame.host_pid,
+        frame_path(&frame.endpoint)?,
+        frame_path(&frame.crash_dir)?,
+        crate::handshake::evidence_level(frame.level).as_str(),
+        frame.cap
+    )
+    .into_bytes();
+    (bytes.len() <= FRAME_MAX).then_some(bytes)
 }
 
 pub(crate) fn decode_frame(bytes: &[u8]) -> Option<Frame> {
@@ -167,6 +190,9 @@ pub(crate) fn decode_frame(bytes: &[u8]) -> Option<Frame> {
     let token = lines.next()?;
     let pid = lines.next()?;
     let endpoint = lines.next()?;
+    let crash_dir = lines.next()?;
+    let level = lines.next()?;
+    let cap = lines.next()?;
     if !lines.next()?.is_empty() || lines.next().is_some() {
         return None;
     }
@@ -177,11 +203,18 @@ pub(crate) fn decode_frame(bytes: &[u8]) -> Option<Frame> {
     if !endpoint.is_absolute() || endpoint.as_os_str().len() > 120 {
         return None;
     }
+    let crash_dir = std::path::PathBuf::from(crash_dir);
+    if !crash_dir.is_absolute() {
+        return None;
+    }
     Some(Frame {
         endpoint,
+        crash_dir,
         session: session.to_owned(),
         token: Token(token.to_owned()),
         host_pid: pid.parse().ok().filter(|p| *p != 0)?,
+        level: crate::handshake::sdk_level(bugsee_evidence::format::DumpLevel::from_name(level)?),
+        cap: cap.parse().ok()?,
     })
 }
 
@@ -196,6 +229,12 @@ pub struct Role {
     pub host_pid: u32,
     /// Where the host asked the monitor to bind its endpoint.
     pub(crate) endpoint: std::path::PathBuf,
+    /// The generation's `crash/` directory.
+    pub(crate) crash_dir: std::path::PathBuf,
+    /// The dump level the host runs at.
+    pub(crate) level: DumpLevel,
+    /// The per-dump size cap.
+    pub(crate) cap: DumpSizeCap,
     pub(crate) env: RoleEnv,
 }
 
@@ -235,6 +274,9 @@ pub(crate) fn claim_with(args: &[OsString], env_value: Option<&str>) -> Claim {
             token: frame.token,
             host_pid: frame.host_pid,
             endpoint: frame.endpoint,
+            crash_dir: frame.crash_dir,
+            level: frame.level,
+            cap: DumpSizeCap::new(frame.cap),
             env,
         }))
     }
@@ -247,27 +289,54 @@ fn claim_this_process() -> Claim {
     claim_with(&args, value.as_deref())
 }
 
+/// What ends a monitor that cannot serve. Distinct codes let a test (and an
+/// operator reading a log) tell a refused second monitor from a failed start.
+const EXIT_FAILED: i32 = 1;
+/// Another live monitor holds this session's lock: never two on one session.
+const EXIT_DUPLICATE: i32 = 3;
+
 /// Serve as the monitor until the host is gone. Returns the process exit code.
-fn serve(role: Role) -> i32 {
+fn serve(role: Role, engine: Box<dyn OopEngine>) -> i32 {
     sys::set_priority();
+    // The session lock comes first, before anything is published: a second monitor
+    // for a session that already has one must find that out before it binds, answers
+    // or touches a file the first one is using. A monitor that cannot hold the lock
+    // cannot honour the handshake with recovery, so it is not a monitor: it ends,
+    // and the host stays on its in-process handler.
+    let session = match Session::open(&role.crash_dir) {
+        Ok(s) => Arc::new(s),
+        Err(OpenError::Held) => return EXIT_DUPLICATE,
+        Err(_) => return EXIT_FAILED,
+    };
+    let handler = Arc::new(EngineHandler::new(
+        session.clone(),
+        engine,
+        role.level,
+        role.cap,
+    ));
     // The endpoint exists before the host is told the role was taken, so a host
     // that sees "ready" can connect at once. A monitor that cannot create it
     // (no private directory, a path too long) is not a monitor: it ends, and the
     // host's handshake sees that and falls back.
-    let server = match crate::server::Server::bind(
+    let server = match crate::server::Server::bind_with(
         &role.session,
         &role.token,
         role.host_pid,
         &role.endpoint,
+        Some(handler),
     ) {
         Ok(s) => s,
-        Err(_) => return 1,
+        Err(_) => return EXIT_FAILED,
     };
     if sys::signal_ready(&role.env).is_err() {
-        // The host is gone or stopped listening: nothing to monitor.
-        return 1;
+        // The host is gone or stopped listening: nothing to monitor. No done
+        // marker: nothing was handled, and the lock goes with the process.
+        return EXIT_FAILED;
     }
     server.run(|| sys::host_gone(&role.env, role.host_pid));
+    // Every connection thread is joined, so no write of this monitor is in flight:
+    // the done marker is the last of them, and the lock goes after it.
+    session.finish();
     0
 }
 
@@ -278,10 +347,18 @@ fn serve(role: Role) -> i32 {
 /// returns at once and does nothing, including a process whose environment merely
 /// contains the reserved variable.
 pub fn run_if_monitor() {
+    run_if_monitor_with_engine(|| Box::new(NoopEngine));
+}
+
+/// [`run_if_monitor`] with a dump engine of the caller's choosing, for the tests
+/// of the handshake and for the later changes that bring the real engines. `engine`
+/// is called only in a process that turned out to be a monitor.
+#[doc(hidden)]
+pub fn run_if_monitor_with_engine(engine: impl FnOnce() -> Box<dyn OopEngine>) {
     match claim_this_process() {
         Claim::No => {}
-        Claim::Yes(role) => std::process::exit(serve(role)),
-        Claim::Orphaned => std::process::exit(1),
+        Claim::Yes(role) => std::process::exit(serve(role, engine())),
+        Claim::Orphaned => std::process::exit(EXIT_FAILED),
     }
 }
 
@@ -289,8 +366,8 @@ pub fn run_if_monitor() {
 /// session) it explains itself and exits with status 2.
 pub fn run_monitor_executable() -> i32 {
     match claim_this_process() {
-        Claim::Yes(role) => serve(role),
-        Claim::Orphaned => 1,
+        Claim::Yes(role) => serve(role, Box::new(NoopEngine)),
+        Claim::Orphaned => EXIT_FAILED,
         Claim::No => {
             eprintln!(
                 "bugsee-monitor is started by the Bugsee SDK of a host application; \
@@ -311,6 +388,10 @@ mod tests {
     const EP: &str = "C:\\t\\bgs-0123456789abcdef\\s";
     #[cfg(not(windows))]
     const EP: &str = "/tmp/bgs-1/0123456789abcdef.s";
+    #[cfg(windows)]
+    const CRASH: &str = "C:\\data\\generations\\1-2\\crash";
+    #[cfg(not(windows))]
+    const CRASH: &str = "/data/generations/1-2/crash";
 
     #[test]
     fn the_environment_value_round_trips() {
@@ -340,32 +421,68 @@ mod tests {
         }
     }
 
+    fn frame(host_pid: u32, endpoint: &str, crash_dir: &str) -> Frame {
+        Frame {
+            session: S.into(),
+            token: Token(T.into()),
+            host_pid,
+            endpoint: endpoint.into(),
+            crash_dir: crash_dir.into(),
+            level: DumpLevel::Stacks,
+            cap: 2_097_152,
+        }
+    }
+
     #[test]
     fn the_frame_round_trips_and_rejects_everything_else() {
-        let token = Token(T.into());
-        let bytes = encode_frame(S, &token, 4242, std::path::Path::new(EP));
-        let f = decode_frame(&bytes).unwrap();
-        assert_eq!(f.session, S);
-        assert_eq!(f.host_pid, 4242);
-        assert_eq!(f.endpoint, std::path::PathBuf::from(EP));
-        // A relative endpoint is not accepted.
-        assert!(
-            decode_frame(&encode_frame(S, &token, 4242, std::path::Path::new("x.s"))).is_none()
-        );
-        assert_eq!(f.token.as_str(), T);
+        let sent = frame(4242, EP, CRASH);
+        let bytes = encode_frame(&sent).unwrap();
+        assert_eq!(decode_frame(&bytes), Some(sent));
+        // A relative endpoint or crash directory is not accepted, either way round.
+        assert!(encode_frame(&frame(4242, "x.s", CRASH)).is_none());
+        assert!(encode_frame(&frame(4242, EP, "crash")).is_none());
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(decode_frame(text.replace(CRASH, "crash").as_bytes()).is_none());
 
         assert!(decode_frame(b"").is_none());
-        assert!(decode_frame(b"BGSMON2\n").is_none());
+        assert!(decode_frame(b"BGSMON3\n").is_none());
+        // The previous frame layout is not this one.
+        let old = String::from_utf8(bytes.clone())
+            .unwrap()
+            .replace("BGSMON3", "BGSMON2");
+        assert!(decode_frame(old.as_bytes()).is_none());
         let mut long = bytes.clone();
         long.extend(std::iter::repeat_n(b'a', FRAME_MAX));
         assert!(decode_frame(&long).is_none());
         // A zero pid, trailing text, a missing newline and non-UTF-8.
-        assert!(decode_frame(&encode_frame(S, &token, 0, std::path::Path::new(EP))).is_none());
+        assert!(decode_frame(&encode_frame(&frame(0, EP, CRASH)).unwrap()).is_none());
         let mut extra = bytes.clone();
         extra.extend_from_slice(b"x");
         assert!(decode_frame(&extra).is_none());
         assert!(decode_frame(&bytes[..bytes.len() - 1]).is_none());
         assert!(decode_frame(&[0xff, 0xfe, b'\n']).is_none());
+        // A level that is not one, and a cap that is not a number.
+        assert!(decode_frame(text.replace("stacks", "all").as_bytes()).is_none());
+        assert!(decode_frame(text.replace("2097152", "lots").as_bytes()).is_none());
+    }
+
+    #[test]
+    fn a_crash_directory_that_does_not_fit_makes_no_frame() {
+        // Too long for the frame, with a newline in it, and (on Unix) not UTF-8.
+        let long = format!("{CRASH}/{}", "d".repeat(FRAME_MAX));
+        assert!(encode_frame(&frame(1, EP, &long)).is_none());
+        let line = format!("{CRASH}/a\nb");
+        assert!(encode_frame(&frame(1, EP, &line)).is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mut f = frame(1, EP, CRASH);
+            f.crash_dir = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
+            assert!(encode_frame(&f).is_none());
+        }
+        // A path as long as a deep home directory still fits.
+        let deep = format!("{CRASH}/{}", "d".repeat(500));
+        assert!(encode_frame(&frame(1, EP, &deep)).is_some());
     }
 
     #[test]

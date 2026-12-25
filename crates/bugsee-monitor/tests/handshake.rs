@@ -1,0 +1,841 @@
+//
+//  handshake.rs
+//  bugsee-monitor
+//
+//  Copyright © 2026 Bugsee. All rights reserved.
+//
+//! The monitor's half of the handshake with next-launch recovery, tested against
+//! recovery's own code: a real monitor process (this test binary re-executed in the
+//! monitor role, with a dump engine of the test's choosing) on one side, and
+//! `bugsee-core`'s `Recorder::launch`, `find_pending` and `writer_state` on the
+//! other, over one generation's `crash/` directory.
+//!
+//! The binary is its own monitor and has its own `main` (`harness = false`): the
+//! re-executed child must reach `run_if_monitor_with_engine` before anything else,
+//! and the tests take turns because they set the engine and the gate in the
+//! environment the monitor inherits.
+//!
+//! Engines (chosen by `BGS_HS_ENGINE`):
+//!
+//! * `noop`: writes nothing;
+//! * `dump`: writes a small dump at once;
+//! * `progress`: writes a first chunk, then waits for the gate file (the path in
+//!   `BGS_HS_GATE`) ticking the progress stamp as it waits, then finishes;
+//! * `wedge`: writes a first chunk, then waits for the gate file without ticking
+//!   (a dump call that is blocked).
+//!
+//! Each engine creates `<gate>.started` when it is mid-dump, so a test knows what
+//! step the monitor is at.
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn main() {}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn main() {
+    imp::main();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod imp {
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use bugsee_core::capture::record;
+    use bugsee_core::layout::{self, GenerationId};
+    use bugsee_core::recovery::{self, WriterState};
+    use bugsee_core::{MockTransport, Recorder, RecorderConfig};
+    use bugsee_evidence::bootclock::Stamp;
+    use bugsee_evidence::lock::{probe, Probe};
+    use bugsee_evidence::parse::{self, MonitorStart, StallRecord};
+    use bugsee_evidence::store;
+    use bugsee_monitor::{
+        run_if_monitor_with_engine, spawn_monitor, DumpDest, DumpRequest, EngineError, ExitStatus,
+        LaunchModel, LinkOptions, MonitorHost, OopEngine, SpawnError, SpawnOptions, Tick,
+    };
+    use bugsee_native_api::{
+        CrashEvent, EventKind, EvidenceSink, FrameDemand, Origin, Outcome, Ticket,
+    };
+
+    const ENGINE: &str = "BGS_HS_ENGINE";
+    const GATE: &str = "BGS_HS_GATE";
+
+    /// A hang guard, not an expectation (see the other process-level tests): every
+    /// wait returns as soon as its condition holds.
+    const PATIENT: Duration = Duration::from_secs(120);
+
+    // ------------------------------------------------------------------------
+    // The monitor side: the engines.
+    // ------------------------------------------------------------------------
+
+    struct TestEngine {
+        mode: String,
+    }
+
+    impl TestEngine {
+        fn gate() -> PathBuf {
+            PathBuf::from(std::env::var(GATE).expect("a gate"))
+        }
+    }
+
+    impl OopEngine for TestEngine {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+
+        fn write_dump(
+            &mut self,
+            _req: &DumpRequest,
+            dest: &mut DumpDest<'_>,
+        ) -> Result<(), EngineError> {
+            let progress = dest.progress();
+            let mut out = dest.writer();
+            match self.mode.as_str() {
+                "noop" => Ok(()),
+                "dump" => Ok(out.write_all(b"MDMP small")?),
+                mode => {
+                    out.write_all(b"MDMP first chunk")?;
+                    let gate = Self::gate();
+                    let started = gate.with_extension("started");
+                    std::fs::write(&started, b"")?;
+                    let end = Instant::now() + PATIENT;
+                    while !gate.exists() && Instant::now() < end {
+                        if mode == "progress" {
+                            progress.tick();
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Ok(out.write_all(b" last chunk")?)
+                }
+            }
+        }
+    }
+
+    fn engine_from_env() -> Box<dyn OopEngine> {
+        Box::new(TestEngine {
+            mode: std::env::var(ENGINE).unwrap_or_else(|_| "noop".into()),
+        })
+    }
+
+    // ------------------------------------------------------------------------
+    // The host side: fixtures.
+    // ------------------------------------------------------------------------
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let p = std::env::temp_dir().join(format!(
+                "bgs-hs-{tag}-{}-{}",
+                std::process::id(),
+                bugsee_core::util::random_hex(4)
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn gid() -> GenerationId {
+        GenerationId::new(1_001, 4242)
+    }
+
+    /// The data directory of a crashed generation: a capture window and a marker
+    /// naming a dead owner, so that recovery takes it for the session of a process
+    /// that crashed.
+    struct Fixture {
+        _tmp: TempDir,
+        data: PathBuf,
+        crash: PathBuf,
+        gate: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Fixture {
+            let tmp = TempDir::new(tag);
+            let data = tmp.0.join("data");
+            let generation = layout::generation_dir(&data, gid());
+            let crash = layout::crash_dir(&generation);
+            let part = layout::part_dir(&generation, 0);
+            std::fs::create_dir_all(&crash).unwrap();
+            std::fs::create_dir_all(&part).unwrap();
+            let mut bytes = Vec::new();
+            record::frame(
+                100,
+                br#"{"timestamp":100,"level":1,"source":2,"message":"before the end"}"#,
+                &mut bytes,
+            );
+            std::fs::write(part.join("log.bgsfile"), &bytes).unwrap();
+            std::fs::write(crash.join(layout::ALIVE_NAME), "0").unwrap();
+            // The header evidence the in-process handler writes at a fault.
+            store::write_crash_info(
+                &crash,
+                &store::CrashInfo {
+                    signo: 11,
+                    pc: 0x1000,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let gate = tmp.0.join("gate");
+            Fixture {
+                _tmp: tmp,
+                data,
+                crash,
+                gate,
+            }
+        }
+
+        fn generation(&self) -> PathBuf {
+            layout::generation_dir(&self.data, gid())
+        }
+
+        fn marker(&self) -> PathBuf {
+            self.crash.join(layout::ALIVE_NAME)
+        }
+
+        fn pending(&self) -> recovery::PendingSession {
+            recovery::find_pending(&self.data, None)
+                .into_iter()
+                .find(|p| p.generation == gid())
+                .expect("the fixture session is pending")
+        }
+
+        fn open_gate(&self) {
+            std::fs::write(&self.gate, b"").unwrap();
+        }
+
+        fn started(&self) -> PathBuf {
+            self.gate.with_extension("started")
+        }
+
+        fn lock(&self) -> Probe {
+            probe(&self.crash.join(layout::MONITOR_LOCK_NAME))
+        }
+
+        fn counter(&self) -> Option<u64> {
+            parse::read_progress(&self.crash.join(layout::MONITOR_PROGRESS_NAME))
+        }
+
+        fn done(&self) -> bool {
+            self.crash.join(layout::MONITOR_DONE_NAME).is_file()
+        }
+
+        fn dump_dir(&self) -> PathBuf {
+            layout::dump_dir(&self.crash, layout::MONITOR_CLAIMANT)
+        }
+
+        /// A monitor for this session, running `engine` (a mode of [`TestEngine`]).
+        fn start(&self, engine: &str) -> MonitorHost {
+            std::env::set_var(ENGINE, engine);
+            std::env::set_var(GATE, &self.gate);
+            let mut spawn = SpawnOptions::new(&self.crash, LaunchModel::ReExec);
+            spawn.handshake_deadline = PATIENT;
+            let mut link = LinkOptions::default();
+            link.connect_timeout = bugsee_monitor::link::MAX_CONNECT_TIMEOUT;
+            MonitorHost::start(spawn, link).expect("the monitor starts")
+        }
+    }
+
+    /// Make the generation look untouched for an hour, so the orphan sweep (which
+    /// leaves young directories alone) considers it.
+    fn age_generation(f: &Fixture) {
+        let when = std::time::SystemTime::now() - Duration::from_secs(3600);
+        for dir in [&f.crash, &f.generation()] {
+            #[cfg(windows)]
+            let handle = {
+                use std::os::windows::fs::OpenOptionsExt;
+                // A directory needs backup semantics, and writing attributes.
+                std::fs::OpenOptions::new()
+                    .access_mode(0x100)
+                    .custom_flags(0x0200_0000)
+                    .open(dir)
+                    .unwrap()
+            };
+            #[cfg(not(windows))]
+            let handle = std::fs::File::open(dir).unwrap();
+            handle.set_modified(when).unwrap();
+        }
+    }
+
+    fn wait_for(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let end = Instant::now() + timeout;
+        while Instant::now() < end {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        done()
+    }
+
+    fn event(seq: u64) -> CrashEvent {
+        CrashEvent {
+            kind: EventKind::Signal,
+            origin: Origin::Fault,
+            may_recover: false,
+            frames: FrameDemand::Full,
+            signo: 11,
+            code: 1,
+            native_code: 0,
+            address: 0,
+            pc: 0,
+            fp: 0,
+            sp: 0,
+            tid: 1,
+            fault_seq: seq,
+            time_ms: 0,
+            saved: std::ptr::null(),
+            ctx: std::ptr::null(),
+        }
+    }
+
+    /// Send the fatal record from another thread (the host blocks until the
+    /// monitor answers).
+    fn commit_in_background(host: &MonitorHost, seq: u64) -> std::thread::JoinHandle<Outcome> {
+        let sink = host.sink();
+        std::thread::spawn(move || sink.commit(&event(seq), Ticket::NONE))
+    }
+
+    fn launch(data: &Path, transport: &Arc<MockTransport>) -> Recorder {
+        Recorder::launch(RecorderConfig::new(data, "T"), transport.clone()).unwrap()
+    }
+
+    fn uploads(t: &MockTransport) -> usize {
+        t.uploaded_bundles.lock().unwrap().len()
+    }
+
+    /// A clock reading `ms` after now, on the reader's own clock.
+    fn clock() -> impl Fn(u64) -> Stamp {
+        let now = Stamp::now();
+        move |ms| Stamp {
+            ms: now.ms + ms,
+            ..now.clone()
+        }
+    }
+
+    /// Make the reservation look old, as if the monitor had started long ago.
+    fn age_reservation(crash: &Path) {
+        let mut then = Stamp::now();
+        then.ms = then.ms.saturating_sub(60_000);
+        store::write_monitor_start_record(
+            crash,
+            &MonitorStart {
+                stamp: then,
+                wall_ms: 0,
+            },
+        )
+        .unwrap();
+    }
+
+    fn age_observation(crash: &Path, ago_ms: u64) {
+        let mut then = Stamp::now();
+        then.ms = then.ms.saturating_sub(ago_ms);
+        store::write_stall(
+            crash,
+            &StallRecord {
+                first: then.clone(),
+                progress: None,
+                changed: then,
+            },
+        )
+        .unwrap();
+    }
+
+    // ------------------------------------------------------------------------
+    // The tests.
+    // ------------------------------------------------------------------------
+
+    /// The monitor takes its lock before it says it is ready, holds it for as long
+    /// as it runs, and writes the done marker last: after `shutdown`, never before.
+    fn the_lock_is_held_while_the_monitor_runs_and_done_comes_last() {
+        let f = Fixture::new("lifecycle");
+        assert_eq!(f.lock(), Probe::Vanished);
+        let host = f.start("noop");
+        // `start` returns once the monitor confirmed: the lock was taken before that.
+        assert_eq!(f.lock(), Probe::Held);
+        assert!(!f.done());
+        // Heartbeats and a record that makes no dump do not finish it.
+        assert!(host.heartbeat(1, 1, 0));
+        assert_eq!(
+            host.sink().commit(&event(1), Ticket::NONE),
+            Outcome::Done,
+            "no dump is not a failure"
+        );
+        assert_eq!(f.lock(), Probe::Held);
+        assert!(!f.done());
+        // Recovery sees a live writer, and not a stalled one.
+        assert_eq!(recovery::writer_state(&f.pending()), WriterState::Active);
+
+        assert!(host.shutdown(PATIENT));
+        assert!(wait_for(PATIENT, || f.lock() == Probe::Free));
+        assert!(f.done(), "the done marker is written before the lock goes");
+        assert!(
+            !f.dump_dir().exists(),
+            "an engine that wrote nothing publishes nothing"
+        );
+        assert_eq!(recovery::writer_state(&f.pending()), WriterState::Gone);
+    }
+
+    /// A relaunch that starts while the monitor is working does not deliver the
+    /// session, does not delete anything, and delivers it once, with the dump the
+    /// monitor made, after the monitor ended. Both sides are the real code.
+    fn a_relaunch_waits_for_a_monitor_that_is_alive_and_progressing() {
+        let f = Fixture::new("relaunch");
+        let host = f.start("progress");
+        let commit = commit_in_background(&host, 1);
+        assert!(wait_for(PATIENT, || f.started().exists()));
+
+        // The counter moves while the engine waits: the monitor shows progress.
+        assert!(wait_for(PATIENT, || f.counter().is_some()));
+        let first = f.counter().unwrap();
+        assert!(
+            wait_for(PATIENT, || f.counter().unwrap() > first),
+            "the counter keeps moving while the monitor works"
+        );
+
+        // Recovery's own clock, moved ten seconds on: a counter that moved since the
+        // last look restarts the quiet interval, so a working monitor is never given
+        // up on. (Before any relaunch, which would take its own looks.)
+        let p = f.pending();
+        let at = clock();
+        assert_eq!(recovery::writer_state_at(&p, &at(0)), WriterState::Active);
+        let seen = f.counter().unwrap();
+        assert!(wait_for(PATIENT, || f.counter().unwrap() > seen));
+        assert_eq!(
+            recovery::writer_state_at(&p, &at(10_500)),
+            WriterState::Active,
+            "a counter that moved restarts the quiet interval"
+        );
+
+        // The host is gone (this fixture's marker names a dead owner); a relaunch
+        // finds the session, and the monitor is waited for.
+        let transport = Arc::new(MockTransport::default());
+        let recorder = launch(&f.data, &transport);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(uploads(&transport), 0, "a live monitor is waited for");
+        assert!(f.marker().exists(), "nothing was released or deleted");
+        assert!(f.crash.join(layout::CRASH_INFO_NAME).exists());
+        assert_eq!(recovery::writer_state(&f.pending()), WriterState::Active);
+
+        // The dump finishes, the monitor acknowledges, and the host ends.
+        f.open_gate();
+        assert_eq!(commit.join().unwrap(), Outcome::Done);
+        assert!(f.dump_dir().join(layout::MINIDUMP_NAME).is_file());
+        assert!(f.dump_dir().join(layout::CRASH_DONE_NAME).is_file());
+        assert!(host.shutdown(PATIENT));
+        assert!(wait_for(PATIENT, || f.done() && f.lock() == Probe::Free));
+
+        assert!(wait_for(PATIENT, || uploads(&transport) == 1));
+        drop(recorder);
+        assert!(!f.marker().exists(), "delivered once, then released");
+        // A second launch does not deliver it again.
+        let again = Arc::new(MockTransport::default());
+        let recorder = launch(&f.data, &again);
+        assert!(recorder.flush(Duration::from_secs(5)));
+        assert_eq!(uploads(&again), 0);
+        drop(recorder);
+    }
+
+    /// A monitor whose dump call is blocked stops advancing the stamp, so recovery
+    /// stops waiting for it after the quiet interval, releases the session (never
+    /// deletes it), and the monitor, resuming later, writes into a released session
+    /// without anything being deleted under it.
+    fn a_wedged_monitor_is_given_up_on_and_its_late_dump_lands_in_a_released_session() {
+        let f = Fixture::new("wedged");
+        let host = f.start("wedge");
+        let commit = commit_in_background(&host, 1);
+        assert!(wait_for(PATIENT, || f.started().exists()));
+        assert!(wait_for(PATIENT, || f.counter().is_some()));
+        let frozen = f.counter();
+
+        let p = f.pending();
+        let at = clock();
+        assert_eq!(recovery::writer_state_at(&p, &at(0)), WriterState::Active);
+        assert_eq!(
+            recovery::writer_state_at(&p, &at(9_000)),
+            WriterState::Active
+        );
+        assert_eq!(
+            recovery::writer_state_at(&p, &at(10_500)),
+            WriterState::Stalled,
+            "no tick, no progress: the stamp is not driven by a timer"
+        );
+        assert_eq!(f.counter(), frozen, "the stamp did not move on its own");
+
+        // Recovery gives up: reports from the header evidence and releases.
+        age_observation(&f.crash, 31_000);
+        let transport = Arc::new(MockTransport::default());
+        let recorder = launch(&f.data, &transport);
+        assert!(wait_for(PATIENT, || uploads(&transport) == 1));
+        assert!(wait_for(PATIENT, || !f.marker().exists()));
+        assert!(recorder.flush(Duration::from_secs(5)));
+        assert!(f.generation().exists(), "released, never deleted");
+        // The sweep leaves it alone while the monitor holds its lock.
+        age_generation(&f);
+        recovery::gc_orphans(&f.data, None);
+        assert!(f.generation().exists());
+        assert_eq!(f.lock(), Probe::Held);
+
+        // The monitor resumes (the blocked call returns) and finishes its dump.
+        f.open_gate();
+        let _ = commit.join().unwrap();
+        assert!(wait_for(PATIENT, || f
+            .dump_dir()
+            .join(layout::CRASH_DONE_NAME)
+            .is_file()));
+        assert!(!f.marker().exists(), "the session is still released");
+        assert!(f.generation().exists(), "nothing was deleted under it");
+        // The report was already made from what existed at the cap: nothing more is
+        // delivered for the late dump.
+        drop(recorder);
+        let again = Arc::new(MockTransport::default());
+        let recorder = launch(&f.data, &again);
+        assert!(recorder.flush(Duration::from_secs(5)));
+        assert_eq!(uploads(&again), 0);
+        drop(recorder);
+
+        assert!(host.shutdown(PATIENT));
+        assert!(wait_for(PATIENT, || f.lock() == Probe::Free));
+        // Only now may the sweep take the directory.
+        assert!(wait_for(PATIENT, || {
+            age_generation(&f);
+            recovery::gc_orphans(&f.data, None);
+            !f.generation().exists()
+        }));
+    }
+
+    /// A monitor that is stopped (not wedged in a call: the whole process) shows no
+    /// progress either, and is given up on the same way. Unix only: there is no
+    /// portable way to stop a process.
+    #[cfg(unix)]
+    fn a_stopped_monitor_is_given_up_on() {
+        let f = Fixture::new("stopped");
+        let host = f.start("noop");
+        let pid = host.monitor_pid().unwrap() as libc::pid_t;
+        // SAFETY: signals the monitor this test started.
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        let p = f.pending();
+        let at = clock();
+        assert_eq!(recovery::writer_state_at(&p, &at(0)), WriterState::Active);
+        assert_eq!(
+            recovery::writer_state_at(&p, &at(10_500)),
+            WriterState::Stalled
+        );
+        // SAFETY: as above.
+        unsafe { libc::kill(pid, libc::SIGCONT) };
+        assert!(host.shutdown(PATIENT));
+        assert!(wait_for(PATIENT, || f.lock() == Probe::Free));
+    }
+
+    /// A monitor killed at each step leaves what recovery can read, and never a
+    /// done marker it did not write.
+    fn a_monitor_killed_at_each_step_leaves_recovery_what_it_needs() {
+        // Idle, never handled anything: the reservation (left young by the start)
+        // is what recovery sees at first; once it is old, no writer remains and the
+        // header evidence is reported.
+        {
+            let f = Fixture::new("kill-idle");
+            let host = f.start("noop");
+            host.kill_monitor();
+            assert!(wait_for(PATIENT, || f.lock() == Probe::Free));
+            assert!(!f.done());
+            age_reservation(&f.crash);
+            assert_eq!(recovery::writer_state(&f.pending()), WriterState::Gone);
+            let transport = Arc::new(MockTransport::default());
+            let recorder = launch(&f.data, &transport);
+            assert!(wait_for(PATIENT, || uploads(&transport) == 1));
+            drop(recorder);
+            drop(host);
+        }
+        // Mid-dump: the claim is abandoned and a staging directory stands, which
+        // nothing reads; the header evidence is reported at once.
+        {
+            let f = Fixture::new("kill-mid");
+            let host = f.start("wedge");
+            let commit = commit_in_background(&host, 1);
+            assert!(wait_for(PATIENT, || f.started().exists()));
+            host.kill_monitor();
+            let _ = commit.join().unwrap();
+            assert!(wait_for(PATIENT, || f.lock() == Probe::Free));
+            assert!(!f.done());
+            assert!(layout::dump_tmp(&f.crash, layout::MONITOR_CLAIMANT).is_dir());
+            assert!(!f.dump_dir().exists());
+            age_reservation(&f.crash);
+            assert_eq!(recovery::writer_state(&f.pending()), WriterState::Gone);
+            let transport = Arc::new(MockTransport::default());
+            let recorder = launch(&f.data, &transport);
+            assert!(wait_for(PATIENT, || uploads(&transport) == 1));
+            drop(recorder);
+            drop(host);
+        }
+        // After the dump was published but before the done marker: the dump is
+        // complete (its own marker is inside it) and is used.
+        {
+            let f = Fixture::new("kill-after-dump");
+            let host = f.start("dump");
+            assert_eq!(host.sink().commit(&event(1), Ticket::NONE), Outcome::Done);
+            assert!(f.dump_dir().join(layout::CRASH_DONE_NAME).is_file());
+            host.kill_monitor();
+            assert!(wait_for(PATIENT, || f.lock() == Probe::Free));
+            assert!(!f.done(), "killed before its last write");
+            age_reservation(&f.crash);
+            assert_eq!(recovery::writer_state(&f.pending()), WriterState::Gone);
+            assert!(f.pending().minidump.is_some(), "the dump overlay is found");
+            let transport = Arc::new(MockTransport::default());
+            let recorder = launch(&f.data, &transport);
+            assert!(wait_for(PATIENT, || uploads(&transport) == 1));
+            drop(recorder);
+            drop(host);
+        }
+        // After the done marker: a finished monitor.
+        {
+            let f = Fixture::new("kill-after-done");
+            let host = f.start("dump");
+            assert_eq!(host.sink().commit(&event(1), Ticket::NONE), Outcome::Done);
+            assert!(host.shutdown(PATIENT));
+            assert!(wait_for(PATIENT, || f.done() && f.lock() == Probe::Free));
+            assert_eq!(recovery::writer_state(&f.pending()), WriterState::Gone);
+            let transport = Arc::new(MockTransport::default());
+            let recorder = launch(&f.data, &transport);
+            assert!(wait_for(PATIENT, || uploads(&transport) == 1));
+            drop(recorder);
+        }
+    }
+
+    /// Two monitors never serve one session: a second one for a session whose
+    /// monitor is alive refuses to start, and touches nothing of the first one's.
+    fn a_second_monitor_for_one_session_is_refused() {
+        let f = Fixture::new("two");
+        let host = f.start("progress");
+        let commit = commit_in_background(&host, 1);
+        assert!(wait_for(PATIENT, || f.started().exists()));
+        let before = f.counter();
+        let mut opts = SpawnOptions::new(&f.crash, LaunchModel::ReExec);
+        opts.handshake_deadline = PATIENT;
+        match spawn_monitor(&opts) {
+            Err(SpawnError::ExitedEarly(Some(ExitStatus::Code(3)))) => {}
+            other => panic!("a second monitor must be refused: {other:?}"),
+        }
+        // The first is untouched: still holding the lock, not marked done, still
+        // working, and finishes its dump.
+        assert_eq!(f.lock(), Probe::Held);
+        assert!(!f.done());
+        assert!(f.counter() >= before);
+        f.open_gate();
+        assert_eq!(commit.join().unwrap(), Outcome::Done);
+        assert!(f.dump_dir().join(layout::CRASH_DONE_NAME).is_file());
+        assert!(host.shutdown(PATIENT));
+    }
+
+    /// A replacement monitor reuses the session: it takes the lock the dead one
+    /// left, drops the dead one's done marker, and carries the counter on past the
+    /// value recovery may have last read.
+    fn a_replacement_monitor_reuses_the_lock_and_the_counter() {
+        let f = Fixture::new("reuse");
+        let host = f.start("dump");
+        host.kill_monitor();
+        assert!(wait_for(PATIENT, || f.lock() == Probe::Free));
+        // What a predecessor that got further could have left.
+        store::write_monitor_done(&f.crash).unwrap();
+        store::write_monitor_progress(&f.crash, 7).unwrap();
+        // Recovery saw 7 on an earlier pass.
+        age_observation(&f.crash, 0);
+        let mut rec = parse::read_stall(
+            &f.crash
+                .join(layout::recover_stall_name(Stamp::now().kind.as_str())),
+        )
+        .unwrap();
+        rec.progress = Some(7);
+        store::write_stall(&f.crash, &rec).unwrap();
+
+        assert_eq!(
+            tick_until(&host, |t| t == Tick::Restarted),
+            Tick::Restarted,
+            "the host replaces the killed monitor"
+        );
+        assert_eq!(f.lock(), Probe::Held);
+        assert!(!f.done(), "the dead monitor's done marker is gone");
+        assert_eq!(f.counter(), Some(7), "starting writes no counter");
+        assert_eq!(host.sink().commit(&event(1), Ticket::NONE), Outcome::Done);
+        assert!(f.counter().unwrap() > 7, "the counter carried on");
+        // Recovery's stored 7 differs from the file now: the quiet interval restarts.
+        let p = f.pending();
+        let at = clock();
+        assert_eq!(
+            recovery::writer_state_at(&p, &at(10_500)),
+            WriterState::Active
+        );
+        assert!(host.shutdown(PATIENT));
+        assert!(wait_for(PATIENT, || f.done() && f.lock() == Probe::Free));
+    }
+
+    fn tick_until(host: &MonitorHost, ok: impl Fn(Tick) -> bool) -> Tick {
+        let end = Instant::now() + PATIENT;
+        loop {
+            let t = host.tick();
+            if ok(t) || Instant::now() > end {
+                return t;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A clock that stepped (or a different boot) between observations starts a
+    /// new observation instead of reading the monitor as stalled, and the monitor's
+    /// stamp holds no time that a step could make stale.
+    fn a_clock_change_cannot_make_a_working_monitor_look_stalled() {
+        let f = Fixture::new("clock");
+        let host = f.start("progress");
+        let commit = commit_in_background(&host, 1);
+        assert!(wait_for(PATIENT, || f.started().exists()));
+        assert!(wait_for(PATIENT, || f.counter().is_some()));
+        // The stamp is a plain counter.
+        let raw = std::fs::read_to_string(f.crash.join(layout::MONITOR_PROGRESS_NAME)).unwrap();
+        assert!(raw.trim().chars().all(|c| c.is_ascii_digit()), "{raw:?}");
+
+        let p = f.pending();
+        let now = Stamp::now();
+        // A first observation stamped in the future (the clock stepped back) and
+        // one from another boot are both started afresh.
+        for first in [
+            Stamp {
+                ms: now.ms + 3_600_000,
+                ..now.clone()
+            },
+            Stamp {
+                boot_id: "another-boot".into(),
+                ..now.clone()
+            },
+        ] {
+            store::write_stall(
+                &f.crash,
+                &StallRecord {
+                    first: first.clone(),
+                    progress: Some(0),
+                    changed: first,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                recovery::writer_state_at(&p, &Stamp::now()),
+                WriterState::Active
+            );
+        }
+        f.open_gate();
+        assert_eq!(commit.join().unwrap(), Outcome::Done);
+        assert!(host.shutdown(PATIENT));
+    }
+
+    /// A forked child of the host holds copies of the descriptors, and its record
+    /// is refused: the monitor writes no claim, no counter and no dump for it, and
+    /// the host's own record still works.
+    #[cfg(unix)]
+    fn a_fork_child_cannot_make_the_monitor_write() {
+        let f = Fixture::new("fork");
+        let host = f.start("dump");
+        // SAFETY: the child only sends one record and `_exit`s.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let code = match host.sink().commit(&event(9), Ticket::NONE) {
+                Outcome::Done => 9,
+                _ => 0,
+            };
+            // SAFETY: ends the child at once.
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = 0;
+        // SAFETY: waits for the child just created.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        assert!(!f.crash.join(layout::DUMP_CLAIM_NAME).exists());
+        assert!(!f.dump_dir().exists());
+        assert_eq!(f.counter(), None);
+        assert_eq!(f.lock(), Probe::Held);
+        // The host's own record still gets its dump.
+        assert_eq!(host.sink().commit(&event(1), Ticket::NONE), Outcome::Done);
+        assert!(f.dump_dir().join(layout::CRASH_DONE_NAME).is_file());
+        assert!(host.shutdown(PATIENT));
+    }
+
+    pub fn main() {
+        // The re-executed child: become the monitor, with the engine the host chose.
+        run_if_monitor_with_engine(engine_from_env);
+
+        #[allow(unused_mut)]
+        let mut tests: Vec<(&str, fn())> = vec![
+            (
+                "the_lock_is_held_while_the_monitor_runs_and_done_comes_last",
+                the_lock_is_held_while_the_monitor_runs_and_done_comes_last,
+            ),
+            (
+                "a_relaunch_waits_for_a_monitor_that_is_alive_and_progressing",
+                a_relaunch_waits_for_a_monitor_that_is_alive_and_progressing,
+            ),
+            (
+                "a_wedged_monitor_is_given_up_on_and_its_late_dump_lands_in_a_released_session",
+                a_wedged_monitor_is_given_up_on_and_its_late_dump_lands_in_a_released_session,
+            ),
+            (
+                "a_monitor_killed_at_each_step_leaves_recovery_what_it_needs",
+                a_monitor_killed_at_each_step_leaves_recovery_what_it_needs,
+            ),
+            (
+                "a_second_monitor_for_one_session_is_refused",
+                a_second_monitor_for_one_session_is_refused,
+            ),
+            (
+                "a_replacement_monitor_reuses_the_lock_and_the_counter",
+                a_replacement_monitor_reuses_the_lock_and_the_counter,
+            ),
+            (
+                "a_clock_change_cannot_make_a_working_monitor_look_stalled",
+                a_clock_change_cannot_make_a_working_monitor_look_stalled,
+            ),
+        ];
+        #[cfg(unix)]
+        {
+            tests.push((
+                "a_stopped_monitor_is_given_up_on",
+                a_stopped_monitor_is_given_up_on,
+            ));
+            tests.push((
+                "a_fork_child_cannot_make_the_monitor_write",
+                a_fork_child_cannot_make_the_monitor_write,
+            ));
+        }
+
+        let filter: Vec<String> = std::env::args()
+            .skip(1)
+            .filter(|a| !a.starts_with('-'))
+            .collect();
+        let failed = Mutex::new(Vec::new());
+        for (name, test) in tests {
+            if !filter.is_empty() && !filter.iter().any(|f| name.contains(f.as_str())) {
+                continue;
+            }
+            let started = Instant::now();
+            let result = std::panic::catch_unwind(test);
+            match result {
+                Ok(()) => println!(
+                    "test {name} ... ok ({:.1}s)",
+                    started.elapsed().as_secs_f32()
+                ),
+                Err(_) => {
+                    println!("test {name} ... FAILED");
+                    failed.lock().unwrap().push(name);
+                }
+            }
+        }
+        let failed = failed.into_inner().unwrap();
+        if !failed.is_empty() {
+            eprintln!("failed: {failed:?}");
+            std::process::exit(1);
+        }
+    }
+}

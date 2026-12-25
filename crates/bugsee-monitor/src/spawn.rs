@@ -25,7 +25,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use bugsee_evidence::store;
+use bugsee_native_api::DumpLevel;
 
+use crate::engine::DumpSizeCap;
 use crate::locate;
 use crate::role::{self, RoleEnv, Token};
 use crate::sys;
@@ -74,6 +76,11 @@ pub struct SpawnOptions {
     pub model: LaunchModel,
     /// How long to wait for the monitor to confirm it took the role.
     pub handshake_deadline: Duration,
+    /// How much of a dump the monitor takes. [`DumpLevel::Off`] makes it run no
+    /// engine at all; it still holds the session lock and writes its markers.
+    pub dump_level: DumpLevel,
+    /// The size cap of one dump.
+    pub dump_cap: DumpSizeCap,
     /// Skip the preferred spawn mechanism and use `std::process::Command` (tests).
     #[doc(hidden)]
     pub force_fallback: bool,
@@ -86,6 +93,8 @@ impl SpawnOptions {
             crash_dir: crash_dir.into(),
             model,
             handshake_deadline: DEFAULT_HANDSHAKE_DEADLINE,
+            dump_level: DumpLevel::default(),
+            dump_cap: DumpSizeCap::default(),
             force_fallback: false,
         }
     }
@@ -272,6 +281,10 @@ pub fn spawn_monitor(opts: &SpawnOptions) -> Result<MonitorProcess, SpawnError> 
 fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnError> {
     let session = role::random_hex().map_err(SpawnError::Spawn)?;
     let token = Token::generate().map_err(SpawnError::Spawn)?;
+    // The monitor learns where to hold its lock and write from the frame, so a
+    // directory that cannot be named in it (not UTF-8, too long) means no monitor,
+    // before anything is reserved or started.
+    let crash_dir = std::path::absolute(&opts.crash_dir).map_err(SpawnError::Spawn)?;
 
     // The reservation first: recovery reads a monitor that started but never
     // finished as a failed monitor, and has to be able to tell it from none.
@@ -286,6 +299,23 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
         }
     };
 
+    let frame = role::Frame {
+        session: session.clone(),
+        token: token.clone(),
+        host_pid: std::process::id(),
+        endpoint: endpoint.clone(),
+        crash_dir,
+        level: opts.dump_level,
+        cap: opts.dump_cap.bytes(),
+    };
+    let Some(frame) = role::encode_frame(&frame) else {
+        store::remove_monitor_start(&opts.crash_dir);
+        sys::remove_endpoint(&endpoint);
+        return Err(SpawnError::Spawn(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the crash directory path cannot be passed to the monitor",
+        )));
+    };
     let plan = sys::SpawnPlan {
         exe,
         args: vec![role::role_arg(&session)],
@@ -295,7 +325,7 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
             ready: 0,
             host: 0,
         },
-        frame: role::encode_frame(&session, &token, std::process::id(), &endpoint),
+        frame,
         force_fallback: opts.force_fallback,
     };
 

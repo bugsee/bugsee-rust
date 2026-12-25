@@ -819,7 +819,7 @@ pub(crate) fn read_token_frame(env: &RoleEnv) -> Option<Vec<u8>> {
         if libc::poll(&mut p, 1, 1000) != 1 || p.revents & libc::POLLIN == 0 {
             return None;
         }
-        let mut buf = vec![0u8; 512];
+        let mut buf = vec![0u8; crate::role::FRAME_MAX + 256];
         let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
         if n <= 0 {
             return None;

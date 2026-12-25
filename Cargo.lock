@@ -233,6 +233,7 @@ dependencies = [
 name = "bugsee-monitor"
 version = "0.1.0"
 dependencies = [
+ "bugsee-core",
  "bugsee-evidence",
  "bugsee-native-api",
  "getrandom 0.4.4",

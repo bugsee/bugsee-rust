@@ -491,7 +491,7 @@ pub(crate) fn read_token_frame(env: &RoleEnv) -> Option<Vec<u8>> {
     if pipe_available(h)? == 0 {
         return None;
     }
-    let mut buf = vec![0u8; 512];
+    let mut buf = vec![0u8; crate::role::FRAME_MAX + 256];
     let mut got = 0u32;
     // SAFETY: valid buffer and out-pointer; data is waiting so this cannot block.
     let ok = unsafe { ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, &mut got, null_mut()) };

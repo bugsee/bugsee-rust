@@ -47,6 +47,7 @@
 
 pub mod budget;
 pub mod engine;
+pub mod handshake;
 pub mod host;
 mod ipc;
 pub mod link;
@@ -71,10 +72,14 @@ pub use engine::{
     run_capped, CappedFile, DumpDest, DumpOutcome, DumpRequest, DumpSizeCap, EngineError,
     NoProgress, NoopEngine, OopEngine, Progress, DEFAULT_DUMP_SIZE_CAP,
 };
+pub use handshake::{DumpResult, EngineHandler, OpenError, Session, WriteError};
 pub use host::{MonitorHost, StartError, Tick};
 pub use link::{Link, LinkOptions, MonitorSink};
 pub use platform::{support, Support};
-pub use role::{run_if_monitor, run_monitor_executable, Role, Token, ROLE_ARG, ROLE_ENV};
+pub use role::{
+    run_if_monitor, run_if_monitor_with_engine, run_monitor_executable, Role, Token, ROLE_ARG,
+    ROLE_ENV,
+};
 pub use spawn::{
     spawn_monitor, ExitStatus, LaunchModel, MonitorProcess, SpawnError, SpawnOptions, SpawnPath,
     DEFAULT_HANDSHAKE_DEADLINE,

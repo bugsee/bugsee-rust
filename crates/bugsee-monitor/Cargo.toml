@@ -53,3 +53,13 @@ harness = false
 name = "priority"
 path = "tests/priority.rs"
 harness = false
+
+# The handshake tests run a real monitor against recovery's own code, so they need
+# `bugsee-core`: the one place this crate depends on it, and only for tests.
+[[test]]
+name = "handshake"
+path = "tests/handshake.rs"
+harness = false
+
+[dev-dependencies]
+bugsee-core = { workspace = true }

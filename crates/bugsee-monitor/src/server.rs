@@ -55,6 +55,16 @@ const MAX_DRAIN: usize = 64;
 /// The most a reply may take to send.
 const REPLY_DEADLINE: Duration = Duration::from_secs(2);
 
+/// What the monitor does with the one fatal record it accepts.
+///
+/// It runs on the connection's thread, outside every lock of the hub, while the host
+/// waits for the acknowledgement: it may take as long as a dump takes, and what it
+/// returns is the acknowledgement. A panic in it is the implementation's to catch.
+pub trait CrashHandler: Send + Sync {
+    /// Handle the record of the host's fatal fault and say what became of it.
+    fn handle(&self, record: &CrashRecord) -> AckStatus;
+}
+
 /// What the monitor learned from the host.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Observed {
@@ -86,6 +96,7 @@ pub(crate) struct Hub {
     host_pid: u32,
     state: Mutex<Observed>,
     open: Mutex<[bool; 2]>,
+    handler: Option<Arc<dyn CrashHandler>>,
 }
 
 /// The result of the first message.
@@ -96,8 +107,19 @@ pub(crate) enum Admit {
 }
 
 impl Hub {
+    #[cfg(test)]
     pub(crate) fn new(session: &str, token: &str, host_pid: u32) -> Hub {
+        Hub::with_handler(session, token, host_pid, None)
+    }
+
+    pub(crate) fn with_handler(
+        session: &str,
+        token: &str,
+        host_pid: u32,
+        handler: Option<Arc<dyn CrashHandler>>,
+    ) -> Hub {
         Hub {
+            handler,
             session: session.to_owned(),
             token: token.to_owned(),
             host_pid,
@@ -137,9 +159,9 @@ impl Hub {
 
     /// Handle one message of an admitted connection. `Err` ends the connection.
     pub(crate) fn on_message(&self, channel: Channel, msg: Message) -> Result<Option<Message>, ()> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match (channel, msg) {
             (Channel::Context, Message::Heartbeat(h)) => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 // A heartbeat from another pid, or one that does not advance, is
                 // noise, not a reason to drop the connection.
                 let newer = st.last_heartbeat.is_none_or(|l| h.seq > l.seq);
@@ -151,20 +173,29 @@ impl Hub {
             }
             (Channel::Context, Message::Goodbye { pid }) => {
                 if pid == self.host_pid {
-                    st.goodbye = true;
+                    self.state.lock().unwrap_or_else(|e| e.into_inner()).goodbye = true;
                 }
                 Ok(None)
             }
             (Channel::Crash, Message::Crash(rec)) => {
-                let status = if rec.pid != self.host_pid || st.crash.is_some() {
+                let accepted = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     // A forked child that kept the descriptor, or a second record:
                     // refused, and the host's own marker stands.
-                    AckStatus::Rejected
-                } else {
-                    st.crash = Some(rec);
-                    // No engine yet: the record is kept and the host is told no dump
+                    let ok = rec.pid == self.host_pid && st.crash.is_none();
+                    if ok {
+                        st.crash = Some(rec);
+                    }
+                    ok
+                };
+                // The dump runs with no lock held: heartbeats and the observer
+                // must not wait for it.
+                let status = match (accepted, &self.handler) {
+                    (false, _) => AckStatus::Rejected,
+                    (true, Some(h)) => h.handle(&rec),
+                    // No handler: the record is kept and the host is told no dump
                     // was made, so it falls back to its in-process evidence.
-                    AckStatus::NoDump
+                    (true, None) => AckStatus::NoDump,
                 };
                 Ok(Some(Message::Ack(Ack {
                     fault_seq: rec.fault_seq,
@@ -195,11 +226,28 @@ impl Server {
         host_pid: u32,
         endpoint: &std::path::Path,
     ) -> io::Result<Server> {
+        Server::bind_with(session, token, host_pid, endpoint, None)
+    }
+
+    /// [`bind`](Self::bind) with the handler that takes the fatal record. Without
+    /// one the record is kept and acknowledged as "no dump".
+    pub fn bind_with(
+        session: &str,
+        token: &crate::role::Token,
+        host_pid: u32,
+        endpoint: &std::path::Path,
+        handler: Option<Arc<dyn CrashHandler>>,
+    ) -> io::Result<Server> {
         let listener = sys::bind(endpoint)?;
         Ok(Server {
             listener: Some(listener),
             path: endpoint.to_owned(),
-            hub: Arc::new(Hub::new(session, token.as_str(), host_pid)),
+            hub: Arc::new(Hub::with_handler(
+                session,
+                token.as_str(),
+                host_pid,
+                handler,
+            )),
         })
     }
 
