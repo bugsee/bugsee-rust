@@ -1004,7 +1004,7 @@ mod imp {
         run_if_monitor_with_engine(engine_from_env);
         // Still here with the role variable set: a monitor that was not one (its
         // claim failed). It must not run the suite again.
-        if std::env::var_os("BUGSEE_MONITOR_ROLE").is_some() {
+        if std::env::var_os(bugsee_monitor::ROLE_ENV).is_some() {
             std::process::exit(2);
         }
 

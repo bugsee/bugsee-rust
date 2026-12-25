@@ -311,7 +311,6 @@ pub(crate) const EXIT_DUPLICATE: i32 = 3;
 /// The host's SDK and this executable are different versions.
 const EXIT_OTHER_VERSION: i32 = 4;
 
-/// How long a monitor whose host is gone may take to wind down before it is ended.
 /// A monitor whose counter has stood still this long, after its host died, is
 /// wedged: it ends. Longer than the ten seconds after which recovery stops
 /// waiting for a counter that does not move.
@@ -319,6 +318,31 @@ const WIND_DOWN_STALL: std::time::Duration = std::time::Duration::from_secs(20);
 /// The most a monitor takes to wind down after its host died, whatever it is
 /// doing: a dump that keeps advancing is left to finish, but not for ever.
 const WIND_DOWN_CEILING: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Return when `counter` has stood still for `stall`, or `ceiling` has passed since
+/// the call, looking every `poll`.
+fn watch_wind_down(
+    counter: impl Fn() -> u64,
+    stall: std::time::Duration,
+    ceiling: std::time::Duration,
+    poll: std::time::Duration,
+) {
+    let began = std::time::Instant::now();
+    let mut seen = counter();
+    let mut since = began;
+    loop {
+        std::thread::sleep(poll);
+        let now = std::time::Instant::now();
+        let value = counter();
+        if value != seen {
+            seen = value;
+            since = now;
+        }
+        if now - since >= stall || now - began >= ceiling {
+            return;
+        }
+    }
+}
 
 /// Serve as the monitor until the host is gone. Returns the process exit code.
 fn serve(role: Role, engine: Box<dyn OopEngine>) -> i32 {
@@ -372,21 +396,12 @@ fn serve(role: Role, engine: Box<dyn OopEngine>) -> i32 {
             let _ = std::thread::Builder::new()
                 .name("bugsee-monitor-deadline".into())
                 .spawn(move || {
-                    let began = std::time::Instant::now();
-                    let mut seen = session.counter();
-                    let mut since = began;
-                    loop {
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-                        let now = std::time::Instant::now();
-                        let counter = session.counter();
-                        if counter != seen {
-                            seen = counter;
-                            since = now;
-                        }
-                        if now - since >= WIND_DOWN_STALL || now - began >= WIND_DOWN_CEILING {
-                            break;
-                        }
-                    }
+                    watch_wind_down(
+                        || session.counter(),
+                        WIND_DOWN_STALL,
+                        WIND_DOWN_CEILING,
+                        std::time::Duration::from_millis(500),
+                    );
                     // Not `exit`: its handlers and loader work can wait on the very
                     // thread that is wedged. The endpoint of this monitor stays
                     // behind (the next bind sweeps it on Unix); the kernel releases
@@ -434,8 +449,8 @@ pub fn run_if_monitor_with_engine(engine: impl FnOnce() -> Box<dyn OopEngine>) {
 /// The `main` of the separate monitor executable. Started by hand (no valid
 /// session) it explains itself and exits with status 2. A monitor that serves
 /// returns 0 when its host is gone; 1 when it could not start (no endpoint, no
-/// lock, the host already gone, or it was wedged, its progress at a standstill, after its
-/// host died), 3 when another monitor already holds the session, and 4 when the
+/// lock, the host already gone, or it was wedged, its progress at a standstill, or still
+/// working ten minutes, after its host died), 3 when another monitor already holds the session, and 4 when the
 /// host's SDK is another version than this executable.
 pub fn run_monitor_executable() -> i32 {
     match claim_this_process() {
@@ -472,6 +487,27 @@ mod tests {
     const CRASH: &str = "C:\\data\\generations\\1-2\\crash";
     #[cfg(not(windows))]
     const CRASH: &str = "/data/generations/1-2/crash";
+
+    #[test]
+    fn the_wind_down_watch_ends_a_standstill_and_a_runaway_but_not_progress() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+        let ms = Duration::from_millis;
+        // A counter that never moves ends at the stall time.
+        let t = Instant::now();
+        watch_wind_down(|| 7, ms(150), ms(5_000), ms(10));
+        assert!(t.elapsed() >= ms(150) && t.elapsed() < ms(3_000));
+        // A counter that keeps moving is left alone until the ceiling.
+        let n = AtomicU64::new(0);
+        let t = Instant::now();
+        watch_wind_down(
+            || n.fetch_add(1, Ordering::Relaxed),
+            ms(150),
+            ms(500),
+            ms(10),
+        );
+        assert!(t.elapsed() >= ms(500), "{:?}", t.elapsed());
+    }
 
     #[test]
     fn the_environment_value_round_trips() {
