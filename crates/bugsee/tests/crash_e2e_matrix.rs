@@ -533,7 +533,9 @@ fn relaunch_and_collect(
             .with_transport(mock.clone()),
     )
     .expect("relaunch");
-    tl.mark("relaunch: launch returned (the launch-path recovery pass is done)");
+    tl.mark(
+        "relaunch: launch returned (the launch-path recovery pass is done, or its budget ran out)",
+    );
     let delivered = || mock.uploaded_bundles.lock().unwrap().len();
     // Recovery runs on the worker thread; flush waits for the queue to drain.
     std::thread::sleep(Duration::from_millis(1500));
@@ -573,7 +575,7 @@ fn recovery_preview(dir: &std::path::Path) -> String {
     use bugsee::core::recovery;
     let copy = dir.with_extension("preview");
     let _ = std::fs::remove_dir_all(&copy);
-    copy_tree(dir, &copy);
+    let copy_failures = copy_tree(dir, &copy);
     let pending = recovery::find_pending(&copy, None);
     let text = if pending.is_empty() {
         "no dead session found (held, alive, or no marker)".to_string()
@@ -596,7 +598,11 @@ fn recovery_preview(dir: &std::path::Path) -> String {
             .join("; ")
     };
     let _ = std::fs::remove_dir_all(&copy);
-    text
+    if copy_failures > 0 {
+        format!("{text} (UNRELIABLE: {copy_failures} entries could not be copied)")
+    } else {
+        text
+    }
 }
 
 fn check(expect: Expect, crash: &Value) -> Result<(), String> {
@@ -749,26 +755,33 @@ fn set_mtime(path: &std::path::Path, modified: std::time::SystemTime) {
 }
 
 /// Copy `from` to `to`, keeping modification times of files and directories
-/// (recovery judges a panic by them). Diagnostics only.
-fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
-    let _ = std::fs::create_dir_all(to);
-    if let Ok(rd) = std::fs::read_dir(from) {
-        for e in rd.flatten() {
-            let p = e.path();
-            let t = to.join(e.file_name());
-            if p.is_dir() {
-                copy_tree(&p, &t);
-            } else if std::fs::copy(&p, &t).is_ok() {
-                if let Ok(modified) = e.metadata().and_then(|m| m.modified()) {
-                    set_mtime(&t, modified);
+/// (recovery judges a panic by them). Returns how many entries could not be
+/// copied. Diagnostics only.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> usize {
+    let mut failed = usize::from(std::fs::create_dir_all(to).is_err());
+    match std::fs::read_dir(from) {
+        Ok(rd) => {
+            for e in rd.flatten() {
+                let p = e.path();
+                let t = to.join(e.file_name());
+                if p.is_dir() {
+                    failed += copy_tree(&p, &t);
+                } else if std::fs::copy(&p, &t).is_ok() {
+                    if let Ok(modified) = e.metadata().and_then(|m| m.modified()) {
+                        set_mtime(&t, modified);
+                    }
+                } else {
+                    failed += 1;
                 }
             }
         }
+        Err(_) => failed += 1,
     }
     // After the contents: copying into a directory moves its time.
     if let Ok(modified) = std::fs::metadata(from).and_then(|m| m.modified()) {
         set_mtime(to, modified);
     }
+    failed
 }
 
 fn run_case(case: &Case) -> Result<(), String> {
@@ -819,7 +832,9 @@ fn run_case(case: &Case) -> Result<(), String> {
             }
         }
 
-        // What recovery decides about the session as the child left it.
+        // What recovery decides about the session as the child left it. (The
+        // preview itself takes time between the child's exit and the relaunch.)
+        tl.mark("recovery preview begins");
         tl.mark(format!(
             "recovery, run on a copy of what the child left: {}",
             recovery_preview(&dir)
