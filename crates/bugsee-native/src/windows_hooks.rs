@@ -596,7 +596,7 @@ fn found_above(hook: Hook) -> usize {
 /// top (an invalid-parameter or pure-call event on another thread in that window
 /// goes to the handler behind ours, not to one a host installed after the last
 /// check; and a host installing between the two swaps leaves the handler it
-/// displaced out of every chain until the next check); a check that runs while a
+/// displaced out of every chain for good); a check that runs while a
 /// host handler that is already handling an event is yet to call ours adopts it,
 /// after which that handler runs a second time when it does; a replacement the
 /// host later removes by putting back what it displaced (which is ours, after
