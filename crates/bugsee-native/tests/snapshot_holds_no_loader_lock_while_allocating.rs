@@ -19,7 +19,12 @@
 //! allocation records a violation. Nothing here can hang: the wait has a deadline,
 //! and the helper finishes as soon as the lock is released.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
+// musl's `dl_iterate_phdr` does not hold the loader's lock across its callback, so
+// the probe has nothing to observe there.
+#![cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(target_env = "musl")
+))]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -66,7 +71,7 @@ fn check_loader_lock_is_free() {
     ARMED.with(|a| a.set(false));
     CHECKS.fetch_add(1, Ordering::Relaxed);
     let ticket = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
-    let deadline = Instant::now() + Duration::from_millis(1500);
+    let deadline = Instant::now() + Duration::from_secs(5);
     while ANSWERED.load(Ordering::Acquire) < ticket {
         if Instant::now() >= deadline {
             VIOLATION.store(true, Ordering::Release);

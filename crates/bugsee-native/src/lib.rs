@@ -6612,8 +6612,8 @@ mod imp {
                 seen: 0,
             };
             walk_modules(&mut walk);
-            assert_eq!(walk.out.len(), 1);
-            assert!(walk.seen > 1);
+            assert_eq!(walk.out.len(), walk.out.capacity());
+            assert!(walk.seen > walk.out.capacity());
         }
 
         #[test]
