@@ -249,6 +249,16 @@ pub(crate) enum Claim {
     Orphaned,
     /// Started as a monitor by a live host.
     Yes(Role),
+    /// Started as a monitor, but by an SDK of another version (its frame has
+    /// another layout): this executable is not the one that SDK ships with. It
+    /// ends with a code and a message of its own, so a deployment that mixes the
+    /// two can tell.
+    OtherVersion,
+}
+
+/// Whether `bytes` are a frame of another version of this protocol.
+pub(crate) fn is_other_version(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"BGSMON") && !bytes.starts_with(FRAME_MAGIC.as_bytes())
 }
 
 /// Decide whether this process was started as a monitor.
@@ -261,6 +271,9 @@ pub(crate) fn claim_with(args: &[OsString], env_value: Option<&str>) -> Claim {
         }
         // (2) The one-shot frame.
         let bytes = sys::read_token_frame(&env)?;
+        if is_other_version(&bytes) {
+            return Some(Claim::OtherVersion);
+        }
         let frame = decode_frame(&bytes)?;
         if frame.session != env.session {
             return None;
@@ -294,6 +307,8 @@ fn claim_this_process() -> Claim {
 const EXIT_FAILED: i32 = 1;
 /// Another live monitor holds this session's lock: never two on one session.
 const EXIT_DUPLICATE: i32 = 3;
+/// The host's SDK and this executable are different versions.
+const EXIT_OTHER_VERSION: i32 = 4;
 
 /// Serve as the monitor until the host is gone. Returns the process exit code.
 fn serve(role: Role, engine: Box<dyn OopEngine>) -> i32 {
@@ -359,6 +374,7 @@ pub fn run_if_monitor_with_engine(engine: impl FnOnce() -> Box<dyn OopEngine>) {
         Claim::No => {}
         Claim::Yes(role) => std::process::exit(serve(role, engine())),
         Claim::Orphaned => std::process::exit(EXIT_FAILED),
+        Claim::OtherVersion => std::process::exit(EXIT_OTHER_VERSION),
     }
 }
 
@@ -368,6 +384,13 @@ pub fn run_monitor_executable() -> i32 {
     match claim_this_process() {
         Claim::Yes(role) => serve(role, Box::new(NoopEngine)),
         Claim::Orphaned => EXIT_FAILED,
+        Claim::OtherVersion => {
+            eprintln!(
+                "bugsee-monitor: the host's Bugsee SDK is another version than this \
+                 executable; ship the monitor that belongs to the SDK."
+            );
+            EXIT_OTHER_VERSION
+        }
         Claim::No => {
             eprintln!(
                 "bugsee-monitor is started by the Bugsee SDK of a host application; \
@@ -464,6 +487,16 @@ mod tests {
         // A level that is not one, and a cap that is not a number.
         assert!(decode_frame(text.replace("stacks", "all").as_bytes()).is_none());
         assert!(decode_frame(text.replace("2097152", "lots").as_bytes()).is_none());
+    }
+
+    #[test]
+    fn a_frame_of_another_version_is_told_apart_from_noise() {
+        let current = encode_frame(&frame(1, EP, CRASH)).unwrap();
+        assert!(!is_other_version(&current));
+        assert!(is_other_version(b"BGSMON2\nwhatever"));
+        assert!(is_other_version(b"BGSMON9"));
+        assert!(!is_other_version(b""));
+        assert!(!is_other_version(b"hello"));
     }
 
     #[test]

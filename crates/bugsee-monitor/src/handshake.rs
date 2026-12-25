@@ -15,8 +15,9 @@
 //!   tells the host it is ready) and held until its last write. The kernel drops
 //!   it however the monitor dies. A second monitor for a session that has one finds
 //!   it held and does not start ([`OpenError::Held`]), so two never write into one
-//!   session (on a filesystem that enforces locks, see below). A directory whose lock cannot be taken at all ([`OpenError::Unavailable`])
-//!   gets no monitor: recovery could not tell it was there.
+//!   session (on a filesystem that enforces locks, see below). A directory whose
+//!   lock cannot be taken at all ([`OpenError::Unavailable`]) gets no monitor:
+//!   recovery could not tell it was there.
 //! * **`monitor_progress.bgsmeta`**, a counter that moves only when the monitor
 //!   does work ([`Session::progress`] is the [`Progress`] a dump reports into: the
 //!   capped writer ticks it on every write, and an engine ticks it per thread or
@@ -30,7 +31,9 @@
 //!   that did not finish.
 //!
 //! Nothing here creates a directory. Every write goes through [`Session::write`] or
-//! the dump, which first check that the session directory still exists: recovery
+//! the dump, which first check that the session directory still exists (a dump
+//! checks again while it writes, and ends at its next write through the capped
+//! writer once the directory is gone, see [`Progress::aborted`]): recovery
 //! may have collected it while the monitor was wedged, and a late write must not
 //! bring a dead session back (the monitor's late evidence is simply not reported).
 //! A session that recovery only *released* (its pending marker removed, the
@@ -57,7 +60,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -174,12 +177,18 @@ struct Stamp {
     /// Whether the heartbeat is touched too (a lock-less filesystem).
     beat: bool,
     last: Mutex<Option<Instant>>,
+    /// Set once the session directory was found gone, and never cleared.
+    gone: AtomicBool,
+    /// When the session directory was last looked for.
+    checked: Mutex<Option<Instant>>,
 }
 
 impl Stamp {
     fn publish(&self, force: bool) {
         // One writer at a time; a tick that finds another writing leaves the work
-        // to it (the counter is read after the lock is taken, so it is not lost).
+        // to it (the counter is read after the lock is taken, so that writer
+        // publishes the latest value). A tick suppressed by the interval is only
+        // published by a later tick, or by the forced write that ends a dump.
         let mut last = if force {
             self.last.lock().unwrap_or_else(|e| e.into_inner())
         } else {
@@ -210,9 +219,30 @@ impl Stamp {
     }
 }
 
+/// How often the session directory is looked for while a dump writes.
+const EXISTENCE_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+
 impl Progress for Stamp {
     fn tick(&self) {
         self.advance(false);
+    }
+
+    /// The session was collected: nobody will read what this dump writes. Looked
+    /// for at most every [`EXISTENCE_CHECK_INTERVAL`], and remembered.
+    fn aborted(&self) -> bool {
+        if self.gone.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut checked = self.checked.lock().unwrap_or_else(|e| e.into_inner());
+        if checked.is_some_and(|t| t.elapsed() < EXISTENCE_CHECK_INTERVAL) {
+            return false;
+        }
+        *checked = Some(Instant::now());
+        if self.crash.is_dir() {
+            return false;
+        }
+        self.gone.store(true, Ordering::Release);
+        true
     }
 }
 
@@ -282,6 +312,8 @@ impl Session {
                 counter: AtomicU64::new(start),
                 beat: !os_locked,
                 last: Mutex::new(None),
+                gone: AtomicBool::new(false),
+                checked: Mutex::new(None),
             },
         };
         if !os_locked {
@@ -393,6 +425,8 @@ impl Session {
             Err(e) => return failed(e, self),
         };
         let outcome = run_capped(engine, req, cap, &mut file, &self.stamp);
+        // The last ticks may have been held back by the write interval.
+        self.stamp.publish(true);
         // The directory is renamed next: no handle may be open inside it (Windows).
         drop(file);
         match outcome {
@@ -608,11 +642,11 @@ mod tests {
         let t = Tmp::new("counter");
         let s = Session::open(&t.0).unwrap();
         assert_eq!(counter_on_disk(&t.0), None);
+        let burst = Instant::now();
         s.begin();
         assert_eq!(counter_on_disk(&t.0), Some(1));
         // A burst of ticks counts every one, and rewrites the file at most once
         // inside the interval.
-        let burst = Instant::now();
         for _ in 0..1000 {
             s.progress().tick();
         }
@@ -659,13 +693,7 @@ mod tests {
         let crash = t.0.join("crash");
         std::fs::create_dir(&crash).unwrap();
         let s = Session::open(&crash).unwrap();
-        // Unix removes a directory whose lock file is held open: the real case, the
-        // monitor still holding its lock. Windows cannot, so there the lock is let go
-        // first (the session of this test never finishes anyway).
-        #[cfg(windows)]
-        {
-            *s.claim.lock().unwrap() = None;
-        }
+        // The directory goes while the monitor still holds its lock: the real case.
         std::fs::remove_dir_all(&crash).unwrap();
         let wrote = std::cell::Cell::new(false);
         assert!(matches!(

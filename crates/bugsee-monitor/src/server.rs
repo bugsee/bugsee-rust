@@ -65,8 +65,8 @@ const REPLY_DEADLINE: Duration = Duration::from_secs(2);
 /// (two seconds by default, three at most) and carries on with its in-process
 /// evidence, so a dump that takes longer loses its acknowledgement, not its files
 /// (the monitor finishes and publishes regardless, and recovery waits for it). An
-/// engine is expected to suspend the faulting process for the dump, as the engines
-/// of the engine steps do, so that carrying on costs nothing.
+/// engine is expected to suspend the faulting process for the dump (the dump
+/// engines to come will), so that carrying on costs nothing.
 pub trait CrashHandler: Send + Sync {
     /// Handle the record of the host's fatal fault and say what became of it.
     fn handle(&self, record: &CrashRecord) -> AckStatus;

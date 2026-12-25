@@ -103,6 +103,11 @@ fn start_one(
     spawn: &SpawnOptions,
     link_opts: &LinkOptions,
 ) -> Result<(MonitorProcess, Link), StartError> {
+    // A dead monitor's session lock goes with its process, on Windows a moment
+    // later: a monitor that starts before that finds the lock held and refuses to
+    // run, which would waste a restart. Every start waits for it, whichever path
+    // ended the monitor before.
+    wait_for_monitor_lock(&spawn.crash_dir);
     let mut process = spawn_monitor(spawn).map_err(StartError::Spawn)?;
     match Link::open(
         process.session(),
@@ -293,10 +298,6 @@ impl MonitorHost {
             // killed monitor cannot do itself.
             old.wait_timeout(Duration::from_secs(5));
             crate::sys::remove_endpoint(old.endpoint());
-            // The dead monitor's session lock goes with its process, on Windows a
-            // moment later: a replacement that starts before that finds the lock
-            // held and refuses to run, which would waste a restart.
-            wait_for_monitor_lock(&self.spawn.crash_dir);
         }
         if !self
             .budget

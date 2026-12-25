@@ -287,6 +287,14 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
     // monitor; that is found below, and gives the reservation back.
     let crash_dir = std::path::absolute(&opts.crash_dir).map_err(SpawnError::Spawn)?;
 
+    // A done marker of a monitor that ended in this session would tell recovery,
+    // while the lock is held, that the monitor has finished. The monitor removes it
+    // too, as soon as it holds the lock; this is the earlier of the two.
+    let _ = std::fs::remove_file(
+        opts.crash_dir
+            .join(bugsee_evidence::layout::MONITOR_DONE_NAME),
+    );
+
     // The reservation first: recovery reads a monitor that started but never
     // finished as a failed monitor, and has to be able to tell it from none.
     store::write_monitor_start(&opts.crash_dir).map_err(SpawnError::Reservation)?;

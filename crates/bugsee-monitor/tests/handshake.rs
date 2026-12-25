@@ -560,6 +560,16 @@ mod imp {
         assert!(wait_for(PATIENT, || f.counter().unwrap() > seen));
 
         let pid = host.monitor_pid().unwrap() as libc::pid_t;
+        /// Lets the monitor run again however the test ends, so a failed assertion
+        /// does not leave it stopped.
+        struct Resume(libc::pid_t);
+        impl Drop for Resume {
+            fn drop(&mut self) {
+                // SAFETY: signals the monitor this test started.
+                unsafe { libc::kill(self.0, libc::SIGCONT) };
+            }
+        }
+        let _resume = Resume(pid);
         // SAFETY: signals the monitor this test started.
         unsafe { libc::kill(pid, libc::SIGSTOP) };
         // What it had written before it stopped is all it will write.
@@ -574,8 +584,7 @@ mod imp {
         );
         std::thread::sleep(PROGRESS_QUIET);
         assert_eq!(f.counter(), frozen);
-        // SAFETY: as above.
-        unsafe { libc::kill(pid, libc::SIGCONT) };
+        drop(_resume);
         f.open_gate();
         acked_or_late(commit.join().unwrap());
         assert!(host.shutdown(PATIENT));
@@ -658,7 +667,9 @@ mod imp {
     }
 
     /// Two monitors never serve one session: a second one for a session whose
-    /// monitor is alive refuses to start, and touches nothing of the first one's.
+    /// monitor is alive refuses to start, and changes nothing of the first one's
+    /// (its reservation file is rewritten and removed by the host side of the
+    /// failed spawn; recovery reads that only when the lock is not held).
     fn a_second_monitor_for_one_session_is_refused() {
         let f = Fixture::new("two");
         let host = f.start("progress");
@@ -707,8 +718,11 @@ mod imp {
         rec.progress = Some(7);
         store::write_stall(&f.crash, &rec).unwrap();
 
+        // The first tick that sees the monitor gone replaces it: a replacement that
+        // met its predecessor's lock still held would have been refused, and the
+        // tick would say `Down`.
         assert_eq!(
-            tick_until(&host, |t| t == Tick::Restarted),
+            tick_until(&host, |t| t != Tick::Healthy),
             Tick::Restarted,
             "the host replaces the killed monitor"
         );
@@ -766,10 +780,9 @@ mod imp {
         assert!(host.shutdown(PATIENT));
     }
 
-    /// The session directory is collected while the monitor is in its dump (Unix:
-    /// the directory can be removed under a held lock): the monitor writes nothing
-    /// into the place, brings nothing back, and writes no done marker.
-    #[cfg(unix)]
+    /// The session directory is collected while the monitor is in its dump: the
+    /// monitor writes nothing into the place, brings nothing back, and writes no
+    /// done marker.
     fn a_session_collected_mid_dump_gets_nothing_back() {
         let f = Fixture::new("collected");
         let host = f.start("wedge");
@@ -810,29 +823,33 @@ mod imp {
         let p = f.pending();
         let now = Stamp::now();
         // A first observation stamped in the future (the clock stepped back) and
-        // one from another boot are both started afresh.
-        for first in [
-            Stamp {
+        // one from another boot are both started afresh. (On the Windows tick clock
+        // a lower reading is a reboot, which recovery reads as the monitor being
+        // gone: that case belongs to the recovery tests, not to a live monitor.)
+        let mut stamps = vec![Stamp {
+            boot_id: "another-boot".into(),
+            ..now.clone()
+        }];
+        if now.kind != bugsee_evidence::bootclock::ClockKind::Tick {
+            stamps.push(Stamp {
                 ms: now.ms + 3_600_000,
                 ..now.clone()
-            },
-            Stamp {
-                boot_id: "another-boot".into(),
-                ..now.clone()
-            },
-        ] {
+            });
+        }
+        for first in stamps {
             store::write_stall(
                 &f.crash,
                 &StallRecord {
                     first: first.clone(),
                     progress: Some(0),
-                    changed: first,
+                    changed: first.clone(),
                 },
             )
             .unwrap();
             assert_eq!(
                 recovery::writer_state_at(&p, &Stamp::now()),
-                WriterState::Active
+                WriterState::Active,
+                "first observation {first:?}"
             );
         }
         f.open_gate();

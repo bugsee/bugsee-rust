@@ -89,6 +89,14 @@ impl DumpRequest {
 pub trait Progress {
     /// One unit of work (a thread, a memory chunk) is done.
     fn tick(&self);
+
+    /// Whether the dump should be abandoned (its session was collected, so nobody
+    /// will read it). The capped writer then refuses every write, which ends an
+    /// engine that writes through [`DumpDest::writer`] early; a raw write through
+    /// [`DumpDest::file`] cannot be stopped this way, and is dropped at the end.
+    fn aborted(&self) -> bool {
+        false
+    }
 }
 
 /// A [`Progress`] that ignores every tick.
@@ -187,6 +195,12 @@ impl Write for CappedFile<'_, '_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.dest.exceeded {
             return Err(over_cap());
+        }
+        if self.dest.progress.aborted() {
+            self.dest
+                .write_error
+                .get_or_insert_with(|| "the dump was abandoned".into());
+            return Err(io::Error::other("the dump was abandoned"));
         }
         if self.pos == u64::MAX {
             return Err(io::Error::other("the dump position is unknown"));
@@ -433,6 +447,34 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    /// A progress that says the dump is no longer wanted.
+    struct Abandoned;
+    impl Progress for Abandoned {
+        fn tick(&self) {}
+        fn aborted(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn an_abandoned_dump_stops_at_its_first_write_and_is_a_failure() {
+        let (_s, mut file) = Scratch::new("abandoned");
+        let mut engine = Chunky {
+            chunks: 5,
+            size: 16,
+            swallow_errors: true,
+        };
+        let out = run_capped(
+            &mut engine,
+            &DumpRequest::new(1, DumpLevel::Minimal),
+            DumpSizeCap::default(),
+            &mut file,
+            &Abandoned,
+        );
+        assert!(matches!(out, DumpOutcome::Failed(_)), "{out:?}");
+        assert_eq!(len(&file), 0, "nothing reached the file");
     }
 
     fn len(f: &File) -> u64 {
