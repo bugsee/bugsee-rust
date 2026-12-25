@@ -320,13 +320,17 @@ fn run_child(kind: &str) -> ! {
             // The monitor dies, its keeper restarts it (or is in the middle of
             // doing so), and the stop that follows must end whatever runs.
             proc_::kill(monitor_pid.expect("a monitor"));
-            std::thread::sleep(Duration::from_millis(1300));
-            println!(
-                "RESTARTED pid={}",
-                Bugsee::crash_backend()
-                    .and_then(|s| s.monitor_pid)
-                    .map_or("none".to_string(), |p| p.to_string())
-            );
+            let first = monitor_pid.expect("a monitor");
+            let end = Instant::now() + Duration::from_secs(20);
+            let second = loop {
+                let now = Bugsee::crash_backend().and_then(|s| s.monitor_pid);
+                if let Some(p) = now.filter(|p| *p != first) {
+                    break p;
+                }
+                assert!(Instant::now() < end, "the monitor was not restarted");
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            println!("RESTARTED pid={second}");
             let stop_began = Instant::now();
             Bugsee::stop();
             println!("STOP_MS={}", stop_began.elapsed().as_millis());
@@ -337,7 +341,42 @@ fn run_child(kind: &str) -> ! {
             let stop_began = Instant::now();
             Bugsee::stop();
             println!("STOP_MS={}", stop_began.elapsed().as_millis());
+            // Read at once: it must be there when `stop` returns, not later.
+            println!(
+                "DONE_AFTER_STOP={}",
+                !find_files(std::path::Path::new(&dir), "monitor_done.bgsmeta").is_empty()
+            );
             say_status("STOPPED");
+            drop(guard);
+            std::process::exit(0);
+        }
+        #[cfg(unix)]
+        "fork_lingering" => {
+            // A forked child that outlives the parent's clean stop (a prefork
+            // server's worker) must not keep the monitor from ending.
+            // SAFETY: a plain fork; the child sleeps and is killed by the parent.
+            let child = unsafe {
+                let pid = libc::fork();
+                if pid == 0 {
+                    libc::sleep(60);
+                    libc::_exit(0);
+                }
+                pid
+            };
+            std::thread::sleep(Duration::from_millis(200));
+            let stop_began = Instant::now();
+            Bugsee::stop();
+            println!("STOP_MS={}", stop_began.elapsed().as_millis());
+            println!(
+                "DONE_AFTER_STOP={}",
+                !find_files(std::path::Path::new(&dir), "monitor_done.bgsmeta").is_empty()
+            );
+            // SAFETY: our own child.
+            unsafe {
+                libc::kill(child, libc::SIGKILL);
+                let mut status = 0;
+                libc::waitpid(child, &mut status, 0);
+            }
             drop(guard);
             std::process::exit(0);
         }
@@ -623,18 +662,19 @@ fn let_the_start_window_pass() {
 fn crash_with_a_stopped_monitor(base: &Latencies) -> Result<(), String> {
     let run = host("stopped", "segv_stopped", "binary", "bin", &[]);
     let pid = run.monitor_pid("LAUNCHED");
+    // A stopped process does not see its host go, and holds its lock: ending it is
+    // the test's job (and what an operator would do), and recovery waits for it.
+    // Done first, so that no failure below leaves it behind.
+    if let Some(pid) = pid {
+        proc_::kill(pid);
+        gone(pid)?;
+    }
     died_of_a_signal_or_fault(&run)?;
     let latency = run.latency_ms.ok_or("no fault time")?;
     println!(
         "    crash path: in-process {} ms, with a stopped monitor {} ms",
         base.in_process, latency
     );
-    // A stopped process does not see its host go, and holds its lock: ending it is
-    // the test's job (and what an operator would do), and recovery waits for it.
-    if let Some(pid) = pid {
-        proc_::kill(pid);
-        gone(pid)?;
-    }
     // The wait for a monitor that does not answer is short while the monitor
     // has only the no-op engine: the in-process frames come after it.
     expect(latency <= base.in_process + 1500, || {
@@ -809,12 +849,14 @@ fn a_clean_stop_ends_the_monitor_and_leaves_nothing() -> Result<(), String> {
     )?;
     let pid = run.monitor_pid("LAUNCHED").ok_or("no pid")?;
     gone(pid)?;
-    // The goodbye came before the session ended: the monitor wrote its done marker
-    // and is gone, so nothing holds a file of the session open.
-    expect(
-        !find_files(&run.dir, "monitor_done.bgsmeta").is_empty(),
-        || "the monitor did not finish before the stop returned".into(),
-    )?;
+    // The goodbye came before `stop` returned: the monitor had written its done
+    // marker by then (the host looked right after the call), and it is gone.
+    expect(run.stdout().contains("DONE_AFTER_STOP=true"), || {
+        format!(
+            "the monitor did not finish before the stop returned: {}",
+            run.stdout()
+        )
+    })?;
     expect(
         run.field("STOPPED", "backend").as_deref() == Some("NotLaunched"),
         || run.stdout(),
@@ -842,6 +884,26 @@ fn a_stop_after_the_monitor_died_ends_the_restarted_one() -> Result<(), String> 
     expect(stop_ms < 4000, || format!("stop took {stop_ms} ms"))?;
     expect(recover(&run.dir).is_empty(), || {
         "a clean stop reported a crash".into()
+    })
+}
+
+#[cfg(unix)]
+fn a_lingering_fork_child_does_not_hold_the_monitor() -> Result<(), String> {
+    let run = host("fork-lingering", "fork_lingering", "binary", "bin", &[]);
+    expect(run.out.status.success(), || {
+        format!("{}\n{}", run.stdout(), run.stderr())
+    })?;
+    let pid = run.monitor_pid("LAUNCHED").ok_or("no pid")?;
+    gone(pid)?;
+    let stop_ms: u128 = run
+        .field("STOP_MS", "STOP_MS")
+        .and_then(|p| p.parse().ok())
+        .ok_or("no stop time")?;
+    // The goodbye alone ends the monitor, in about a tenth of a second; waiting out
+    // its grace and killing it would take over a second.
+    expect(stop_ms < 900, || format!("the stop took {stop_ms} ms"))?;
+    expect(run.stdout().contains("DONE_AFTER_STOP=true"), || {
+        format!("the monitor was killed, not finished: {}", run.stdout())
     })
 }
 
@@ -986,6 +1048,11 @@ pub fn run_parent() -> ! {
     report(
         "a_stop_after_the_monitor_died_ends_the_restarted_one",
         a_stop_after_the_monitor_died_ends_the_restarted_one(),
+    );
+    #[cfg(unix)]
+    report(
+        "a_lingering_fork_child_does_not_hold_the_monitor",
+        a_lingering_fork_child_does_not_hold_the_monitor(),
     );
     #[cfg(unix)]
     report(

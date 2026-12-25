@@ -362,6 +362,7 @@ impl MonitorHost {
                         p.wait_timeout(Duration::from_secs(2));
                         crate::sys::remove_endpoint(p.endpoint());
                     }
+                    bugsee_evidence::store::remove_monitor_start(&self.spawn.crash_dir);
                     return Tick::Down;
                 }
                 Tick::Restarted

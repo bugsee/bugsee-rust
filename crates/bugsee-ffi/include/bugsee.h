@@ -579,10 +579,13 @@ BugseeStatus bugsee_options_set_end_early_at_exit(BugseeOptions *options, int32_
  `bugsee-monitor` executable of the same version as the library. It is looked
  for at the path from `bugsee_options_set_monitor_path`, else in the directory
  of this library, else next to the host's executable, else at the path in the
- `BUGSEE_MONITOR` environment variable; never on `PATH` and never in the current
- directory. Not found, or any failure to start it, means the in-process handler
+ `BUGSEE_MONITOR` environment variable; never on `PATH`, and never in the current
+ directory unless a relative path you gave is read against it. Not found, or any failure to start it, means the in-process handler
  alone (`SEPARATE_BINARY` logs that once; `AUTO` says nothing); `bugsee_launch*`
- does not fail for it. `bugsee_crash_backend` says which one a launch got.
+ does not fail for it. `bugsee_crash_backend` says which one a launch got. With a
+ monitor, `bugsee_launch*` waits for it to start: normally a few tens of
+ milliseconds, at worst about seven seconds before it gives up and runs
+ in-process.
 
  `AUTO` starts the monitor only when the dump level is not `OFF` and the monitor
  has an engine that writes real dumps, which this release does not: until one
@@ -597,7 +600,8 @@ BugseeStatus bugsee_options_set_end_early_at_exit(BugseeOptions *options, int32_
  `options` must be a live handle from `bugsee_options_new` that no other
  thread is using (NULL is `INVALID_ARGUMENT`).
  */
-BugseeStatus bugsee_options_set_monitor_mode(BugseeOptions *options, int32_t mode);
+BugseeStatus bugsee_options_set_monitor_mode(BugseeOptions *options,
+                                             int32_t mode);
 
 /*
  The path of the `bugsee-monitor` executable. When set it is the only place
@@ -665,7 +669,9 @@ BugseeStatus bugsee_crash_backend(int32_t *out_backend);
  counting the NUL, so a result of `cap` or more means it was cut: call again with
  a larger buffer, or with `buf` NULL and `cap` 0 to ask for the length alone.
  Returns 0, and writes an empty string, when the SDK is not launched, when a
- monitor runs, or when none was asked for (`BUGSEE_MONITOR_IN_PROCESS`).
+ monitor runs, or when none was asked for (`BUGSEE_MONITOR_IN_PROCESS`); the
+ exceptions are a launch with no native crash handler at all and a forked child,
+ which say that they have the in-process handler only (or none).
 
  # Safety
  `buf` must be NULL or valid for writes of `cap` bytes.
@@ -892,7 +898,8 @@ BugseeStatus bugsee_prepare_current_thread(void);
  (Windows), waiting up to `timeout_ms`. Never on by default and it never
  takes the signal from the host: the previous handler still runs. Idempotent
  (a second call only updates the timeout) and valid before launch. Choose a
- timeout below the orchestrator's grace period by at least 4 seconds.
+ timeout below the orchestrator's grace period by at least 4 seconds (about 7
+ with an out-of-process monitor).
  */
 BugseeStatus bugsee_install_termination_flush(uint32_t timeout_ms);
 

@@ -50,8 +50,11 @@ pub struct CrashBackendStatus {
     /// the in-process handler alone.
     pub monitor_pid: Option<u32>,
     /// Why no monitor runs, when one was asked for or would have been chosen and
-    /// none was started. `None` when the mode is [`MonitorMode::InProcess`] or the
-    /// monitor runs. Meant for logs and diagnostics, not for display to users.
+    /// none was started. `None` when the monitor runs and when the mode is
+    /// [`MonitorMode::InProcess`], with two exceptions that say what the process
+    /// has instead: a launch with no native crash handler at all, and a forked
+    /// child, which always uses the in-process handler alone. Meant for logs and
+    /// diagnostics, not for display to users.
     pub fallback_reason: Option<String>,
 }
 
@@ -334,14 +337,17 @@ pub(super) mod on {
                 return;
             }
             drop(stopped);
-            if host.tick() == Tick::Down {
+            let down = host.tick() == Tick::Down;
+            // A stop that began during the tick makes it report `Down`: not news.
+            let ending = *flag.lock().unwrap_or_else(|e| e.into_inner());
+            if down && !ending {
                 static WARNED: AtomicBool = AtomicBool::new(false);
                 bugsee_core::util::warn_once(
                     &WARNED,
                     "the out-of-process monitor is not running (it is restarted within a budget); \
                      until it is, crashes are recorded by the in-process handler alone",
                 );
-            } else {
+            } else if !down {
                 host.heartbeat(0, 0, 0);
             }
             stopped = flag.lock().unwrap_or_else(|e| e.into_inner());

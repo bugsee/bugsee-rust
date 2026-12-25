@@ -100,10 +100,15 @@ fn install_native(
     crash_info_path: std::path::PathBuf,
     crash_signals: crate::CrashSignals,
     monitor: Option<&crate::oop::MonitorRequest>,
+    before_install: impl FnOnce(),
 ) -> std::io::Result<NativeArmed> {
     let config =
         bugsee_native::BackendConfig::new(crash_info_path).with_crash_signals(crash_signals);
+    // The monitor starts first (that can take seconds), so a handler that has to be
+    // taken out before the install (Windows keeps one set of hooks) is out for the
+    // install alone, not for the monitor's start as well.
     let armed = crate::oop::arm(monitor, config);
+    before_install();
     // On an error the monitor guard is dropped here, which ends the monitor.
     let handler = bugsee_native::install_with(&*bugsee_native::default_backend(), armed.config)?;
     Ok(NativeArmed {
@@ -359,20 +364,24 @@ impl Bugsee {
                      platform; native crashes will not be reported",
                 );
             }
-            // Windows keeps one set of hooks per process, so a second install fails
-            // while another is in place: take the early handler out first, and a
-            // previous launch's (with its monitor, which then ends before its
-            // session does; installing would otherwise start a second monitor only
-            // to throw it away).
-            #[cfg(windows)]
-            if launching.took_early || NATIVE.lock().is_some() {
-                drop(NATIVE.lock().take());
-            }
             if !none && persistent {
+                // Windows keeps one set of hooks per process, so a second install
+                // fails while another is in place: the early handler, or a previous
+                // launch's (with its monitor, which then ends before its session
+                // does), is taken out just before the install, after the new monitor
+                // is up, so the process has no handler only for the install itself.
+                let take_out_old = || {
+                    #[cfg(windows)]
+                    {
+                        let old = NATIVE.lock().take();
+                        drop(old);
+                    }
+                };
                 match install_native(
                     recorder.crash_info_path(),
                     options.crash_signals,
                     Some(&monitor_request),
+                    take_out_old,
                 ) {
                     Ok(handler) => {
                         // The old handler (and its monitor, which says goodbye as
@@ -597,7 +606,7 @@ impl Bugsee {
             } else {
                 // No monitor before launch: the early window is covered by the
                 // in-process handler alone, and `launch` starts the monitor.
-                match install_native(early.crash_info_path(), options.crash_signals, None) {
+                match install_native(early.crash_info_path(), options.crash_signals, None, || {}) {
                     Ok(handler) => {
                         let old = NATIVE.lock().replace(handler);
                         drop(old);
@@ -1560,10 +1569,6 @@ fn disarm_early_handlers() {
 
 /// Marks a launch in progress in [`EARLY`] and carries the early session in.
 struct LaunchingGuard {
-    /// Whether this launch adopted an early start (read on Windows with the
-    /// `native` feature, where the early handler is taken out before the install).
-    #[cfg_attr(not(all(windows, feature = "native")), allow(dead_code))]
-    took_early: bool,
     /// Whether this launch has already left the slot's `Launching` count.
     finished: bool,
 }
@@ -1573,7 +1578,7 @@ impl LaunchingGuard {
     /// mark the launch as running.
     fn take(config: &mut RecorderConfig) -> LaunchingGuard {
         let mut slot = EARLY.lock();
-        let (next, took_early) = match std::mem::replace(&mut *slot, EarlySlot::Idle) {
+        let next = match std::mem::replace(&mut *slot, EarlySlot::Idle) {
             EarlySlot::Armed(early) => {
                 let key =
                     |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
@@ -1586,23 +1591,20 @@ impl LaunchingGuard {
                     // The session lives at the absolute path.
                     config.data_dir = early.data_dir().to_path_buf();
                     config.adopt_session = Some(early.into_session());
-                    (1, true)
+                    1
                 } else {
                     // Not adoptable (another directory, or memory only): stop
                     // the handlers writing into it BEFORE it goes, then remove it.
                     disarm_early_handlers();
                     early.end_and_remove();
-                    (1, false)
+                    1
                 }
             }
-            EarlySlot::Launching(n) => (n.saturating_add(1), false),
-            EarlySlot::Idle => (1, false),
+            EarlySlot::Launching(n) => n.saturating_add(1),
+            EarlySlot::Idle => 1,
         };
         *slot = EarlySlot::Launching(next);
-        LaunchingGuard {
-            took_early,
-            finished: false,
-        }
+        LaunchingGuard { finished: false }
     }
 
     /// Leave the `Launching` count, with the slot's lock already held by the
@@ -1826,7 +1828,7 @@ fn revive_after_fork(epoch: u64) {
             // belongs to the parent, and a monitor of its own per child would put
             // a process behind every worker a pre-forking server starts.
             if let Ok(mut handler) =
-                install_native(recorder.crash_info_path(), info.crash_signals, None)
+                install_native(recorder.crash_info_path(), info.crash_signals, None, || {})
             {
                 handler.reason =
                     Some("a forked child uses the in-process handler only".to_string());

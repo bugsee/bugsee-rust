@@ -576,7 +576,9 @@ impl LaunchOptions {
     ///
     /// A monitor costs one extra process per launch (a short-lived host, such as a
     /// command-line tool or a request-per-process script, pays that every time),
-    /// started during `launch` and ended by `stop`.
+    /// started during `launch` and ended by `stop`. `launch` waits for it to be
+    /// up: normally a few tens of milliseconds, and at worst about seven seconds
+    /// (lock, handshake and connect bounds) before it gives up and runs in-process.
     pub fn monitor_mode(mut self, mode: MonitorMode) -> Self {
         self.monitor_mode = mode;
         self
@@ -589,7 +591,8 @@ impl LaunchOptions {
     /// Without it the executable is looked for, in this order, in the directory
     /// set by [`monitor_dir`](Self::monitor_dir), next to the host's own
     /// executable, and at the path in the `BUGSEE_MONITOR` environment variable.
-    /// Never on `PATH` and never in the current directory. It must be the
+    /// Never on `PATH`, and never in the current directory unless a relative path
+    /// you give is read against it. It must be the
     /// executable of the same SDK version as the library: another version refuses
     /// to start and the SDK runs in-process.
     pub fn monitor_path(mut self, path: impl Into<PathBuf>) -> Self {

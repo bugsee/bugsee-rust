@@ -88,7 +88,7 @@ to a crash report, never replace what the in-process handler writes.
   binaries, so ship it yourself: next to your executable, or (for a host that loads
   the C library, such as an interpreter) next to the shared library, or point at it
   with `monitor_path` / `BUGSEE_MONITOR`. It is looked for nowhere else (never on
-  `PATH`, never in the current directory). A missing, non-executable or
+  `PATH`, never in the current directory unless a relative path you gave is read against it). A missing, non-executable or
   other-version file means the in-process handler.
 - **Cost.** One extra process per launch, started by `launch` and ended by `stop`
   (about 35 ms to start and 100 ms to stop in a debug build; a stop that has to end a
