@@ -134,7 +134,7 @@ fn run_as_child_if_requested() {
     if kind == "second_fault_midwrite" || kind == "second_fault_replaces" {
         install_returning_host();
         if kind == "second_fault_midwrite" {
-            bugsee_native::tap_replacement_for_test(kill_self);
+            bugsee_native::tap_header_written_for_test(kill_self);
         }
     }
     if kind == "prepare_contract" {
@@ -1598,6 +1598,27 @@ mod second_fault {
             ["crash_info.bgsfile"],
             "a stray file beside the marker"
         );
+    }
+
+    /// Where the replacement cannot be built beside the marker (here the name it is
+    /// built under is taken by a directory), the second report is written in place,
+    /// as before, rather than lost.
+    #[test]
+    fn a_second_report_is_written_in_place_when_it_cannot_be_staged() {
+        let dir = scratch_dir("second-fault-blocked");
+        let marker = dir.join("crash_info.bgsfile");
+        std::fs::create_dir(dir.join("crash_info.bgsfile.tmp")).unwrap();
+        let output = spawn_child("second_fault_replaces", &marker);
+        let written = std::fs::read_to_string(&marker).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            output.status.signal(),
+            Some(libc::SIGSEGV),
+            "{:?}",
+            output.status
+        );
+        assert!(written.contains("thread=second-fault"), "{written:?}");
+        assert!(frames(&written).len() > 1, "no frames: {written:?}");
     }
 
     /// The first fault's flight is over with its report complete, and the process is
