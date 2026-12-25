@@ -34,7 +34,9 @@ pub const LOCK_EXT: &str = "bgslock";
 /// Suffix (with its dot) of a capture part file, `<channel>` + this.
 pub const PART_SUFFIX: &str = ".bgsfile";
 
-/// The native minidump file name written by the crash handler into the generation's `crash/` directory.
+/// The native minidump file name recovery looks for in the generation's `crash/` directory
+/// (or in an out-of-process writer's dump directory). Nothing writes one yet: the
+/// in-process crash handler writes [`CRASH_INFO_NAME`] instead.
 pub const MINIDUMP_NAME: &str = "minidump.bgsfile";
 /// The async-signal-safe crash-info marker written by the native handler.
 pub const CRASH_INFO_NAME: &str = "crash_info.bgsfile";

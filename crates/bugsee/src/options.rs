@@ -206,19 +206,19 @@ impl LaunchOptions {
     /// Report panics **immediately from the panic hook** instead of the default
     /// mark-and-recover behaviour (default `false`).
     ///
-    /// By default the hook only captures: a panic caught at an SDK boundary is
-    /// reported there as `handled`, and an uncaught panic that terminates the
-    /// process is reported on the **next launch** by recovery. That keeps the
-    /// fault path minimal — no allocation, disk or network work on the panicking
-    /// thread.
+    /// By default a main-thread panic is only captured: one caught at an SDK
+    /// boundary is reported there as `handled`, and an uncaught one that
+    /// terminates the process is reported on the **next launch** by recovery.
+    /// The hook itself always allocates and captures a backtrace, and writes a
+    /// snapshot file when crash recovery is available; what the default avoids is
+    /// the report's own allocation, disk and network work on the panicking thread.
+    /// A panic on a non-main thread that no SDK guard covers is reported from the
+    /// hook in this mode as well, as a non-fatal error naming the thread: the process
+    /// normally survives it, so there is nothing for recovery to observe.
     ///
-    /// Enable this to deliver the report during the panic instead. Two reasons
-    /// to want it:
-    /// - **immediacy** — the report does not wait for a next launch, which
-    ///   matters for short-lived processes that may never restart;
-    /// - **thread panics** — a panic that kills a non-main thread never unwinds
-    ///   out of `main`, so there is no process death for recovery to observe and
-    ///   the default mode will not report it.
+    /// Enable this to deliver a main-thread panic's report during the panic,
+    /// without waiting for a next launch. The reason to want it is **immediacy**,
+    /// which matters for short-lived processes that may never restart.
     ///
     /// The cost is that reporting runs on the panicking thread. Pair it with a
     /// `flush` in your own hook/shutdown path if you need delivery guaranteed
@@ -526,9 +526,11 @@ impl LaunchOptions {
     /// For now this decides one thing, on the recovering side: a dump that a
     /// separate crash-writer process left for a crashed session is attached to its
     /// report only if that writer recorded `Stacks` **and** this process is also at
-    /// `Stacks` (the narrower of the two applies). A minidump the in-process
-    /// handler wrote is attached as before, whatever the level. Choosing the level
-    /// for the writer itself arrives with the out-of-process monitor.
+    /// `Stacks` (the narrower of the two applies). A minidump found in the
+    /// session's own `crash/` directory is attached as before, whatever the
+    /// level; the in-process handler writes none (it writes a marker), and the
+    /// out-of-process monitor has only a no-op dump engine so far. Choosing the
+    /// level for the writer itself arrives with the out-of-process monitor.
     pub fn dump_level(mut self, level: DumpLevel) -> Self {
         self.dump_level = level;
         self

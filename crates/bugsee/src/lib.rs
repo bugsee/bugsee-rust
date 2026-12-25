@@ -79,9 +79,11 @@ pub use options::{DataDirSource, LaunchOptions, StorageStatus, DATA_DIR_ENV};
 pub use perf::{Span, Transaction};
 pub use report::Report;
 
-/// Panic boundary guards. Wrap SDK-owned execution roots (FFI entry points,
-/// spawned threads, task roots) so a Rust panic is contained and reported
-/// instead of aborting the host.
+/// Panic boundary guards. Wrap an execution root (a thread you start, an FFI
+/// entry point) so a Rust panic is contained and reported instead of aborting
+/// the host. The SDK wraps its own exported C functions the same way; in the threads
+/// it starts itself, its worker and uploader catch panics per iteration, and its
+/// launch-recovery pass catches its own.
 #[cfg(feature = "panic")]
 pub use bugsee_panic::{guard, spawn_guarded};
 

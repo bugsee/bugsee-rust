@@ -218,8 +218,9 @@ mod imp {
     struct NoopGuard;
     impl bugsee_native_api::BackendGuard for NoopGuard {}
 
-    /// The in-process backend: a signal / Mach-exception / SEH handler written in
-    /// Rust (the unhandled-exception filter and CRT hooks on Windows) that writes an
+    /// The in-process backend: a POSIX signal handler (on macOS too: there
+    /// is no Mach exception handler) or, on Windows, an unhandled-exception filter
+    /// and a vectored handler with CRT hooks, written in Rust, that writes an
     /// async-signal-safe marker for next-launch recovery. Needs no helper process
     /// and no third-party native code, which is why it is the default wherever
     /// nothing better exists.
