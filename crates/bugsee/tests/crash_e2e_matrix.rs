@@ -579,7 +579,7 @@ fn recovery_preview(dir: &std::path::Path) -> String {
     let copy_failures = copy_tree(dir, &copy);
     let pending = recovery::find_pending(&copy, None);
     let text = if pending.is_empty() {
-        "no dead session found (held, alive, or no marker)".to_string()
+        "no dead session found in the copy (alive, or no marker; a lock held on the original cannot be seen from a copy)".to_string()
     } else {
         pending
             .iter()
@@ -763,7 +763,11 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> usize {
     let mut failed = usize::from(std::fs::create_dir_all(to).is_err());
     match std::fs::read_dir(from) {
         Ok(rd) => {
-            for e in rd.flatten() {
+            for e in rd {
+                let Ok(e) = e else {
+                    failed += 1;
+                    continue;
+                };
                 let p = e.path();
                 let t = to.join(e.file_name());
                 if p.is_dir() {
@@ -863,8 +867,9 @@ fn run_case(case: &Case) -> Result<(), String> {
         }
         if bundles.len() != 1 {
             return Err(format!(
-                "expected exactly one report, got {} ({delivered} delivered before any handled ones were set aside) (child stderr: {})\n    left behind by the \
-                 relaunch:\n      {}",
+                "expected exactly one report, got {} ({delivered} delivered before any \
+                 handled ones were set aside) (child stderr: {})\n    crash_info.bgsfile \
+                 left by the child: {left_behind}\n    left behind by the relaunch:\n      {}",
                 bundles.len(),
                 String::from_utf8_lossy(&output.stderr),
                 evidence_listing(&dir)
