@@ -398,6 +398,14 @@ BugseeStatus bugsee_options_set_crash_signals(BugseeOptions *options, uint32_t s
  report. The SDK's handler runs first and takes the unhandled-exception filter
  it displaced to be terminal, as for one present at launch: a replacement that
  handles the exception and resumes afterwards leaves a crash report behind.
+ Two limits: a CRT invalid-parameter event that reaches the SDK only through a
+ host handler sitting on top of the SDK's (put there after the last check) and
+ chaining to it is not reported (that handler ran first and decides; if it then
+ ends the process the exit is abnormal, with no native report); and when the
+ SDK stops with a replacement it adopted still behind its handler, that
+ replacement is put back on top and its module is pinned (a pinned DLL stays
+ loaded for the rest of the process), or, for one in no module, the handler
+ that was there before launch goes back instead.
  Pass 0 for a host that wants its handlers left exactly as it set
  them; `bugsee_reassert_crash_handlers` still checks on demand. It does not
  apply to `bugsee_start_early`, which has no housekeeping thread.
@@ -762,10 +770,12 @@ BugseeStatus bugsee_prepare_current_thread(void);
  Check now that the crash handlers are still the ones in force, and put back
  any that another component replaced (Windows: an unhandled-exception filter
  or CRT handler installed after launch). Writes how many had been replaced to
- `*out_replaced` (0: all were in place, or only a `SIGABRT` ignore was seen
- for the first time and is left until the next check); pass NULL to ignore
- it. A replacement stays in the chain behind the SDK's handler, so it still
- sees every event and decides what happens to it. The SDK also checks by itself (see
+ `*out_replaced` (0: all were in place, or the only differences were a slot
+ found empty and filled, or a `SIGABRT` ignore seen for the first time and left
+ until the next check); pass NULL to ignore it. A replacement stays in the
+ chain behind the SDK's handler, so it still sees every event and decides what
+ happens to it, unless its module has been unloaded by then (it is dropped).
+ The SDK also checks by itself (see
  `bugsee_options_set_auto_reassert_crash_handlers`); call this at a moment of
  your own, such as right after loading a library that installs handlers.
 

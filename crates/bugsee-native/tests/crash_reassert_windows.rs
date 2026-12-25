@@ -34,6 +34,9 @@ const SURVIVED: i32 = 7;
 const SIGABRT: i32 = 22;
 const ACCESS_VIOLATION: u32 = 0xC000_0005;
 const FAST_FAIL: u32 = 0xC000_0409;
+/// `GetModuleHandleExW` flags.
+const UNCHANGED_REFCOUNT: u32 = 0x2;
+const FROM_ADDRESS: u32 = 0x4;
 
 type Filter = unsafe extern "system" fn(*const std::ffi::c_void) -> i32;
 type InvalidParameterHandler = unsafe extern "C" fn(*const u16, *const u16, *const u16, u32, usize);
@@ -58,6 +61,15 @@ unsafe extern "C-unwind" {
 unsafe extern "system" {
     fn RaiseException(code: u32, flags: u32, nargs: u32, args: *const usize);
     fn SetUnhandledExceptionFilter(filter: usize) -> usize;
+    fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+    fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> usize;
+    fn FreeLibrary(module: *mut std::ffi::c_void) -> i32;
+    fn GetModuleHandleExW(
+        flags: u32,
+        address: *const std::ffi::c_void,
+        module: *mut *mut std::ffi::c_void,
+    ) -> i32;
     #[cfg(target_arch = "x86_64")]
     fn VirtualAlloc(addr: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
     #[cfg(target_arch = "x86_64")]
@@ -544,6 +556,63 @@ fn run_as_child_if_requested() {
             drop(h);
             let checked_then_stopped = current_filter() == host_swallow as *const () as usize;
             println!("STOP unchecked={unchecked} checked={checked_then_stopped}");
+            std::process::exit(SURVIVED);
+        }
+        // A replacement a check adopted that the host took off again (it put ours
+        // back) and whose code is then unloaded: a stop puts it back on top, so its
+        // module must stay loaded.
+        "stop_pins_the_restored_module" => {
+            let wide: Vec<u16> = "winmm.dll\0".encode_utf16().collect();
+            // SAFETY: plain loader calls; the module is looked up by name.
+            unsafe {
+                if !GetModuleHandleW(wide.as_ptr()).is_null() {
+                    // Already in use here: nothing to show.
+                    println!("PIN skipped");
+                    std::process::exit(SURVIVED);
+                }
+                let module = LoadLibraryW(wide.as_ptr());
+                assert!(!module.is_null());
+                let f = GetProcAddress(module, c"timeGetTime".as_ptr().cast());
+                assert_ne!(f, 0);
+                // A function forwarded to another module is not what this shows.
+                let mut owner = std::ptr::null_mut();
+                GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT, f as *const _, &mut owner);
+                if owner != module {
+                    println!("PIN skipped");
+                    std::process::exit(SURVIVED);
+                }
+                let h = install(marker).expect("install");
+                let ours = SetUnhandledExceptionFilter(f);
+                checked(1);
+                // The host takes it off again: back to what it displaced, ours.
+                SetUnhandledExceptionFilter(ours);
+                drop(h);
+                let on_top = current_filter() == f;
+                FreeLibrary(module);
+                let mut now = std::ptr::null_mut();
+                let loaded =
+                    GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT, f as *const _, &mut now)
+                        != 0;
+                println!("PIN on_top={on_top} still_loaded={loaded}");
+            }
+            std::process::exit(SURVIVED);
+        }
+        // The same with a replacement in no module (generated code): it cannot be
+        // pinned, so the install-time filter goes back instead.
+        #[cfg(target_arch = "x86_64")]
+        "stop_unpinnable_restores_base" => {
+            set_filter(behind_filter);
+            let h = install(marker).expect("install");
+            let stub = stub_filter();
+            // SAFETY: registers a stub that is a valid filter.
+            let ours = unsafe { SetUnhandledExceptionFilter(stub) };
+            checked(1);
+            // SAFETY: puts back what the stub displaced.
+            unsafe { SetUnhandledExceptionFilter(ours) };
+            drop(h);
+            let base = current_filter() == behind_filter as *const () as usize;
+            let stale = current_filter() == stub;
+            println!("STOP base={base} stub_on_top={stale}");
             std::process::exit(SURVIVED);
         }
         // Stop and launch again after a replacement.
@@ -1065,6 +1134,25 @@ fn windows_reassert() {
         "a stop put a stale filter over the host's: {}",
         r.stdout
     );
+
+    let r = spawn_child("stop_pins_the_restored_module");
+    assert_eq!(r.code, Some(SURVIVED as u32), "{}", r.stderr);
+    assert!(
+        r.stdout.contains("PIN skipped") || r.stdout.contains("PIN on_top=true still_loaded=true"),
+        "a stop left a handler on top whose module could be unloaded: {}",
+        r.stdout
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let r = spawn_child("stop_unpinnable_restores_base");
+        assert_eq!(r.code, Some(SURVIVED as u32), "{}", r.stderr);
+        assert!(
+            r.stdout.contains("STOP base=true stub_on_top=false"),
+            "a stop put a handler that is in no module on top: {}",
+            r.stdout
+        );
+    }
 
     let r = spawn_child("relaunch_after_replacement");
     assert!(

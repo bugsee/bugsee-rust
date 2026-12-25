@@ -229,6 +229,15 @@ impl LaunchOptions {
     /// replacement that handles the exception and resumes execution afterwards
     /// leaves a crash report behind.
     ///
+    /// Two limits. A CRT invalid-parameter event that reaches the SDK only through
+    /// a host handler sitting on top of the SDK's (put there after the last check)
+    /// and chaining to it is not reported: that handler ran first and decides, and
+    /// if it then ends the process the exit is abnormal, with no native report.
+    /// And when the SDK stops with a replacement it adopted still behind its
+    /// handler, that replacement is put back on top and its module is pinned (a
+    /// pinned DLL stays loaded for the rest of the process); one that is in no
+    /// module is not put back, the handler that was there before launch is.
+    ///
     /// Pass `false` for a host that wants its handlers left exactly as it set them.
     /// [`Bugsee::reassert_crash_handlers`](crate::Bugsee::reassert_crash_handlers)
     /// still makes the check on demand. It does not apply to

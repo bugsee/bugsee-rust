@@ -131,6 +131,26 @@ unsafe extern "system" {
         buffer: *mut MemoryBasicInformation,
         length: usize,
     ) -> usize;
+    fn GetModuleHandleExW(flags: u32, address: *const c_void, module: *mut *mut c_void) -> i32;
+}
+
+/// `GetModuleHandleExW` flags: keep the module loaded for the life of the process
+/// (the reference count is not changed), looked up by an address inside it.
+const MODULE_PIN: u32 = 0x1;
+const MODULE_FROM_ADDRESS: u32 = 0x4;
+
+/// Keep the module that holds the code at `addr` loaded for good. False when the
+/// address is in no module (generated code) or the call failed.
+fn pin_module_of(addr: usize) -> bool {
+    let mut module: *mut c_void = core::ptr::null_mut();
+    // SAFETY: documented Win32 call; the address is only looked up.
+    unsafe {
+        GetModuleHandleExW(
+            MODULE_PIN | MODULE_FROM_ADDRESS,
+            addr as *const c_void,
+            &mut module,
+        ) != 0
+    }
 }
 
 /// `MEMORY_BASIC_INFORMATION`.
@@ -595,14 +615,15 @@ fn found_above(hook: Hook) -> usize {
 /// is two swaps, so a pass that enters between them does not see a host handler on
 /// top (an invalid-parameter or pure-call event on another thread in that window
 /// goes to the handler behind ours, not to one a host installed after the last
-/// check; and a host installing between the two swaps leaves the handler it
-/// displaced out of every chain for good); a check that runs while a
+/// check; and a host installing between the two swaps leaves the handler found on
+/// top out of every chain, for good, unless an earlier check had adopted it); a check that runs while a
 /// host handler that is already handling an event is yet to call ours adopts it,
 /// after which that handler runs a second time when it does; a replacement the
 /// host later removes by putting back what it displaced (which is ours, after
 /// adoption) stays in the chain. A handler a host sets only for a moment and that a
-/// check catches meanwhile stays in the chain for good, which for one that ignores
-/// invalid parameters means they no longer fail fast. Two copies of the SDK in one
+/// check catches meanwhile stays in the chain (until three later replacements push
+/// it out, and a stop puts the newest back on top, pinning its module), which for
+/// one that ignores invalid parameters means they no longer fail fast. Two copies of the SDK in one
 /// process adopt each other's handlers and are not guarded against. A stop after a
 /// host put an older adopted handler back on top drops the replacements adopted
 /// after it from the chain. A host
@@ -976,15 +997,16 @@ unsafe extern "C-unwind" fn invalid_parameter(
 ) {
     wait_installed();
     let chain = Chain::enter(Hook::InvalidParameter, &IPH, stack_position());
-    // `stop_here`: every handler that could be called is already running above this
-    // call (a host handler that called ours first); report as for a host handler
-    // and call nothing.
-    let (host, stop_here) = match chain.next {
-        Next::Call(h) => (h, false),
-        Next::Default => (0, false),
-        // Reached again from inside the chain: this call is already served.
-        Next::Stop if chain.reentered => return,
-        Next::Stop => (1, true),
+    // Every handler that could be called is already running above this call (a host
+    // handler that sits on top of ours and called ours as its "previous", or a pass
+    // that came back to us from inside the chain): nothing is reported here. Whatever
+    // runs above decides what happens, and nothing of ours runs when it returns, so
+    // a report written now could not be settled if it survives (the marker would be a
+    // false crash at the next launch) nor kept if it ends the process.
+    let host = match chain.next {
+        Next::Call(h) => h,
+        Next::Default => 0,
+        Next::Stop => return,
     };
     // With a host handler the event is the host's to settle: report it (the host
     // may end the process from its handler) but do not claim the process is dying.
@@ -1029,13 +1051,6 @@ unsafe extern "C-unwind" fn invalid_parameter(
         }
         // SAFETY: CRT entry point.
         unsafe { _invoke_watson(expression, function, file, line, reserved) }
-    }
-    if stop_here {
-        // The handler above is still at work (it may yet end the process, which the
-        // marker of this report would then be evidence for): only the case of a
-        // host that survives it is settled, and by the guard, as for any host.
-        drop(guard);
-        return;
     }
     // The host chose a handler; what it does is final. A handler that returns (or
     // leaves by an exception) means the process carries on, so the report we just
@@ -1290,14 +1305,27 @@ pub(crate) fn install(
 
 /// What [`uninstall`] puts back over a hook, and where in its slot that was: the
 /// newest handler behind ours that is still loaded (a replacement a re-assert
-/// adopted, so the host's own is on top again), else what was there before
-/// [`install`] (index 0).
+/// adopted, so the host's own is on top again; its module is pinned, so it cannot
+/// be unloaded under it), else what was there before [`install`] (index 0), which
+/// is also what goes back when that replacement's module cannot be pinned.
 fn restore_target(slot: &Slot) -> (usize, usize) {
     for i in (1..slot.len()).rev() {
         let v = slot.get(i);
         if !is_function(v) || callable(v) {
             // The install-time handler adopted again is the install-time handler.
-            return (v, if v == slot.base() { 0 } else { i });
+            if v == slot.base() {
+                return (v, 0);
+            }
+            // A replacement adopted from the host. Whether the host still wants it
+            // is not known (the code that installed it may have taken it off again
+            // and be unloaded next), so a handler that goes back on top because of
+            // this stop must not be left pointing into a module that can go away:
+            // the module is pinned. A handler in no module cannot be pinned, and
+            // the install-time handler goes back instead.
+            if !is_function(v) || pin_module_of(v) {
+                return (v, i);
+            }
+            break;
         }
     }
     let base = slot.base();

@@ -401,10 +401,12 @@ pub enum HandlerCheck {
     /// crash kind is selected, or the handler could not be installed).
     NotInstalled,
     /// The handlers were checked. `replaced` is how many of them another
-    /// component had taken over and the SDK put back in front (0: all were in
-    /// place, or the only difference was a `SIGABRT` disposition found ignored for
-    /// the first time, which is left until the next check). The replacement is
-    /// still called after the SDK's handler.
+    /// component had taken over and the SDK put back in front. It is 0 when all
+    /// were in place, and also when the only differences were a slot found empty
+    /// (the check filled it; a host reading a slot by swapping looks the same) or
+    /// a `SIGABRT` disposition found ignored for the first time (left until the
+    /// next check). A replacement is still called after the SDK's handler, unless
+    /// its module has been unloaded by then: it is then dropped.
     Checked {
         /// How many handlers had been replaced.
         replaced: u32,

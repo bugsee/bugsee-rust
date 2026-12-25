@@ -262,6 +262,30 @@ unsafe extern "C" fn host_invalid_parameter(
     log_line("host");
 }
 
+/// What the chaining host handler below was given as its previous handler.
+static HOST_PREVIOUS: AtomicUsize = AtomicUsize::new(0);
+
+/// A host invalid-parameter handler that chains to what it displaced (the SDK's
+/// handler, once the SDK is behind it) and then returns.
+unsafe extern "C" fn host_invalid_parameter_chaining(
+    expr: *const u16,
+    func: *const u16,
+    file: *const u16,
+    line: u32,
+    reserved: usize,
+) {
+    log_line("host");
+    let prev = HOST_PREVIOUS.load(Ordering::SeqCst);
+    if prev != 0 {
+        // SAFETY: stored from the value `_set_invalid_parameter_handler` returned.
+        unsafe {
+            std::mem::transmute::<usize, InvalidParameterHandler>(prev)(
+                expr, func, file, line, reserved,
+            )
+        };
+    }
+}
+
 /// A host `SIGABRT` function that only returns.
 extern "C" fn host_abort_quiet(_sig: i32) {
     log_line("host");
@@ -301,6 +325,33 @@ fn run_as_child_if_requested() {
             // SAFETY: registers a handler with the documented signature.
             unsafe { _set_invalid_parameter_handler(Some(host_invalid_parameter)) };
             let _handler = install(Some(Outcome::Done));
+            // SAFETY: deliberately invalid argument; the host handler returns.
+            unsafe { _close(-1) };
+            std::process::exit(SURVIVED);
+        }
+        // The handler in force before the SDK is installed over it again, adopted
+        // by a check, and installed over ours once more: the event reaches the SDK
+        // only through that handler, which is still running above it.
+        "iph_host_on_top_stops" => {
+            // SAFETY: registers handlers with the documented signature.
+            unsafe { _set_invalid_parameter_handler(Some(host_invalid_parameter_chaining)) };
+            let _handler = install(Some(Outcome::Done));
+            // The host installs it again over ours (so it calls ours), and a check
+            // adopts it.
+            // SAFETY: as above.
+            let prev =
+                unsafe { _set_invalid_parameter_handler(Some(host_invalid_parameter_chaining)) };
+            HOST_PREVIOUS.store(prev.map_or(0, |f| f as usize), Ordering::SeqCst);
+            if bugsee_native::reassert_crash_handlers()
+                != (bugsee_native::HandlerCheck::Checked { replaced: 1 })
+            {
+                std::process::exit(3);
+            }
+            // And over ours once more, with no check since.
+            // SAFETY: as above.
+            let prev =
+                unsafe { _set_invalid_parameter_handler(Some(host_invalid_parameter_chaining)) };
+            HOST_PREVIOUS.store(prev.map_or(0, |f| f as usize), Ordering::SeqCst);
             // SAFETY: deliberately invalid argument; the host handler returns.
             unsafe { _close(-1) };
             std::process::exit(SURVIVED);
@@ -495,6 +546,16 @@ fn windows_sink_sequences() {
         run.events,
         ["InvalidParameter CrtSynthetic may_recover=true native_code=0xc000000d signo=6 fault_seq=1"]
     );
+    // A host handler that sits on top of the SDK's and chains to it: it is already
+    // running above the SDK's, nothing behind ours is left to call, so the SDK
+    // reports nothing (it could not tell when the handler above is done, and the
+    // marker would be a false crash if the process carries on).
+    let run = run_child("iph_host_on_top_stops");
+    assert_eq!(run.code, Some(SURVIVED));
+    assert_eq!(run.log, ["host"]);
+    assert!(run.events.is_empty(), "{:?}", run.events);
+    assert!(run.marker.is_empty(), "{:?}", run.marker);
+
     let run = run_child("recovered_iph_primary_only");
     assert_eq!(run.code, Some(SURVIVED));
     assert_eq!(
