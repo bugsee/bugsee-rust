@@ -89,6 +89,16 @@ impl fmt::Debug for MonitorHost {
     }
 }
 
+/// Wait, a little, until nobody holds the session's `monitor.bgslock`.
+fn wait_for_monitor_lock(crash_dir: &std::path::Path) {
+    use bugsee_evidence::lock::{probe, Probe};
+    let lock = crash_dir.join(bugsee_evidence::layout::MONITOR_LOCK_NAME);
+    let end = Instant::now() + Duration::from_secs(2);
+    while probe(&lock) == Probe::Held && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn start_one(
     spawn: &SpawnOptions,
     link_opts: &LinkOptions,
@@ -283,6 +293,10 @@ impl MonitorHost {
             // killed monitor cannot do itself.
             old.wait_timeout(Duration::from_secs(5));
             crate::sys::remove_endpoint(old.endpoint());
+            // The dead monitor's session lock goes with its process, on Windows a
+            // moment later: a replacement that starts before that finds the lock
+            // held and refuses to run, which would waste a restart.
+            wait_for_monitor_lock(&self.spawn.crash_dir);
         }
         if !self
             .budget

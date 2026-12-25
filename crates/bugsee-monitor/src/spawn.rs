@@ -281,9 +281,10 @@ pub fn spawn_monitor(opts: &SpawnOptions) -> Result<MonitorProcess, SpawnError> 
 fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnError> {
     let session = role::random_hex().map_err(SpawnError::Spawn)?;
     let token = Token::generate().map_err(SpawnError::Spawn)?;
-    // The monitor learns where to hold its lock and write from the frame, so a
-    // directory that cannot be named in it (not UTF-8, too long) means no monitor,
-    // before anything is reserved or started.
+    // The monitor learns where to hold its lock and write from the frame: an
+    // absolute path, since the monitor's working directory is not the host's. A
+    // directory that cannot be named in the frame (not UTF-8, too long) means no
+    // monitor; that is found below, and gives the reservation back.
     let crash_dir = std::path::absolute(&opts.crash_dir).map_err(SpawnError::Spawn)?;
 
     // The reservation first: recovery reads a monitor that started but never

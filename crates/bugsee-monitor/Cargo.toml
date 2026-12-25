@@ -61,5 +61,5 @@ name = "handshake"
 path = "tests/handshake.rs"
 harness = false
 
-[dev-dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 bugsee-core = { workspace = true }

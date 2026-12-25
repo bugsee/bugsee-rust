@@ -15,7 +15,7 @@
 //!   tells the host it is ready) and held until its last write. The kernel drops
 //!   it however the monitor dies. A second monitor for a session that has one finds
 //!   it held and does not start ([`OpenError::Held`]), so two never write into one
-//!   session. A directory whose lock cannot be taken at all ([`OpenError::Unavailable`])
+//!   session (on a filesystem that enforces locks, see below). A directory whose lock cannot be taken at all ([`OpenError::Unavailable`])
 //!   gets no monitor: recovery could not tell it was there.
 //! * **`monitor_progress.bgsmeta`**, a counter that moves only when the monitor
 //!   does work ([`Session::progress`] is the [`Progress`] a dump reports into: the
@@ -46,7 +46,9 @@
 //! thread-only and recovery cannot see it ([`Session::os_locked`] is `false`). Then
 //! the monitor keeps the session heartbeat (`alive_beat.bgsmeta`) fresh from the
 //! same working loop, so the session is not judged dead while the monitor is
-//! still writing.
+//! still writing. There the lock does not exclude another monitor process either;
+//! the host kills the monitor it replaces before it starts the next, which is what
+//! keeps two apart on such a filesystem.
 
 #![forbid(unsafe_code)]
 
@@ -55,7 +57,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -169,7 +171,6 @@ pub enum DumpResult {
 struct Stamp {
     crash: PathBuf,
     counter: AtomicU64,
-    gone: AtomicBool,
     /// Whether the heartbeat is touched too (a lock-less filesystem).
     beat: bool,
     last: Mutex<Option<Instant>>,
@@ -192,13 +193,11 @@ impl Stamp {
             return;
         }
         let counter = self.counter.load(Ordering::Acquire);
-        match store::write_monitor_progress(&self.crash, counter) {
-            Ok(()) => *last = Some(Instant::now()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.gone.store(true, Ordering::Release);
-            }
-            // Retried by the next tick: the counter is still in memory.
-            Err(_) => {}
+        // A failed write is retried by the next tick (the counter is still in memory).
+        // A session directory that is gone needs nothing here: the dump's own writes
+        // find that out, and the file is not recreated.
+        if store::write_monitor_progress(&self.crash, counter).is_ok() {
+            *last = Some(Instant::now());
         }
         if self.beat {
             let _ = std::fs::write(self.crash.join(layout::ALIVE_BEAT_NAME), b"");
@@ -215,6 +214,24 @@ impl Progress for Stamp {
     fn tick(&self) {
         self.advance(false);
     }
+}
+
+/// Remove a done marker a dead predecessor left, retrying a failure for a moment.
+fn remove_stale_done(crash: &Path) -> Result<(), OpenError> {
+    let path = crash.join(layout::MONITOR_DONE_NAME);
+    let mut last = None;
+    for _ in 0..20 {
+        match std::fs::remove_file(&path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(OpenError::Unavailable(format!(
+        "a stale done marker cannot be removed: {}",
+        last.map(|e| e.to_string()).unwrap_or_default()
+    )))
 }
 
 /// One monitor's hold on one session's `crash/` directory.
@@ -249,7 +266,11 @@ impl Session {
             Err(Skip::Held) => return Err(OpenError::Held),
             Err(other) => return Err(OpenError::Unavailable(format!("{other:?}"))),
         };
-        let _ = std::fs::remove_file(crash.join(layout::MONITOR_DONE_NAME));
+        // A stale done marker beside a held lock would tell recovery this monitor
+        // had finished while it is about to write: if it cannot be removed (on
+        // Windows a reader may hold the file open for a moment), this monitor does
+        // not run.
+        remove_stale_done(crash)?;
         let start = parse::read_progress(&crash.join(layout::MONITOR_PROGRESS_NAME)).unwrap_or(0);
         let os_locked = claim.is_os_locked();
         let session = Session {
@@ -259,7 +280,6 @@ impl Session {
             stamp: Stamp {
                 crash: crash.to_path_buf(),
                 counter: AtomicU64::new(start),
-                gone: AtomicBool::new(false),
                 beat: !os_locked,
                 last: Mutex::new(None),
             },
@@ -283,11 +303,6 @@ impl Session {
     /// Whether the session directory still exists.
     pub fn exists(&self) -> bool {
         self.crash.is_dir()
-    }
-
-    /// Whether a progress write found the session directory gone.
-    pub fn found_gone(&self) -> bool {
-        self.stamp.gone.load(Ordering::Acquire)
     }
 
     /// The progress counter's current value.
@@ -416,6 +431,11 @@ impl Session {
 
 /// Handles the host's fatal record: runs the engine under the session's claim and
 /// reports what became of the dump.
+///
+/// A panicking engine is caught and answered as a failure, so the host gets an
+/// answer. That needs unwinding: a monitor built with `panic = "abort"` ends
+/// instead, which recovery handles like any monitor that died (the kernel drops
+/// the lock, the unfinished staging directory is ignored).
 pub struct EngineHandler {
     session: Arc<Session>,
     engine: Mutex<Box<dyn OopEngine>>,
@@ -592,15 +612,34 @@ mod tests {
         assert_eq!(counter_on_disk(&t.0), Some(1));
         // A burst of ticks counts every one, and rewrites the file at most once
         // inside the interval.
+        let burst = Instant::now();
         for _ in 0..1000 {
             s.progress().tick();
         }
         assert_eq!(s.counter(), 1001);
-        assert!(counter_on_disk(&t.0).unwrap() < 1001);
+        if burst.elapsed() < PROGRESS_WRITE_INTERVAL / 2 {
+            // (A burst that a loaded machine stretched past the interval is allowed
+            // to have published its last tick.)
+            assert!(counter_on_disk(&t.0).unwrap() < 1001);
+        }
         // The next tick after the interval publishes the latest value.
         std::thread::sleep(PROGRESS_WRITE_INTERVAL + Duration::from_millis(50));
         s.progress().tick();
         assert_eq!(counter_on_disk(&t.0), Some(1002));
+    }
+
+    #[test]
+    fn a_stale_done_marker_that_cannot_be_removed_stops_the_monitor_from_running() {
+        let t = Tmp::new("stale-done");
+        // A directory in the marker's place cannot be removed as a file, on every
+        // platform: the stand-in for a marker that something holds open.
+        std::fs::create_dir(t.0.join(layout::MONITOR_DONE_NAME)).unwrap();
+        assert!(matches!(
+            Session::open(&t.0),
+            Err(OpenError::Unavailable(_))
+        ));
+        // The lock was not left held by the refusal.
+        assert_eq!(probe(&t.0.join(layout::MONITOR_LOCK_NAME)), Probe::Free);
     }
 
     #[test]
@@ -620,10 +659,13 @@ mod tests {
         let crash = t.0.join("crash");
         std::fs::create_dir(&crash).unwrap();
         let s = Session::open(&crash).unwrap();
-        // Windows cannot remove a directory holding the locked file, and this test
-        // needs the directory gone, so the lock is let go first (the session of
-        // this test never finishes anyway).
-        *s.claim.lock().unwrap() = None;
+        // Unix removes a directory whose lock file is held open: the real case, the
+        // monitor still holding its lock. Windows cannot, so there the lock is let go
+        // first (the session of this test never finishes anyway).
+        #[cfg(windows)]
+        {
+            *s.claim.lock().unwrap() = None;
+        }
         std::fs::remove_dir_all(&crash).unwrap();
         let wrote = std::cell::Cell::new(false);
         assert!(matches!(

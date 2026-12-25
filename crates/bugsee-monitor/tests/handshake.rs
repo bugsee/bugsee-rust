@@ -55,11 +55,16 @@ mod imp {
         LaunchModel, LinkOptions, MonitorHost, OopEngine, SpawnError, SpawnOptions, Tick,
     };
     use bugsee_native_api::{
-        CrashEvent, EventKind, EvidenceSink, FrameDemand, Origin, Outcome, Ticket,
+        CrashEvent, DumpLevel, EventKind, EvidenceSink, FrameDemand, Origin, Outcome, Ticket,
     };
 
     const ENGINE: &str = "BGS_HS_ENGINE";
     const GATE: &str = "BGS_HS_GATE";
+
+    /// Several times the monitor's progress write interval.
+    const PROGRESS_QUIET: Duration = Duration::from_millis(
+        3 * bugsee_monitor::handshake::PROGRESS_WRITE_INTERVAL.as_millis() as u64,
+    );
 
     /// A hang guard, not an expectation (see the other process-level tests): every
     /// wait returns as soon as its condition holds.
@@ -231,12 +236,25 @@ mod imp {
 
         /// A monitor for this session, running `engine` (a mode of [`TestEngine`]).
         fn start(&self, engine: &str) -> MonitorHost {
+            self.start_with(engine, |_| {})
+        }
+
+        /// [`Fixture::start`] with the spawn options changed first.
+        fn start_with(&self, engine: &str, change: impl FnOnce(&mut SpawnOptions)) -> MonitorHost {
             std::env::set_var(ENGINE, engine);
             std::env::set_var(GATE, &self.gate);
             let mut spawn = SpawnOptions::new(&self.crash, LaunchModel::ReExec);
             spawn.handshake_deadline = PATIENT;
-            let mut link = LinkOptions::default();
-            link.connect_timeout = bugsee_monitor::link::MAX_CONNECT_TIMEOUT;
+            change(&mut spawn);
+            let link = LinkOptions {
+                connect_timeout: bugsee_monitor::link::MAX_CONNECT_TIMEOUT,
+                // The longest the host waits: a test that holds the dump behind its
+                // gate for a while still has the acknowledgement, usually. A test
+                // that does hold it longer does not assert it (the dump and its
+                // files are what the monitor guarantees; see `acked_or_late`).
+                ack_timeout: bugsee_monitor::link::MAX_ACK_TIMEOUT,
+                ..LinkOptions::default()
+            };
             MonitorHost::start(spawn, link).expect("the monitor starts")
         }
     }
@@ -299,6 +317,17 @@ mod imp {
     fn commit_in_background(host: &MonitorHost, seq: u64) -> std::thread::JoinHandle<Outcome> {
         let sink = host.sink();
         std::thread::spawn(move || sink.commit(&event(seq), Ticket::NONE))
+    }
+
+    /// The outcome of a record that a gate held up: the monitor answers when the dump
+    /// is done, and the host stops waiting after its acknowledgement timeout (at most
+    /// three seconds), which a loaded machine can exceed while the test is busy. Both
+    /// are correct; the files are what is asserted.
+    fn acked_or_late(outcome: Outcome) {
+        assert!(
+            matches!(outcome, Outcome::Done | Outcome::TimedOut),
+            "{outcome:?}"
+        );
     }
 
     fn launch(data: &Path, transport: &Arc<MockTransport>) -> Recorder {
@@ -373,7 +402,7 @@ mod imp {
 
         assert!(host.shutdown(PATIENT));
         assert!(wait_for(PATIENT, || f.lock() == Probe::Free));
-        assert!(f.done(), "the done marker is written before the lock goes");
+        assert!(f.done(), "the done marker is there once the lock is free");
         assert!(
             !f.dump_dir().exists(),
             "an engine that wrote nothing publishes nothing"
@@ -424,9 +453,12 @@ mod imp {
 
         // The dump finishes, the monitor acknowledges, and the host ends.
         f.open_gate();
-        assert_eq!(commit.join().unwrap(), Outcome::Done);
+        acked_or_late(commit.join().unwrap());
+        assert!(wait_for(PATIENT, || f
+            .dump_dir()
+            .join(layout::CRASH_DONE_NAME)
+            .is_file()));
         assert!(f.dump_dir().join(layout::MINIDUMP_NAME).is_file());
-        assert!(f.dump_dir().join(layout::CRASH_DONE_NAME).is_file());
         assert!(host.shutdown(PATIENT));
         assert!(wait_for(PATIENT, || f.done() && f.lock() == Probe::Free));
 
@@ -451,6 +483,9 @@ mod imp {
         let commit = commit_in_background(&host, 1);
         assert!(wait_for(PATIENT, || f.started().exists()));
         assert!(wait_for(PATIENT, || f.counter().is_some()));
+        // Long enough for a timer-driven stamp, if there were one, to have moved
+        // the counter several times over.
+        std::thread::sleep(PROGRESS_QUIET);
         let frozen = f.counter();
 
         let p = f.pending();
@@ -465,6 +500,7 @@ mod imp {
             WriterState::Stalled,
             "no tick, no progress: the stamp is not driven by a timer"
         );
+        std::thread::sleep(PROGRESS_QUIET);
         assert_eq!(f.counter(), frozen, "the stamp did not move on its own");
 
         // Recovery gives up: reports from the header evidence and releases.
@@ -515,10 +551,20 @@ mod imp {
     #[cfg(unix)]
     fn a_stopped_monitor_is_given_up_on() {
         let f = Fixture::new("stopped");
-        let host = f.start("noop");
+        let host = f.start("progress");
+        let commit = commit_in_background(&host, 1);
+        assert!(wait_for(PATIENT, || f.started().exists()));
+        // It is working: the counter moves.
+        assert!(wait_for(PATIENT, || f.counter().is_some()));
+        let seen = f.counter().unwrap();
+        assert!(wait_for(PATIENT, || f.counter().unwrap() > seen));
+
         let pid = host.monitor_pid().unwrap() as libc::pid_t;
         // SAFETY: signals the monitor this test started.
         unsafe { libc::kill(pid, libc::SIGSTOP) };
+        // What it had written before it stopped is all it will write.
+        std::thread::sleep(PROGRESS_QUIET);
+        let frozen = f.counter();
         let p = f.pending();
         let at = clock();
         assert_eq!(recovery::writer_state_at(&p, &at(0)), WriterState::Active);
@@ -526,8 +572,12 @@ mod imp {
             recovery::writer_state_at(&p, &at(10_500)),
             WriterState::Stalled
         );
+        std::thread::sleep(PROGRESS_QUIET);
+        assert_eq!(f.counter(), frozen);
         // SAFETY: as above.
         unsafe { libc::kill(pid, libc::SIGCONT) };
+        f.open_gate();
+        acked_or_late(commit.join().unwrap());
         assert!(host.shutdown(PATIENT));
         assert!(wait_for(PATIENT, || f.lock() == Probe::Free));
     }
@@ -627,8 +677,11 @@ mod imp {
         assert!(!f.done());
         assert!(f.counter() >= before);
         f.open_gate();
-        assert_eq!(commit.join().unwrap(), Outcome::Done);
-        assert!(f.dump_dir().join(layout::CRASH_DONE_NAME).is_file());
+        acked_or_late(commit.join().unwrap());
+        assert!(wait_for(PATIENT, || f
+            .dump_dir()
+            .join(layout::CRASH_DONE_NAME)
+            .is_file()));
         assert!(host.shutdown(PATIENT));
     }
 
@@ -639,7 +692,8 @@ mod imp {
         let f = Fixture::new("reuse");
         let host = f.start("dump");
         host.kill_monitor();
-        assert!(wait_for(PATIENT, || f.lock() == Probe::Free));
+        // (No wait for the lock to read free: the host's replacement does that
+        // itself, which is the path under test.)
         // What a predecessor that got further could have left.
         store::write_monitor_done(&f.crash).unwrap();
         store::write_monitor_progress(&f.crash, 7).unwrap();
@@ -672,6 +726,61 @@ mod imp {
         );
         assert!(host.shutdown(PATIENT));
         assert!(wait_for(PATIENT, || f.done() && f.lock() == Probe::Free));
+    }
+
+    /// The dump level and the size cap the host chose reach the monitor: at `Off`
+    /// the engine does not run at all (and the lock and the done marker are still
+    /// the monitor's), and an over-cap dump publishes nothing.
+    fn the_dump_level_and_cap_of_the_host_reach_the_monitor() {
+        use bugsee_monitor::DumpSizeCap;
+        let f = Fixture::new("level");
+        let host = f.start_with("progress", |s| s.dump_level = DumpLevel::Off);
+        assert_eq!(host.sink().commit(&event(1), Ticket::NONE), Outcome::Done);
+        assert!(
+            !f.started().exists(),
+            "at level off the engine is never started"
+        );
+        assert!(!f.dump_dir().exists());
+        assert!(!f.crash.join(layout::DUMP_CLAIM_NAME).exists());
+        assert!(host.shutdown(PATIENT));
+        assert!(wait_for(PATIENT, || f.done() && f.lock() == Probe::Free));
+
+        let f = Fixture::new("cap");
+        // The engine writes 10 bytes; the cap is 4.
+        let host = f.start_with("dump", |s| s.dump_cap = DumpSizeCap::new(4));
+        assert_eq!(host.sink().commit(&event(1), Ticket::NONE), Outcome::Done);
+        assert!(!f.dump_dir().exists(), "an over-cap dump is dropped");
+        assert!(!layout::dump_tmp(&f.crash, layout::MONITOR_CLAIMANT).exists());
+        // The header evidence is untouched.
+        assert!(f.crash.join(layout::CRASH_INFO_NAME).is_file());
+        assert!(host.shutdown(PATIENT));
+        assert!(wait_for(PATIENT, || f.done() && f.lock() == Probe::Free));
+
+        // Under the cap, with the level the host chose recorded in the dump's own
+        // marker (recovery's attach gate reads it).
+        let f = Fixture::new("level-stacks");
+        let host = f.start_with("dump", |s| s.dump_level = DumpLevel::Stacks);
+        assert_eq!(host.sink().commit(&event(1), Ticket::NONE), Outcome::Done);
+        let done = std::fs::read_to_string(f.dump_dir().join(layout::CRASH_DONE_NAME)).unwrap();
+        assert!(done.contains("level=stacks"), "{done}");
+        assert!(host.shutdown(PATIENT));
+    }
+
+    /// The session directory is collected while the monitor is in its dump (Unix:
+    /// the directory can be removed under a held lock): the monitor writes nothing
+    /// into the place, brings nothing back, and writes no done marker.
+    #[cfg(unix)]
+    fn a_session_collected_mid_dump_gets_nothing_back() {
+        let f = Fixture::new("collected");
+        let host = f.start("wedge");
+        let commit = commit_in_background(&host, 1);
+        assert!(wait_for(PATIENT, || f.started().exists()));
+        std::fs::remove_dir_all(&f.crash).unwrap();
+        f.open_gate();
+        let _ = commit.join().unwrap();
+        assert!(host.shutdown(PATIENT));
+        // The monitor ended; nothing of it exists where the session was.
+        assert!(!f.crash.exists(), "nothing was brought back");
     }
 
     fn tick_until(host: &MonitorHost, ok: impl Fn(Tick) -> bool) -> Tick {
@@ -727,15 +836,18 @@ mod imp {
             );
         }
         f.open_gate();
-        assert_eq!(commit.join().unwrap(), Outcome::Done);
+        acked_or_late(commit.join().unwrap());
         assert!(host.shutdown(PATIENT));
     }
 
-    /// A forked child of the host holds copies of the descriptors, and its record
-    /// is refused: the monitor writes no claim, no counter and no dump for it, and
-    /// the host's own record still works.
+    /// A forked child of the host holds copies of the descriptors. Its attempt to
+    /// send a record is stopped on the host side (the link is the parent's, and the
+    /// child is another pid); a record that did reach the monitor under another pid
+    /// is refused by the monitor too (a unit test of the server, which also shows
+    /// the handler is never called for it). Either way the monitor writes no claim,
+    /// no counter and no dump for the child, and the host's own record still works.
     #[cfg(unix)]
-    fn a_fork_child_cannot_make_the_monitor_write() {
+    fn a_fork_child_causes_no_monitor_writes() {
         let f = Fixture::new("fork");
         let host = f.start("dump");
         // SAFETY: the child only sends one record and `_exit`s.
@@ -794,6 +906,10 @@ mod imp {
                 a_replacement_monitor_reuses_the_lock_and_the_counter,
             ),
             (
+                "the_dump_level_and_cap_of_the_host_reach_the_monitor",
+                the_dump_level_and_cap_of_the_host_reach_the_monitor,
+            ),
+            (
                 "a_clock_change_cannot_make_a_working_monitor_look_stalled",
                 a_clock_change_cannot_make_a_working_monitor_look_stalled,
             ),
@@ -805,8 +921,12 @@ mod imp {
                 a_stopped_monitor_is_given_up_on,
             ));
             tests.push((
-                "a_fork_child_cannot_make_the_monitor_write",
-                a_fork_child_cannot_make_the_monitor_write,
+                "a_session_collected_mid_dump_gets_nothing_back",
+                a_session_collected_mid_dump_gets_nothing_back,
+            ));
+            tests.push((
+                "a_fork_child_causes_no_monitor_writes",
+                a_fork_child_causes_no_monitor_writes,
             ));
         }
 

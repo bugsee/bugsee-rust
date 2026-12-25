@@ -60,6 +60,13 @@ const REPLY_DEADLINE: Duration = Duration::from_secs(2);
 /// It runs on the connection's thread, outside every lock of the hub, while the host
 /// waits for the acknowledgement: it may take as long as a dump takes, and what it
 /// returns is the acknowledgement. A panic in it is the implementation's to catch.
+///
+/// The host does not wait for ever: it gives up after its acknowledgement timeout
+/// (two seconds by default, three at most) and carries on with its in-process
+/// evidence, so a dump that takes longer loses its acknowledgement, not its files
+/// (the monitor finishes and publishes regardless, and recovery waits for it). An
+/// engine is expected to suspend the faulting process for the dump, as the engines
+/// of the engine steps do, so that carrying on costs nothing.
 pub trait CrashHandler: Send + Sync {
     /// Handle the record of the host's fatal fault and say what became of it.
     fn handle(&self, record: &CrashRecord) -> AckStatus;
@@ -483,6 +490,42 @@ mod tests {
             sp: 0,
             time_ms: 0,
         }
+    }
+
+    /// Counts the records it is given.
+    struct Counting(std::sync::atomic::AtomicUsize);
+    impl CrashHandler for Counting {
+        fn handle(&self, _: &CrashRecord) -> AckStatus {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            AckStatus::Dumped
+        }
+    }
+
+    #[test]
+    fn only_the_hosts_first_record_reaches_the_handler() {
+        let handler = Arc::new(Counting(AtomicUsize::new(0)));
+        let hub = Hub::with_handler(S, T, 100, Some(handler.clone()));
+        let status = |m: Result<Option<Message>, ()>| match m {
+            Ok(Some(Message::Ack(a))) => a.status,
+            other => panic!("{other:?}"),
+        };
+        // A forked child that kept the descriptor declares its own pid: refused, and
+        // nothing is written for it.
+        assert_eq!(
+            status(hub.on_message(Channel::Crash, Message::Crash(rec(101)))),
+            AckStatus::Rejected
+        );
+        assert_eq!(handler.0.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            status(hub.on_message(Channel::Crash, Message::Crash(rec(100)))),
+            AckStatus::Dumped,
+            "the handler's answer is the acknowledgement"
+        );
+        assert_eq!(
+            status(hub.on_message(Channel::Crash, Message::Crash(rec(100)))),
+            AckStatus::Rejected
+        );
+        assert_eq!(handler.0.load(Ordering::SeqCst), 1);
     }
 
     #[test]
