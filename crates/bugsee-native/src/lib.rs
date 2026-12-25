@@ -2867,7 +2867,7 @@ mod imp {
     }
 
     /// The trailing path component (module file name).
-    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[cfg(target_vendor = "apple")]
     fn basename(path: &str) -> String {
         path.rsplit('/').next().unwrap_or(path).to_string()
     }
@@ -2998,16 +2998,17 @@ mod imp {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const NT_GNU_BUILD_ID: u32 = 3;
 
-    /// Scan a loaded `PT_NOTE` segment for the GNU build-id, returning it as
-    /// lowercase hex.
+    /// Scan a loaded `PT_NOTE` segment for the GNU build-id and return its bytes.
+    /// Allocates nothing, so it can run inside a `dl_iterate_phdr` callback.
     ///
     /// Note layout (`Elf_Nhdr` + payloads, each 4-byte aligned):
     /// `n_namesz | n_descsz | n_type | name[n_namesz] | desc[n_descsz]`.
     ///
     /// # Safety
-    /// `start` must point at `len` readable bytes of a loaded PT_NOTE segment.
+    /// `start` must point at `len` readable bytes of a loaded PT_NOTE segment, and
+    /// they must stay mapped while the result is used.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    unsafe fn gnu_build_id_from_notes(start: *const u8, len: usize) -> Option<String> {
+    unsafe fn gnu_build_id_bytes<'a>(start: *const u8, len: usize) -> Option<&'a [u8]> {
         let align4 = |n: usize| n.div_ceil(4) * 4;
         let mut off = 0usize;
         // Each iteration consumes a full note; the header alone is 12 bytes.
@@ -3027,8 +3028,9 @@ mod imp {
             if ntype == NT_GNU_BUILD_ID && namesz == 4 {
                 let name = unsafe { std::slice::from_raw_parts(start.add(name_off), 4) };
                 if name == b"GNU\0" && descsz > 0 {
-                    let desc = unsafe { std::slice::from_raw_parts(start.add(desc_off), descsz) };
-                    return Some(hex_lower(desc));
+                    return Some(unsafe {
+                        std::slice::from_raw_parts(start.add(desc_off), descsz)
+                    });
                 }
             }
             off = next;
@@ -3036,8 +3038,53 @@ mod imp {
         None
     }
 
+    /// Longest build id kept, in bytes: what the module table keeps (a longer id
+    /// is stored as absent there, so it is reported as absent here too).
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn snapshot_modules() -> Vec<(usize, usize, String, String)> {
+    const BUILD_ID_BYTES: usize = crate::modules::ID_MAX / 2;
+    /// Bytes of a module's file name copied inside the walk: the table keeps
+    /// `NAME_MAX`, and a few more so that a character the copy splits is one
+    /// the cut drops anyway.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const NAME_COPY: usize = crate::modules::NAME_MAX + 4;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const _: () = assert!(NAME_COPY <= u8::MAX as usize);
+
+    /// One module as the loader reports it, in fixed-size storage: copied inside
+    /// the `dl_iterate_phdr` callback, turned into strings after the walk.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[derive(Clone, Copy)]
+    struct RawModule {
+        base: usize,
+        extent: usize,
+        /// The build id's length, or `0` when there is none (or it is too long).
+        id_len: u8,
+        id: [u8; BUILD_ID_BYTES],
+        /// The loader reported no name (the main executable on Linux).
+        unnamed: bool,
+        name_len: u8,
+        name: [u8; NAME_COPY],
+    }
+
+    /// What one `dl_iterate_phdr` pass collects. The callback never grows `out`:
+    /// a module past its capacity is only counted.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    struct Walk {
+        out: Vec<RawModule>,
+        seen: usize,
+    }
+
+    /// Copy the loader's list into `walk.out` (reserved by the caller before this
+    /// runs) with no allocation, no lock and nothing that can take the loader's
+    /// lock again: a host allocator that holds its own lock while it walks the
+    /// stack through `dl_iterate_phdr` would otherwise meet this thread holding
+    /// the loader's lock and waiting for the allocator's, and deadlock.
+    ///
+    /// Everything read from the loader's memory is read here, while the loader's
+    /// lock keeps the library mapped and its name alive.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn walk_modules(walk: &mut Walk) {
         // Widths of `p_vaddr`/`p_memsz` differ between Elf32/Elf64 phdrs, so the
         // `as u64` casts are needed for portability even where they are no-ops.
         #[allow(clippy::unnecessary_cast)]
@@ -3046,8 +3093,15 @@ mod imp {
             _size: libc::size_t,
             data: *mut libc::c_void,
         ) -> libc::c_int {
+            // SAFETY: `data` is the `Walk` passed below and `info` is valid for the
+            // call; the phdrs, notes and name it points at are kept alive by the
+            // loader's lock, which is held for the whole callback.
             unsafe {
-                let modules = &mut *(data as *mut Vec<(usize, usize, String, String)>);
+                let walk = &mut *(data as *mut Walk);
+                walk.seen += 1;
+                if walk.out.len() == walk.out.capacity() {
+                    return 0; // counted; the caller reserves more and walks again
+                }
                 let info = &*info;
                 let base = info.dlpi_addr as usize;
                 // One phdr walk yields both the module extent (highest
@@ -3055,7 +3109,9 @@ mod imp {
                 // and the GNU build-id from PT_NOTE — the identity the symbol store
                 // is keyed on.
                 let mut extent: u64 = 0;
-                let mut code_id = String::new();
+                let mut id_len = 0usize;
+                let mut id = [0u8; BUILD_ID_BYTES];
+                let mut found_id = false;
                 if !info.dlpi_phdr.is_null() && info.dlpi_phnum > 0 {
                     let phdrs =
                         std::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize);
@@ -3063,46 +3119,158 @@ mod imp {
                         if ph.p_type == libc::PT_LOAD {
                             let end = (ph.p_vaddr as u64).saturating_add(ph.p_memsz as u64);
                             extent = extent.max(end);
-                        } else if ph.p_type == libc::PT_NOTE && code_id.is_empty() {
+                        } else if ph.p_type == libc::PT_NOTE && !found_id {
                             // PT_NOTE p_vaddr is link-time; add the load bias.
                             let addr = base.wrapping_add(ph.p_vaddr as usize);
                             if addr != 0 {
-                                if let Some(id) =
-                                    gnu_build_id_from_notes(addr as *const u8, ph.p_memsz as usize)
+                                if let Some(bytes) =
+                                    gnu_build_id_bytes(addr as *const u8, ph.p_memsz as usize)
                                 {
-                                    code_id = id;
+                                    found_id = true;
+                                    if bytes.len() <= BUILD_ID_BYTES {
+                                        id[..bytes.len()].copy_from_slice(bytes);
+                                        id_len = bytes.len();
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                let name = if info.dlpi_name.is_null() {
-                    String::new()
-                } else {
-                    std::ffi::CStr::from_ptr(info.dlpi_name)
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                // The main executable reports an empty name; recover its real file
-                // name (as Apple and Windows do) so the module is identifiable.
-                // Allocates, which is fine: this runs at install, not in a handler.
-                let name = if name.is_empty() {
-                    std::env::current_exe()
-                        .ok()
-                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                        .unwrap_or_else(|| "main".to_string())
-                } else {
-                    basename(&name)
-                };
-                modules.push((base, extent as usize, code_id, name));
+                let mut name = [0u8; NAME_COPY];
+                let mut name_len = 0usize;
+                let mut unnamed = true;
+                if !info.dlpi_name.is_null() {
+                    let full = std::ffi::CStr::from_ptr(info.dlpi_name).to_bytes();
+                    if !full.is_empty() {
+                        unnamed = false;
+                        let tail = match full.iter().rposition(|&b| b == b'/') {
+                            Some(i) => &full[i + 1..],
+                            None => full,
+                        };
+                        name_len = tail.len().min(NAME_COPY);
+                        name[..name_len].copy_from_slice(&tail[..name_len]);
+                    }
+                }
+                // Within capacity (checked above), so this does not allocate.
+                walk.out.push(RawModule {
+                    base,
+                    extent: extent as usize,
+                    id_len: id_len as u8,
+                    id,
+                    unnamed,
+                    name_len: name_len as u8,
+                    name,
+                });
             }
             0
         }
-        let mut modules: Vec<(usize, usize, String, String)> = Vec::new();
+        // SAFETY: `collect` only touches `walk`.
         unsafe {
-            libc::dl_iterate_phdr(Some(collect), &mut modules as *mut _ as *mut libc::c_void);
+            libc::dl_iterate_phdr(Some(collect), walk as *mut Walk as *mut libc::c_void);
         }
-        modules
+    }
+
+    /// How many modules the loader lists now, counted with no allocation.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn count_modules() -> usize {
+        extern "C" fn count(
+            _info: *mut libc::dl_phdr_info,
+            _size: libc::size_t,
+            data: *mut libc::c_void,
+        ) -> libc::c_int {
+            // SAFETY: `data` is the counter passed below.
+            unsafe { *(data as *mut usize) += 1 };
+            0
+        }
+        let mut n = 0usize;
+        // SAFETY: `count` only touches `n`.
+        unsafe {
+            libc::dl_iterate_phdr(Some(count), &mut n as *mut usize as *mut libc::c_void);
+        }
+        n
+    }
+
+    /// How many walks `snapshot_modules` makes while the set keeps growing past
+    /// what it reserved, before it keeps what the last one held.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const WALK_ATTEMPTS: usize = 4;
+    /// Slots reserved beyond the count: libraries that load between the count and
+    /// the walk.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const WALK_SLACK: usize = 16;
+
+    /// Enumerate loaded modules as `(load_base, vm_size, code_id, name)`. NOT
+    /// async-signal-safe — call only from ordinary context. Names are the file
+    /// name (cut to the table's `NAME_MAX`), a build id longer than the table
+    /// keeps is reported as absent.
+    ///
+    /// Storage is reserved before the walk; the strings and the main
+    /// executable's name are built after it returns.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn snapshot_modules() -> Vec<(usize, usize, String, String)> {
+        snapshot_modules_checked().0
+    }
+
+    /// `snapshot_modules`, and whether the list is complete. It is not when the
+    /// loader's set kept outgrowing the storage for every one of the bounded
+    /// walks, which takes more than `WALK_SLACK` libraries loading between each
+    /// pair of walks: the list then holds the first modules the last walk met.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn snapshot_modules_checked() -> (Vec<(usize, usize, String, String)>, bool) {
+        snapshot_modules_reserving(count_modules() + WALK_SLACK)
+    }
+
+    /// `snapshot_modules_checked` starting from `reserve` slots; a set that does
+    /// not fit (or that grows between two walks) is walked again with room for
+    /// what the last walk saw, up to `WALK_ATTEMPTS` walks. If the last one still
+    /// overflowed, it stands, marked incomplete.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn snapshot_modules_reserving(
+        mut reserve: usize,
+    ) -> (Vec<(usize, usize, String, String)>, bool) {
+        let mut walk = Walk {
+            out: Vec::new(),
+            seen: 0,
+        };
+        for attempt in 0..WALK_ATTEMPTS {
+            walk.out = Vec::with_capacity(reserve);
+            walk.seen = 0;
+            walk_modules(&mut walk);
+            if walk.seen <= walk.out.capacity() || attempt + 1 == WALK_ATTEMPTS {
+                break;
+            }
+            reserve = walk.seen + WALK_SLACK;
+        }
+        let complete = walk.seen <= walk.out.capacity();
+        let mut exe_name: Option<String> = None;
+        let list = walk
+            .out
+            .iter()
+            .map(|m| {
+                let code_id = hex_lower(&m.id[..m.id_len as usize]);
+                let name = if m.unnamed {
+                    // The main executable reports an empty name; recover its real
+                    // file name (as Apple and Windows do) so the module is
+                    // identifiable.
+                    exe_name
+                        .get_or_insert_with(|| {
+                            let name = std::env::current_exe().ok().and_then(|p| {
+                                p.file_name().map(|n| n.to_string_lossy().into_owned())
+                            });
+                            let name = name.unwrap_or_else(|| "main".to_string());
+                            let kept = crate::modules::cut(&name, crate::modules::NAME_MAX).len();
+                            name[..kept].to_string()
+                        })
+                        .clone()
+                } else {
+                    let name = String::from_utf8_lossy(&m.name[..m.name_len as usize]);
+                    let kept = crate::modules::cut(&name, crate::modules::NAME_MAX).len();
+                    name[..kept].to_string()
+                };
+                (m.base, m.extent, code_id, name)
+            })
+            .collect();
+        (list, complete)
     }
 
     // ---------------------------------------------------------------------------
@@ -3570,7 +3738,7 @@ mod imp {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     mod track {
-        use super::snapshot_modules;
+        use super::snapshot_modules_checked;
         use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
         use std::time::Duration;
 
@@ -3639,7 +3807,9 @@ mod imp {
         /// which a thread inside a library constructor holds), and applied only if
         /// no other writer changed the table meanwhile; otherwise it is read again.
         /// `live` is checked under the table's lock too: a poller that was stopped
-        /// meanwhile must not refill a table that `stop` just emptied.
+        /// meanwhile must not refill a table that `stop` just emptied. A list the
+        /// walks could not complete (see `snapshot_modules_checked`) is not applied,
+        /// and the state is not recorded, so the next call reads again.
         fn sync(live: impl Fn() -> bool) {
             for _ in 0..8 {
                 if !live() {
@@ -3650,7 +3820,13 @@ mod imp {
                 if SEEN.load(Ordering::Acquire) == now {
                     return;
                 }
-                let list = snapshot_modules();
+                let (list, complete) = snapshot_modules_checked();
+                if !complete {
+                    // The loader's set outgrew every walk: applying the list would
+                    // drop what it missed, and recording the state would stop the
+                    // next poll from trying again.
+                    continue;
+                }
                 if crate::modules::apply_if_unchanged(generation, &list, &live).is_some() {
                     SEEN.store(now, Ordering::Release);
                     return;
@@ -6428,6 +6604,50 @@ mod imp {
                 assert!(!async_reentered(tid, libc::SIGQUIT, sp), "stale entry");
                 slot.tid.store(0, Ordering::Release);
                 slot.frame.store(0, Ordering::Release);
+            }
+        }
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    mod snapshot_walk_tests {
+        use super::*;
+
+        /// A walk that finds more modules than were reserved for is repeated with
+        /// room for them, and reports the same list as one that had enough.
+        #[test]
+        fn a_short_reserve_is_retried_and_reports_the_same_modules() {
+            let full = snapshot_modules();
+            assert!(!full.is_empty());
+            // A zero reserve overflows whatever the process holds (a static
+            // executable lists only itself).
+            for reserve in [0, full.len() / 2] {
+                let (got, complete) = snapshot_modules_reserving(reserve);
+                assert!(complete, "reserve {reserve}");
+                assert_eq!(got.len(), full.len(), "reserve {reserve}");
+                assert_eq!(got, full, "reserve {reserve}");
+            }
+        }
+
+        /// The callback never grows the storage it was given: a module past it is
+        /// counted, which is what the retry reads.
+        #[test]
+        fn the_callback_never_grows_its_storage() {
+            let mut walk = Walk {
+                out: Vec::new(),
+                seen: 0,
+            };
+            walk_modules(&mut walk);
+            assert_eq!(walk.out.len(), 0);
+            assert_eq!(walk.out.capacity(), 0);
+            assert!(walk.seen > 0);
+        }
+
+        #[test]
+        fn names_are_file_names_cut_like_the_table() {
+            for (_, _, id, name) in snapshot_modules() {
+                assert!(!name.contains('/'));
+                assert!(name.len() <= crate::modules::NAME_MAX);
+                assert!(id.len() <= crate::modules::ID_MAX);
             }
         }
     }
