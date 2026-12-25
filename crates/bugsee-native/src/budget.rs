@@ -261,13 +261,15 @@ impl Watchdog {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     /// `disarm` gives back SIGALRM's own state and leaves the rest of the mask as
     /// the code between `arm` and `disarm` made it (on a pivot, everything blocked):
     /// putting the whole mask back would reopen what that code closed.
+    #[cfg(unix)]
     #[test]
     fn disarm_restores_sigalrm_alone() {
         std::thread::spawn(|| {

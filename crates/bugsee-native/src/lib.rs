@@ -1176,7 +1176,9 @@ mod imp {
         // synchronously is not deferred: the kernel ends the process with its
         // default action. So a fault in the SDK's own code on a pivot kills the
         // process outright, as does a `SIGSYS` trap of a seccomp sandbox on a call
-        // the SDK makes there, and a debugger's breakpoint in that code. A fault
+        // the SDK makes there, and a breakpoint instruction in that code (under a
+        // debugger it still stops there, but `SIGTRAP` is then reset to its default
+        // action for the rest of the process). A fault
         // there ended the process before (the latch for one while writing the marker,
         // the overwritten frames for the rest), and what is already on disk stays:
         // the header is written before anything that can fault. SIGALRM, the
@@ -4434,7 +4436,7 @@ mod imp {
         /// threads can be chaining at once (a host recovering faults on many
         /// threads), so this is a small table, not one global slot.
         struct ChainSlot {
-            tid: core::sync::atomic::AtomicI32,
+            tid: AtomicI32,
             sp: AtomicUsize,
             pc: AtomicUsize,
             fp: AtomicUsize,
@@ -4456,7 +4458,7 @@ mod imp {
         const CHAIN_SLOTS: usize = 16;
         static CHAIN: [ChainSlot; CHAIN_SLOTS] = [const {
             ChainSlot {
-                tid: core::sync::atomic::AtomicI32::new(0),
+                tid: AtomicI32::new(0),
                 sp: AtomicUsize::new(0),
                 pc: AtomicUsize::new(0),
                 fp: AtomicUsize::new(0),
@@ -4543,7 +4545,7 @@ mod imp {
         /// the same fault coming straight back is a loop. Per thread, so a recovery
         /// elsewhere cannot cancel another thread's count.
         struct NoopSlot {
-            tid: core::sync::atomic::AtomicI32,
+            tid: AtomicI32,
             pc: AtomicUsize,
             addr: AtomicUsize,
             run: AtomicUsize,
@@ -4551,7 +4553,7 @@ mod imp {
         const NOOP_SLOTS: usize = 16;
         static NOOP: [NoopSlot; NOOP_SLOTS] = [const {
             NoopSlot {
-                tid: core::sync::atomic::AtomicI32::new(0),
+                tid: AtomicI32::new(0),
                 pc: AtomicUsize::new(0),
                 addr: AtomicUsize::new(0),
                 run: AtomicUsize::new(0),
@@ -5666,7 +5668,7 @@ mod imp {
         /// by `siglongjmp`, so the entry was never cleared) is told from a live one:
         /// the frame it names has been reused, so the token is gone.
         struct AsyncHostSlot {
-            tid: core::sync::atomic::AtomicI32,
+            tid: AtomicI32,
             sig: AtomicI32,
             frame: AtomicUsize,
             token: AtomicU64,
@@ -5674,7 +5676,7 @@ mod imp {
         const ASYNC_HOST_SLOTS: usize = 16;
         static ASYNC_HOST: [AsyncHostSlot; ASYNC_HOST_SLOTS] = [const {
             AsyncHostSlot {
-                tid: core::sync::atomic::AtomicI32::new(0),
+                tid: AtomicI32::new(0),
                 sig: AtomicI32::new(0),
                 frame: AtomicUsize::new(0),
                 token: AtomicU64::new(0),
