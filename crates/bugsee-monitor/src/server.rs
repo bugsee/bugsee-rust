@@ -265,7 +265,19 @@ impl Server {
 
     /// Serve until `host_gone` says so (or a goodbye was followed by the grace
     /// period), then stop every connection and return what was learned.
-    pub fn run(&self, mut host_gone: impl FnMut() -> bool) -> Observed {
+    pub fn run(&self, host_gone: impl FnMut() -> bool) -> Observed {
+        self.run_then(host_gone, || {})
+    }
+
+    /// As [`Server::run`], calling `on_stop` once the loop has decided to end, for
+    /// whatever reason (the host is gone, or it said goodbye), before the
+    /// connection threads are joined: a thread wedged in the engine would keep
+    /// the join from returning.
+    pub fn run_then(
+        &self,
+        mut host_gone: impl FnMut() -> bool,
+        on_stop: impl FnOnce(),
+    ) -> Observed {
         let Some(listener) = self.listener.as_ref() else {
             return self.hub.observed();
         };
@@ -332,6 +344,7 @@ impl Server {
             }
         }
         stop.store(true, Ordering::Release);
+        on_stop();
         for h in threads {
             let _ = h.join();
         }

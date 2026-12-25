@@ -383,26 +383,17 @@ fn serve(role: Role, engine: Box<dyn OopEngine>) -> i32 {
         // marker: nothing was handled, and the lock goes with the process.
         return EXIT_FAILED;
     }
-    // The host is gone: the monitor ends once its connection threads have. A dump
-    // wedged in an engine would keep them (and so the process and its lock) for
-    // ever, and nothing else ends a monitor whose host died; so from that moment a
-    // watchdog stands. It ends the process, without a done marker (recovery reads
+    // The host is gone or said goodbye: the monitor ends once its connection threads
+    // have. A dump wedged in an engine would keep them (and so the process and its
+    // lock) for ever, and nothing else ends such a monitor; so from the moment the
+    // server decides to stop, a watchdog stands. It ends the process, without a done marker (recovery reads
     // that as a monitor that died), when the progress counter has not moved for
     // `WIND_DOWN_STALL`, or when `WIND_DOWN_CEILING` has passed whatever the
     // counter does. A dump that is slow but advancing is left to finish.
-    let armed = std::sync::atomic::AtomicBool::new(false);
-    let arm = || {
-        if !armed.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            crate::server::spawn_wind_down_watchdog(session.clone());
-        }
-    };
-    server.run(|| {
-        let gone = sys::host_gone(&role.env, role.host_pid);
-        if gone {
-            arm();
-        }
-        gone
-    });
+    server.run_then(
+        || sys::host_gone(&role.env, role.host_pid),
+        || crate::server::spawn_wind_down_watchdog(session.clone()),
+    );
     // Every connection thread is joined, so no write of this monitor is in flight:
     // the done marker is the last of them, and the lock goes after it.
     session.finish();
