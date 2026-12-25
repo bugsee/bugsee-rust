@@ -37,9 +37,11 @@ pub fn main() {
         match std::env::var(ENV_AS_HELPER).as_deref() {
             // What a monitor of another version does.
             Ok("exit4") => std::process::exit(4),
-            // What a program that is not a monitor does: runs on, says nothing.
+            // What a program that is not a monitor does: runs on, says nothing. Long
+            // enough for the host's deadline (3 s) and short enough not to outlive a
+            // host that was killed meanwhile by much.
             Ok("hang") => {
-                std::thread::sleep(Duration::from_secs(60));
+                std::thread::sleep(Duration::from_secs(15));
                 std::process::exit(0)
             }
             _ => std::process::exit(5),
@@ -127,6 +129,14 @@ mod proc_ {
             }
         }
     }
+}
+
+/// Whether the time from the fault to the process's end says anything about the
+/// crash path. Where the system takes seconds of its own to end a faulting process
+/// (Windows, with its error reporting, 5 to 7 s and varying), it does not, and the
+/// cases there check the reports alone.
+fn latency_is_comparable() -> bool {
+    cfg!(unix)
 }
 
 fn wait_until(what: &str, secs: u64, mut done: impl FnMut() -> bool) -> Result<(), String> {
@@ -446,6 +456,11 @@ fn run_child(kind: &str) -> ! {
             drop(guard);
             std::process::exit(0);
         }
+        // The fault comes from the thread started before the launch; where the
+        // process takes seconds to die, this thread just waits for it.
+        "segv_during_start" => loop {
+            std::thread::sleep(Duration::from_secs(60));
+        },
         other => panic!("unknown kind {other}"),
     }
     // Not reached when the fault kills the process.
@@ -676,12 +691,15 @@ fn crash_with_a_monitor(base: &Latencies) -> Result<(), String> {
         "    crash path: in-process {} ms, with a healthy monitor {} ms",
         base.in_process, latency
     );
-    expect(latency <= base.in_process + 1000, || {
-        format!(
-            "a healthy monitor made the crash path {latency} ms against {}",
-            base.in_process
-        )
-    })?;
+    expect(
+        !latency_is_comparable() || latency <= base.in_process + 1000,
+        || {
+            format!(
+                "a healthy monitor made the crash path {latency} ms against {}",
+                base.in_process
+            )
+        },
+    )?;
     expect_one_native_segv(&run.dir)
 }
 
@@ -730,9 +748,10 @@ fn crash_with_a_killed_monitor(base: &Latencies) -> Result<(), String> {
         "    crash path: in-process {} ms, monitor killed just before {} ms",
         base.in_process, latency
     );
-    expect(latency <= base.in_process + 1000, || {
-        format!("a dead monitor made the crash path {latency} ms")
-    })?;
+    expect(
+        !latency_is_comparable() || latency <= base.in_process + 1000,
+        || format!("a dead monitor made the crash path {latency} ms"),
+    )?;
     let_the_start_window_pass();
     expect_one_native_segv(&run.dir)
 }

@@ -94,9 +94,10 @@ to a crash report, never replace what the in-process handler writes.
   (about 35 ms to start and under 250 ms to stop in a debug build; a stop that has to end a
   stuck monitor takes up to about 5 s more): worth knowing for hosts
   that run many short-lived processes, such as command-line tools or one-process-per-request
-  scripts. A monitor that died moments after it started, followed by a crash of the
-  host within about three seconds, can put that crash's report off to a later launch
-  (recovery waits for the start reservation to expire); it is never lost. A forked child runs with the in-process handler only, and an early start
+  scripts. A monitor that died moments after it started, or a host that crashes while its
+  monitor is still starting, followed by a relaunch within about three seconds, can put that crash's
+  report off to a later launch (recovery waits for the start reservation to expire);
+  it is never lost. A forked child runs with the in-process handler only, and an early start
   (`start_early`) is covered in-process until `launch` starts the monitor.
 
 ## Crates
