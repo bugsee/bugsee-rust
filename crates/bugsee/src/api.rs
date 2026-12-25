@@ -551,18 +551,20 @@ impl Bugsee {
         }
 
         register_exit_flush(options.flush_at_exit);
-        // The monitor, now that the handler, the recorder and the panic hook are in:
-        // starting it can take seconds, none of which a crash is to wait out.
-        #[cfg(feature = "native")]
-        if let Some(p) = monitor_to_start {
-            finish_monitor(p);
-        }
         // Last, once the native handler and the panic hook are in place: a fault
         // inside the recovery pass is then recorded, with a stack, against THIS
         // session (the previous crash's evidence stays on disk and is retried,
         // attempt-counted). Run outside every lock: it can call the host's
         // `before_send` on a helper thread, and waits at most the launch budget.
         recovery_handle.recover_on_launch_path();
+        // The monitor, now that the handler, the recorder, the panic hook and the
+        // queuing of the last crash are in place: starting it can take seconds, and
+        // none of that is to delay them (a host that crashes again at once still
+        // gets the previous crash queued, and the handler covers the rest).
+        #[cfg(feature = "native")]
+        if let Some(p) = monitor_to_start {
+            finish_monitor(p);
+        }
 
         Ok(LaunchGuard { _private: () })
     }
@@ -850,7 +852,7 @@ impl Bugsee {
     /// flight (an HTTP call can outlast the 2 s) is abandoned and its report
     /// re-sent next launch. With an out-of-process monitor running, `stop` also
     /// says goodbye to it and waits for it to end: normally well under a
-    /// quarter of a second, at most about 5 s more (see [`MonitorMode`](crate::MonitorMode)).
+    /// quarter of a second, at most about 5 s more.
     /// It is not async-signal-safe and must not be called from a signal
     /// handler (use [`Bugsee::install_termination_flush`]). In a `fork` child
     /// it acts on that child's own recorder.

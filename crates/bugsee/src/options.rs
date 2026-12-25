@@ -625,6 +625,12 @@ impl LaunchOptions {
     /// What the monitor will be started with, for the C API's tests: the mode, the
     /// explicit path, the dump level and the cap.
     #[doc(hidden)]
+    pub fn __monitor_dir(&self) -> Option<&std::path::Path> {
+        self.monitor_dir.as_deref()
+    }
+
+    /// See [`__monitor_dir`](Self::__monitor_dir).
+    #[doc(hidden)]
     pub fn __monitor_settings(
         &self,
     ) -> (

@@ -441,6 +441,17 @@ impl BugseeOptions {
     }
 }
 
+/// The options of the plain launch entry points: the token, and where a C host
+/// has the monitor (next to this library) when its build can run one.
+fn plain_options(token: impl Into<String>) -> LaunchOptions {
+    let o = LaunchOptions::new(token.into());
+    #[cfg(feature = "out-of-process")]
+    if let Some(dir) = library_dir() {
+        return o.monitor_dir(dir);
+    }
+    o
+}
+
 /// Create an options handle for `app_token`, written to `*out`.
 ///
 /// `abi_version` must be the `BUGSEE_ABI_VERSION` the caller was built against;
@@ -1232,7 +1243,7 @@ pub unsafe extern "C" fn bugsee_launch(app_token: *const c_char) -> BugseeStatus
             Ok(t) => t,
             Err(status) => return status,
         };
-        launch_with_options(LaunchOptions::new(token))
+        launch_with_options(plain_options(token))
     })
 }
 
@@ -1253,7 +1264,7 @@ pub unsafe extern "C" fn bugsee_launch_with_endpoint(
             Ok(t) => t,
             Err(status) => return status,
         };
-        let mut options = LaunchOptions::new(token);
+        let mut options = plain_options(token);
         let endpoint = match unsafe { cstr_optional(endpoint, "endpoint") } {
             Ok(e) => e,
             Err(status) => return status,
@@ -2209,6 +2220,8 @@ mod tests {
             dir.canonicalize().unwrap(),
             exe.parent().unwrap().canonicalize().unwrap()
         );
+        // The plain entry points carry it into the options too.
+        assert_eq!(plain_options("t").__monitor_dir(), Some(dir.as_path()));
     }
 
     #[test]
