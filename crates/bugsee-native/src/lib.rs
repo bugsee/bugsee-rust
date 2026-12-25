@@ -1190,12 +1190,12 @@ mod imp {
         // Known limits. A host that leaves its handler by `siglongjmp` keeps the slot
         // it was running under until that thread pivots again at the same depth, or
         // exits: the ring is sized for that (8 slots), and once it is used up the
-        // handler runs where it was entered, as before. Signals left unblocked (a
-        // C library's reserved real-time signals, which it needs delivered at once:
-        // cancellation, the setuid broadcast, and on Android the runtime's and the
-        // debugger's), and the `abort()` of the SDK's own code (which unblocks
-        // `SIGABRT` itself), would still build their frame over the live one when
-        // handled `SA_ONSTACK`. Which threads pivot depends on the room left, not on
+        // handler runs where it was entered, as before. Signals left unblocked (on
+        // glibc and musl the C library's reserved real-time signals: cancellation
+        // and the setuid broadcast, whose handlers do not run on the alternate
+        // stack), and the `abort()` of the SDK's own code (which unblocks `SIGABRT`
+        // itself), would still build their frame over the live one when handled
+        // `SA_ONSTACK`. Which threads pivot depends on the room left, not on
         // who made the stack: any alternate stack with under 16 KiB left once the
         // kernel's frame is on it (Rust's 8 KiB, and where `SIGSTKSZ` is 16 KiB the
         // whole stack), while a larger one is not pivoted. A stack armed with
@@ -1307,10 +1307,14 @@ mod imp {
                     }
                 }
                 // Everything (see the entry pivot's note): a signal sent to the thread
-                // while the handler is on a pivot waits, whatever it is. Not the
-                // C library's reserved real-time signals (cancellation, the setuid
-                // broadcast, runtime profiling, timers): those are its to take.
+                // while the handler is on a pivot waits, whatever it is. Except, on
+                // glibc and musl, the C library's reserved real-time signals
+                // (cancellation, the setuid broadcast): those are its to take, and
+                // its handlers for them do not run on the alternate stack. On
+                // Android nothing is spared: the runtime's and the debugger's
+                // signals do run there, and their senders wait with a timeout.
                 libc::sigfillset(BLOCK_SET.0.get());
+                #[cfg(not(target_os = "android"))]
                 for sig in 32..libc::SIGRTMIN() {
                     libc::sigdelset(BLOCK_SET.0.get(), sig);
                 }
@@ -1848,8 +1852,8 @@ mod imp {
                 ensure_ring();
                 let slot = claim(usize::MAX - 1, 0x3000);
                 assert_ne!(slot, NONE);
-                struct Out(usize, usize, bool, bool);
-                let mut out = Out(0, 0, false, false);
+                struct Out(usize, usize, bool, bool, bool);
+                let mut out = Out(0, 0, false, false, false);
                 unsafe extern "C" fn body(
                     _sig: libc::c_int,
                     _info: *mut libc::siginfo_t,
@@ -1860,6 +1864,12 @@ mod imp {
                     let here = 0u8;
                     out.0 = core::ptr::addr_of!(here) as usize;
                     out.1 = on_host_stack(|| {
+                        // The host sees the mask the handler was entered with.
+                        let mut seen: libc::sigset_t = core::mem::zeroed();
+                        set_mask(libc::SIG_BLOCK, core::ptr::null(), &mut seen);
+                        out.4 = [libc::SIGSEGV, libc::SIGBUS, libc::SIGABRT, libc::SIGILL]
+                            .iter()
+                            .all(|&sig| libc::sigismember(&seen, sig) == 0);
                         let there = 0u8;
                         core::ptr::addr_of!(there) as usize
                     });
@@ -1891,6 +1901,10 @@ mod imp {
                 // The hop lands just below the caller's frame, on the test's own stack.
                 assert!(origin.abs_diff(out.1) < 64 * 1024);
                 assert!(out.3, "the fault signals and SIGABRT blocked on the pivot");
+                assert!(
+                    out.4,
+                    "the entry mask (nothing blocked here) in the host's hop"
+                );
                 assert_eq!(SLOTS[slot].owner.load(Ordering::Acquire), 0, "given back");
             }
         }
