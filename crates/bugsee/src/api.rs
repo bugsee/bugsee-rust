@@ -360,9 +360,12 @@ impl Bugsee {
                 );
             }
             // Windows keeps one set of hooks per process, so a second install fails
-            // while the early one is in place: take the early handler out first.
+            // while another is in place: take the early handler out first, and a
+            // previous launch's (with its monitor, which then ends before its
+            // session does; installing would otherwise start a second monitor only
+            // to throw it away).
             #[cfg(windows)]
-            if launching.took_early {
+            if launching.took_early || NATIVE.lock().is_some() {
                 drop(NATIVE.lock().take());
             }
             if !none && persistent {
@@ -740,7 +743,10 @@ impl Bugsee {
     /// wedged), the marker is deliberately left, so the session is recovered
     /// rather than lost. The uploader does not gate the marker: an upload in
     /// flight (an HTTP call can outlast the 2 s) is abandoned and its report
-    /// re-sent next launch. It is not async-signal-safe and must not be called from a signal
+    /// re-sent next launch. With an out-of-process monitor running, `stop` also
+    /// says goodbye to it and waits for it to end: normally about a tenth of a
+    /// second, at most about 3 s more (see [`MonitorMode`](crate::MonitorMode)).
+    /// It is not async-signal-safe and must not be called from a signal
     /// handler (use [`Bugsee::install_termination_flush`]). In a `fork` child
     /// it acts on that child's own recorder.
     pub fn stop() {
@@ -802,7 +808,8 @@ impl Bugsee {
     /// result: `true` if every report was delivered. `false` is not a loss —
     /// undelivered reports stay in the durable queue for the next launch (in
     /// disk mode) — and also covers "not launched". Idempotent. Worst-case time is
-    /// `timeout` plus about 4 s (the two 2 s acknowledgement bounds on `stop`).
+    /// `timeout` plus about 4 s (the two 2 s acknowledgement bounds on `stop`), and
+    /// up to about 3 s more while an out-of-process monitor is ended.
     pub fn shutdown(timeout: Duration) -> bool {
         let flushed = Self::flush(timeout);
         Self::stop();
@@ -852,7 +859,7 @@ impl Bugsee {
     /// Idempotent; a second call only updates `timeout`. Works before `launch`
     /// (it flushes nothing until there is something to flush). Choose `timeout`
     /// below your orchestrator's grace period (Kubernetes defaults to 30 s) by
-    /// at least the ~4 s stop bounds.
+    /// at least the ~4 s stop bounds (about 7 s with an out-of-process monitor).
     pub fn install_termination_flush(timeout: Duration) -> io::Result<()> {
         crate::termination::install(timeout)
     }

@@ -82,6 +82,9 @@ pub struct MonitorHost {
     /// A monitor that survived a kill is still held: waited for briefly from then
     /// on, so that a tick does not block its caller for the full wait every time.
     stuck: AtomicBool,
+    /// [`shutdown`](MonitorHost::shutdown) was called: no restart is begun, and one
+    /// that finishes after it is ended at once.
+    closing: AtomicBool,
     owner_pid: u32,
 }
 
@@ -168,6 +171,7 @@ impl MonitorHost {
             budget: Mutex::new(RespawnBudget::new()),
             respawning: Mutex::new(()),
             stuck: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
             owner_pid: std::process::id(),
         })
     }
@@ -264,6 +268,9 @@ impl MonitorHost {
         if !self.owner() {
             return Tick::NotOwner;
         }
+        if self.closing.load(Ordering::Acquire) {
+            return Tick::Down;
+        }
         let running = self
             .process
             .lock()
@@ -318,6 +325,9 @@ impl MonitorHost {
             self.stuck.store(false, Ordering::Release);
             crate::sys::remove_endpoint(old.endpoint());
         }
+        if self.closing.load(Ordering::Acquire) {
+            return Tick::Down;
+        }
         if !self
             .budget
             .lock()
@@ -328,7 +338,9 @@ impl MonitorHost {
         }
         match start_one(&self.spawn, &self.link_opts) {
             Ok((process, link)) => {
-                if self.sink.publish(link).is_err() {
+                // The host began to stop while this one was starting: it was not
+                // told, and must not outlive the stop.
+                if self.closing.load(Ordering::Acquire) || self.sink.publish(link).is_err() {
                     let mut p = process;
                     p.kill();
                     p.wait_timeout(Duration::from_secs(2));
@@ -337,6 +349,21 @@ impl MonitorHost {
                     return Tick::Down;
                 }
                 *self.process.lock().unwrap_or_else(|e| e.into_inner()) = Some(process);
+                // `shutdown` may have looked for a process between the check above
+                // and the store: one of the two sees the other, so none is left.
+                if self.closing.load(Ordering::Acquire) {
+                    let taken = self
+                        .process
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(mut p) = taken {
+                        p.kill();
+                        p.wait_timeout(Duration::from_secs(2));
+                        crate::sys::remove_endpoint(p.endpoint());
+                    }
+                    return Tick::Down;
+                }
                 Tick::Restarted
             }
             Err(_) => Tick::Down,
@@ -344,11 +371,15 @@ impl MonitorHost {
     }
 
     /// The host is ending normally: say goodbye, then let the monitor finish.
-    /// Returns whether the monitor was told. Does nothing in a fork child.
-    pub fn shutdown(self, grace: Duration) -> bool {
+    /// Returns whether the monitor was told. Does nothing in a fork child. From
+    /// the first call no restart is begun (another thread's `tick` may still be
+    /// finishing one; what it started is ended when it completes), and the call
+    /// may be made while that `tick` runs.
+    pub fn shutdown(&self, grace: Duration) -> bool {
         if !self.owner() {
             return false;
         }
+        self.closing.store(true, Ordering::Release);
         let told = self.sink.current().is_some_and(Link::goodbye);
         if let Some(p) = self
             .process

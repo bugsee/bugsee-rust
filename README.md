@@ -91,9 +91,12 @@ to a crash report, never replace what the in-process handler writes.
   `PATH`, never in the current directory). A missing, non-executable or
   other-version file means the in-process handler.
 - **Cost.** One extra process per launch, started by `launch` and ended by `stop`
-  (about 35 ms to start and 100 ms to stop in a debug build): worth knowing for hosts
+  (about 35 ms to start and 100 ms to stop in a debug build; a stop that has to end a
+  stuck monitor takes up to about 3 s more): worth knowing for hosts
   that run many short-lived processes, such as command-line tools or one-process-per-request
-  scripts. A forked child runs with the in-process handler only, and an early start
+  scripts. A monitor that died moments after it started, followed by a crash of the
+  host within about three seconds, can put that crash's report off to a later launch
+  (recovery waits for the start reservation to expire); it is never lost. A forked child runs with the in-process handler only, and an early start
   (`start_early`) is covered in-process until `launch` starts the monitor.
 
 ## Crates

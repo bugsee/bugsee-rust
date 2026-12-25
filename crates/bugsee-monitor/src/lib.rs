@@ -72,8 +72,8 @@ pub mod testing;
 
 pub use budget::RespawnBudget;
 pub use engine::{
-    run_capped, CappedFile, DumpDest, DumpOutcome, DumpRequest, DumpSizeCap, EngineError,
-    NoProgress, NoopEngine, OopEngine, Progress, DEFAULT_DUMP_SIZE_CAP, DUMP_ENGINE_AVAILABLE,
+    dump_engine_available, run_capped, CappedFile, DumpDest, DumpOutcome, DumpRequest, DumpSizeCap,
+    EngineError, NoProgress, NoopEngine, OopEngine, Progress, DEFAULT_DUMP_SIZE_CAP,
 };
 pub use handshake::{DumpResult, EngineHandler, OpenError, Session, WriteError};
 pub use host::{MonitorHost, StartError, Tick};

@@ -614,13 +614,16 @@ BugseeStatus bugsee_options_set_monitor_path(BugseeOptions *options, const char 
 
 /*
  The crash dump level (default `BUGSEE_DUMP_LEVEL_MINIMAL`): `OFF`, `MINIMAL`
- or `STACKS`. `OFF` is today's evidence only; `MINIMAL` adds every thread's
- frames, thread names, the exception record, the module list and the crashed
- thread's registers, with nothing from memory uploaded; `STACKS` adds a small
+ or `STACKS`. `OFF` is today's evidence only; `MINIMAL` is meant to add every
+ thread's frames, thread names, the exception record, the module list and the
+ crashed thread's registers, with nothing from memory uploaded; `STACKS` a small
  dump with stack memory and all registers, capped at 2 MiB (see
  `bugsee_options_set_dump_size_cap`), which is uploaded and cannot be redacted.
- A full-memory dump is never offered. The level is also given to the monitor,
- which writes nothing at `OFF`. `INVALID_ARGUMENT` for any other value.
+ A full-memory dump is never offered. **Nothing writes either of those yet**:
+ the in-process handler writes a marker and the monitor has only a no-op dump
+ engine, so for now the level decides only what a dump that a crash-writer
+ process left is attached to the report (at `STACKS`), and is handed to the
+ monitor, which runs no engine at `OFF`. `INVALID_ARGUMENT` for any other value.
 
  # Safety
  `options` must be a live handle from `bugsee_options_new` that no other
@@ -652,6 +655,22 @@ BugseeStatus bugsee_options_set_dump_size_cap(BugseeOptions *options, uint64_t b
  `INVALID_ARGUMENT`).
  */
 BugseeStatus bugsee_crash_backend(int32_t *out_backend);
+
+/*
+ Why no monitor runs, as a UTF-8 string written to `buf` (at most `cap - 1` bytes
+ and a terminating NUL), for hosts that asked for one and want to know why they
+ did not get it (the monitor executable was not found, is of another version,
+ the target cannot run it, and so on). The text is for logs, not for display, and
+ its wording may change. Returns the length of the whole text in bytes, not
+ counting the NUL, so a result of `cap` or more means it was cut: call again with
+ a larger buffer, or with `buf` NULL and `cap` 0 to ask for the length alone.
+ Returns 0, and writes an empty string, when the SDK is not launched, when a
+ monitor runs, or when none was asked for (`BUGSEE_MONITOR_IN_PROCESS`).
+
+ # Safety
+ `buf` must be NULL or valid for writes of `cap` bytes.
+ */
+size_t bugsee_crash_backend_reason(char *buf, size_t cap);
 
 /*
  Launch the SDK with the settings in `options`. The handle is only read, not
@@ -828,7 +847,8 @@ BugseeStatus bugsee_flush(uint32_t timeout_ms);
  `TIMEOUT` if not (undelivered reports stay in the durable queue for the next
  launch in disk mode; the SDK is stopped either way), or `NOT_LAUNCHED` (an
  early start (`bugsee_start_early`) that no launch took over is ended too).
- Worst-case blocking time is `timeout_ms` plus about 4 seconds.
+ Worst-case blocking time is `timeout_ms` plus about 4 seconds, and up to about
+ 3 seconds more while an out-of-process monitor is ended.
  */
 BugseeStatus bugsee_shutdown(uint32_t timeout_ms);
 

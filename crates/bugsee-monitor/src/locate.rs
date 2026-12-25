@@ -215,28 +215,10 @@ mod tests {
     }
 
     #[test]
-    fn neither_the_current_directory_nor_path_is_searched() {
-        // A file of the right name sits in the current directory, and its
-        // directory is on PATH too: neither makes it a candidate, because the
-        // lookup takes only the places it is given.
-        let d = tmp("unsafe");
-        let _ = file(&d, helper_file_name(), true);
-        let cwd = std::env::current_dir().unwrap();
-        let _ = cwd; // the test must not change the process's directory
-        let other = tmp("unsafe-host");
-        let exe = file(&other, "host", true);
-        assert_eq!(locate_in(None, None, Some(&exe), None), None);
+    fn a_bare_name_is_never_resolved_through_path() {
+        // `sh` is on PATH on every Unix, and nowhere in the current directory.
+        assert_eq!(locate_in(Some(Path::new("sh")), None, None, None), None);
         assert_eq!(locate_in(None, None, None, None), None);
-        // A bare name as the explicit path or the override is made absolute
-        // against the current directory and then must exist there as a file: it
-        // is never looked up on PATH.
-        assert_eq!(
-            locate_in(Some(Path::new("sh")), None, None, None),
-            None,
-            "a bare name must not be resolved through PATH"
-        );
-        let _ = fs::remove_dir_all(&d);
-        let _ = fs::remove_dir_all(&other);
     }
 
     #[cfg(unix)]

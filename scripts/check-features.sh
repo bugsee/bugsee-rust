@@ -54,5 +54,9 @@ done
 # The monitor's own tests, and the facade tests that launch the SDK with it, die for
 # real and recover, run in the workspace test job (`bugsee-monitor` carries them: it
 # owns the executable they run). The C API's setters are checked with it compiled in.
-echo "=== test: bugsee-ffi --features out-of-process"
+# The default library (what is shipped) has no monitor: its setters say UNSUPPORTED.
+# Workspace runs unify the monitor tests' features into every crate, so it is run
+# on its own here.
+echo "=== test: bugsee-ffi (default features) and with out-of-process"
+cargo test -p bugsee-ffi --lib
 cargo test -p bugsee-ffi --features out-of-process --lib

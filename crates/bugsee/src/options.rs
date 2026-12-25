@@ -601,7 +601,8 @@ impl LaunchOptions {
     /// directory of the host's own executable. A host that embeds the SDK as a
     /// shared library (an interpreter) ships `bugsee-monitor` next to the library
     /// and names that directory here; the C API fills it in with the library's
-    /// own directory when the host does not set it. A relative path is ignored.
+    /// own directory when the host sets no [`monitor_path`](Self::monitor_path). A
+    /// relative path is ignored.
     pub fn monitor_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.monitor_dir = Some(dir.into());
         self
@@ -614,6 +615,25 @@ impl LaunchOptions {
     pub fn dump_size_cap(mut self, bytes: u64) -> Self {
         self.dump_size_cap = Some(bytes);
         self
+    }
+
+    /// What the monitor will be started with, for the C API's tests: the mode, the
+    /// explicit path, the dump level and the cap.
+    #[doc(hidden)]
+    pub fn __monitor_settings(
+        &self,
+    ) -> (
+        MonitorMode,
+        Option<&std::path::Path>,
+        DumpLevel,
+        Option<u64>,
+    ) {
+        (
+            self.monitor_mode,
+            self.monitor_path.as_deref(),
+            self.dump_level,
+            self.dump_size_cap,
+        )
     }
 
     #[doc(hidden)]

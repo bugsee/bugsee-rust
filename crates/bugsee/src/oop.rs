@@ -131,9 +131,7 @@ pub(super) mod on {
     use std::thread::JoinHandle;
     use std::time::Duration;
 
-    use bugsee_monitor::{
-        LaunchModel, LinkOptions, MonitorHost, SpawnOptions, Tick, DUMP_ENGINE_AVAILABLE,
-    };
+    use bugsee_monitor::{LaunchModel, LinkOptions, MonitorHost, SpawnOptions, Tick};
 
     use super::*;
 
@@ -147,15 +145,17 @@ pub(super) mod on {
     /// How often the monitor is checked, and a heartbeat sent.
     const TICK: Duration = Duration::from_secs(1);
 
-    /// How long a clean stop gives the monitor to finish after the goodbye.
-    const STOP_GRACE: Duration = Duration::from_secs(2);
+    /// How long a clean stop gives the monitor to finish after the goodbye, and
+    /// how long it waits for the keeping thread (which may be in the middle of a
+    /// restart) before leaving it to end by itself.
+    const STOP_GRACE: Duration = Duration::from_secs(1);
 
     /// A running monitor and the thread that keeps it alive. Dropping it says
     /// goodbye and waits for the monitor to end, so it must be dropped before
     /// the session's directory is removed (the monitor holds a lock file in it).
     pub(crate) struct MonitorGuard {
         host: Option<Arc<MonitorHost>>,
-        stop: Arc<(Mutex<bool>, Condvar)>,
+        stop: Option<Arc<(Mutex<bool>, Condvar)>>,
         ticker: Option<JoinHandle<()>>,
         owner_pid: u32,
     }
@@ -172,21 +172,35 @@ pub(super) mod on {
                 // A fork child holds a copy of its parent's guard: the monitor, its
                 // connection and the thread belong to the parent. Say nothing to
                 // the monitor, join nothing (the thread does not exist here) and
-                // close nothing (the descriptors may have been reused).
+                // close or destroy nothing (descriptors may have been reused, and
+                // the parent's thread may have been waiting on the condition
+                // variable at the moment of the fork).
                 std::mem::forget(self.host.take());
+                std::mem::forget(self.stop.take());
                 std::mem::forget(self.ticker.take());
                 return;
             }
-            {
-                let (flag, cv) = &*self.stop;
+            if let Some(stop) = &self.stop {
+                let (flag, cv) = &**stop;
                 *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
                 cv.notify_all();
             }
-            if let Some(t) = self.ticker.take() {
-                let _ = t.join();
-            }
-            if let Some(host) = self.host.take().and_then(|h| Arc::try_unwrap(h).ok()) {
+            // The goodbye and the wait for the monitor come first and do not wait
+            // for the keeping thread: it may be inside a restart that takes seconds,
+            // and `shutdown` stops it beginning another and ends one it finishes.
+            if let Some(host) = &self.host {
                 host.shutdown(STOP_GRACE);
+            }
+            if let Some(t) = self.ticker.take() {
+                let end = std::time::Instant::now() + STOP_GRACE;
+                while !t.is_finished() && std::time::Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // One still busy is detached: it holds its own handle on the host
+                // and ends when its restart returns.
+                if t.is_finished() {
+                    let _ = t.join();
+                }
             }
         }
     }
@@ -243,7 +257,7 @@ pub(super) mod on {
             // Auto starts a monitor only when it can be expected to help, and
             // otherwise costs nothing: no probe of the disk beyond the lookup, no
             // process. Each reason is a plain fact for the status.
-            if !DUMP_ENGINE_AVAILABLE && !req.auto_without_engine {
+            if !bugsee_monitor::dump_engine_available() && !req.auto_without_engine {
                 return fell_back(config, "the monitor has no dump engine yet".into());
             }
             if req.dump_level == DumpLevel::Off {
@@ -262,7 +276,7 @@ pub(super) mod on {
             );
         };
         let mut link = LinkOptions::default();
-        if !DUMP_ENGINE_AVAILABLE {
+        if !bugsee_monitor::dump_engine_available() {
             link.ack_timeout = NOOP_ENGINE_ACK;
         }
         let host = match MonitorHost::start(spawn, link) {
@@ -281,7 +295,7 @@ pub(super) mod on {
             config,
             guard: Some(MonitorGuard {
                 host: Some(host),
-                stop,
+                stop: Some(stop),
                 ticker,
                 owner_pid: std::process::id(),
             }),
@@ -324,8 +338,8 @@ pub(super) mod on {
                 static WARNED: AtomicBool = AtomicBool::new(false);
                 bugsee_core::util::warn_once(
                     &WARNED,
-                    "the out-of-process monitor stopped and is not being restarted; crashes are \
-                     recorded by the in-process handler alone",
+                    "the out-of-process monitor is not running (it is restarted within a budget); \
+                     until it is, crashes are recorded by the in-process handler alone",
                 );
             } else {
                 host.heartbeat(0, 0, 0);

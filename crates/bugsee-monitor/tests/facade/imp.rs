@@ -253,6 +253,11 @@ fn c_launch(dir: &str) {
         let mut backend = 0;
         assert_eq!(bugsee_ffi::bugsee_crash_backend(&mut backend), ok);
         println!("C_BACKEND={backend}");
+        let mut text = [0u8; 256];
+        let n = bugsee_ffi::bugsee_crash_backend_reason(text.as_mut_ptr().cast(), text.len());
+        assert!(n < text.len(), "the reason fits");
+        let reason = std::str::from_utf8(&text[..n]).expect("a UTF-8 reason");
+        println!("C_REASON={reason}");
     }
 }
 
@@ -310,6 +315,23 @@ fn run_child(kind: &str) -> ! {
             std::thread::sleep(Duration::from_millis(300));
             mark_fault();
             fault_null();
+        }
+        "clean_after_kill" => {
+            // The monitor dies, its keeper restarts it (or is in the middle of
+            // doing so), and the stop that follows must end whatever runs.
+            proc_::kill(monitor_pid.expect("a monitor"));
+            std::thread::sleep(Duration::from_millis(1300));
+            println!(
+                "RESTARTED pid={}",
+                Bugsee::crash_backend()
+                    .and_then(|s| s.monitor_pid)
+                    .map_or("none".to_string(), |p| p.to_string())
+            );
+            let stop_began = Instant::now();
+            Bugsee::stop();
+            println!("STOP_MS={}", stop_began.elapsed().as_millis());
+            drop(guard);
+            std::process::exit(0);
         }
         "clean" => {
             let stop_began = Instant::now();
@@ -802,6 +824,27 @@ fn a_clean_stop_ends_the_monitor_and_leaves_nothing() -> Result<(), String> {
     })
 }
 
+fn a_stop_after_the_monitor_died_ends_the_restarted_one() -> Result<(), String> {
+    let run = host("clean-killed", "clean_after_kill", "binary", "bin", &[]);
+    expect(run.out.status.success(), || {
+        format!("{}\n{}", run.stdout(), run.stderr())
+    })?;
+    let first = run.monitor_pid("LAUNCHED").ok_or("no pid")?;
+    gone(first)?;
+    let second: Option<u32> = run.field("RESTARTED", "pid").and_then(|p| p.parse().ok());
+    let second =
+        second.ok_or_else(|| format!("the monitor was not restarted: {}", run.stdout()))?;
+    gone(second)?;
+    let stop_ms: u128 = run
+        .field("STOP_MS", "STOP_MS")
+        .and_then(|p| p.parse().ok())
+        .ok_or("no stop time")?;
+    expect(stop_ms < 4000, || format!("stop took {stop_ms} ms"))?;
+    expect(recover(&run.dir).is_empty(), || {
+        "a clean stop reported a crash".into()
+    })
+}
+
 #[cfg(unix)]
 fn a_fork_child_leaves_the_parents_monitor_alone() -> Result<(), String> {
     let run = host("fork", "fork", "binary", "bin", &[]);
@@ -857,11 +900,21 @@ fn the_c_api_chooses_and_reports_the_monitor() -> Result<(), String> {
     );
     died_of_a_signal_or_fault(&run)?;
     expect(run.stdout().contains("C_BACKEND=1"), || run.stdout())?;
+    expect(
+        run.stdout()
+            .contains("C_REASON=the monitor executable was not found"),
+        || format!("the reason is available to a C host: {}", run.stdout()),
+    )?;
     expect_one_native_segv(&run.dir)?;
     // The default (Auto) starts nothing until an engine exists.
     let run = host("c-api-auto", "segv", "auto", "bin", &[(ENV_VIA_C, "1")]);
     died_of_a_signal_or_fault(&run)?;
     expect(run.stdout().contains("C_BACKEND=1"), || run.stdout())?;
+    expect(
+        run.stdout()
+            .contains("C_REASON=the monitor has no dump engine yet"),
+        || run.stdout(),
+    )?;
     expect_one_native_segv(&run.dir)
 }
 
@@ -929,6 +982,10 @@ pub fn run_parent() -> ! {
     report(
         "the_c_api_chooses_and_reports_the_monitor",
         the_c_api_chooses_and_reports_the_monitor(),
+    );
+    report(
+        "a_stop_after_the_monitor_died_ends_the_restarted_one",
+        a_stop_after_the_monitor_died_ends_the_restarted_one(),
     );
     #[cfg(unix)]
     report(

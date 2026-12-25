@@ -965,13 +965,16 @@ pub unsafe extern "C" fn bugsee_options_set_monitor_path(
 }
 
 /// The crash dump level (default `BUGSEE_DUMP_LEVEL_MINIMAL`): `OFF`, `MINIMAL`
-/// or `STACKS`. `OFF` is today's evidence only; `MINIMAL` adds every thread's
-/// frames, thread names, the exception record, the module list and the crashed
-/// thread's registers, with nothing from memory uploaded; `STACKS` adds a small
+/// or `STACKS`. `OFF` is today's evidence only; `MINIMAL` is meant to add every
+/// thread's frames, thread names, the exception record, the module list and the
+/// crashed thread's registers, with nothing from memory uploaded; `STACKS` a small
 /// dump with stack memory and all registers, capped at 2 MiB (see
 /// `bugsee_options_set_dump_size_cap`), which is uploaded and cannot be redacted.
-/// A full-memory dump is never offered. The level is also given to the monitor,
-/// which writes nothing at `OFF`. `INVALID_ARGUMENT` for any other value.
+/// A full-memory dump is never offered. **Nothing writes either of those yet**:
+/// the in-process handler writes a marker and the monitor has only a no-op dump
+/// engine, so for now the level decides only what a dump that a crash-writer
+/// process left is attached to the report (at `STACKS`), and is handed to the
+/// monitor, which runs no engine at `OFF`. `INVALID_ARGUMENT` for any other value.
 ///
 /// # Safety
 /// `options` must be a live handle from `bugsee_options_new` that no other
@@ -1042,6 +1045,46 @@ pub unsafe extern "C" fn bugsee_crash_backend(out_backend: *mut i32) -> BugseeSt
     })
 }
 
+/// Why no monitor runs, as a UTF-8 string written to `buf` (at most `cap - 1` bytes
+/// and a terminating NUL), for hosts that asked for one and want to know why they
+/// did not get it (the monitor executable was not found, is of another version,
+/// the target cannot run it, and so on). The text is for logs, not for display, and
+/// its wording may change. Returns the length of the whole text in bytes, not
+/// counting the NUL, so a result of `cap` or more means it was cut: call again with
+/// a larger buffer, or with `buf` NULL and `cap` 0 to ask for the length alone.
+/// Returns 0, and writes an empty string, when the SDK is not launched, when a
+/// monitor runs, or when none was asked for (`BUGSEE_MONITOR_IN_PROCESS`).
+///
+/// # Safety
+/// `buf` must be NULL or valid for writes of `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_crash_backend_reason(buf: *mut c_char, cap: usize) -> usize {
+    let text = bugsee::guard(|| {
+        Bugsee::crash_backend()
+            .and_then(|s| s.fallback_reason)
+            .unwrap_or_default()
+    })
+    .map(|mut t| {
+        t.retain(|c| c != '\0');
+        t
+    })
+    .unwrap_or_default();
+    let bytes = text.as_bytes();
+    if !buf.is_null() && cap > 0 {
+        // Cut at a character boundary, so the host never gets half a character.
+        let mut n = bytes.len().min(cap - 1);
+        while n > 0 && !text.is_char_boundary(n) {
+            n -= 1;
+        }
+        // SAFETY: `n + 1 <= cap`, and the caller promised `cap` writable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), n);
+            *buf.add(n) = 0;
+        }
+    }
+    bytes.len()
+}
+
 /// The directory of the loaded library (or of the executable, when the SDK is
 /// linked statically), where a packager puts `bugsee-monitor`.
 #[cfg(all(feature = "out-of-process", unix))]
@@ -1063,6 +1106,12 @@ fn library_dir() -> Option<PathBuf> {
     // the current directory, which is not to be trusted.
     path.is_absolute()
         .then(|| path.parent().map(PathBuf::from))?
+}
+
+/// A target with neither: nowhere to look.
+#[cfg(all(feature = "out-of-process", not(any(unix, windows))))]
+fn library_dir() -> Option<PathBuf> {
+    None
 }
 
 #[cfg(all(feature = "out-of-process", windows))]
@@ -1471,7 +1520,8 @@ pub extern "C" fn bugsee_flush(timeout_ms: u32) -> BugseeStatus {
 /// `TIMEOUT` if not (undelivered reports stay in the durable queue for the next
 /// launch in disk mode; the SDK is stopped either way), or `NOT_LAUNCHED` (an
 /// early start (`bugsee_start_early`) that no launch took over is ended too).
-/// Worst-case blocking time is `timeout_ms` plus about 4 seconds.
+/// Worst-case blocking time is `timeout_ms` plus about 4 seconds, and up to about
+/// 3 seconds more while an out-of-process monitor is ended.
 #[no_mangle]
 pub extern "C" fn bugsee_shutdown(timeout_ms: u32) -> BugseeStatus {
     guarded(|| {
@@ -2220,8 +2270,39 @@ mod tests {
                 bugsee_options_set_dump_level(std::ptr::null_mut(), 1),
                 BugseeStatus::InvalidArgument
             );
-            // The values reach the Rust options without panicking.
-            let _ = opts(handle).to_launch_options();
+            // The values reach the Rust options the monitor is started from.
+            assert_eq!(
+                bugsee_options_set_monitor_path(handle, c"/opt/m/bugsee-monitor".as_ptr()),
+                BugseeStatus::Ok
+            );
+            assert_eq!(
+                bugsee_options_set_dump_level(handle, BUGSEE_DUMP_LEVEL_STACKS),
+                BugseeStatus::Ok
+            );
+            let launch = opts(handle).to_launch_options();
+            let (_mode, path, level, cap) = launch.__monitor_settings();
+            assert_eq!(path, Some(std::path::Path::new("/opt/m/bugsee-monitor")));
+            assert_eq!(level, bugsee::DumpLevel::Stacks);
+            assert_eq!(cap, Some(4096));
+            for (c, want) in [
+                (BUGSEE_DUMP_LEVEL_OFF, bugsee::DumpLevel::Off),
+                (BUGSEE_DUMP_LEVEL_MINIMAL, bugsee::DumpLevel::Minimal),
+                (BUGSEE_DUMP_LEVEL_STACKS, bugsee::DumpLevel::Stacks),
+            ] {
+                assert_eq!(bugsee_options_set_dump_level(handle, c), BugseeStatus::Ok);
+                assert_eq!(
+                    opts(handle).to_launch_options().__monitor_settings().2,
+                    want
+                );
+            }
+            assert_eq!(
+                bugsee_options_set_monitor_mode(handle, BUGSEE_MONITOR_IN_PROCESS),
+                BugseeStatus::Ok
+            );
+            assert_eq!(
+                opts(handle).to_launch_options().__monitor_settings().0,
+                bugsee::MonitorMode::InProcess
+            );
             bugsee_options_free(handle);
         }
         // The constants are part of the ABI: pin them.
@@ -2258,6 +2339,17 @@ mod tests {
         assert_eq!(
             unsafe { bugsee_crash_backend(std::ptr::null_mut()) },
             BugseeStatus::InvalidArgument
+        );
+        // No reason before launch: length 0, an empty string, NULL tolerated.
+        let mut buf = [0x7fu8; 8];
+        assert_eq!(
+            unsafe { bugsee_crash_backend_reason(buf.as_mut_ptr().cast(), buf.len()) },
+            0
+        );
+        assert_eq!(buf[0], 0);
+        assert_eq!(
+            unsafe { bugsee_crash_backend_reason(std::ptr::null_mut(), 0) },
+            0
         );
     }
 
