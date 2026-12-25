@@ -1114,11 +1114,12 @@ pub unsafe extern "C" fn bugsee_crash_backend_reason(buf: *mut c_char, cap: usiz
     bytes.len()
 }
 
-/// Whether `addr` lies in the main program rather than in a shared library. glibc
-/// and musl tell a statically linked host's code only by the name the process was
-/// started with (`argv[0]`), which whoever started it chose, so the loader's answer
-/// is not used for it: the first object `dl_iterate_phdr` reports, the one with no
-/// name, is the main program.
+/// Whether `addr` lies in the main program rather than in a shared library. For
+/// the main program the loader reports a name the process was started with
+/// (`argv[0]` on glibc, which whoever started it chose; a path of the loader's own
+/// on musl), so that answer is not used for it. The main program is the object
+/// whose program headers are the ones the kernel gave the process (`AT_PHDR`),
+/// whatever its name.
 #[cfg(all(feature = "out-of-process", target_os = "linux"))]
 fn address_is_in_main_program(addr: usize) -> bool {
     struct Search {
@@ -1140,8 +1141,9 @@ fn address_is_in_main_program(addr: usize) -> bool {
             }
             let start = (info.dlpi_addr as usize).wrapping_add(ph.p_vaddr as usize);
             if search.addr >= start && search.addr - start < ph.p_memsz as usize {
-                // SAFETY: `dlpi_name` is a NUL-terminated string (or NULL).
-                search.in_main = info.dlpi_name.is_null() || unsafe { *info.dlpi_name } == 0;
+                // SAFETY: `getauxval` only reads the process's auxiliary vector.
+                let main_phdr = unsafe { libc::getauxval(libc::AT_PHDR) } as usize;
+                search.in_main = info.dlpi_phdr as usize == main_phdr;
                 return 1;
             }
         }

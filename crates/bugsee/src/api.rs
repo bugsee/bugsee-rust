@@ -773,10 +773,13 @@ impl Bugsee {
 
     /// Which crash handler the current launch runs, or `None` before `launch`.
     ///
-    /// The in-process handler is installed in every case; this says whether a
-    /// monitor process runs beside it and, when none does, why (see
-    /// [`MonitorMode`](crate::MonitorMode)). In a `fork` child it describes the child:
-    /// the in-process handler only.
+    /// Where native capture is on, the in-process handler is installed in every
+    /// mode; this says whether a monitor process runs beside it and, when none does,
+    /// why (see [`MonitorMode`](crate::MonitorMode)).
+    /// [`CrashBackend::NotInstalled`] means there is no native handler at all (native
+    /// capture is off for this launch, or could not be installed). In a `fork`
+    /// child it describes the child: the in-process handler only, or none where the
+    /// child runs in memory.
     pub fn crash_backend() -> Option<CrashBackendStatus> {
         check_fork();
         RECORDER.lock().as_ref()?;
