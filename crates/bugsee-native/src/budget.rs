@@ -121,9 +121,10 @@ impl Watchdog {
             {
                 libc::pthread_sigmask(libc::SIG_UNBLOCK, &alarm, core::ptr::null_mut());
             }
-            // Put the host's timer back exactly.
-            libc::setitimer(ITIMER_REAL as _, &self.timer, core::ptr::null_mut());
+            // The host's disposition first, then its timer back exactly: a timer
+            // with little time left must not fire while the default is in place.
             libc::sigaction(libc::SIGALRM, &self.previous, core::ptr::null_mut());
+            libc::setitimer(ITIMER_REAL as _, &self.timer, core::ptr::null_mut());
             if self.consumed {
                 // SIGALRM is still blocked here, so this stays pending and is
                 // delivered to the host's handler once the mask is restored:
