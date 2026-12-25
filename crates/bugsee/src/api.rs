@@ -75,6 +75,39 @@ struct NativeArmed {
     monitor: Option<crate::oop::MonitorGuard>,
     /// Why no monitor runs (see [`CrashBackendStatus`]).
     reason: Option<String>,
+    /// Names the launch that is to start a monitor into this value (see
+    /// [`finish_monitor`]); 0 for one that is not.
+    token: u64,
+}
+
+/// A monitor a launch has prepared and not yet started, and whom to give it to.
+#[cfg(feature = "native")]
+struct PendingMonitor {
+    token: u64,
+    pending: crate::oop::Pending,
+}
+
+/// Start the monitor `install_native` prepared and give it to the `NativeArmed`
+/// of this launch, if that is still the installed one: a `stop` or a later launch
+/// that came meanwhile has dealt with its own, and this one then ends at once.
+/// Called by `launch` once the recorder and the panic hook are in, because starting
+/// can take seconds and none of that is to wait for it.
+#[cfg(feature = "native")]
+fn finish_monitor(p: PendingMonitor) {
+    let (guard, reason) = crate::oop::start(Some(p.pending));
+    let mut unused = guard;
+    {
+        let mut native = NATIVE.lock();
+        if let Some(armed) = native.as_mut().filter(|a| a.token == p.token) {
+            armed.monitor = unused.take();
+            if reason.is_some() {
+                armed.reason = reason;
+            }
+        }
+    }
+    // Not taken: ended here, outside the lock.
+    #[allow(clippy::drop_non_drop)]
+    drop(unused);
 }
 
 /// What reviving the recorder in a fork child needs beyond the recorder itself.
@@ -92,16 +125,17 @@ static REVIVE_INFO: ForkMutex<Option<ReviveInfo>> = ForkMutex::new(|| None);
 /// Install the native crash handler for a session, intercepting `crash_signals`.
 /// Shared by launch and the fork-child revive so both arm the same set.
 ///
-/// With a `monitor` request the out-of-process monitor is started first and joins
-/// the handler as a secondary sink. The in-process handler is installed in every
-/// case: a monitor that cannot start, or that dies later, costs nothing but itself.
+/// With a `monitor` request the out-of-process monitor's sink is part of the handler
+/// from the install, and the monitor itself is started afterwards by the caller
+/// (see [`finish_monitor`]). The in-process handler is installed in every case: a
+/// monitor that cannot start, or that dies later, costs nothing but itself.
 #[cfg(feature = "native")]
 fn install_native(
     crash_info_path: std::path::PathBuf,
     crash_signals: crate::CrashSignals,
     monitor: Option<&crate::oop::MonitorRequest>,
     before_install: impl FnOnce() -> Option<crate::oop::MonitorGuard>,
-) -> std::io::Result<NativeArmed> {
+) -> std::io::Result<(NativeArmed, Option<PendingMonitor>)> {
     let config =
         bugsee_native::BackendConfig::new(crash_info_path).with_crash_signals(crash_signals);
     // The monitor is prepared first and started after the handler is in: starting
@@ -119,13 +153,25 @@ fn install_native(
     #[allow(clippy::drop_non_drop)]
     drop(old_monitor);
     let handler = installed?;
-    // The handler is in: now the monitor (an earlier launch's has ended).
-    let (monitor, started_reason) = crate::oop::start(armed.pending);
-    Ok(NativeArmed {
-        handler,
-        monitor,
-        reason: started_reason.or(armed.reason),
-    })
+    // The monitor is started by the caller, once it has done the rest of its
+    // launch (see `finish_monitor`).
+    static TOKENS: AtomicU64 = AtomicU64::new(1);
+    let (token, pending) = match armed.pending {
+        Some(pending) => {
+            let token = TOKENS.fetch_add(1, Ordering::Relaxed);
+            (token, Some(PendingMonitor { token, pending }))
+        }
+        None => (0, None),
+    };
+    Ok((
+        NativeArmed {
+            handler,
+            monitor: None,
+            reason: armed.reason,
+            token,
+        },
+        pending,
+    ))
 }
 
 /// How the current launch resolved its data directory, for `storage_status`.
@@ -356,6 +402,9 @@ impl Bugsee {
         #[cfg(feature = "panic")]
         let panic_info_path = recorder.panic_info_path();
         let recovery_handle = recorder.handle();
+        // A monitor to start once the rest of the launch is in place.
+        #[cfg(feature = "native")]
+        let mut monitor_to_start: Option<PendingMonitor> = None;
 
         // Install the native crash handler pointing at this generation's marker.
         // Replace under a brief lock, then drop the OLD handler outside it.
@@ -378,8 +427,9 @@ impl Bugsee {
                 // Windows keeps one set of hooks per process, so a second install
                 // fails while another is in place: the early handler, or a previous
                 // launch's (with its monitor, which then ends before its session
-                // does), is taken out just before the install, after the new monitor
-                // is up, so the process has no handler only for the install itself.
+                // does), is taken out just before the install, and its monitor ends
+                // after it, so the process has no handler only for the install
+                // itself.
                 let take_out_old = || -> Option<crate::oop::MonitorGuard> {
                     #[cfg(windows)]
                     {
@@ -403,7 +453,8 @@ impl Bugsee {
                     Some(&monitor_request),
                     take_out_old,
                 ) {
-                    Ok(handler) => {
+                    Ok((handler, pending)) => {
+                        monitor_to_start = pending;
                         // The old handler (and its monitor, which says goodbye as
                         // it goes) is dropped before the old recorder is, below.
                         let old = NATIVE.lock().replace(handler);
@@ -491,6 +542,12 @@ impl Bugsee {
         }
 
         register_exit_flush(options.flush_at_exit);
+        // The monitor, now that the handler, the recorder and the panic hook are in:
+        // starting it can take seconds, none of which a crash is to wait out.
+        #[cfg(feature = "native")]
+        if let Some(p) = monitor_to_start {
+            finish_monitor(p);
+        }
         // Last, once the native handler and the panic hook are in place: a fault
         // inside the recovery pass is then recorded, with a stack, against THIS
         // session (the previous crash's evidence stays on disk and is retried,
@@ -630,7 +687,7 @@ impl Bugsee {
                 match install_native(early.crash_info_path(), options.crash_signals, None, || {
                     None
                 }) {
-                    Ok(handler) => {
+                    Ok((handler, _)) => {
                         let old = NATIVE.lock().replace(handler);
                         drop(old);
                         // Threads the SDK starts from now on prepare themselves.
@@ -1857,7 +1914,7 @@ fn revive_after_fork(epoch: u64) {
             // The child gets the in-process handler only: its parent's monitor
             // belongs to the parent, and a monitor of its own per child would put
             // a process behind every worker a pre-forking server starts.
-            if let Ok(mut handler) =
+            if let Ok((mut handler, _)) =
                 install_native(recorder.crash_info_path(), info.crash_signals, None, || {
                     None
                 })

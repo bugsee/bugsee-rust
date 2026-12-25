@@ -854,7 +854,7 @@ BugseeStatus bugsee_flush(uint32_t timeout_ms);
  launch in disk mode; the SDK is stopped either way), or `NOT_LAUNCHED` (an
  early start (`bugsee_start_early`) that no launch took over is ended too).
  Worst-case blocking time is `timeout_ms` plus about 4 seconds, and up to about
- 3 seconds more while an out-of-process monitor is ended.
+ 5 seconds more while an out-of-process monitor is ended.
  */
 BugseeStatus bugsee_shutdown(uint32_t timeout_ms);
 
@@ -898,7 +898,7 @@ BugseeStatus bugsee_prepare_current_thread(void);
  (Windows), waiting up to `timeout_ms`. Never on by default and it never
  takes the signal from the host: the previous handler still runs. Idempotent
  (a second call only updates the timeout) and valid before launch. Choose a
- timeout below the orchestrator's grace period by at least 4 seconds (about 7
+ timeout below the orchestrator's grace period by at least 4 seconds (about 9
  with an out-of-process monitor).
  */
 BugseeStatus bugsee_install_termination_flush(uint32_t timeout_ms);
