@@ -306,7 +306,7 @@ fn claim_this_process() -> Claim {
 
 /// What ends a monitor that cannot serve. Distinct codes let a test (and an
 /// operator reading a log) tell a refused second monitor from a failed start.
-const EXIT_FAILED: i32 = 1;
+pub(crate) const EXIT_FAILED: i32 = 1;
 /// Another live monitor holds this session's lock: never two on one session.
 pub(crate) const EXIT_DUPLICATE: i32 = 3;
 /// The host's SDK and this executable are different versions.
@@ -315,14 +315,14 @@ const EXIT_OTHER_VERSION: i32 = 4;
 /// A monitor whose counter has stood still this long, after its host died, is
 /// wedged: it ends. Longer than the ten seconds after which recovery stops
 /// waiting for a counter that does not move.
-const WIND_DOWN_STALL: std::time::Duration = std::time::Duration::from_secs(20);
+pub(crate) const WIND_DOWN_STALL: std::time::Duration = std::time::Duration::from_secs(20);
 /// The most a monitor takes to wind down after its host died, whatever it is
 /// doing: a dump that keeps advancing is left to finish, but not for ever.
-const WIND_DOWN_CEILING: std::time::Duration = std::time::Duration::from_secs(600);
+pub(crate) const WIND_DOWN_CEILING: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Return when `counter` has stood still for `stall`, or `ceiling` has passed since
 /// the call, looking every `poll`.
-fn watch_wind_down(
+pub(crate) fn watch_wind_down(
     counter: impl Fn() -> u64,
     stall: std::time::Duration,
     ceiling: std::time::Duration,
@@ -393,20 +393,7 @@ fn serve(role: Role, engine: Box<dyn OopEngine>) -> i32 {
     let armed = std::sync::atomic::AtomicBool::new(false);
     let arm = || {
         if !armed.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            let session = session.clone();
-            crate::server::spawn_monitor_thread("bugsee-monitor-deadline", move || {
-                watch_wind_down(
-                    || session.counter(),
-                    WIND_DOWN_STALL,
-                    WIND_DOWN_CEILING,
-                    std::time::Duration::from_millis(500),
-                );
-                // Not `exit`: its handlers and loader work can wait on the very
-                // thread that is wedged. The endpoint of this monitor stays
-                // behind (the next bind sweeps it on Unix); the kernel releases
-                // the lock and the claim.
-                sys::terminate_now(EXIT_FAILED);
-            });
+            crate::server::spawn_wind_down_watchdog(session.clone());
         }
     };
     server.run(|| {

@@ -339,12 +339,28 @@ impl Server {
     }
 }
 
-/// Start a thread of the monitor process (the watchdog of `serve`). Lives here
-/// because this file is the one place of the crate that starts plain threads, all
-/// of them in the monitor process, which never installs crash handlers (the
-/// allow-list of the thread lint in the core crate names this file, not the crate).
-pub(crate) fn spawn_monitor_thread(name: &str, f: impl FnOnce() + Send + 'static) {
-    let _ = thread::Builder::new().name(name.into()).spawn(f);
+/// Start the wind-down watchdog of `serve`: once the host is gone, it ends the
+/// process if `session`'s progress counter stands still or the ceiling passes (see
+/// `role::watch_wind_down`). Lives here because this file is the one place of the
+/// crate that starts plain threads, all of them in the monitor process, which never
+/// installs crash handlers (the allow-list of the thread lint in the core crate
+/// names this file, not the crate), and it is specific on purpose: it cannot become
+/// a general way to start a thread in the host.
+pub(crate) fn spawn_wind_down_watchdog(session: Arc<crate::handshake::Session>) {
+    let _ = thread::Builder::new()
+        .name("bugsee-monitor-deadline".into())
+        .spawn(move || {
+            crate::role::watch_wind_down(
+                || session.counter(),
+                crate::role::WIND_DOWN_STALL,
+                crate::role::WIND_DOWN_CEILING,
+                Duration::from_millis(500),
+            );
+            // Not `exit`: its handlers and loader work can wait on the very thread
+            // that is wedged. The endpoint of this monitor stays behind (the next
+            // bind sweeps it on Unix); the kernel releases the lock and the claim.
+            sys::terminate_now(crate::role::EXIT_FAILED);
+        });
 }
 
 impl Drop for Server {
