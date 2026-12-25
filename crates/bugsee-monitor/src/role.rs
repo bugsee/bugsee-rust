@@ -36,7 +36,7 @@ pub const ROLE_ENV: &str = "BUGSEE_MONITOR_ROLE";
 /// The hidden command-line argument, `--bugsee-monitor-child=<session>`.
 pub const ROLE_ARG: &str = "--bugsee-monitor-child";
 
-const FRAME_MAGIC: &str = "BGSMON1";
+const FRAME_MAGIC: &str = "BGSMON2";
 const FRAME_MAX: usize = 256;
 
 /// The session's secret. It travels only on the inherited descriptor, never in an
@@ -131,8 +131,18 @@ fn session_from_args(args: &[OsString]) -> Option<String> {
 }
 
 /// The frame the host writes on the token descriptor.
-pub(crate) fn encode_frame(session: &str, token: &Token, host_pid: u32) -> Vec<u8> {
-    format!("{FRAME_MAGIC}\n{session}\n{}\n{host_pid}\n", token.as_str()).into_bytes()
+pub(crate) fn encode_frame(
+    session: &str,
+    token: &Token,
+    host_pid: u32,
+    endpoint: &std::path::Path,
+) -> Vec<u8> {
+    format!(
+        "{FRAME_MAGIC}\n{session}\n{}\n{host_pid}\n{}\n",
+        token.as_str(),
+        endpoint.display()
+    )
+    .into_bytes()
 }
 
 /// A decoded frame.
@@ -141,6 +151,7 @@ pub(crate) struct Frame {
     pub session: String,
     pub token: Token,
     pub host_pid: u32,
+    pub endpoint: std::path::PathBuf,
 }
 
 pub(crate) fn decode_frame(bytes: &[u8]) -> Option<Frame> {
@@ -155,13 +166,19 @@ pub(crate) fn decode_frame(bytes: &[u8]) -> Option<Frame> {
     let session = lines.next()?;
     let token = lines.next()?;
     let pid = lines.next()?;
+    let endpoint = lines.next()?;
     if !lines.next()?.is_empty() || lines.next().is_some() {
         return None;
     }
     if !valid_id(session) || !valid_id(token) {
         return None;
     }
+    let endpoint = std::path::PathBuf::from(endpoint);
+    if !endpoint.is_absolute() || endpoint.as_os_str().len() > 120 {
+        return None;
+    }
     Some(Frame {
+        endpoint,
         session: session.to_owned(),
         token: Token(token.to_owned()),
         host_pid: pid.parse().ok().filter(|p| *p != 0)?,
@@ -177,6 +194,8 @@ pub struct Role {
     pub token: Token,
     /// The host's process id.
     pub host_pid: u32,
+    /// Where the host asked the monitor to bind its endpoint.
+    pub(crate) endpoint: std::path::PathBuf,
     pub(crate) env: RoleEnv,
 }
 
@@ -215,6 +234,7 @@ pub(crate) fn claim_with(args: &[OsString], env_value: Option<&str>) -> Claim {
             session: frame.session,
             token: frame.token,
             host_pid: frame.host_pid,
+            endpoint: frame.endpoint,
             env,
         }))
     }
@@ -230,11 +250,24 @@ fn claim_this_process() -> Claim {
 /// Serve as the monitor until the host is gone. Returns the process exit code.
 fn serve(role: Role) -> i32 {
     sys::lower_priority();
+    // The endpoint exists before the host is told the role was taken, so a host
+    // that sees "ready" can connect at once. A monitor that cannot create it
+    // (no private directory, a path too long) is not a monitor: it ends, and the
+    // host's handshake sees that and falls back.
+    let server = match crate::server::Server::bind(
+        &role.session,
+        &role.token,
+        role.host_pid,
+        &role.endpoint,
+    ) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    };
     if sys::signal_ready(&role.env).is_err() {
         // The host is gone or stopped listening: nothing to monitor.
         return 1;
     }
-    sys::wait_host_gone(&role.env, role.host_pid);
+    server.run(|| sys::host_gone(&role.env, role.host_pid));
     0
 }
 
@@ -274,6 +307,10 @@ mod tests {
 
     const S: &str = "0123456789abcdef0123456789abcdef";
     const T: &str = "fedcba9876543210fedcba9876543210";
+    #[cfg(windows)]
+    const EP: &str = "C:\\t\\bgs-0123456789abcdef\\s";
+    #[cfg(not(windows))]
+    const EP: &str = "/tmp/bgs-1/0123456789abcdef.s";
 
     #[test]
     fn the_environment_value_round_trips() {
@@ -306,10 +343,15 @@ mod tests {
     #[test]
     fn the_frame_round_trips_and_rejects_everything_else() {
         let token = Token(T.into());
-        let bytes = encode_frame(S, &token, 4242);
+        let bytes = encode_frame(S, &token, 4242, std::path::Path::new(EP));
         let f = decode_frame(&bytes).unwrap();
         assert_eq!(f.session, S);
         assert_eq!(f.host_pid, 4242);
+        assert_eq!(f.endpoint, std::path::PathBuf::from(EP));
+        // A relative endpoint is not accepted.
+        assert!(
+            decode_frame(&encode_frame(S, &token, 4242, std::path::Path::new("x.s"))).is_none()
+        );
         assert_eq!(f.token.as_str(), T);
 
         assert!(decode_frame(b"").is_none());
@@ -318,7 +360,7 @@ mod tests {
         long.extend(std::iter::repeat_n(b'a', FRAME_MAX));
         assert!(decode_frame(&long).is_none());
         // A zero pid, trailing text, a missing newline and non-UTF-8.
-        assert!(decode_frame(&encode_frame(S, &token, 0)).is_none());
+        assert!(decode_frame(&encode_frame(S, &token, 0, std::path::Path::new(EP))).is_none());
         let mut extra = bytes.clone();
         extra.extend_from_slice(b"x");
         assert!(decode_frame(&extra).is_none());

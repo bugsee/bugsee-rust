@@ -101,11 +101,29 @@ pub fn signal_name(number: i32) -> &'static str {
     signal_name_for(number, bsd)
 }
 
+/// The number `SIGSYS` has where `apple` selects the family: 12 on Apple/BSD, and
+/// on Linux/Android the platform's own (31 on most, 12 on mips, which numbers its
+/// signals the BSD way).
+fn sigsys_number(apple: bool) -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if !apple {
+        return libc::SIGSYS;
+    }
+    if apple {
+        12
+    } else {
+        31
+    }
+}
+
 /// [`signal_name`] with the numbering family explicit: `bsd` selects the
 /// Apple/BSD numbering (`SIGBUS` is `10`), otherwise the Linux/Windows one
 /// (`SIGBUS` is `7`).
 pub fn signal_name_for(number: i32, bsd: bool) -> &'static str {
     match number {
+        // `SIGQUIT` and `SIGPIPE` have one number everywhere; `SIGSYS` is 12 on
+        // Apple/BSD (where 31 is `SIGUSR2`) and 31 on Linux (where 12 is `SIGUSR2`).
+        3 => "SIGQUIT",
         4 => "SIGILL",
         5 => "SIGTRAP",
         6 => "SIGABRT",
@@ -113,6 +131,9 @@ pub fn signal_name_for(number: i32, bsd: bool) -> &'static str {
         8 => "SIGFPE",
         10 if bsd => "SIGBUS",
         11 => "SIGSEGV",
+        12 if bsd => "SIGSYS",
+        13 => "SIGPIPE",
+        31 if !bsd => "SIGSYS",
         _ => "UNKNOWN",
     }
 }
@@ -176,9 +197,9 @@ pub fn signal_code_name_for(number: i32, code: i32, apple: bool) -> Option<&'sta
             // Darwin has these codes but does not use them for `kill`, `raise` or
             // `pthread_kill`: those arrive with code 0 (`SIGABRT`, `SIGTRAP`, `SIGFPE`) or
             // a fault-like code (`SIGSEGV`, `SIGBUS`, `SIGILL`), and `abort()` and a
-            // hardware trap with code 0 too. Telling them apart would take the sender's
-            // pid (set for a sent `SIGABRT` or `SIGTRAP`, 0 for the rest), which is not
-            // recorded.
+            // hardware trap with code 0 too. So on Apple `si_code` never says who sent a
+            // signal: arm64 can prove it from the exception state instead (the marker's
+            // `sent=`, see [`FaultFacts::sent`]), x86_64 cannot tell at all.
             0x1_0001 => return Some("SI_USER"),
             0x1_0002 => return Some("SI_QUEUE"),
             0x1_0003 => return Some("SI_TIMER"),
@@ -264,6 +285,12 @@ pub fn signal_code_name_for(number: i32, code: i32, apple: bool) -> Option<&'sta
             8 => Some("FPE_FLTSUB"),
             _ => None,
         },
+        // `SIGSYS` (12 on Apple/BSD, 31 on Linux/Android, where 12 is `SIGUSR2`).
+        n if n == sigsys_number(apple) => match code {
+            1 if !apple => Some("SYS_SECCOMP"),
+            2 if !apple => Some("SYS_USER_DISPATCH"),
+            _ => None,
+        },
         5 => match code {
             1 => Some("TRAP_BRKPT"),
             2 => Some("TRAP_TRACE"),
@@ -298,6 +325,14 @@ pub struct FaultFacts {
     pub exception: u32,
     /// The instruction pointer at the fault; `0` when unknown.
     pub pc: usize,
+    /// The handler proved the signal was taken on the way out of a system call, so
+    /// no fault raised it: the marker's `sent=`. For the fault signals that means
+    /// sent (`kill`, `raise`, `abort()`); a signal the kernel itself delivers from
+    /// a system call (`SIGPIPE`, `SIGSYS`) carries the same proof and says nothing
+    /// about a sender. Only Apple arm64 writes it (from the exception state);
+    /// Linux and Android read the sender from `si_code`, and Apple x86_64 cannot
+    /// know it. `false` means "not proven", not "a fault".
+    pub sent: bool,
 }
 
 /// Nothing below this address is ever mapped by default (Linux's
@@ -329,30 +364,49 @@ pub fn crash_cause(f: &FaultFacts) -> Option<&'static str> {
     let sent = if apple {
         // Darwin gives a trap (`brk`), `abort()` and an external `kill` the code 0, and
         // a sent `SIGSEGV`, `SIGBUS` or `SIGILL` a fault-like code, so the code says
-        // nothing about who sent it: only an `SI_*` value would (none seen in practice).
-        code >= 0x1_0001
+        // nothing about who sent it: only an `SI_*` value would (none seen in practice)
+        // or the handler's own proof (`f.sent`, arm64 only).
+        code >= 0x1_0001 || f.sent
     } else {
         // x86 raises `int3`, a bad opcode or a divide as `SI_KERNEL` too: for the
         // fault signals that is the kernel faulting, not a process sending.
         code <= 0 || (code == 0x80 && !matches!(number, 4 | 5 | 8))
     };
     let bus = if apple { 10 } else { 7 };
+    if apple && f.sent {
+        // The handler saw the signal leave a system call, so it was sent. Which call
+        // sent it is not known: only `SIGABRT` is also what `abort()` raises. Never a
+        // fault description, whatever the code looks like. The signals the kernel
+        // itself delivers on the way out of a system call (`SIGPIPE`, `SIGSYS`, and
+        // `SIGQUIT` whoever sends it) carry the same proof but say nothing about a
+        // sender, so they fall through to their own causes below.
+        let sent_by_syscall = match number {
+            6 => Some("SIGABRT sent by syscall (abort, raise or kill)"),
+            11 => Some("SIGSEGV sent by syscall (raise or kill)"),
+            10 => Some("SIGBUS sent by syscall (raise or kill)"),
+            4 => Some("SIGILL sent by syscall (raise or kill)"),
+            8 => Some("SIGFPE sent by syscall (raise or kill)"),
+            5 => Some("SIGTRAP sent by syscall (raise or kill)"),
+            _ => None,
+        };
+        if sent_by_syscall.is_some() {
+            return sent_by_syscall;
+        }
+    }
     if number == 6 {
         // Only the deliveries that are an abort say so: `abort()` and `raise` signal
-        // their own thread (`SI_TKILL` on Linux, code 0 on Darwin; bionic's own
-        // `abort()` raises through `rt_tgsigqueueinfo`, so on Android `SI_QUEUE` is
-        // how an abort looks). `kill` from another process is `SI_USER` on Linux. On
-        // Darwin an external `kill` is code 0 as well, so there the first branch
-        // also names a `kill` an abort: only the sender's pid could tell them apart.
-        // A timer, a queue or a message queue that selected `SIGABRT` ran neither: no
-        // cause.
-        let aborted = if apple {
-            code == 0
-        } else {
-            code == -6 || (code == -1 && cfg!(target_os = "android"))
-        };
+        // their own thread (`SI_TKILL` on Linux; bionic's own `abort()` raises through
+        // `rt_tgsigqueueinfo`, so on Android `SI_QUEUE` is how an abort looks).
+        // `kill` from another process is `SI_USER` on Linux. Darwin gives `abort()`,
+        // `raise` and an external `kill` the same code 0, so there an unproven
+        // `SIGABRT` is named by what it could be, not by one of them (arm64 usually
+        // proves it was sent: handled above). A timer, a queue or a message queue that
+        // selected `SIGABRT` ran none of them: no cause.
+        let aborted = !apple && (code == -6 || (code == -1 && cfg!(target_os = "android")));
         let by_kill = if apple { code == 0x1_0001 } else { code == 0 };
-        return if aborted {
+        return if apple && code == 0 {
+            Some("SIGABRT (abort, raise or kill)")
+        } else if aborted {
             Some("abort() or raise(SIGABRT) called")
         } else if by_kill {
             Some("SIGABRT sent to the process")
@@ -364,6 +418,39 @@ pub fn crash_cause(f: &FaultFacts) -> Option<&'static str> {
     // with `SI_KERNEL` and no address: a real fault, not a sent signal.
     if !apple && code == 0x80 && (number == 11 || number == bus) {
         return Some("invalid memory access");
+    }
+    // `SIGQUIT` means the same whoever sent it. `SIGPIPE` is a closed pipe unless its
+    // code says the process sent it: the kernel itself delivers it for a write to a
+    // closed pipe or socket (as `SI_USER` on Linux), so only a code that says
+    // "sent" tells otherwise.
+    if number == 13 {
+        // A write to a closed pipe is delivered by the kernel, which Linux and
+        // Darwin both give code 0. A signal that says it was sent (`raise` is
+        // `SI_TKILL` on Linux, an `SI_QUEUE`, or a Darwin `kill`'s `SI_USER`) was
+        // not that. A plain `kill` on Linux is `SI_USER` (0) as well: only the
+        // sender's pid could tell it apart, so it reads as the pipe.
+        let by_sender = if apple { code >= 0x1_0001 } else { code < 0 };
+        return Some(if by_sender {
+            "SIGPIPE sent to the process"
+        } else {
+            "write to a closed pipe or socket"
+        });
+    }
+    if number == 3 {
+        return Some("quit signal received");
+    }
+    let sys = sigsys_number(apple);
+    if number == sys {
+        // A `seccomp` filter's trap says so by its code. Elsewhere a `SIGSYS` that
+        // was not sent is a system call the kernel rejected (Darwin gives a missing
+        // one code 0, the same as `raise`, so a sent one cannot be told apart there).
+        return match (apple, code) {
+            (false, 1) => Some("system call blocked by a seccomp filter"),
+            (false, 2) => Some("system call intercepted by user dispatch"),
+            (false, _) if sent => None,
+            (true, c) if c >= 0x1_0001 => None,
+            _ => Some("bad system call"),
+        };
     }
     if sent {
         return None;
@@ -572,7 +659,11 @@ mod tests {
                 0,
                 0
             )),
-            Some("abort() or raise(SIGABRT) called")
+            Some(if cfg!(target_vendor = "apple") {
+                "SIGABRT (abort, raise or kill)"
+            } else {
+                "abort() or raise(SIGABRT) called"
+            })
         );
         // A sent SEGV says nothing about a fault (Darwin never delivers one with
         // code 0).
@@ -580,6 +671,223 @@ mod tests {
             assert_eq!(cause(&f(11, 0, 0, 0)), None);
         }
         assert_eq!(cause(&f(0, 0, 0, 0)), None);
+    }
+
+    /// The cause of an Apple signal the handler proved was sent (`sent=1`).
+    fn sent_cause(number: i32, code: i32) -> Option<&'static str> {
+        crash_cause(&FaultFacts {
+            number,
+            code,
+            sent: true,
+            ..FaultFacts::default()
+        })
+    }
+
+    #[test]
+    fn an_apple_signal_proven_sent_says_so_for_each_signal() {
+        if !cfg!(target_vendor = "apple") {
+            return;
+        }
+        // Only `SIGABRT` is also what `abort()` raises, so only it names `abort`.
+        assert_eq!(
+            sent_cause(6, 0),
+            Some("SIGABRT sent by syscall (abort, raise or kill)")
+        );
+        assert_eq!(
+            sent_cause(11, 2),
+            Some("SIGSEGV sent by syscall (raise or kill)")
+        );
+        // Darwin's own `SIGBUS` is 10, which the marker may record as `SIGSEGV`.
+        assert_eq!(
+            sent_cause(10, 1),
+            Some("SIGBUS sent by syscall (raise or kill)")
+        );
+        assert_eq!(
+            crash_cause(&FaultFacts {
+                number: 11,
+                native_signal: 10,
+                code: 1,
+                sent: true,
+                ..FaultFacts::default()
+            }),
+            Some("SIGBUS sent by syscall (raise or kill)")
+        );
+        assert_eq!(
+            sent_cause(4, 0),
+            Some("SIGILL sent by syscall (raise or kill)")
+        );
+        assert_eq!(
+            sent_cause(8, 0),
+            Some("SIGFPE sent by syscall (raise or kill)")
+        );
+        assert_eq!(
+            sent_cause(5, 0),
+            Some("SIGTRAP sent by syscall (raise or kill)")
+        );
+        // A signal the SDK has no wording for says nothing rather than guess.
+        assert_eq!(sent_cause(15, 0), None);
+    }
+
+    #[test]
+    fn the_kernels_own_signals_keep_their_cause_when_proven_to_leave_a_syscall() {
+        // The kernel delivers these on the way out of a system call too, so the
+        // proof holds for a real closed pipe, a real quit and a real bad syscall.
+        for (number, want) in [
+            (13, "write to a closed pipe or socket"),
+            (3, "quit signal received"),
+            (12, "bad system call"),
+        ] {
+            let with = |sent| FaultFacts {
+                number,
+                code: 0,
+                sent,
+                ..FaultFacts::default()
+            };
+            if cfg!(target_vendor = "apple") {
+                assert_eq!(crash_cause(&with(true)), Some(want), "signal {number}");
+                assert_eq!(crash_cause(&with(false)), Some(want), "signal {number}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_apple_fault_is_described_as_a_fault_and_never_hedged() {
+        if !cfg!(target_vendor = "apple") {
+            return;
+        }
+        let fault = |number, code, addr| FaultFacts {
+            number,
+            code,
+            addr,
+            ..FaultFacts::default()
+        };
+        for cause in [
+            crash_cause(&fault(11, 1, 0xdead_0000)),
+            crash_cause(&fault(11, 2, 0)),
+            crash_cause(&fault(4, 2, 0x1000)),
+            crash_cause(&fault(8, 7, 0)),
+        ] {
+            let cause = cause.expect("a fault has a cause");
+            assert!(
+                !cause.contains("abort, raise or kill") && !cause.contains("sent"),
+                "{cause}"
+            );
+        }
+        assert_eq!(
+            crash_cause(&fault(11, 1, 0xdead_0000)),
+            Some("access to unmapped memory")
+        );
+        assert_eq!(
+            crash_cause(&fault(11, 2, 0x10)),
+            Some("null pointer dereference")
+        );
+    }
+
+    #[test]
+    fn an_unproven_apple_sigabrt_is_named_by_what_it_could_be() {
+        if !cfg!(target_vendor = "apple") {
+            return;
+        }
+        // Apple x86_64, or an arm64 whose exception state proves nothing: `abort()`,
+        // `raise` and an external `kill` all arrive with code 0. Never "Abort trap: 6"
+        // or a bare "#0".
+        let cause = sent_cause_unproven(6, 0).unwrap();
+        assert_eq!(cause, "SIGABRT (abort, raise or kill)");
+        assert!(!cause.contains("Abort trap") && !cause.contains('#'));
+    }
+
+    fn sent_cause_unproven(number: i32, code: i32) -> Option<&'static str> {
+        crash_cause(&FaultFacts {
+            number,
+            code,
+            ..FaultFacts::default()
+        })
+    }
+
+    #[test]
+    fn the_optional_signals_are_named_in_both_numbering_families() {
+        // The number the host calls SIGSYS where it is not Apple, and one that is not.
+        let sys = expected_linux_sigsys();
+        let not_sys = if sys == 31 { 12 } else { 31 };
+        for bsd in [false, true] {
+            assert_eq!(signal_name_for(3, bsd), "SIGQUIT");
+            assert_eq!(signal_name_for(13, bsd), "SIGPIPE");
+        }
+        // 12 and 31 swap meaning between the families: never confuse them.
+        assert_eq!(signal_name_for(31, false), "SIGSYS"); // the name table is by family
+        assert_eq!(signal_name_for(12, true), "SIGSYS");
+        assert_eq!(signal_name_for(12, false), "UNKNOWN");
+        assert_eq!(signal_name_for(31, true), "UNKNOWN");
+        assert_eq!(signal_code_name_for(sys, 1, false), Some("SYS_SECCOMP"));
+        assert_eq!(
+            signal_code_name_for(sys, 2, false),
+            Some("SYS_USER_DISPATCH")
+        );
+        assert_eq!(signal_code_name_for(sys, 0, false), Some("SI_USER"));
+        assert_eq!(signal_code_name_for(12, 0, true), None);
+        assert_eq!(signal_code_name_for(not_sys, 1, false), None);
+    }
+
+    /// What the platform calls `SIGSYS` where it is not Apple: the OS's own number on
+    /// Linux and Android (12 on mips), 31 elsewhere.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn expected_linux_sigsys() -> i32 {
+        libc::SIGSYS
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn expected_linux_sigsys() -> i32 {
+        31
+    }
+
+    #[test]
+    fn optional_signal_causes() {
+        let sys = expected_linux_sigsys();
+        let f = |number, code| FaultFacts {
+            number,
+            code,
+            ..FaultFacts::default()
+        };
+        // The kernel delivers SIGPIPE as `SI_USER` on Linux: still a broken pipe.
+        assert_eq!(
+            crash_cause(&f(13, 0)),
+            Some("write to a closed pipe or socket")
+        );
+        // One the process sent itself (`raise`, a queued one, a Darwin `kill`) is
+        // described as sent, never as a failed write.
+        let sent = if cfg!(target_vendor = "apple") {
+            0x1_0001
+        } else {
+            -6
+        };
+        assert_eq!(
+            crash_cause(&f(13, sent)),
+            Some("SIGPIPE sent to the process")
+        );
+        if !cfg!(target_vendor = "apple") {
+            assert_eq!(crash_cause(&f(13, -1)), Some("SIGPIPE sent to the process"));
+        }
+        assert_eq!(crash_cause(&f(3, 0)), Some("quit signal received"));
+        if cfg!(target_vendor = "apple") {
+            assert_eq!(sigsys_number(true), 12);
+        } else {
+            assert_eq!(sigsys_number(false), expected_linux_sigsys());
+        }
+        if cfg!(target_vendor = "apple") {
+            assert_eq!(crash_cause(&f(12, 0)), Some("bad system call"));
+            assert_eq!(crash_cause(&f(12, 0x1_0001)), None);
+        } else {
+            assert_eq!(
+                crash_cause(&f(sys, 1)),
+                Some("system call blocked by a seccomp filter")
+            );
+            assert_eq!(
+                crash_cause(&f(sys, 2)),
+                Some("system call intercepted by user dispatch")
+            );
+            // Sent with `kill` or `tkill`: nothing to say about a syscall.
+            assert_eq!(crash_cause(&f(sys, 0)), None);
+            assert_eq!(crash_cause(&f(sys, -6)), None);
+        }
     }
 
     #[test]
@@ -594,6 +902,7 @@ mod tests {
             sp: 0x1_6cfa_7ef0,
             exception: 0,
             pc: 0,
+            sent: false,
         };
         if cfg!(target_vendor = "apple") {
             assert_eq!(crash_cause(&overflow), Some("stack overflow"));

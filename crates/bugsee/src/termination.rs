@@ -214,6 +214,9 @@ mod imp {
     }
 
     fn watcher(read_fd: c_int) {
+        // Valid before launch, when no launch has registered the thread hook yet.
+        #[cfg(feature = "native")]
+        let _ = bugsee_native::prepare_current_thread();
         let _alive = AliveGuard;
         let mut byte = 0u8;
         loop {
@@ -279,9 +282,8 @@ mod imp {
             libc::fcntl(w, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
         WATCHER_ALIVE.store(true, Ordering::SeqCst);
-        let spawned = std::thread::Builder::new()
-            .name("bugsee-termination".into())
-            .spawn(move || watcher(r));
+        let spawned =
+            bugsee_core::thread::spawn_sdk_thread("bugsee-termination", move || watcher(r));
         if let Err(e) = spawned {
             WATCHER_ALIVE.store(false, Ordering::SeqCst);
             // SAFETY: closing the descriptors created above.
@@ -459,8 +461,44 @@ mod imp {
         /// The routine is registered with the console, and for every event kind
         /// it flushes and stops the SDK, then answers FALSE so the next handler
         /// (the host's, or the default one that ends the process) still runs.
+        ///
+        /// Launching the SDK installs a process-wide panic hook and claims the
+        /// single launch slot, and the bundle count below is exact. So the body
+        /// runs in a child process of its own (this test binary re-run on just
+        /// this test): a panic or launch in any other test of the binary cannot
+        /// reach it, however many are added.
         #[test]
         fn every_console_event_flushes_then_passes_the_event_on() {
+            const CHILD_ENV: &str = "BUGSEE_CTRL_EVENT_TEST_CHILD";
+            if std::env::var_os(CHILD_ENV).is_some() {
+                console_events_body();
+                return;
+            }
+            let out = std::process::Command::new(std::env::current_exe().expect("test exe"))
+                .args([
+                    "--exact",
+                    "termination::imp::tests::every_console_event_flushes_then_passes_the_event_on",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn the isolated child");
+            let log = format!(
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "child failed\n{log}");
+            // Guards against a rename leaving the filter matching nothing, which
+            // would pass vacuously.
+            assert!(
+                log.contains("test result: ok. 1 passed"),
+                "child ran no test\n{log}"
+            );
+        }
+
+        fn console_events_body() {
             install(Duration::from_secs(5)).expect("install");
             install(Duration::from_secs(5)).expect("install twice (idempotent)");
 

@@ -264,7 +264,7 @@ Landed: `bugsee_abi_version` / `BUGSEE_ABI_VERSION` / `bugsee_version`;
 `bugsee_launch_with_options` (the legacy `bugsee_launch*` stay); thread-local
 `bugsee_last_error`, `bugsee_status_string`, `ABI_MISMATCH`; handled
 `bugsee_report_error(json, len)` with host frames; `bugsee_shutdown`,
-`bugsee_install_termination_flush`, `bugsee_storage_status` (flag bits); an
+`bugsee_install_termination_flush`, `bugsee_storage_status` (flag bits), `bugsee_refresh_modules` (#109); an
 out-of-range log level is `INVALID_ARGUMENT`; the header carries the contract
 (strings, NULL, threads, lifecycle). Still open: `ALREADY_LAUNCHED` / `IO_ERROR`
 codes, the unhandled-exception path, `(ptr,len)` variants for the other calls,

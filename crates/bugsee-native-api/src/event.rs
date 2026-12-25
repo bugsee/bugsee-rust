@@ -40,7 +40,9 @@ pub enum EventKind {
 pub enum Origin {
     /// A hardware fault of the faulting thread.
     Fault = 0,
-    /// A signal sent with `kill`/`raise`, not a fault.
+    /// A signal sent with `kill`/`raise`, not a fault. On Apple arm64 it may be
+    /// proven from the exception state; otherwise on Apple it is a guess from `si_code`,
+    /// which Darwin sets to 0 for an `abort()` or a trap as well.
     SentSignal = 1,
     /// An `abort()` raised from inside a host handler that was already
     /// handling an earlier fault.

@@ -106,7 +106,7 @@ fn native_handler_writes_marker_on_segfault() {
     }
     assert!(info.tid != 0, "thread id recorded: {content:?}");
 
-    // The module map was snapshotted at install time (base<TAB>name entries).
+    // The module map was written at install time (base<TAB>name entries).
     let modules = dir.join("crash_modules.bgsfile");
     assert!(modules.exists(), "module map written at install");
     let mods = std::fs::read_to_string(&modules).unwrap();

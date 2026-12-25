@@ -114,6 +114,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_zombie_is_dead() {
+        // Some platforms spawn with a real `fork()`, which runs the fork hooks.
+        let _serial = crate::fork::test_serial();
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = child.id();
         // Wait for it to exit without reaping it (a non-consuming probe).

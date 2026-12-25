@@ -181,6 +181,7 @@ struct Case {
     min_errors: u64,
 }
 
+/// The panic cases need the panic observer, so they run only with the `panic` feature.
 fn cases() -> Vec<Case> {
     vec![
         Case {
@@ -195,12 +196,14 @@ fn cases() -> Vec<Case> {
             status: SessionStatus::Errored,
             min_errors: 2,
         },
+        #[cfg(feature = "panic")]
         Case {
             kind: "thread_panic",
             dies: false,
             status: SessionStatus::Errored,
             min_errors: 1,
         },
+        #[cfg(feature = "panic")]
         Case {
             kind: "thread_panic_then_exit",
             dies: true,
@@ -213,12 +216,14 @@ fn cases() -> Vec<Case> {
             status: SessionStatus::Crashed,
             min_errors: 0,
         },
+        #[cfg(feature = "panic")]
         Case {
             kind: "unwinding_panic",
             dies: true,
             status: SessionStatus::Crashed,
             min_errors: 0,
         },
+        #[cfg(feature = "panic")]
         Case {
             kind: "slow_unwinding_panic",
             dies: true,

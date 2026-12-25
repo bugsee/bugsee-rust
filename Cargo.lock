@@ -215,6 +215,7 @@ name = "bugsee-ffi"
 version = "0.1.0"
 dependencies = [
  "bugsee",
+ "libc",
  "serde_json",
 ]
 

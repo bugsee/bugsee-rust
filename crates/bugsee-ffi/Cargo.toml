@@ -21,3 +21,5 @@ default = ["net"]
 # The built-in HTTP client. A host that sets `bugsee_options_set_network` can do without.
 net = ["bugsee/net"]
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

@@ -37,9 +37,10 @@ fn fault_null() {
     unsafe { std::ptr::write_volatile(std::hint::black_box(std::ptr::null_mut::<u8>()), 1) }
 }
 
-/// A real illegal-instruction fault. (Not `raise(SIGILL)`: on Apple a signal
-/// sent by the process never becomes a Mach exception, so the handler — which
-/// is driven by Mach exceptions there — rightly never sees it.)
+/// A real illegal-instruction fault. (Not `raise(SIGILL)`: that is a sent
+/// signal, which the SDK does not report as an illegal-instruction fault where it
+/// can tell, and which a host that swallows it survives. Apple x86_64 cannot tell
+/// it from a fault.)
 #[inline(never)]
 fn fault_illegal_instruction() {
     // SAFETY: deliberately faulting.
@@ -170,6 +171,17 @@ fn run_as_child_if_requested() {
             }
         }
         "abort" => std::process::abort(),
+        // A sent `SIGSEGV` that the host swallows. Rust's own handler is the host here:
+        // it resets the default action and returns, which for a sent signal does not
+        // refault, so the process lives (the SDK drops the marker it wrote).
+        "raise_segv" => unsafe {
+            libc::raise(libc::SIGSEGV);
+            println!("SURVIVED_RAISE");
+        },
+        // Another way a process ends itself of `SIGABRT` without `abort()`.
+        "raise_abort" => unsafe {
+            libc::raise(libc::SIGABRT);
+        },
         // A failed C `assert`: glibc prints the text and keeps it for the handler.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         "assert" => unsafe {
@@ -412,8 +424,12 @@ fn output_with_timeout(mut cmd: Command, limit: std::time::Duration) -> std::pro
     }
 }
 
+/// A directory of its own for every call: tests run in parallel and several run the
+/// same `kind`, and each one removes its directory when it is done.
 fn scratch_dir(kind: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bugsee-matrix-{}-{kind}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("bugsee-matrix-{}-{n}-{kind}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -478,6 +494,7 @@ fn assert_identity_and_names(kind: &str, marker: &str) {
         sp: info.sp,
         exception: info.exception,
         pc: info.frames.first().copied().unwrap_or(0),
+        sent: info.sent,
     };
     let real = if info.native_signal != 0 {
         info.native_signal
@@ -510,6 +527,16 @@ fn assert_identity_and_names(kind: &str, marker: &str) {
         "stack_overflow" | "stack_overflow_thread" => Some("stack overflow"),
         "ill" => Some("illegal instruction"),
         "fpe" => Some("integer divide by zero"),
+        // Darwin gives `abort()`, `raise` and `kill` one code: arm64 proves the signal
+        // was sent from the exception state, x86_64 cannot say.
+        "abort" | "assert" | "assert_long"
+            if cfg!(all(target_vendor = "apple", target_arch = "aarch64")) =>
+        {
+            Some("SIGABRT sent by syscall (abort, raise or kill)")
+        }
+        "abort" | "assert" | "assert_long" if cfg!(target_vendor = "apple") => {
+            Some("SIGABRT (abort, raise or kill)")
+        }
         "abort" | "assert" | "assert_long" => Some("abort() or raise(SIGABRT) called"),
         _ => None,
     };
@@ -636,6 +663,61 @@ fn crash_matrix() {
     }
 }
 
+/// What a report says of a `SIGABRT` that no fault raised, on Apple: `abort()`,
+/// `raise` and `kill` all arrive with code 0, so the wording must not claim one of
+/// them. arm64 proves from the exception state that the signal was sent (`sent=1`);
+/// x86_64 cannot, and says what it could be.
+#[test]
+#[cfg(target_vendor = "apple")]
+fn a_sent_sigabrt_is_worded_by_what_it_could_be_on_apple() {
+    use bugsee_evidence::parse::parse_crash_info;
+    use bugsee_evidence::signal::{crash_cause, FaultFacts};
+
+    for kind in ["abort", "raise_abort"] {
+        let c = crash(kind);
+        let info = parse_crash_info(&c.marker);
+        assert_eq!(info.number, libc::SIGABRT, "[{kind}] {:?}", c.marker);
+        assert_eq!(info.code, 0, "[{kind}] {:?}", c.marker);
+        let proven = cfg!(target_arch = "aarch64");
+        assert_eq!(info.sent, proven, "[{kind}] {:?}", c.marker);
+        let cause = crash_cause(&FaultFacts {
+            number: info.number,
+            code: info.code,
+            sent: info.sent,
+            ..FaultFacts::default()
+        });
+        assert_eq!(
+            cause,
+            Some(if proven {
+                "SIGABRT sent by syscall (abort, raise or kill)"
+            } else {
+                "SIGABRT (abort, raise or kill)"
+            }),
+            "[{kind}] {:?}",
+            c.marker
+        );
+    }
+}
+
+/// A `SIGSEGV` that was only sent (`raise`) and that the host swallows (Rust's own
+/// handler resets the default action and returns) is not a crash: the process
+/// lives and no marker is left, on Apple arm64 where the exception state proves it
+/// was sent. (Apple x86_64 cannot tell it from a fault, so a marker may remain there
+/// until the session ends cleanly.)
+#[test]
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+fn a_swallowed_sent_sigsegv_leaves_no_marker_on_apple_arm64() {
+    let dir = scratch_dir("raise_segv");
+    let marker = dir.join("crash_info.bgsfile");
+    let output = spawn_child("raise_segv", &marker);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let left = std::fs::read_to_string(&marker).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(output.status.success(), "{:?} {stdout:?}", output.status);
+    assert!(stdout.contains("SURVIVED_RAISE"), "{stdout:?}");
+    assert!(left.is_empty(), "a swallowed sent signal left {left:?}");
+}
+
 /// A thread made outside Rust (no alternate signal stack) that gets one from
 /// `prepare_current_thread` still reaches the handler on a stack overflow.
 #[test]
@@ -651,9 +733,10 @@ fn a_stack_overflow_on_a_prepared_foreign_thread_is_captured() {
     assert!(c.status.signal().is_some(), "{:?}", c.status);
 }
 
-/// The documented limit, and the control for the test above. When something
-/// later covers such threads automatically (the facade, the C ABI, SDK-owned
-/// threads), this case is the one to flip or remove.
+/// The documented limit, and the control for the test above: a thread made
+/// outside Rust is only covered once something calls `prepare_current_thread` on
+/// it (the facade and C ABI expose that call, and the SDK's own threads make it
+/// themselves).
 ///
 /// Here: the same overflow
 /// on a thread that did not call `prepare_current_thread` has nowhere to run the

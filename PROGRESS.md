@@ -21,7 +21,7 @@ in [`DESIGN.md`](./DESIGN.md); the wire contract is the shared Bugsee report-bun
 | `bugsee-panic` | Chained global panic observer + `catch_unwind` boundary guards. |
 | `bugsee-native-api` | Dependency-free contract for native fatal-crash backends (`CrashBackend`, `BackendGuard`, `BackendConfig`). Backend crates — in-process, and planned PLCrashReporter (Apple mobile) and Crashpad (Android) — depend on this, not on the SDK or each other. |
 | `bugsee-native` | Native fatal-crash handler (POSIX signal on Linux/Android/macOS, own exception filter + CRT hooks on Windows) → allocation-free marker + frame capture + code-id-bearing module map (Mach-O `LC_UUID`, GNU build-id, PE CodeView) for next-launch recovery. |
-| `bugsee-monitor` | Out-of-process crash monitor (under construction): the dump engine contract with its per-dump size cap, the platform support probe, and spawn and reap of the monitor process (separate executable, or the host re-executed when it opts in) with role detection and a handshake deadline. Opt-in `out-of-process` feature of `bugsee`; Android and iOS compile it as an unsupported stub. |
+| `bugsee-monitor` | Out-of-process crash monitor (under construction): the dump engine contract with its per-dump size cap, the platform support probe, and spawn and reap of the monitor process (separate executable, or the host re-executed when it opts in) with role detection and a handshake deadline, the session endpoint (authenticated, bounded, versioned context channel; noise- and byte-flip-tested decoder, a libFuzzer target is still open), the sender sink that hands a fatal fault to the monitor through `BackendConfig::with_sink`, and a bounded respawn budget. Opt-in `out-of-process` feature of `bugsee`; Android and iOS compile it as an unsupported stub. |
 | `bugsee` | Public facade + default `ureq` HTTP transport + APM. |
 | `bugsee-reqwest` | `reqwest` network-capture middleware (sanitized). |
 | `bugsee-tracing` | `tracing` `Layer`. |
@@ -299,7 +299,7 @@ and build/MSRV. Fixed (all validated):
 - **Native crash dedup signature (new capability):** crash handler captures the crashing
   thread's frame PCs async-signal-safely (Apple: `ucontext` pc/fp + fault-safe
   `mach_vm_read_overwrite` FP-walk; Linux/Android: `backtrace::trace_unsynchronized`);
-  module map snapshotted at install (`crash_modules.bgsfile`); recovery computes
+  module map written at install and rewritten by the handler from a live table (`crash_modules.bgsfile`; #109); recovery computes
   `native_signature` from ASLR-invariant `pc − base` offsets → local blacklist can now
   suppress a native crash-on-launch loop. Proven by a real macOS SIGSEGV subprocess test.
 - **Build:** MSRV → 1.86 (icu/idna floor), `Cargo.lock` committed, CI msrv `--locked`.

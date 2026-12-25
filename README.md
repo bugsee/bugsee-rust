@@ -38,8 +38,9 @@ next launch, so give the process a data directory that survives restarts
 
 ### Where to launch
 
-No crash handler is installed until `Bugsee::launch` (or `launch_with`) runs, so a
-crash before it is not reported. Launch as early as you can: make it the first
+No crash handler is installed until `Bugsee::launch` (or `launch_with`) runs
+(or until `Bugsee::start_early` arms them, below), so a crash before that is not
+reported. Launch as early as you can: make it the first
 statement of `main`, ahead of any work that can fail, and read the app token and
 data directory from constants, flags or the environment rather than from
 something that needs the application to be up. If you use `#[tokio::main]`, the
@@ -53,8 +54,15 @@ and on how the thread was created; the `bugsee-native` crate docs describe it.
 Code that runs before `main` (static constructors, the language runtime's own
 start-up) is not covered today.
 
-Capturing crashes before `launch` (an early-arm call, or an install at library
-load time) is tracked in https://github.com/bugsee/bugsee-rust/issues/101.
+If the host needs crash capture before it can launch, `Bugsee::start_early(&options)`
+(C: `bugsee_start_early`) arms only the native crash handlers and the panic
+observer ahead of `launch`, using the same options value. A crash in between is
+reported by the next launch, and `launch` takes the early start over. Call
+`stop` (or drop the returned guard) on every clean exit path if `launch` may
+never come, or the next launch reports one abnormal exit; or opt in to
+`LaunchOptions::end_early_at_exit` (C: `bugsee_options_set_end_early_at_exit`),
+which ends the early session when the process exits. Nothing logged before
+`launch` is buffered, and there is no load-time constructor for the C library.
 
 ## Crates
 
@@ -83,6 +91,7 @@ cargo build --workspace --all-targets
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
+scripts/check-features.sh   # non-default feature combinations of the facade
 ```
 
 MSRV is 1.89 and `Cargo.lock` is committed (CI builds with `--locked`).
@@ -95,7 +104,7 @@ macOS and iOS are verified locally with `scripts/ci-macos.sh` before merge:
 
 ```sh
 scripts/ci-macos.sh                  # everything CI used to run on macOS
-scripts/ci-macos.sh --quick          # skip release builds and the desktop sample
+scripts/ci-macos.sh --quick          # skip release builds, the desktop sample and the feature tests
 scripts/ci-macos.sh --section ios    # one of: workspace, private-api, ios, sample
 ```
 

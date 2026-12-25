@@ -106,6 +106,13 @@ pub fn set_snapshot_path(path: PathBuf) {
     *SNAPSHOT_PATH.lock() = Some((path, bugsee_core::fork::fork_epoch()));
 }
 
+/// Register the snapshot-path lock with the fork protocol now, so a caller that
+/// holds another registered lock never registers it first (a registration waits
+/// for the lock a forking thread holds while it waits for ours).
+pub fn ensure_registered() {
+    SNAPSHOT_PATH.ensure_registered();
+}
+
 /// Clear the persisted-snapshot path.
 pub fn clear_snapshot_path() {
     *SNAPSHOT_PATH.lock() = None;
@@ -629,16 +636,15 @@ fn is_snapshot_of(on_disk: &PanicInfo, ctx: &CapturedContext) -> bool {
 }
 
 /// Spawn an SDK-owned thread whose root contains any panic (reported as
-/// `handled`, since the process survives).
+/// `handled`, since the process survives). Like every SDK thread it gets an
+/// alternate signal stack at start while native crash capture is installed.
 pub fn spawn_guarded<F>(name: &str, f: F) -> std::io::Result<std::thread::JoinHandle<()>>
 where
     F: FnOnce() + Send + 'static,
 {
-    std::thread::Builder::new()
-        .name(name.to_string())
-        .spawn(move || {
-            let _ = guard(f);
-        })
+    bugsee_core::thread::spawn_sdk_thread(name, move || {
+        let _ = guard(f);
+    })
 }
 
 fn report_caught(payload: &(dyn std::any::Any + Send), mut outer: Option<OuterPanic>) {

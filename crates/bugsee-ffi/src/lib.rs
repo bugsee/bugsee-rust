@@ -45,6 +45,9 @@ pub enum BugseeStatus {
     /// The ABI version the caller was built against is not the one this
     /// library implements.
     AbiMismatch = 6,
+    /// The call does nothing on this platform (see
+    /// `bugsee_prepare_current_thread`).
+    Unsupported = 7,
 }
 
 /// The ABI version this library implements: a monotonic integer bumped on any
@@ -75,6 +78,43 @@ pub const BUGSEE_STORAGE_CRASH_RECOVERY: u32 = 1 << 2;
 /// Storage flag: the data directory is the temp-dir fallback and may be wiped
 /// on restart.
 pub const BUGSEE_STORAGE_MAY_BE_EPHEMERAL: u32 = 1 << 3;
+
+/// Crash kind for `bugsee_options_set_crash_signals`: `SIGABRT` (`abort()`; on
+/// Windows the CRT abort, invalid-parameter, purecall and heap-corruption paths).
+pub const BUGSEE_CRASH_SIGNAL_ABRT: u32 = 1 << 0;
+/// Crash kind: `SIGSEGV` (on Windows access violations and stack overflow).
+pub const BUGSEE_CRASH_SIGNAL_SEGV: u32 = 1 << 1;
+/// Crash kind: `SIGBUS`. On Apple platforms memory-protection faults arrive as
+/// `SIGBUS`, so select `SEGV | BUS` together there.
+pub const BUGSEE_CRASH_SIGNAL_BUS: u32 = 1 << 2;
+/// Crash kind: `SIGILL`.
+pub const BUGSEE_CRASH_SIGNAL_ILL: u32 = 1 << 3;
+/// Crash kind: `SIGFPE`.
+pub const BUGSEE_CRASH_SIGNAL_FPE: u32 = 1 << 4;
+/// Crash kind: `SIGTRAP`.
+pub const BUGSEE_CRASH_SIGNAL_TRAP: u32 = 1 << 5;
+/// Crash kind: `SIGSYS` (Unix only; part of the default set). A system call a
+/// seccomp filter traps, or a call that does not exist (Apple). Not installed over
+/// another handler for the signal (a sandbox owns it), or when it is ignored;
+/// Android is the exception, where the platform's crash dumper is chained to.
+/// `SECCOMP_RET_KILL_*` ends the process (or thread) with no handler run and
+/// cannot be seen.
+pub const BUGSEE_CRASH_SIGNAL_SYS: u32 = 1 << 6;
+/// Crash kind: `SIGQUIT` (Unix only; OPT IN: not part of the default set or of
+/// `BUGSEE_CRASH_SIGNAL_ALL`). Runtimes use it for thread dumps: a handler already
+/// installed is chained to, an ignored signal is left ignored, and the bit has no
+/// effect on Android, where the runtime owns the signal.
+pub const BUGSEE_CRASH_SIGNAL_QUIT: u32 = 1 << 8;
+/// Crash kind: `SIGPIPE` (Unix only; OPT IN: not part of the default set or of
+/// `BUGSEE_CRASH_SIGNAL_ALL`). Rust's runtime ignores `SIGPIPE`, and many hosts
+/// do, so this only takes effect where the signal still has its default action.
+/// An ignored signal is left ignored; an installed handler is chained to.
+pub const BUGSEE_CRASH_SIGNAL_PIPE: u32 = 1 << 9;
+/// Every default crash kind (everything but the opt-in `QUIT` and `PIPE`),
+/// including kinds added later (0x7CFF). Add the opt-in kinds with `|`.
+pub const BUGSEE_CRASH_SIGNAL_ALL: u32 = 0x7CFF;
+/// "The SDK chooses": the default set. Counts only when it is the only bit set.
+pub const BUGSEE_CRASH_SIGNAL_DEFAULT: u32 = 1 << 15;
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
@@ -213,6 +253,7 @@ pub extern "C" fn bugsee_status_string(status: i32) -> *const c_char {
         4 => "SDK not launched\0",
         5 => "timed out\0",
         6 => "ABI version mismatch\0",
+        7 => "not supported on this platform\0",
         _ => "unknown status\0",
     };
     s.as_ptr().cast()
@@ -249,7 +290,9 @@ pub struct BugseeOptions {
     app_build: Option<String>,
     app_package_id: Option<String>,
     app_debug: Option<bool>,
-    native_crash_capture: Option<bool>,
+    /// The crash kinds, as raw `CrashSignals` bits; set by either of the two
+    /// crash setters (the last call wins).
+    crash_signals: Option<u16>,
     system_telemetry: Option<bool>,
     report_panics_from_hook: Option<bool>,
     scrubbing: Option<bool>,
@@ -259,6 +302,7 @@ pub struct BugseeOptions {
     launch_recovery_budget: Option<Duration>,
     flush_at_exit: Option<Duration>,
     network: Option<HostNetwork>,
+    end_early_at_exit: Option<bool>,
 }
 
 impl BugseeOptions {
@@ -272,7 +316,7 @@ impl BugseeOptions {
             app_build: None,
             app_package_id: None,
             app_debug: None,
-            native_crash_capture: None,
+            crash_signals: None,
             system_telemetry: None,
             report_panics_from_hook: None,
             scrubbing: None,
@@ -282,6 +326,7 @@ impl BugseeOptions {
             launch_recovery_budget: None,
             flush_at_exit: None,
             network: None,
+            end_early_at_exit: None,
         }
     }
 
@@ -306,14 +351,8 @@ impl BugseeOptions {
         if let Some(v) = self.app_debug {
             o = o.app_debug(v);
         }
-        if let Some(v) = self.native_crash_capture {
-            // The C setter is an on/off switch: on is the SDK's choice of kinds,
-            // off is none. (Choosing kinds is not exposed over the C ABI yet.)
-            o = o.crash_signals(if v {
-                bugsee::CrashSignals::DEFAULT
-            } else {
-                bugsee::CrashSignals::NONE
-            });
+        if let Some(bits) = self.crash_signals {
+            o = o.crash_signals(bugsee::CrashSignals::from_bits(bits));
         }
         if let Some(v) = self.system_telemetry {
             o = o.system_telemetry(v);
@@ -341,6 +380,9 @@ impl BugseeOptions {
         }
         if let Some(network) = self.network {
             o = o.with_http_client(Arc::new(network));
+        }
+        if let Some(v) = self.end_early_at_exit {
+            o = o.end_early_at_exit(v);
         }
         o
     }
@@ -519,6 +561,10 @@ pub unsafe extern "C" fn bugsee_options_set_app_package_id(
 /// Native crash capture (signal / exception handlers). Default on. A managed
 /// host (JVM, V8, CLR, PHP) that owns native crash handling should turn it off.
 ///
+/// On is the SDK's choice of kinds (`BUGSEE_CRASH_SIGNAL_DEFAULT`), off is none;
+/// to choose kinds use `bugsee_options_set_crash_signals`. Whichever of the two
+/// is called last wins.
+///
 /// # Safety
 /// `options` must be a live handle from `bugsee_options_new` that no other
 /// thread is using (NULL is `INVALID_ARGUMENT`). Any non-zero `enabled` is true.
@@ -528,7 +574,52 @@ pub unsafe extern "C" fn bugsee_options_set_native_crash_capture(
     enabled: i32,
 ) -> BugseeStatus {
     guarded_result(|| {
-        unsafe { options_mut(options) }?.native_crash_capture = Some(enabled != 0);
+        let bits = if enabled != 0 {
+            BUGSEE_CRASH_SIGNAL_DEFAULT
+        } else {
+            0
+        };
+        unsafe { options_mut(options) }?.crash_signals = Some(bits as u16);
+        Ok(())
+    })
+}
+
+/// Choose which native crash kinds the SDK intercepts: a bit set of the
+/// `BUGSEE_CRASH_SIGNAL_*` values. Default: `BUGSEE_CRASH_SIGNAL_DEFAULT`, which
+/// is the six fault kinds (ABRT, SEGV, BUS, ILL, FPE, TRAP) and SYS.
+///
+/// * `0` turns native crash capture off, like
+///   `bugsee_options_set_native_crash_capture(options, 0)`. Leave out the kinds a
+///   host runtime handles itself (SEGV and BUS for a managed runtime), or turn
+///   capture off, when the host owns native crash handling.
+/// * `BUGSEE_CRASH_SIGNAL_DEFAULT` counts only when it is the only bit set.
+///   `BUGSEE_CRASH_SIGNAL_ALL` is every default kind; add the opt-in kinds
+///   `BUGSEE_CRASH_SIGNAL_QUIT` and `BUGSEE_CRASH_SIGNAL_PIPE` with `|`.
+/// * Bits the SDK does not know are dropped; a non-zero value left with no known
+///   bit means the default set, so a typo never turns capture off.
+/// * Values above 0xFFFF are `INVALID_ARGUMENT`.
+/// * The optional kinds (SYS, QUIT, PIPE) are skipped when the signal is ignored
+///   (`SIG_IGN`) at launch, SYS also when another handler owns it (on Android it
+///   chains to the platform's crash dumper instead), and QUIT and PIPE chain to an
+///   existing handler (a host handler that exits the process from inside itself
+///   leaves the crash marker written before it was called, so such a host should
+///   not select them). They have no effect on Windows, and QUIT none on Android.
+///
+/// The set is fixed once the SDK has launched.
+///
+/// # Safety
+/// `options` must be a live handle from `bugsee_options_new` that no other
+/// thread is using (NULL is `INVALID_ARGUMENT`).
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_options_set_crash_signals(
+    options: *mut BugseeOptions,
+    signals: u32,
+) -> BugseeStatus {
+    guarded_result(|| {
+        let options = unsafe { options_mut(options) }?;
+        let bits = u16::try_from(signals)
+            .map_err(|_| invalid("crash signals must fit in 16 bits (at most 0xFFFF)"))?;
+        options.crash_signals = Some(bits);
         Ok(())
     })
 }
@@ -698,6 +789,50 @@ pub unsafe extern "C" fn bugsee_options_set_flush_at_exit_ms(
     })
 }
 
+/// End an early start (`bugsee_start_early`) cleanly when the process exits, so
+/// a clean exit that no launch followed is not reported as an abnormal exit by
+/// the next launch. Read by `bugsee_start_early` only; default off, any non-zero
+/// `enabled` is true.
+///
+/// Covers `exit()` / return from `main` on Unix and, on Windows, `exit()` and
+/// `ExitProcess` (so a Windows `_exit`, which ends there, counts too); not Unix
+/// `_exit`, `exec` or a signal. The hook only ends the early
+/// session: it never waits or spawns a thread and takes the SDK's lock with a
+/// try-lock, giving up (an abnormal exit, the safe side) if it is held. It does
+/// nothing after a launch has taken the early start over (the launched SDK has
+/// its own exit handling, `bugsee_options_set_flush_at_exit_ms`), after
+/// `bugsee_stop` or `bugsee_shutdown`, when a fault left crash evidence, or in a
+/// forked child for its parent's session, so it is safe to run before or after the host's own exit
+/// handlers, and runs at most once. The native handlers stay installed until
+/// the process is gone, so a fault after the hook ran (in an exit handler that
+/// runs later, such as a C++ static destructor or an interpreter finalizer, or
+/// on a thread still running, or one still inside the native handler on another
+/// thread when the hook runs) is not recovered, and a
+/// host signal handler installed after the early start that ends the process
+/// with `exit` looks like a clean exit. Call `bugsee_stop` before unloading the library
+/// (`dlclose`). On Windows, an early start with it on pins the library in memory, and the
+/// `ExitProcess` step allocates, so a host with a custom allocator that uses
+/// user-mode spin locks should call `bugsee_stop` before exiting instead. The
+/// hook allocates, so do not call `exit` from a signal handler with it on. On
+/// Windows the default Ctrl+C, close and logoff handling of a console process
+/// ends in `ExitProcess` and so counts as a deliberate exit; on Unix other than
+/// macOS a raw exit system call (`exit_group` on Linux, as Go's `os.Exit` makes)
+/// skips the hook, like a Unix `_exit`.
+///
+/// # Safety
+/// `options` must be a live handle from `bugsee_options_new` that no other
+/// thread is using (NULL is `INVALID_ARGUMENT`).
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_options_set_end_early_at_exit(
+    options: *mut BugseeOptions,
+    enabled: i32,
+) -> BugseeStatus {
+    guarded_result(|| {
+        unsafe { options_mut(options) }?.end_early_at_exit = Some(enabled != 0);
+        Ok(())
+    })
+}
+
 /// Launch the SDK with the settings in `options`. The handle is only read, not
 /// consumed: free it with `bugsee_options_free` afterwards. Launching while
 /// already launched replaces the running SDK.
@@ -712,6 +847,57 @@ pub unsafe extern "C" fn bugsee_launch_with_options(options: *const BugseeOption
             return invalid("options must not be NULL");
         };
         launch_with_options(options.to_launch_options())
+    })
+}
+
+/// Arm crash capture before `bugsee_launch_with_options`, from the same
+/// `options` handle. Call it first thing in the host process (an interpreter
+/// calls it as it loads the extension), ahead of anything that can crash before
+/// the host is ready to launch.
+///
+/// It arms only what writes local evidence: the native crash handlers and, for a
+/// Rust host, the panic observer. Nothing else starts; there is no network
+/// activity, no capture and no buffering of events logged before the launch. Only
+/// the options that decide where and how a crash is recorded are read: the data
+/// directory (and the app token that names the default one), the application
+/// identity and the crash signal set. Everything else takes effect at launch.
+///
+/// A crash between this call and the launch is reported by the next launch, as
+/// the release described here. Launch with the same data directory: the launch
+/// takes the early session over. On Unix the handlers stay armed across the
+/// handover; on Windows the early native handler is removed first, so a fault
+/// during that swap has no native handler.
+/// If the launch never comes, call `bugsee_stop` on every clean exit path, an
+/// early return or an error exit included: it disarms the early start, and a
+/// process that ends without it is reported once as an abnormal exit by the next
+/// launch. `flush_at_exit` does not apply to an early start; opt in to
+/// `bugsee_options_set_end_early_at_exit` to have a clean process exit end it.
+/// Calling it again, or after the launch, is a no-op that returns `OK`. It
+/// returns `INTERNAL_ERROR` when there is no writable data directory or the
+/// session or the handlers cannot be set up. A forked
+/// child does not inherit the early start.
+///
+/// # Safety
+/// `options` must be a live handle from `bugsee_options_new` that no other
+/// thread is modifying during the call (NULL is `INVALID_ARGUMENT`).
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_start_early(options: *const BugseeOptions) -> BugseeStatus {
+    guarded(|| {
+        let Some(options) = (unsafe { options.as_ref() }) else {
+            return invalid("options must not be NULL");
+        };
+        match Bugsee::start_early(&options.to_launch_options()) {
+            Ok(guard) => {
+                // Ended by `bugsee_stop` (or taken over by the launch), not by a
+                // guard that would drop here.
+                std::mem::forget(guard);
+                BugseeStatus::Ok
+            }
+            Err(e) => fail(
+                BugseeStatus::InternalError,
+                format!("early start failed: {e}"),
+            ),
+        }
     })
 }
 
@@ -772,7 +958,8 @@ fn launch_with_options(options: LaunchOptions) -> BugseeStatus {
     }
 }
 
-/// Stop the SDK, flushing pending work.
+/// Stop the SDK, flushing pending work. Also ends an early start
+/// (`bugsee_start_early`) that no launch has taken over.
 #[no_mangle]
 pub extern "C" fn bugsee_stop() -> BugseeStatus {
     guarded(|| {
@@ -1022,12 +1209,16 @@ pub extern "C" fn bugsee_flush(timeout_ms: u32) -> BugseeStatus {
 /// `timeout_ms` for captured work to be persisted and the queue to drain, then
 /// stops the SDK whatever the outcome. Returns `OK` if everything was delivered,
 /// `TIMEOUT` if not (undelivered reports stay in the durable queue for the next
-/// launch in disk mode; the SDK is stopped either way), or `NOT_LAUNCHED`.
+/// launch in disk mode; the SDK is stopped either way), or `NOT_LAUNCHED` (an
+/// early start (`bugsee_start_early`) that no launch took over is ended too).
 /// Worst-case blocking time is `timeout_ms` plus about 4 seconds.
 #[no_mangle]
 pub extern "C" fn bugsee_shutdown(timeout_ms: u32) -> BugseeStatus {
     guarded(|| {
         if !Bugsee::is_launched() {
+            // An early start that no launch took over ends here too: this is the
+            // call a host makes on its way out.
+            Bugsee::stop_early();
             return fail(BugseeStatus::NotLaunched, "the SDK is not launched");
         }
         if Bugsee::shutdown(Duration::from_millis(timeout_ms as u64)) {
@@ -1038,6 +1229,57 @@ pub extern "C" fn bugsee_shutdown(timeout_ms: u32) -> BugseeStatus {
                 "shutdown flush did not drain before the timeout; the SDK is stopped",
             )
         }
+    })
+}
+
+/// Give the **calling thread** an alternate signal stack, so a stack overflow on
+/// it still reaches the crash handler. Call it early in every thread that the
+/// host (not the SDK) creates and that may overflow its stack: interpreter
+/// threads, C or C++ worker threads. Threads the SDK starts itself are prepared
+/// automatically while native crash capture is enabled (the one helper thread
+/// that lives for the whole process only if the first launch had capture on).
+///
+/// * Returns `OK` when the thread has an alternate stack on return: made by this
+///   call, made by an earlier one, or already present (one the thread already
+///   had is never replaced, and may be too small to unwind on: on macOS a
+///   host-made stack smaller than the SDK's own gives no guarantee of capture,
+///   and the call cannot tell).
+///   `UNSUPPORTED` when there is nothing to set up on this platform (Windows,
+///   iOS and any other target without native capture);
+///   the call is then a harmless no-op, so treat it as success.
+///   `INTERNAL_ERROR` when the stack could not be set up (out of memory or
+///   address space, or refused by the kernel). Like every non-OK status, both
+///   record a `bugsee_last_error` message, replacing the thread's previous one
+///   (a pointer from an earlier `bugsee_last_error` call is then invalid), so a
+///   host that calls this on every thread and tolerates `UNSUPPORTED` should not
+///   hold such a pointer across it.
+/// * Valid before `bugsee_launch*`, after it, and after `bugsee_stop`; it does
+///   not need the SDK to be launched and never returns `NOT_LAUNCHED`.
+/// * Idempotent and cheap to repeat. Acts only on the calling thread, so call it
+///   from each thread that needs it. Thread-safe.
+/// * The SDK owns the 128 KiB stack and releases it when the thread exits. There
+///   is no release function, and the host must not free it. A host that sets
+///   its own alternate stack on the thread should do so before this call (it is
+///   then kept); one set afterwards simply replaces ours, which is then given
+///   back at thread exit.
+/// * Allocates, so never call it from a signal handler.
+#[no_mangle]
+pub extern "C" fn bugsee_prepare_current_thread() -> BugseeStatus {
+    guarded(|| match Bugsee::prepare_current_thread() {
+        bugsee::ThreadStack::Ready => BugseeStatus::Ok,
+        bugsee::ThreadStack::Unsupported => fail(
+            BugseeStatus::Unsupported,
+            "nothing to prepare on this platform (no alternate signal stack is used)",
+        ),
+        bugsee::ThreadStack::Failed => fail(
+            BugseeStatus::InternalError,
+            "could not set up an alternate signal stack for this thread",
+        ),
+        // `ThreadStack` is non-exhaustive.
+        _ => fail(
+            BugseeStatus::InternalError,
+            "unexpected thread preparation outcome",
+        ),
     })
 }
 
@@ -1057,6 +1299,22 @@ pub extern "C" fn bugsee_install_termination_flush(timeout_ms: u32) -> BugseeSta
             ),
         },
     )
+}
+
+/// Bring the module list of the native crash handler up to date now. Call it
+/// right after loading a library the process may crash inside at once (an
+/// interpreter importing an extension module, a plugin host); the handler
+/// keeps the list current by itself, but on Linux and Android only twice a
+/// second, so a crash in the first half second after a load could not be
+/// attributed to that library. Does nothing on Apple and Windows (the loader
+/// reports every load and unload) and while no native handler is installed.
+/// Call it from ordinary code, never from a signal handler. Valid at any time.
+#[no_mangle]
+pub extern "C" fn bugsee_refresh_modules() -> BugseeStatus {
+    guarded(|| {
+        Bugsee::refresh_native_modules();
+        BugseeStatus::Ok
+    })
 }
 
 /// Where the SDK keeps its state, as a bit set of `BUGSEE_STORAGE_*` flags
@@ -1716,11 +1974,12 @@ mod tests {
             (4, "SDK not launched"),
             (5, "timed out"),
             (6, "ABI version mismatch"),
+            (7, "not supported on this platform"),
         ] {
             let s = unsafe { CStr::from_ptr(bugsee_status_string(code)) };
             assert_eq!(s.to_str().unwrap(), text);
         }
-        for code in [-1, 7, i32::MAX] {
+        for code in [-1, 8, i32::MAX] {
             let s = unsafe { CStr::from_ptr(bugsee_status_string(code)) };
             assert_eq!(s.to_str().unwrap(), "unknown status");
         }
@@ -1790,11 +2049,26 @@ mod tests {
             assert_eq!(o.rate_limiting, Some(false));
             assert_eq!(o.release_health, Some(true));
             assert_eq!(o.app_debug, Some(true));
-            assert_eq!(o.native_crash_capture, Some(false));
+            assert_eq!(o.crash_signals, Some(0));
             assert_eq!(o.sample_rate, Some(0.25));
             assert_eq!(o.launch_recovery_budget, Some(Duration::from_millis(1500)));
             assert_eq!(o.flush_at_exit, Some(Duration::from_millis(2000)));
             let _ = o.to_launch_options();
+            assert_eq!(o.end_early_at_exit, None);
+            assert_eq!(
+                bugsee_options_set_end_early_at_exit(handle, 1),
+                BugseeStatus::Ok
+            );
+            assert_eq!(opts(handle).end_early_at_exit, Some(true));
+            assert_eq!(
+                bugsee_options_set_end_early_at_exit(handle, 0),
+                BugseeStatus::Ok
+            );
+            assert_eq!(opts(handle).end_early_at_exit, Some(false));
+            assert_eq!(
+                bugsee_options_set_end_early_at_exit(std::ptr::null_mut(), 1),
+                BugseeStatus::InvalidArgument
+            );
 
             // NULL resets a string; 0 disables flush-at-exit.
             assert_eq!(
@@ -1810,6 +2084,58 @@ mod tests {
 
             bugsee_options_free(handle);
             bugsee_options_free(std::ptr::null_mut());
+        }
+    }
+
+    /// The C constants are the bits of the Rust type, and the two crash setters
+    /// write one setting (the last call wins).
+    #[test]
+    fn crash_signal_constants_and_setters() {
+        use bugsee::CrashSignals as C;
+        for (c, set) in [
+            (BUGSEE_CRASH_SIGNAL_ABRT, C::ABRT),
+            (BUGSEE_CRASH_SIGNAL_SEGV, C::SEGV),
+            (BUGSEE_CRASH_SIGNAL_BUS, C::BUS),
+            (BUGSEE_CRASH_SIGNAL_ILL, C::ILL),
+            (BUGSEE_CRASH_SIGNAL_FPE, C::FPE),
+            (BUGSEE_CRASH_SIGNAL_TRAP, C::TRAP),
+            (BUGSEE_CRASH_SIGNAL_SYS, C::SYS),
+            (BUGSEE_CRASH_SIGNAL_QUIT, C::QUIT),
+            (BUGSEE_CRASH_SIGNAL_PIPE, C::PIPE),
+            (BUGSEE_CRASH_SIGNAL_ALL, C::ALL),
+            (BUGSEE_CRASH_SIGNAL_DEFAULT, C::DEFAULT),
+        ] {
+            assert_eq!(c, u32::from(set.bits()));
+        }
+        let handle = new_options(c"tok");
+        unsafe {
+            let launch = |h| opts(h).to_launch_options();
+            assert_eq!(
+                bugsee_options_set_crash_signals(
+                    handle,
+                    BUGSEE_CRASH_SIGNAL_ALL | BUGSEE_CRASH_SIGNAL_PIPE
+                ),
+                BugseeStatus::Ok
+            );
+            assert_eq!(opts(handle).crash_signals, Some(0x7EFF));
+            let _ = launch(handle);
+            // The switch after it wins, in both directions.
+            assert_eq!(
+                bugsee_options_set_native_crash_capture(handle, 0),
+                BugseeStatus::Ok
+            );
+            assert_eq!(opts(handle).crash_signals, Some(0));
+            assert_eq!(
+                bugsee_options_set_native_crash_capture(handle, 1),
+                BugseeStatus::Ok
+            );
+            assert_eq!(opts(handle).crash_signals, Some(0x8000));
+            assert_eq!(
+                bugsee_options_set_crash_signals(handle, BUGSEE_CRASH_SIGNAL_QUIT),
+                BugseeStatus::Ok
+            );
+            assert_eq!(opts(handle).crash_signals, Some(0x100));
+            bugsee_options_free(handle);
         }
     }
 
@@ -1829,6 +2155,15 @@ mod tests {
                     "rate {rate}"
                 );
             }
+            assert_eq!(
+                bugsee_options_set_crash_signals(handle, 0x1_0000),
+                BugseeStatus::InvalidArgument
+            );
+            assert!(opts(handle).crash_signals.is_none());
+            assert_eq!(
+                bugsee_options_set_crash_signals(std::ptr::null_mut(), 1),
+                BugseeStatus::InvalidArgument
+            );
             assert_eq!(
                 bugsee_options_set_scrubbing(std::ptr::null_mut(), 1),
                 BugseeStatus::InvalidArgument

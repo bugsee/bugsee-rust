@@ -227,6 +227,13 @@ pub struct RecorderConfig {
     /// writer recorded [`recovery::DumpLevel::Stacks`] **and** this is still
     /// `Stacks`. The default, [`recovery::DumpLevel::Minimal`], bundles none.
     pub dump_level: recovery::DumpLevel,
+    /// A session started before the launch (see [`crate::early`]): the recorder
+    /// takes it over instead of starting its own, so the crash evidence an early
+    /// handler may already be writing stays under the session that continues.
+    /// Used only when it lives in [`RecorderConfig::data_dir`] and the run is not
+    /// [`RecorderConfig::memory_only`]; otherwise it is ended cleanly and the
+    /// recorder begins a session of its own.
+    pub adopt_session: Option<Session>,
 }
 
 impl RecorderConfig {
@@ -258,6 +265,7 @@ impl RecorderConfig {
             extra_data_dirs: Vec::new(),
             release_health: false,
             dump_level: recovery::DumpLevel::default(),
+            adopt_session: None,
         }
     }
 }
@@ -703,6 +711,27 @@ impl Recorder {
     /// calls after installing its crash handlers (see there). Whatever it does not
     /// cover is recovered by the worker thread.
     pub fn launch(config: RecorderConfig, transport: Arc<dyn Transport>) -> std::io::Result<Self> {
+        let adopted = config
+            .adopt_session
+            .as_ref()
+            .map(|s| (s.data_dir().to_path_buf(), s.generation()));
+        let result = Self::launch_inner(config, transport);
+        if result.is_err() {
+            // The session handed in was dropped with the failed launch, which
+            // leaves its liveness marker: end it, or the next launch would report
+            // an abnormal exit that never happened.
+            if let Some((dir, generation)) = adopted {
+                Session::end_generation(&dir, generation);
+            }
+        }
+        result
+    }
+
+    fn launch_inner(
+        mut config: RecorderConfig,
+        transport: Arc<dyn Transport>,
+    ) -> std::io::Result<Self> {
+        let adopt = config.adopt_session.take();
         let mut env = Environment::detect_with(
             &config.sdk_version,
             &config.host_facts,
@@ -714,9 +743,12 @@ impl Recorder {
         // because a volume is read-only or full. Decided before the environment
         // is serialized, so the options it carries say where reports live.
         let (disk, storage_reason) = if let Some(reason) = config.memory_only.clone() {
+            if let Some(early) = &adopt {
+                early.end();
+            }
             (None, Some(reason))
         } else {
-            match open_disk(&config.data_dir, config.caps) {
+            match open_disk_adopting(&config.data_dir, config.caps, adopt) {
                 Ok(disk) => (Some(disk), None),
                 Err(e) => (None, Some(format!("{}: {e}", config.data_dir.display()))),
             }
@@ -1445,14 +1477,12 @@ impl RecorderHandle {
         };
         let budget = plan.budget;
         let shared = Arc::clone(&self.shared);
-        let spawned = std::thread::Builder::new()
-            .name("bugsee-launch-recovery".into())
-            .spawn(move || {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_launch_recovery(&shared, &plan);
-                }));
-                shared.launch_done.store(true, Ordering::SeqCst);
-            });
+        let spawned = crate::thread::spawn_sdk_thread("bugsee-launch-recovery", move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_launch_recovery(&shared, &plan);
+            }));
+            shared.launch_done.store(true, Ordering::SeqCst);
+        });
         match spawned {
             // Poll, never park: this thread's parker (a libdispatch semaphore on
             // macOS) would then be inherited in whatever state it was left by a
@@ -1623,6 +1653,38 @@ fn distinct_extra_dirs(data_dir: &Path, extra: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
+/// [`open_disk`], taking over `early` when it lives in `data_dir`; otherwise
+/// `early` is ended cleanly and a session of its own begins.
+fn open_disk_adopting(
+    data_dir: &Path,
+    caps: WindowCaps,
+    early: Option<Session>,
+) -> std::io::Result<(Session, PartStore)> {
+    let Some(early) = early else {
+        return open_disk(data_dir, caps);
+    };
+    let key = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    if key(early.data_dir()) != key(data_dir) {
+        // Never had a recorder or parts: end it and remove it, or a host that
+        // always starts early in one directory and launches in another would
+        // leave one directory behind per run.
+        let dir = early.generation_dir();
+        early.end();
+        // Drop it first: its lock handle must be closed before the directory goes
+        // (Windows refuses to delete under an open lock file).
+        drop(early);
+        let _ = std::fs::remove_dir_all(dir);
+        return open_disk(data_dir, caps);
+    }
+    match PartStore::new(&early.generation_dir(), caps) {
+        Ok(store) => Ok((early, store)),
+        Err(e) => {
+            early.end();
+            Err(e)
+        }
+    }
+}
+
 /// Claim a session and open its part store, or fail without leaving a liveness
 /// marker behind (a marker with no store would be recovered as a phantom crash).
 fn open_disk(data_dir: &Path, caps: WindowCaps) -> std::io::Result<(Session, PartStore)> {
@@ -1664,19 +1726,17 @@ fn spawn_pipeline(
     // uploader does not retire it while recovery is still about to fill its queue.
     let legacy_ready = Arc::new(AtomicBool::new(legacy_data_dirs.is_empty()));
     let uploader_ready = Arc::clone(&legacy_ready);
-    let uploader = std::thread::Builder::new()
-        .name("bugsee-uploader".into())
-        .spawn(move || {
-            uploader_loop(
-                upload_rx,
-                uploader_shared,
-                uploader_data_dir,
-                uploader_legacy,
-                uploader_ready,
-                backoff_base,
-                fresh_launch,
-            )
-        })?;
+    let uploader = crate::thread::spawn_sdk_thread("bugsee-uploader", move || {
+        uploader_loop(
+            upload_rx,
+            uploader_shared,
+            uploader_data_dir,
+            uploader_legacy,
+            uploader_ready,
+            backoff_base,
+            fresh_launch,
+        )
+    })?;
 
     // Capture worker: owns the part store; enqueues reports.
     let (tx, rx) = channel();
@@ -1707,92 +1767,90 @@ fn spawn_pipeline(
     };
 
     let flush_id = crash_flush.as_ref().map(CrashFlush::id);
-    let worker = std::thread::Builder::new()
-        .name("bugsee-capture".into())
-        .spawn(move || {
-            // A crash on this thread cannot wait for itself to flush.
-            let _pipeline = crate::crash_flush::register_pipeline_thread();
-            if let Some(id) = flush_id {
-                CrashFlush::bind_worker_thread(id);
+    let worker = crate::thread::spawn_sdk_thread("bugsee-capture", move || {
+        // A crash on this thread cannot wait for itself to flush.
+        let _pipeline = crate::crash_flush::register_pipeline_thread();
+        if let Some(id) = flush_id {
+            CrashFlush::bind_worker_thread(id);
+        }
+        let _beat = bind_heartbeat(beat_marker.clone());
+        if let (true, Some(dir)) = (fresh_launch, &worker_data_dir) {
+            crate::claim::warn_if_locks_do_not_exclude(dir);
+        }
+        // Queue any crashed prior session before capturing this one.
+        // Contained: a panic here (e.g. a host before_send on a recovered
+        // crash) must not abort the thread before worker_loop starts.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Reap orphaned queue sidecars from a prior killed enqueue/remove
+            // first (runs before this session enqueues anything). Only a fresh
+            // launch: a fork child's parent may be mid-enqueue right now, and
+            // its in-flight sidecars would look orphaned.
+            if let (true, Some(dir)) = (fresh_launch, &worker_drain_dir) {
+                queue::gc_orphans(dir);
             }
-            let _beat = bind_heartbeat(beat_marker.clone());
-            if let (true, Some(dir)) = (fresh_launch, &worker_data_dir) {
-                crate::claim::warn_if_locks_do_not_exclude(dir);
+            // With no writable disk the in-memory set is the only blacklist
+            // `process_report` consults, so seed it from what is on disk.
+            if let Some(dir) = &worker_drain_dir {
+                let known = queue::blacklisted_signatures(dir);
+                if !known.is_empty() {
+                    worker_shared.mem_blacklist.lock().extend(known);
+                }
             }
-            // Queue any crashed prior session before capturing this one.
-            // Contained: a panic here (e.g. a host before_send on a recovered
-            // crash) must not abort the thread before worker_loop starts.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // Reap orphaned queue sidecars from a prior killed enqueue/remove
-                // first (runs before this session enqueues anything). Only a fresh
-                // launch: a fork child's parent may be mid-enqueue right now, and
-                // its in-flight sidecars would look orphaned.
-                if let (true, Some(dir)) = (fresh_launch, &worker_drain_dir) {
-                    queue::gc_orphans(dir);
+            // A fork child recovers too. A prefork master recovers only at ITS
+            // launch, and its own generation is the lowest, so it can never
+            // recover a worker that died later; the next worker started from
+            // it must, or that crash waits for the master to restart. Claims
+            // keep siblings from recovering the same session twice.
+            if let Some(dir) = &worker_drain_dir {
+                if fresh_launch {
+                    wait_for_launch_pass(&worker_shared);
                 }
-                // With no writable disk the in-memory set is the only blacklist
-                // `process_report` consults, so seed it from what is on disk.
-                if let Some(dir) = &worker_drain_dir {
-                    let known = queue::blacklisted_signatures(dir);
-                    if !known.is_empty() {
-                        worker_shared.mem_blacklist.lock().extend(known);
-                    }
-                }
-                // A fork child recovers too. A prefork master recovers only at ITS
-                // launch, and its own generation is the lowest, so it can never
-                // recover a worker that died later; the next worker started from
-                // it must, or that crash waits for the master to restart. Claims
-                // keep siblings from recovering the same session twice.
-                if let Some(dir) = &worker_drain_dir {
-                    if fresh_launch {
-                        wait_for_launch_pass(&worker_shared);
-                    }
-                    if fresh_launch && !crate::crash_flush::is_dying() {
-                        // Earlier layouts are removed, not migrated (nothing
-                        // shipped with them).
-                        recovery::remove_legacy(dir);
-                    }
-                    run_recovery(
-                        &worker_shared,
-                        dir,
-                        generation,
-                        beat_marker.as_deref(),
-                        fresh_launch,
-                    );
-                }
-                // Best effort, once: sessions a previous default location left
-                // behind. No generation of ours lives there, so none is skipped.
-                for dir in &legacy_data_dirs {
-                    if crate::crash_flush::is_dying() {
-                        break;
-                    }
-                    let known = queue::blacklisted_signatures(dir);
-                    if !known.is_empty() {
-                        worker_shared.mem_blacklist.lock().extend(known);
-                    }
-                    queue::gc_orphans(dir);
-                    // A directory of an earlier layout is cleared (not migrated) first.
+                if fresh_launch && !crate::crash_flush::is_dying() {
+                    // Earlier layouts are removed, not migrated (nothing
+                    // shipped with them).
                     recovery::remove_legacy(dir);
-                    run_recovery(&worker_shared, dir, None, beat_marker.as_deref(), false);
                 }
-            }));
-            legacy_ready.store(true, Ordering::SeqCst);
-            let _ = worker_upload_tx.send(UploadMsg::Wake);
-            worker_loop(
-                rx,
-                store,
-                worker_shared,
-                rotate_interval,
-                worker_data_dir,
-                marker,
-                caps,
-                sampler,
-                worker_upload_tx,
-                generation,
-                worker_recover_dir,
-                context,
-            );
-        })?;
+                run_recovery(
+                    &worker_shared,
+                    dir,
+                    generation,
+                    beat_marker.as_deref(),
+                    fresh_launch,
+                );
+            }
+            // Best effort, once: sessions a previous default location left
+            // behind. No generation of ours lives there, so none is skipped.
+            for dir in &legacy_data_dirs {
+                if crate::crash_flush::is_dying() {
+                    break;
+                }
+                let known = queue::blacklisted_signatures(dir);
+                if !known.is_empty() {
+                    worker_shared.mem_blacklist.lock().extend(known);
+                }
+                queue::gc_orphans(dir);
+                // A directory of an earlier layout is cleared (not migrated) first.
+                recovery::remove_legacy(dir);
+                run_recovery(&worker_shared, dir, None, beat_marker.as_deref(), false);
+            }
+        }));
+        legacy_ready.store(true, Ordering::SeqCst);
+        let _ = worker_upload_tx.send(UploadMsg::Wake);
+        worker_loop(
+            rx,
+            store,
+            worker_shared,
+            rotate_interval,
+            worker_data_dir,
+            marker,
+            caps,
+            sampler,
+            worker_upload_tx,
+            generation,
+            worker_recover_dir,
+            context,
+        );
+    })?;
 
     Ok(Pipeline {
         tx,
@@ -2589,18 +2647,16 @@ impl HeartbeatKeepalive {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
-        let spawned = std::thread::Builder::new()
-            .name("bugsee-heartbeat".into())
-            .spawn(move || {
-                let mut next = Instant::now() + HEARTBEAT_EVERY;
-                while !flag.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(50));
-                    if !flag.load(Ordering::Relaxed) && Instant::now() >= next {
-                        touch_heartbeat(&marker);
-                        next = Instant::now() + HEARTBEAT_EVERY;
-                    }
+        let spawned = crate::thread::spawn_sdk_thread("bugsee-heartbeat", move || {
+            let mut next = Instant::now() + HEARTBEAT_EVERY;
+            while !flag.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+                if !flag.load(Ordering::Relaxed) && Instant::now() >= next {
+                    touch_heartbeat(&marker);
+                    next = Instant::now() + HEARTBEAT_EVERY;
                 }
-            });
+            }
+        });
         if spawned.is_err() {
             BEATING.with(|b| b.set(false));
             return Self { stop: None };
@@ -3707,12 +3763,17 @@ mod tests {
 
     #[test]
     fn the_tail_the_worker_never_wrote_is_written_for_the_next_launch() {
+        // The tail's lock is a registered fork lock; a concurrent fork test
+        // would hold it and make the write give up.
+        let _serial = crate::fork::test_serial();
         use crate::model::entry::LogEntry;
         use crate::model::enums::{LogLevel, LogSource};
         let dir = tmp_dir();
         let transport = Arc::new(MockTransport::default());
         let mut config = RecorderConfig::new(&dir, "T");
-        // No tick before the test is done: the entry stays in the tail.
+        // No rotation tick before the test is done; the entry stays in the tail
+        // unless the worker's periodic wake (at least once every 2 s) drains it first (see
+        // below).
         config.rotate_interval = Duration::from_secs(3600);
         let recorder = Recorder::launch(config, transport).unwrap();
         recorder
@@ -3728,6 +3789,11 @@ mod tests {
                 custom: Default::default(),
             }));
 
+        // The result is not asserted: the worker's periodic wake may already have
+        // drained the tail (this returns `true` and writes nothing) or be
+        // mid-drain, holding the lock (`false`); either way the worker writes the
+        // entry. That is independent of forks, and a slow worker append can still
+        // outlast the read below; this test does not close that race.
         recorder.write_tail_after_threads_terminated();
 
         let session = recorder.session.as_ref().unwrap();

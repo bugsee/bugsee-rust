@@ -259,6 +259,14 @@ pub mod crash_info {
         }
     }
 
+    /// `sent=1\n`: the handler proved the signal was taken on the way out of a system
+    /// call, so no fault raised it (for the fault signals: it was sent by `kill`,
+    /// `raise` or `abort()`). Apple arm64 only, where `si_code` cannot say. Absent
+    /// means "not proven", never "a fault".
+    pub fn sent(w: &mut ByteWriter) {
+        w.s(b"sent=1\n");
+    }
+
     /// `address=unknown\n`: the header's address is a placeholder, because the
     /// fault named none (a Windows access violation or page-in error raised
     /// with too few parameters). It supersedes the header's `address=` line, and parses as an
@@ -641,6 +649,14 @@ mod tests {
         assert_eq!(info.sp, usize::MAX);
         assert_eq!(info.exception, u32::MAX);
         assert_eq!(info.native_signal, i32::MIN);
+    }
+
+    #[test]
+    fn the_sent_proof_is_written_and_read_back() {
+        let mut w = ByteWriter::new();
+        crash_info::sent(&mut w);
+        assert_eq!(text(&w), "sent=1\n");
+        assert!(parse_crash_info(text(&w)).sent);
     }
 
     #[test]
