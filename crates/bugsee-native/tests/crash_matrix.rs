@@ -118,6 +118,15 @@ fn run_as_child_if_requested() {
     if kind == "segv_small_altstack_exhausted" {
         install_host_segv_handler(true, RING_SLOTS_PLUS_TWO);
     }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if kind == "nested_sent_bus" || kind == "nested_sent_abort" {
+        install_swallowing_hosts();
+        send_on_begin(if kind == "nested_sent_bus" {
+            libc::SIGBUS
+        } else {
+            libc::SIGABRT
+        });
+    }
     if kind == "prepare_contract" {
         // Installs the handler itself, after the first case (see below).
         prepare_contract(PathBuf::from(marker));
@@ -259,6 +268,26 @@ fn run_as_child_if_requested() {
             for h in hs {
                 let _ = h.join();
             }
+        }
+        // A signal is SENT to a thread (as `pthread_kill` does) while its handler is on
+        // a pivot stack for an earlier one, which is itself only sent. Both hosts
+        // swallow theirs. The kernel must not build the second one's frame over the
+        // first one's live ones.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "nested_sent_bus" | "nested_sent_abort" => {
+            // Room for a second kernel frame (and the handler's entry frames above
+            // it) once the first is on the stack: the sent signal is let in again
+            // while the host's handler is still running on this stack.
+            on_small_altstack_thread(signal_frame_bytes() + 4096, || {
+                // SAFETY: a sent signal at this thread.
+                unsafe { libc::raise(libc::SIGSEGV) };
+                println!("SURVIVED_RAISE");
+            });
+            println!(
+                "HOST_SEGV={} HOST_NESTED={}",
+                SWALLOWED_SEGV.load(std::sync::atomic::Ordering::Acquire),
+                SWALLOWED_NESTED.load(std::sync::atomic::Ordering::Acquire)
+            );
         }
         "abort" => std::process::abort(),
         // A sent `SIGSEGV` that the host swallows. Rust's own handler is the host here:
@@ -631,6 +660,71 @@ fn install_host_segv_handler(report_stack: bool, wait_for: usize) {
         libc::sigemptyset(&mut sa.sa_mask);
         libc::sigaction(libc::SIGSEGV, &sa, std::ptr::null_mut());
     }
+}
+
+/// How many times the stand-in hosts of the nested-signal cases swallowed their
+/// signal: the first (`SIGSEGV`) and the second (`SIGBUS` or `SIGABRT`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static SWALLOWED_SEGV: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static SWALLOWED_NESTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Host handlers (installed before the SDK) for `SIGSEGV`, `SIGBUS` and `SIGABRT`
+/// that count the signal and return: a host that swallows what is sent to it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn install_swallowing_hosts() {
+    use std::sync::atomic::Ordering;
+    extern "C" fn host(sig: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        let counter = if sig == libc::SIGSEGV {
+            &SWALLOWED_SEGV
+        } else {
+            &SWALLOWED_NESTED
+        };
+        counter.fetch_add(1, Ordering::AcqRel);
+    }
+    for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGABRT] {
+        // SAFETY: installing a handler with a zeroed, then filled-in, sigaction.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = host as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Tap the primary sink so that the first `begin` of the handler (which runs on a
+/// pivot stack, on a small alternate stack) sends `sig` to its own thread: the
+/// signal arrives while that handler is live, deterministically.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn send_on_begin(sig: libc::c_int) {
+    use bugsee_native_api::{CrashEvent, EvidenceSink, Ticket};
+    struct SendOnBegin {
+        sig: libc::c_int,
+        once: std::sync::atomic::AtomicBool,
+    }
+    // SAFETY: a test sink; it makes one syscall and keeps nothing.
+    unsafe impl EvidenceSink for SendOnBegin {
+        fn begin(&self, _: &CrashEvent) -> Ticket {
+            if !self.once.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                // SAFETY: plain syscalls.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_tgkill,
+                        libc::getpid(),
+                        libc::syscall(libc::SYS_gettid),
+                        self.sig,
+                    );
+                }
+            }
+            Ticket::NONE
+        }
+    }
+    bugsee_native::tap_primary_sink_for_test(std::sync::Arc::new(SendOnBegin {
+        sig,
+        once: std::sync::atomic::AtomicBool::new(false),
+    }));
 }
 
 struct Crashed {
@@ -1186,6 +1280,52 @@ mod small_altstack {
         let c = crash("segv_small_altstack_two_threads");
         assert_reported("segv_small_altstack_two_threads", &c);
         assert_eq!(c.status.signal(), Some(libc::SIGSEGV), "{:?}", c.status);
+    }
+
+    /// A signal SENT to a thread (`pthread_kill`) while its handler runs on a pivot
+    /// would, if deliverable, get its frame built at the top of the alternate stack,
+    /// over the live handler's siginfo, ucontext and entry frame, and the first
+    /// handler would then return through them. It waits instead, and a host that
+    /// swallows it still does, after the first one is over.
+    #[test]
+    fn a_fault_signal_sent_during_the_pivot_waits_for_it_and_the_host_swallows_it() {
+        let dir = scratch_dir("nested-bus");
+        let marker = dir.join("crash_info.bgsfile");
+        let output = spawn_child("nested_sent_bus", &marker);
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "the process must live: {:?} {stdout:?}",
+            output.status
+        );
+        assert!(stdout.contains("SURVIVED_RAISE"), "{stdout:?}");
+        assert!(stdout.contains("HOST_SEGV=1 HOST_NESTED=1"), "{stdout:?}");
+    }
+
+    /// The same with `SIGABRT`, which the SDK treats as ending the process when it
+    /// reaches the host's stage: it ends of `SIGABRT`, as the host's own `abort()`
+    /// would, and the report of the first signal is not lost to it.
+    #[test]
+    fn an_abort_sent_during_the_pivot_ends_the_process_with_the_first_report_kept() {
+        let dir = scratch_dir("nested-abort");
+        let marker = dir.join("crash_info.bgsfile");
+        let output = spawn_child("nested_sent_abort", &marker);
+        let written = std::fs::read_to_string(&marker).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.signal(),
+            Some(libc::SIGABRT),
+            "{:?} {stdout:?}",
+            output.status
+        );
+        assert!(!stdout.contains("SURVIVED_RAISE"), "{stdout:?}");
+        assert!(
+            written.contains("signal=11"),
+            "the first fault: {written:?}"
+        );
+        assert!(frames(&written).len() > 1, "header only: {written:?}");
     }
 
     /// More threads in the handler than there are pivot stacks: the extra ones keep

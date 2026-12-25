@@ -1161,16 +1161,27 @@ mod imp {
         //
         // While the handler is on a pivot its `sp` is outside the thread's alternate
         // stack, so the kernel would build the frame of any further `SA_ONSTACK` signal
-        // over the live one at the TOP of that stack. The asynchronous signals are
-        // therefore blocked for that time (restored for the host); a fault inside the
-        // handler itself still arrives, and the latch ends the process.
+        // over the live one at the TOP of that stack: over the siginfo, ucontext and
+        // entry frame the outer activation still reads and returns through. So every
+        // signal is blocked for that time (the mask is the host's again while its
+        // handler runs). That includes the fault signals and `SIGABRT`, which can be
+        // SENT to a thread (`pthread_kill`, `tgkill`): one sent then waits until the
+        // activation is over, and a host that swallows it still does. Faults are not
+        // exempt because they cannot be: a signal blocked when a thread faults
+        // synchronously is not deferred but ends the process with its default action,
+        // so a fault in the SDK's own code on a pivot kills the process outright. That
+        // was already its end (a fault while writing the marker is ended by the latch,
+        // one elsewhere ran over the live frames), and what is already on disk stays:
+        // the header is written before anything that can fault. SIGALRM, the
+        // watchdog's, is blocked too; it unblocks it itself while it is armed.
         //
         // Known limits. A host that leaves its handler by `siglongjmp` keeps the slot
         // it was running under until that thread pivots again at the same depth, or
         // exits: the ring is sized for that (8 slots), and once it is used up the
         // handler runs where it was entered, as before. Signals that cannot be
-        // blocked (a C library's reserved real-time signals) and are handled
-        // `SA_ONSTACK` would still build their frame over the live one; the SDK's
+        // blocked (a C library's reserved real-time signals), and the `abort()` of
+        // the SDK's own code (which unblocks `SIGABRT` itself), would still build
+        // their frame over the live one when handled `SA_ONSTACK`; the SDK's
         // own handler-stack case (a spawned thread's few KiB) is the one pivoted
         // today, and the platform's own larger stacks are not.
         //
@@ -1267,23 +1278,9 @@ mod imp {
                         return;
                     }
                 }
-                let set = BLOCK_SET.0.get();
-                libc::sigfillset(set);
-                // Faults stay deliverable (the handler's own latch ends the process),
-                // as does SIGABRT. SIGALRM is blocked like the rest: the watchdog
-                // unblocks it itself while it is armed, and a host's own SIGALRM
-                // handler must not run on top of the live frames.
-                for sig in [
-                    libc::SIGSEGV,
-                    libc::SIGBUS,
-                    libc::SIGILL,
-                    libc::SIGFPE,
-                    libc::SIGTRAP,
-                    libc::SIGSYS,
-                    libc::SIGABRT,
-                ] {
-                    libc::sigdelset(set, sig);
-                }
+                // Everything (see the entry pivot's note): a signal sent to the thread
+                // while the handler is on a pivot waits, whatever it is.
+                libc::sigfillset(BLOCK_SET.0.get());
                 RING_PAGE.store(page, Ordering::Release);
                 RING_BASE.store(map as usize, Ordering::Release);
             }
@@ -1322,10 +1319,9 @@ mod imp {
                     && theirs <= entry_sp
                 {
                     // A live outer activation of this thread entered ABOVE this one;
-                    // one at or below it is dead (left by `siglongjmp`). (A fault in
-                    // the SDK's own code while on a pivot also lands here, at the top
-                    // of the alternate stack, over the outer frames: that process is
-                    // already past saving, and the latch ends it.)
+                    // one at or below it is dead (left by `siglongjmp`). (No signal
+                    // can arrive over a live pivot activation but the ones that
+                    // cannot be blocked, see the entry pivot's limits.)
                     free_slot(s);
                 }
             }
@@ -1574,11 +1570,21 @@ mod imp {
         /// held is free again, and the child's own is kept if it forked from inside
         /// the handler.
         pub(super) fn fork_child() {
-            // SAFETY: reads this thread's own id.
-            let me = unsafe { libc::pthread_self() } as usize;
+            // SAFETY: reads this thread's own ids.
+            let (me, tid) = unsafe {
+                (
+                    libc::pthread_self() as usize,
+                    libc::syscall(libc::SYS_gettid),
+                )
+            };
             for s in &SLOTS {
                 if s.owner.load(Ordering::Acquire) != me {
                     free_slot(s);
+                } else {
+                    // The slot holds the PARENT's thread id: `reap_dead_threads` would
+                    // look for that one in this process, not find it, and free a slot
+                    // that is live.
+                    s.tid.store(tid as i32, Ordering::Release);
                 }
             }
         }
@@ -1707,6 +1713,76 @@ mod imp {
                 let again = claim(1000, 0x5000);
                 assert_ne!(again, NONE, "dead owners' slots are reclaimed");
                 free_slot(&SLOTS[again]);
+            }
+
+            /// What the handler blocks on a pivot is everything: a fault signal or
+            /// `SIGABRT` sent to the thread then would be built over the live frame.
+            #[test]
+            fn every_signal_is_blocked_while_on_a_pivot() {
+                let _turn = exclusive();
+                ensure_ring();
+                for sig in [
+                    libc::SIGSEGV,
+                    libc::SIGBUS,
+                    libc::SIGILL,
+                    libc::SIGFPE,
+                    libc::SIGTRAP,
+                    libc::SIGSYS,
+                    libc::SIGABRT,
+                    libc::SIGALRM,
+                    libc::SIGQUIT,
+                    libc::SIGPIPE,
+                    libc::SIGUSR1,
+                ] {
+                    // SAFETY: reads the set `ensure_ring` filled.
+                    let blocked = unsafe { libc::sigismember(BLOCK_SET.0.get(), sig) };
+                    assert_eq!(blocked, 1, "signal {sig} must be blocked on a pivot");
+                }
+            }
+
+            /// A fork child's kept slot must carry the CHILD's thread id: with the
+            /// parent's, the first reap in the child finds no such thread and frees a
+            /// slot that is live.
+            #[test]
+            fn a_fork_childs_slot_is_reaped_by_its_own_thread_id_only() {
+                let _turn = exclusive();
+                ensure_ring();
+                // SAFETY: plain syscall.
+                let parent_tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+                let slot = claim(5000, 0x7000);
+                assert_ne!(slot, NONE);
+                assert_eq!(SLOTS[slot].tid.load(Ordering::Acquire), parent_tid);
+                // SAFETY: the child only does atomics and syscalls, then `_exit`s (the
+                // test process is multi-threaded, so nothing that allocates or locks).
+                let pid = unsafe { libc::fork() };
+                if pid == 0 {
+                    fork_child();
+                    // SAFETY: plain syscall.
+                    let own = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+                    let mut code = 0;
+                    if SLOTS[slot].tid.load(Ordering::Acquire) != own {
+                        code = 1;
+                    }
+                    reap_dead_threads();
+                    if SLOTS[slot].owner.load(Ordering::Acquire)
+                        != unsafe { libc::pthread_self() } as usize
+                    {
+                        code = 2;
+                    }
+                    // SAFETY: ends the child without running the test harness.
+                    unsafe { libc::_exit(code) };
+                }
+                assert!(pid > 0, "fork");
+                let mut status = 0;
+                // SAFETY: waits for the child just forked.
+                unsafe { libc::waitpid(pid, &mut status, 0) };
+                free_slot(&SLOTS[slot]);
+                assert!(libc::WIFEXITED(status), "child status {status:#x}");
+                assert_eq!(
+                    libc::WEXITSTATUS(status),
+                    0,
+                    "1: the child's slot kept the parent's tid; 2: a live slot was reaped"
+                );
             }
 
             #[test]
