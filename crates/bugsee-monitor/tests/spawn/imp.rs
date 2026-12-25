@@ -21,11 +21,29 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use bugsee_monitor::{
-    run_if_monitor, spawn_monitor, ExitStatus, LaunchModel, SpawnError, SpawnOptions, SpawnPath,
-    ROLE_ARG, ROLE_ENV,
+    run_if_monitor, spawn_monitor, ExitStatus, LaunchModel, MonitorProcess, SpawnError,
+    SpawnOptions, SpawnPath, ROLE_ARG, ROLE_ENV,
 };
 
 const MONITOR_BIN: &str = env!("CARGO_BIN_EXE_bugsee-monitor");
+
+/// The longest a test waits for a monitor it expects to start (or to finish). It
+/// is a hang guard, not an expectation: a healthy start takes a fraction of a
+/// second and every wait here returns as soon as its condition holds, so the value
+/// costs nothing unless something is broken. It is long because a busy machine can
+/// hold a monitor back for tens of seconds: the Windows spawn creates the process
+/// below normal priority, so on a saturated host its first instruction can wait
+/// behind every other busy process (measured with eight busy threads on eight cores:
+/// 22 s for one start, and some starts not done after 30 s).
+/// A deadline shorter than that fails a test of a working monitor, and says
+/// nothing about the code.
+const PATIENT: Duration = Duration::from_secs(120);
+
+/// How long a helper process that is meant to be ended by the code under test
+/// stays alive on its own. It is well over [`PATIENT`], so that a wait for it to
+/// end can only be satisfied by it being ended, never by it giving up first.
+const HELPER_LIFETIME_SECS: &str = "300";
+const HELPER_LIFETIME: Duration = Duration::from_secs(300);
 
 // ----------------------------------------------------------------------------
 // Before `main`: report the state this process was started in.
@@ -125,7 +143,7 @@ fn helper_main() {
         // Does not call `run_if_monitor`: an application that carries on.
         "nodivert" => {
             write_marker();
-            std::thread::sleep(Duration::from_secs(60));
+            std::thread::sleep(HELPER_LIFETIME);
         }
         "stop" => {
             write_marker();
@@ -134,7 +152,7 @@ fn helper_main() {
             unsafe {
                 libc::raise(libc::SIGSTOP)
             };
-            std::thread::sleep(Duration::from_secs(60));
+            std::thread::sleep(HELPER_LIFETIME);
         }
         "exit" => std::process::exit(3),
         // A monitor that is slow to start.
@@ -150,16 +168,22 @@ fn helper_main() {
         // worker of its own still running (and holding the inherited descriptors).
         "leader_exits" => {
             #[allow(clippy::zombie_processes)]
-            let worker = Command::new("sleep").arg("60").spawn().expect("sleep");
+            let worker = Command::new("sleep")
+                .arg(HELPER_LIFETIME_SECS)
+                .spawn()
+                .expect("sleep");
             write_marker_text(&worker.id().to_string());
             std::process::exit(0);
         }
         // A non-diverting application that has started a worker of its own.
         "workers" => {
             #[allow(clippy::zombie_processes)]
-            let worker = Command::new("sleep").arg("60").spawn().expect("sleep");
+            let worker = Command::new("sleep")
+                .arg(HELPER_LIFETIME_SECS)
+                .spawn()
+                .expect("sleep");
             write_marker_text(&format!("{} {}", std::process::id(), worker.id()));
-            std::thread::sleep(Duration::from_secs(60));
+            std::thread::sleep(HELPER_LIFETIME);
         }
         // A re-exec child that did not divert and runs the host's start-up again,
         // which reaches `spawn_monitor`: it must refuse, never start a grandchild.
@@ -167,7 +191,7 @@ fn helper_main() {
             let dir = PathBuf::from(std::env::var("BGS_TEST_DIR").unwrap());
             let r = spawn_monitor(&reexec_opts(&dir, Duration::from_secs(5)));
             write_marker_text(&format!("{r:?}"));
-            std::thread::sleep(Duration::from_secs(60));
+            std::thread::sleep(HELPER_LIFETIME);
         }
         "app" => {
             run_if_monitor();
@@ -188,7 +212,7 @@ fn host_main() {
             helper: Some(MONITOR_BIN.into()),
         },
     );
-    opts.handshake_deadline = Duration::from_secs(20);
+    opts.handshake_deadline = PATIENT;
     match spawn_monitor(&opts) {
         Ok(m) => {
             println!("PID {}", m.pid());
@@ -199,7 +223,7 @@ fn host_main() {
                 // and exits.
                 let pid = unsafe { libc::fork() };
                 if pid == 0 {
-                    std::thread::sleep(Duration::from_secs(40));
+                    std::thread::sleep(HELPER_LIFETIME);
                     // SAFETY: leaves without running the parent's destructors.
                     unsafe { libc::_exit(0) };
                 }
@@ -209,7 +233,7 @@ fn host_main() {
                 drop(m);
             }
             let _keep = if drop_it { None } else { Some(()) };
-            std::thread::sleep(Duration::from_secs(60));
+            std::thread::sleep(HELPER_LIFETIME);
         }
         Err(e) => println!("ERR {e}"),
     }
@@ -230,6 +254,43 @@ fn start_file(dir: &Path) -> PathBuf {
     dir.join("monitor_start.bgsmeta")
 }
 
+/// Start a second instance that is expected never to confirm the monitor role (a
+/// host that does not divert), and make sure the scenario really took place.
+///
+/// The tests of that hazard read what the second instance wrote to `marker`, which
+/// is only there if it got to run before the deadline killed it. On a machine so
+/// busy that the process never ran in time there is nothing to check, and that is a
+/// slow machine, not a defect: the attempt is repeated with a deadline ten and
+/// fifty times as long, and the marker is then required to exist. A product that
+/// never starts the second instance still fails, after the last attempt. Returns
+/// the last attempt's result, the deadline it used and how long it took.
+fn spawn_second_instance(
+    dir: &Path,
+    marker: &Path,
+    deadline: Duration,
+) -> (Result<MonitorProcess, SpawnError>, Duration, Duration) {
+    std::env::set_var("BGS_TEST_MARKER", marker);
+    let mut last = None;
+    for factor in [1, 10, 50] {
+        let used = deadline * factor;
+        let started = Instant::now();
+        let r = spawn_monitor(&reexec_opts(dir, used));
+        let took = started.elapsed();
+        // The file is created before its text is written, so it counts only once
+        // it has some.
+        let ran = fs::read_to_string(marker).is_ok_and(|t| !t.trim().is_empty());
+        // Only a timeout says the instance may not have got to run.
+        let timed_out = matches!(r, Err(SpawnError::HandshakeTimeout));
+        last = Some((r, used, took));
+        if ran || !timed_out {
+            break;
+        }
+        println!("    the second instance did not run within {used:?}; retrying");
+    }
+    std::env::remove_var("BGS_TEST_MARKER");
+    last.expect("at least one attempt")
+}
+
 fn set_mode(mode: &str) {
     std::env::set_var("BGS_TEST_MODE", mode);
 }
@@ -247,7 +308,7 @@ fn binary_opts(dir: &Path) -> SpawnOptions {
             helper: Some(MONITOR_BIN.into()),
         },
     );
-    o.handshake_deadline = Duration::from_secs(20);
+    o.handshake_deadline = PATIENT;
     o
 }
 
@@ -288,6 +349,19 @@ fn wait_until(what: &str, limit: Duration, mut f: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(20));
     }
     panic!("timed out waiting for {what}");
+}
+
+/// That the process the spawn just ended is gone. On Unix the kill and the reap are
+/// done when `spawn_monitor` returns, so it is checked at once. On Windows ending a
+/// process is asynchronous, and a starved one takes a while to be torn down, so the
+/// end is waited for.
+fn assert_ended(pid: u32, what: &str) {
+    #[cfg(unix)]
+    assert!(!process_alive(pid), "{what} still running");
+    #[cfg(windows)]
+    wait_until(&format!("the {what} to end"), PATIENT, || {
+        !process_alive(pid)
+    });
 }
 
 #[cfg(unix)]
@@ -355,7 +429,7 @@ fn separate_binary_confirms_and_ends_with_the_host() {
     assert!(process_alive(m.pid()));
     assert_preferred(m.spawn_path());
     // The host is done: the monitor finishes by itself, cleanly.
-    let status = m.shutdown(Duration::from_secs(10));
+    let status = m.shutdown(PATIENT);
     assert_eq!(status, Some(ExitStatus::Code(0)));
     assert!(
         start_file(&dir).exists(),
@@ -366,30 +440,25 @@ fn separate_binary_confirms_and_ends_with_the_host() {
 fn reexec_with_a_host_that_diverts_works() {
     let dir = tmp("reexec");
     set_mode("divert");
-    let m = spawn_monitor(&reexec_opts(&dir, Duration::from_secs(20))).expect("spawn");
-    assert_eq!(
-        m.shutdown(Duration::from_secs(10)),
-        Some(ExitStatus::Code(0))
-    );
+    let m = spawn_monitor(&reexec_opts(&dir, PATIENT)).expect("spawn");
+    assert_eq!(m.shutdown(PATIENT), Some(ExitStatus::Code(0)));
 }
 
 fn reexec_host_that_does_not_divert_is_killed_at_the_deadline() {
     let dir = tmp("nodivert");
     let marker = dir.join("second-instance");
     set_mode("nodivert");
-    std::env::set_var("BGS_TEST_MARKER", &marker);
-    let started = Instant::now();
-    let r = spawn_monitor(&reexec_opts(&dir, Duration::from_secs(2)));
-    std::env::remove_var("BGS_TEST_MARKER");
+    let (r, used, took) = spawn_second_instance(&dir, &marker, Duration::from_secs(2));
     assert!(matches!(r, Err(SpawnError::HandshakeTimeout)), "{r:?}");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(took >= used, "given up before the deadline: {took:?}");
+    assert!(took < used + Duration::from_secs(8), "took {took:?}");
     // The second copy of the application did start (that is the hazard) ...
     let pid: u32 = fs::read_to_string(&marker)
         .expect("child ran")
         .parse()
         .unwrap();
     // ... and none survives the attempt.
-    assert!(!process_alive(pid), "second instance still running");
+    assert_ended(pid, "second instance");
     assert!(!start_file(&dir).exists(), "reservation given back");
 }
 
@@ -397,10 +466,8 @@ fn a_non_diverting_child_cannot_start_a_grandchild() {
     let dir = tmp("nested");
     let marker = dir.join("result");
     set_mode("nested");
-    std::env::set_var("BGS_TEST_MARKER", &marker);
     std::env::set_var("BGS_TEST_DIR", &dir);
-    let r = spawn_monitor(&reexec_opts(&dir, Duration::from_secs(3)));
-    std::env::remove_var("BGS_TEST_MARKER");
+    let (r, _, _) = spawn_second_instance(&dir, &marker, Duration::from_secs(3));
     std::env::remove_var("BGS_TEST_DIR");
     assert!(matches!(r, Err(SpawnError::HandshakeTimeout)), "{r:?}");
     let text = fs::read_to_string(&marker).expect("child ran");
@@ -413,18 +480,14 @@ fn the_deadline_also_ends_what_the_second_instance_started() {
     let dir = tmp("workers");
     let marker = dir.join("pids");
     set_mode("workers");
-    std::env::set_var("BGS_TEST_MARKER", &marker);
-    let r = spawn_monitor(&reexec_opts(&dir, Duration::from_secs(2)));
-    std::env::remove_var("BGS_TEST_MARKER");
+    let (r, _, _) = spawn_second_instance(&dir, &marker, Duration::from_secs(2));
     assert!(matches!(r, Err(SpawnError::HandshakeTimeout)), "{r:?}");
     let text = fs::read_to_string(&marker).expect("child ran");
     for pid in text.split_whitespace() {
         let pid: u32 = pid.parse().unwrap();
-        wait_until(
-            "the second instance's process to end",
-            Duration::from_secs(10),
-            || !process_alive(pid),
-        );
+        wait_until("the second instance's process to end", PATIENT, || {
+            !process_alive(pid)
+        });
     }
 }
 
@@ -435,9 +498,7 @@ fn a_worker_left_by_an_exited_second_instance_is_ended() {
     let dir = tmp("leader-exits");
     let marker = dir.join("pid");
     set_mode("leader_exits");
-    std::env::set_var("BGS_TEST_MARKER", &marker);
-    let r = spawn_monitor(&reexec_opts(&dir, Duration::from_secs(2)));
-    std::env::remove_var("BGS_TEST_MARKER");
+    let (r, _, _) = spawn_second_instance(&dir, &marker, Duration::from_secs(2));
     assert!(
         matches!(
             r,
@@ -450,11 +511,9 @@ fn a_worker_left_by_an_exited_second_instance_is_ended() {
         .trim()
         .parse()
         .unwrap();
-    wait_until(
-        "the left-behind worker to end",
-        Duration::from_secs(10),
-        || !process_alive(pid),
-    );
+    wait_until("the left-behind worker to end", PATIENT, || {
+        !process_alive(pid)
+    });
 }
 
 /// Recovery reads the reservation as a live writer only while it is young, so a
@@ -470,7 +529,7 @@ fn the_reservation_is_renewed_while_the_monitor_starts() {
             .as_millis() as u64
     };
     let before = wall();
-    let m = spawn_monitor(&reexec_opts(&dir, Duration::from_secs(30))).expect("spawn");
+    let m = spawn_monitor(&reexec_opts(&dir, PATIENT)).expect("spawn");
     let text = fs::read_to_string(start_file(&dir)).unwrap();
     let stamped: u64 = text
         .lines()
@@ -482,7 +541,7 @@ fn the_reservation_is_renewed_while_the_monitor_starts() {
         stamped >= before + 1400,
         "reservation not renewed: stamped {stamped}, spawn began {before}"
     );
-    assert!(m.shutdown(Duration::from_secs(10)).is_some());
+    assert!(m.shutdown(PATIENT).is_some());
 }
 
 /// While the monitor is still starting (not only after it confirms), the
@@ -491,7 +550,7 @@ fn the_reservation_is_renewed_during_a_slow_start() {
     let dir = tmp("renew-during");
     set_mode("slow");
     std::env::set_var("BGS_TEST_SLOW_MS", "3500");
-    let o = reexec_opts(&dir, Duration::from_secs(30));
+    let o = reexec_opts(&dir, PATIENT);
     let worker = std::thread::spawn(move || spawn_monitor(&o));
     let stamp = |dir: &Path| -> Option<u64> {
         fs::read_to_string(start_file(dir))
@@ -500,7 +559,7 @@ fn the_reservation_is_renewed_during_a_slow_start() {
             .find_map(|l| l.strip_prefix("time=")?.parse().ok())
     };
     let mut first = None;
-    wait_until("the first reservation", Duration::from_secs(10), || {
+    wait_until("the first reservation", PATIENT, || {
         first = stamp(&dir);
         first.is_some()
     });
@@ -513,7 +572,7 @@ fn the_reservation_is_renewed_during_a_slow_start() {
         "not renewed while waiting: {} then {later}",
         first.unwrap()
     );
-    assert!(m.shutdown(Duration::from_secs(10)).is_some());
+    assert!(m.shutdown(PATIENT).is_some());
 }
 
 /// `Duration::MAX` as "no limit" must not panic the host.
@@ -532,22 +591,20 @@ fn a_stopped_monitor_is_killed_at_the_deadline() {
     let dir = tmp("stopped");
     let marker = dir.join("pid");
     set_mode("stop");
-    std::env::set_var("BGS_TEST_MARKER", &marker);
-    let r = spawn_monitor(&reexec_opts(&dir, Duration::from_secs(2)));
-    std::env::remove_var("BGS_TEST_MARKER");
+    let (r, _, _) = spawn_second_instance(&dir, &marker, Duration::from_secs(2));
     assert!(matches!(r, Err(SpawnError::HandshakeTimeout)), "{r:?}");
     let pid: u32 = fs::read_to_string(&marker)
         .expect("child ran")
         .parse()
         .unwrap();
-    assert!(!process_alive(pid), "stopped monitor survived the deadline");
+    assert_ended(pid, "stopped monitor");
     assert!(!start_file(&dir).exists());
 }
 
 fn a_monitor_that_exits_early_is_reported_and_reservation_removed() {
     let dir = tmp("exit");
     set_mode("exit");
-    let r = spawn_monitor(&reexec_opts(&dir, Duration::from_secs(20)));
+    let r = spawn_monitor(&reexec_opts(&dir, PATIENT));
     assert!(matches!(r, Err(SpawnError::ExitedEarly(_))), "{r:?}");
     assert!(!start_file(&dir).exists());
 }
@@ -603,7 +660,7 @@ fn a_killed_monitor_is_reaped_and_reported() {
     let dir = tmp("killed");
     let mut m = spawn_monitor(&binary_opts(&dir)).expect("spawn");
     m.kill();
-    let s = m.wait_timeout(Duration::from_secs(10)).expect("ended");
+    let s = m.wait_timeout(PATIENT).expect("ended");
     #[cfg(unix)]
     assert_eq!(s, ExitStatus::Signal(9));
     #[cfg(windows)]
@@ -740,9 +797,7 @@ fn host_scenario_with(drop_it: bool, fork: bool) {
         host.kill().unwrap();
         let _ = host.wait();
     }
-    wait_until("the monitor to finish", Duration::from_secs(15), || {
-        !process_alive(pid)
-    });
+    wait_until("the monitor to finish", PATIENT, || !process_alive(pid));
     let _ = host.kill();
     let _ = host.wait();
     #[cfg(unix)]
@@ -788,7 +843,7 @@ fn the_monitor_does_not_hold_the_hosts_inheritable_pipe() {
             );
             // SAFETY: closing our own read end.
             unsafe { libc::close(fds[0]) };
-            assert!(m.shutdown(Duration::from_secs(10)).is_some());
+            assert!(m.shutdown(PATIENT).is_some());
         }
     }
     #[cfg(windows)]
@@ -809,14 +864,14 @@ fn the_monitor_does_not_hold_the_hosts_inheritable_pipe() {
         let m = spawn_monitor(&binary_opts(&dir)).expect("spawn");
         // SAFETY: closing our own write end.
         unsafe { CloseHandle(w) };
-        wait_until("end of file on the pipe", Duration::from_secs(5), || {
+        wait_until("end of file on the pipe", PATIENT, || {
             let mut avail = 0u32;
             // SAFETY: a valid out-pointer; a broken pipe is the end of file.
             unsafe { PeekNamedPipe(r, null_mut(), 0, null_mut(), &mut avail, null_mut()) == 0 }
         });
         // SAFETY: closing our own read end.
         unsafe { CloseHandle(r) };
-        assert!(m.shutdown(Duration::from_secs(10)).is_some());
+        assert!(m.shutdown(PATIENT).is_some());
     }
 }
 
@@ -844,7 +899,7 @@ mod hostile {
         let result = spawn_monitor(&binary_opts(&dir));
         let outcome = result.map(|mut m| {
             m.kill();
-            let s = m.wait_timeout(Duration::from_secs(10));
+            let s = m.wait_timeout(PATIENT);
             m.kill();
             s
         });
@@ -918,7 +973,7 @@ mod hostile {
                 helper: Some(std::env::current_exe().unwrap()),
             },
         );
-        o.handshake_deadline = Duration::from_secs(20);
+        o.handshake_deadline = PATIENT;
         o.force_fallback = force_fallback;
         let result = spawn_monitor(&o);
 
@@ -967,7 +1022,7 @@ mod hostile {
             text.contains("session_leader=true"),
             "no own session: {text}"
         );
-        assert!(m.shutdown(Duration::from_secs(10)).is_some());
+        assert!(m.shutdown(PATIENT).is_some());
     }
 }
 
