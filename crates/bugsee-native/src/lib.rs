@@ -353,8 +353,8 @@ mod imp {
     /// then, for an event the process is not expected to survive, the fixed fatal
     /// sequence of [`SinkSet::fatal`]; for one the host may recover from, the
     /// frames only (no decision is made here: the hooks' settle point retracts the
-    /// event if the host recovers). Records the event's ticket for that settle
-    /// point.
+    /// event if the host recovers). Records the event's ticket and its
+    /// faulting thread for that settle point.
     #[cfg(windows)]
     fn handle_event(sinks: &'static SinkSet, cc: &CrashContext) {
         // The watchdog ends the process when the handler overruns its budget, which
@@ -372,7 +372,7 @@ mod imp {
             // process runs it, and only when there was a marker to complete.
             sinks.fatal(ev, &t, false, !t.get(0).is_none());
         }
-        windows_hooks::record_ticket(&t);
+        windows_hooks::record_ticket(ev.tid, &t);
         if let Some(watchdog) = watchdog {
             watchdog.disarm();
         }
@@ -535,8 +535,9 @@ mod imp {
         }
 
         #[inline(never)]
-        fn retract(&self, t: Ticket) {
-            // SAFETY: as in `unwind`.
+        fn retract(&self, _tid: u32, t: Ticket) {
+            // SAFETY: as in `unwind`. (The ticket is the marker's own path, and
+            // there is one marker at a time, so the thread id adds nothing here.)
             if let Some(path) = unsafe { Self::path_of(t) } {
                 discard_marker(path);
             }
@@ -726,9 +727,9 @@ mod imp {
                 self.tap.end();
                 WRITER.end();
             }
-            fn retract(&self, t: Ticket) {
-                self.tap.retract(t);
-                WRITER.retract(t);
+            fn retract(&self, tid: u32, t: Ticket) {
+                self.tap.retract(tid, t);
+                WRITER.retract(tid, t);
             }
         }
 
@@ -5549,8 +5550,13 @@ mod imp {
                 }
 
                 #[inline(never)]
-                fn retract(&self, t: Ticket) {
+                fn retract(&self, _tid: u32, t: Ticket) {
                     if !t.is_none() {
+                        // The marker is one file, and the ticket's generation says
+                        // whether it is still ours, so the faulting thread's id adds
+                        // nothing here. The latch is taken under the id of the thread
+                        // that runs this (it records who is writing, for
+                        // `holds_latch`).
                         // SAFETY: `t` is a generation `begin` returned.
                         unsafe { drop_marker(gettid(), t.raw()) };
                     }
@@ -6557,7 +6563,7 @@ mod imp {
                 // Every sink that has a ticket of its own gets its `retract`; the
                 // primary's is `NONE` for a fault that was not first in flight,
                 // which its `retract` ignores.
-                sinks.retract(&t);
+                sinks.retract(tid as u32, &t);
                 sinks.end();
             }
             // Returning means the process lives, or dies of the retried fault (or of

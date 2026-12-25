@@ -31,7 +31,7 @@ use std::cell::Cell;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Counts the allocations made while `COUNTING` is set on the calling thread. A
@@ -102,7 +102,7 @@ unsafe impl EvidenceSink for &'static Counter {
         self.commit.fetch_add(1, Ordering::SeqCst);
         Outcome::Done
     }
-    fn retract(&self, _: Ticket) {
+    fn retract(&self, _: u32, _: Ticket) {
         self.retract.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -157,6 +157,9 @@ fn log_line(line: &str) {
     writeln!(f, "{line}").expect("write log");
 }
 
+/// The faulting thread `begin` was given. `retract` must be handed the same one.
+static BEGIN_TID: AtomicU32 = AtomicU32::new(0);
+
 /// Records every call, in order, to the log file.
 struct Recorder {
     name: &'static str,
@@ -184,6 +187,7 @@ unsafe impl EvidenceSink for Recorder {
     fn begin(&self, ev: &CrashEvent) -> Ticket {
         log_line(&format!("{}:begin", self.name));
         if self.name == "P" {
+            BEGIN_TID.store(ev.tid, Ordering::SeqCst);
             // What the front-end normalised the event to, for the table.
             let path = format!("{}.ev", std::env::var(LOG_ENV).expect("log path"));
             let mut f = std::fs::OpenOptions::new()
@@ -210,7 +214,15 @@ unsafe impl EvidenceSink for Recorder {
     fn fatal_decided(&self, t: Ticket) {
         log_line(&format!("{}:fatal_decided({})", self.name, self.show(t)));
     }
-    fn retract(&self, t: Ticket) {
+    fn retract(&self, tid: u32, t: Ticket) {
+        // The thread `retract` names is the faulting thread `begin` was given, not
+        // whichever thread settles the event.
+        if tid == 0 || tid != BEGIN_TID.load(Ordering::SeqCst) {
+            log_line(&format!(
+                "BAD_TID retract={tid} begin={}",
+                BEGIN_TID.load(Ordering::SeqCst)
+            ));
+        }
         log_line(&format!("{}:retract({})", self.name, self.show(t)));
     }
 }
