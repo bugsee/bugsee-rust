@@ -700,13 +700,30 @@ mod imp {
         pub(super) static PRIMARY_TAP: Mutex<Option<Shared>> = Mutex::new(None);
         pub(super) static FLUSH_TAP: core::sync::atomic::AtomicUsize =
             core::sync::atomic::AtomicUsize::new(0);
+        /// Called where a report written after the fault was decided fatal has its
+        /// header on disk, before the frames and, where one is staged, before it is
+        /// swapped in.
+        #[cfg(unix)]
+        pub(super) static HEADER_TAP: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+
+        #[cfg(unix)]
+        #[inline(never)]
+        pub(super) fn header_written() {
+            let tap = HEADER_TAP.load(core::sync::atomic::Ordering::SeqCst);
+            if tap != 0 {
+                // SAFETY: only ever stored from a `fn()` by `tap_header_written_for_test`.
+                unsafe { core::mem::transmute::<usize, fn()>(tap)() };
+            }
+        }
 
         /// The real writer, with every call mirrored to a recording sink first.
         pub(super) struct TappedPrimary {
             pub(super) tap: &'static (dyn EvidenceSink + Send + Sync),
         }
 
-        // SAFETY: test only; forwards to the real writer after the tap.
+        // SAFETY: test only; forwards to the real writer, after the tap (before it for
+        // `end`).
         unsafe impl EvidenceSink for TappedPrimary {
             fn begin(&self, ev: &CrashEvent) -> Ticket {
                 let _ = self.tap.begin(ev);
@@ -725,8 +742,9 @@ mod imp {
                 WRITER.fatal_decided(t);
             }
             fn end(&self) {
-                self.tap.end();
+                // After the writer's: the tap sees the flight as over.
                 WRITER.end();
+                self.tap.end();
             }
             fn retract(&self, tid: u32, t: Ticket) {
                 self.tap.retract(tid, t);
@@ -749,6 +767,15 @@ mod imp {
         if let Ok(mut tap) = test_seams::PRIMARY_TAP.lock() {
             *tap = Some(sink);
         }
+    }
+
+    /// Call `f` where a report written after its fault was decided fatal has its
+    /// header on disk, before the frames and, where one is staged, before it is
+    /// swapped in. Tests only.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn tap_header_written_for_test(f: fn()) {
+        test_seams::HEADER_TAP.store(f as usize, core::sync::atomic::Ordering::SeqCst);
     }
 
     /// Call `f` where the in-flight flush runs (just before it). Tests only.
@@ -2079,7 +2106,8 @@ mod imp {
     /// the rest later fails on a small signal stack.
     ///
     /// Returns the still-open descriptor (positioned after the header) for
-    /// [`write_header`] to append to, or `-1` when the file could not be opened.
+    /// [`write_header`] to append to, or `-1` when the file could not be opened or
+    /// the header not written whole (no room).
     #[cfg(unix)]
     #[inline(never)]
     unsafe fn write_marker(
@@ -2118,7 +2146,12 @@ mod imp {
         crash_info::header(&mut b, signo, code, addr, time_ms, pc);
         unsafe {
             let bytes = b.as_bytes();
-            let _ = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
+            let n = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
+            if n != bytes.len() as isize {
+                // Out of space or the like: at best a part of the header is on disk.
+                let _ = libc::close(fd);
+                return -1;
+            }
         }
         fd
     }
@@ -2297,17 +2330,20 @@ mod imp {
     /// One open of the file serves all of them (a host that recovers many faults a
     /// second pays for one `open` and one `close`). Out of line, and each part out
     /// of line again, so the stack of one is released before the next starts.
+    ///
+    /// Whether the header itself is on disk (the rest is best effort).
     #[cfg(unix)]
     #[inline(never)]
-    unsafe fn write_header(path_cbytes: &[PathChar], ev: &CrashEvent) {
+    unsafe fn write_header(path_cbytes: &[PathChar], ev: &CrashEvent) -> bool {
         unsafe {
             let fd = write_marker(path_cbytes, ev.signo, ev.code, ev.address, ev.pc);
             if fd < 0 {
-                return;
+                return false;
             }
             append_identity(fd, ev);
             append_abort_message(fd, ev);
             let _ = libc::close(fd);
+            true
         }
     }
 
@@ -5338,6 +5374,49 @@ mod imp {
             /// The generation of the header currently in `crash_info.bgsfile` (0 = none): a
             /// handler may delete or extend the marker only while it is still its own.
             static OWNER: AtomicU64 = AtomicU64::new(0);
+            /// The thread that last decided a fault fatal that the process cannot
+            /// survive (0 = none), until its flight ends (see `FATAL_ENDED`).
+            static DECIDED_BY: AtomicI32 = AtomicI32::new(0);
+            /// The thread (high half) and the time in milliseconds on the monotonic
+            /// clock (low half, wrapping) at which the last flight ended that its
+            /// thread had decided fatal, with a complete report: the process is then
+            /// only dying of it, which takes microseconds (see `dying_of_another`).
+            /// 0 = never.
+            static FATAL_ENDED: AtomicU64 = AtomicU64::new(0);
+            /// How long after that the process still counts as dying. A fault decided
+            /// fatal that the process then survived (a host that swallowed a sent
+            /// `SIGABRT`) must not stop the next real crash from being recorded.
+            const DYING_WINDOW_MS: u32 = 1000;
+
+            /// Milliseconds on the monotonic clock, wrapping at 32 bits; `None` when it
+            /// cannot be read.
+            fn monotonic_ms() -> Option<u32> {
+                let mut ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                // SAFETY: async-signal-safe.
+                if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+                    return None;
+                }
+                #[allow(clippy::unnecessary_cast)]
+                Some((ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000) as u32)
+            }
+
+            /// Is the process on its way out of a fatal fault of ANOTHER thread than
+            /// `tid`, whose flight has ended with its report complete? Such a report is
+            /// not to be truncated for a header of a fault that enters now (and could
+            /// not be completed before the process is gone). A fault on the thread that
+            /// decided, or one long after, proves the process survived.
+            fn dying_of_another(tid: i32) -> bool {
+                let ended = FATAL_ENDED.load(Ordering::Acquire);
+                if ended == 0 || (ended >> 32) as i32 == tid {
+                    return false;
+                }
+                monotonic_ms().is_some_and(|now| {
+                    now.wrapping_sub(ended as u32) < DYING_WINDOW_MS && report_is_complete()
+                })
+            }
 
             /// Take the marker latch (one thread writes or deletes at a time; another
             /// crashing thread waits, bounded by the watchdog on the holder).
@@ -5389,7 +5468,10 @@ mod imp {
                 lock_writing(tid);
                 let first = IN_FLIGHT.fetch_add(1, Ordering::AcqRel) == 0;
                 let mut generation = 0;
-                if first && !path.is_null() {
+                // A fault that was decided fatal has ended its flight with its report
+                // complete, and the process is only now dying of it: a fault that
+                // enters in that window must not truncate it for a header of its own.
+                if first && !path.is_null() && !dying_of_another(tid) {
                     let watchdog = Watchdog::arm();
                     // SAFETY: the path is a leaked box.
                     unsafe { write_header(&*path, ev) };
@@ -5397,6 +5479,8 @@ mod imp {
                     generation = GEN.fetch_add(1, Ordering::AcqRel) + 1;
                     HEADER_PATH.store(path, Ordering::Release);
                     OWNER.store(generation, Ordering::Release);
+                    // The report the window protected is replaced: it protects nothing.
+                    FATAL_ENDED.store(0, Ordering::Release);
                 }
                 WRITING.store(0, Ordering::Release);
                 generation
@@ -5409,6 +5493,32 @@ mod imp {
                 owner != 0
                     && FRAMED.load(Ordering::Acquire) == owner
                     && EARLY.load(Ordering::Acquire) != owner
+            }
+
+            /// Room for `<marker>.tmp`, the name a replacement report is built under.
+            /// A static, not a stack buffer: the handler may be on a small stack.
+            struct ReplaceBuf(core::cell::UnsafeCell<[PathChar; 4096 + 8]>);
+            // SAFETY: only touched under the marker latch.
+            unsafe impl Sync for ReplaceBuf {}
+            static REPLACE_BUF: ReplaceBuf = ReplaceBuf(core::cell::UnsafeCell::new([0; 4096 + 8]));
+
+            /// `<marker>.tmp`, NUL-terminated, or `None` when it does not fit (the
+            /// report is then written in place, as it always was).
+            ///
+            /// # Safety
+            /// The marker latch is held, which makes the buffer exclusive.
+            unsafe fn replacement_path(marker: &[PathChar]) -> Option<&'static [PathChar]> {
+                // SAFETY: exclusive under the latch (see `ReplaceBuf`).
+                let buf = unsafe { &mut *REPLACE_BUF.0.get() };
+                let len = marker.iter().position(|&c| c == 0).unwrap_or(marker.len());
+                let suffix = b".tmp";
+                if len + suffix.len() + 1 > buf.len() {
+                    return None;
+                }
+                buf[..len].copy_from_slice(&marker[..len]);
+                buf[len..len + suffix.len()].copy_from_slice(suffix);
+                buf[len + suffix.len()] = 0;
+                Some(&buf[..len + suffix.len() + 1])
             }
 
             /// A fault that has no header of its own on disk and is now known fatal:
@@ -5430,21 +5540,65 @@ mod imp {
                 }
                 let watchdog = Watchdog::arm();
                 // SAFETY: the path is a leaked box.
-                unsafe { write_header(&*path, ev) };
+                let marker: &[PathChar] = unsafe { &*path };
+                let regs = Regs {
+                    pc: ev.pc,
+                    fp: ev.fp,
+                };
+                // A report already on disk (a provisional one, complete or not) is
+                // not truncated: the replacement is built BESIDE the marker and
+                // swapped in whole, so a process that dies while it is half written
+                // (the first fault's host returned with the default action back)
+                // still has the one it had. When that cannot be done (no room or
+                // no right to make the file, the swap refused) or nothing is on
+                // disk yet, the marker is written in place: a re-fault while
+                // unwinding then keeps the header, and a full disk still gets one.
+                let mut swapped = false;
+                if OWNER.load(Ordering::Acquire) != 0 {
+                    // SAFETY: the marker latch is held.
+                    if let Some(tmp) = unsafe { replacement_path(marker) } {
+                        // SAFETY: as above.
+                        if unsafe { write_header(tmp, ev) } {
+                            test_seams::header_written();
+                            if ev.frames == FrameDemand::Full {
+                                on_crash_frames(tmp, regs);
+                            }
+                            // SAFETY: both are NUL-terminated paths. (The unwind may
+                            // run again below if this is refused, within the same
+                            // watchdog budget.)
+                            swapped = unsafe {
+                                libc::rename(
+                                    tmp.as_ptr() as *const libc::c_char,
+                                    marker.as_ptr() as *const libc::c_char,
+                                )
+                            } == 0;
+                        }
+                        if !swapped {
+                            // SAFETY: as above.
+                            unsafe { libc::unlink(tmp.as_ptr() as *const libc::c_char) };
+                        }
+                    }
+                }
+                // The first fault may have been decided fatal meanwhile (that does not
+                // take the latch): its complete report is not truncated.
+                if !swapped && report_is_complete() {
+                    watchdog.disarm();
+                    WRITING.store(0, Ordering::Release);
+                    return;
+                }
+                if !swapped {
+                    // SAFETY: as above.
+                    if unsafe { write_header(marker, ev) } {
+                        test_seams::header_written();
+                    }
+                    if ev.frames == FrameDemand::Full {
+                        on_crash_frames(marker, regs);
+                    }
+                }
                 let generation = GEN.fetch_add(1, Ordering::AcqRel) + 1;
                 HEADER_PATH.store(path, Ordering::Release);
                 OWNER.store(generation, Ordering::Release);
                 FRAMED.store(generation, Ordering::Release);
-                if ev.frames == FrameDemand::Full {
-                    // SAFETY: as above.
-                    on_crash_frames(
-                        unsafe { &*path },
-                        Regs {
-                            pc: ev.pc,
-                            fp: ev.fp,
-                        },
-                    );
-                }
                 watchdog.disarm();
                 WRITING.store(0, Ordering::Release);
             }
@@ -5505,6 +5659,19 @@ mod imp {
 
                 #[inline(never)]
                 fn commit(&self, ev: &CrashEvent, t: Ticket) -> Outcome {
+                    // A fault of the interrupted instruction that the host declined to
+                    // fix is retried by the kernel and ends the process (unless a
+                    // one-shot host fixed it after all: the time bound and the thread
+                    // exemption of `dying_of_another` are for that). Anything else
+                    // decided fatal (a sent signal, an abort, a breakpoint, a trapped
+                    // call) may be survived: that one is no proof of dying.
+                    if matches!(
+                        ev.signo,
+                        libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE
+                    ) && ev.code > 0
+                    {
+                        DECIDED_BY.store(gettid(), Ordering::Release);
+                    }
                     // Under a ticket the header is on disk and `unwind` completed it.
                     // With none, the whole report is written here.
                     if t.is_none() {
@@ -5531,6 +5698,20 @@ mod imp {
 
                 #[inline(never)]
                 fn end(&self) {
+                    // Only a flight whose own fault was decided fatal, on this thread,
+                    // starts the dying window: the end of a recovered fault says
+                    // nothing about the process.
+                    let tid = gettid();
+                    if DECIDED_BY
+                        .compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                        && report_is_complete()
+                    {
+                        if let Some(now) = monotonic_ms() {
+                            FATAL_ENDED
+                                .store(((tid as u32 as u64) << 32) | now as u64, Ordering::Release);
+                        }
+                    }
                     // The fault is decided (recovered or about to be fatal): it is no
                     // longer in flight. Every fault `begin` counted is ended exactly
                     // once, with or without a ticket. (`fetch_update` is deprecated on
