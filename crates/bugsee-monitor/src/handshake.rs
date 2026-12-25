@@ -439,7 +439,9 @@ impl Session {
         if req.level == DumpLevel::Off {
             // Accepted and handled: no dump, but the counter shows a monitor that
             // has begun.
-            self.begin();
+            if self.while_open(|| self.stamp.advance(true)).is_none() {
+                return DumpResult::Finished;
+            }
             return DumpResult::Skipped;
         }
         self.while_open(|| self.dump_inner(engine, req, cap))

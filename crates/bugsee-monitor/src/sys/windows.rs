@@ -519,14 +519,6 @@ pub(crate) fn signal_ready(env: &RoleEnv) -> io::Result<()> {
     r
 }
 
-/// The monitor runs at normal priority, whatever class the host has. A child
-/// inherits an idle or below-normal class from its creator unless the creation
-/// flags name one, so `spawn` names `NORMAL_PRIORITY_CLASS`; this repeats it for a
-/// monitor process that arrives here at some other class. Below normal, a monitor
-/// on a machine whose cores are all busy was starved far past the start deadline
-/// (measured: many seconds against a 3 s default), and starvation of its
-/// acknowledgement is a risk when it has real work to do. It is blocked on I/O
-/// whenever it has nothing to do, so normal priority costs an idle machine nothing.
 /// End this process at once, without the loader-lock work of `ExitProcess`, which
 /// a wedged thread of the process may block.
 pub(crate) fn terminate_now(code: i32) -> ! {
@@ -537,6 +529,14 @@ pub(crate) fn terminate_now(code: i32) -> ! {
     std::process::abort()
 }
 
+/// The monitor runs at normal priority, whatever class the host has. A child
+/// inherits an idle or below-normal class from its creator unless the creation
+/// flags name one, so `spawn` names `NORMAL_PRIORITY_CLASS`; this repeats it for a
+/// monitor process that arrives here at some other class. Below normal, a monitor
+/// on a machine whose cores are all busy was starved far past the start deadline
+/// (measured: many seconds against a 3 s default), and starvation of its
+/// acknowledgement is a risk when it has real work to do. It is blocked on I/O
+/// whenever it has nothing to do, so normal priority costs an idle machine nothing.
 pub(crate) fn set_priority() {
     // SAFETY: this process's own pseudo handle; a failure is ignored.
     unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) };

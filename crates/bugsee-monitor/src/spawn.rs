@@ -28,6 +28,7 @@ use bugsee_evidence::store;
 use bugsee_native_api::DumpLevel;
 
 use crate::engine::DumpSizeCap;
+
 use crate::locate;
 use crate::role::{self, RoleEnv, Token};
 use crate::sys;
@@ -309,6 +310,25 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
         return Err(SpawnError::Busy);
     }
 
+    // A directory that cannot be named in the frame at all (not UTF-8, longer than
+    // the frame) is found out before any file of the session is touched; whether
+    // the endpoint fits beside it is found below, and gives the reservation back.
+    let trial = role::Frame {
+        session: session.clone(),
+        token: token.clone(),
+        host_pid: std::process::id(),
+        endpoint: PathBuf::from(if cfg!(windows) { "C:\\e" } else { "/e" }),
+        crash_dir: crash_dir.clone(),
+        level: opts.dump_level,
+        cap: opts.dump_cap.bytes(),
+    };
+    if role::encode_frame(&trial).is_none() {
+        return Err(SpawnError::Spawn(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the crash directory path cannot be passed to the monitor",
+        )));
+    }
+
     // A done marker of a monitor that ended in this session would tell recovery,
     // while the lock is held, that the monitor has finished. The monitor removes it
     // too, as soon as it holds the lock; this is the earlier of the two.
@@ -404,19 +424,31 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
     // Two starts that raced: the monitor itself found the session held. Taken as
     // that only when its exit code says so and the lock is held now (a program that
     // merely exits with that status is a failed start like any other).
-    let raced = matches!(failure, SpawnError::ExitedEarly(_))
-        && status == Some(ExitStatus::Code(crate::role::EXIT_DUPLICATE))
-        && bugsee_evidence::lock::probe(
+    let duplicate_code = matches!(failure, SpawnError::ExitedEarly(_))
+        && status == Some(ExitStatus::Code(crate::role::EXIT_DUPLICATE));
+    let probed = if duplicate_code {
+        Some(bugsee_evidence::lock::probe(
             &opts
                 .crash_dir
                 .join(bugsee_evidence::layout::MONITOR_LOCK_NAME),
-        ) == bugsee_evidence::lock::Probe::Held;
+        ))
+    } else {
+        None
+    };
+    let raced = probed == Some(bugsee_evidence::lock::Probe::Held);
+    // A lock that cannot be read says nothing about whose reservation this is: it
+    // is left alone unless the lock is known to be free.
+    let keep_reservation = duplicate_code
+        && !matches!(
+            probed,
+            Some(bugsee_evidence::lock::Probe::Free | bugsee_evidence::lock::Probe::Vanished)
+        );
     let failure = match failure {
         _ if raced => SpawnError::Busy,
         SpawnError::ExitedEarly(_) => SpawnError::ExitedEarly(status),
         other => other,
     };
-    if !raced {
+    if !keep_reservation {
         // The reservation of a start that raced is the live monitor's.
         store::remove_monitor_start(&opts.crash_dir);
     }

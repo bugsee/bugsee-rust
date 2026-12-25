@@ -995,12 +995,18 @@ mod imp {
     pub fn main() {
         // The one place the environment is written: before any thread exists, and
         // inherited by every monitor the tests start (the child finds it set).
-        if std::env::var_os(CONFIG).is_none() {
+        let made_config = std::env::var_os(CONFIG).is_none();
+        if made_config {
             let path = std::env::temp_dir().join(format!("bgs-hs-config-{}", std::process::id()));
             std::env::set_var(CONFIG, path);
         }
         // The re-executed child: become the monitor, with the engine the host chose.
         run_if_monitor_with_engine(engine_from_env);
+        // Still here with the role variable set: a monitor that was not one (its
+        // claim failed). It must not run the suite again.
+        if std::env::var_os("BUGSEE_MONITOR_ROLE").is_some() {
+            std::process::exit(2);
+        }
 
         #[allow(unused_mut)]
         let mut tests: Vec<(&str, fn())> = vec![
@@ -1080,8 +1086,10 @@ mod imp {
             }
         }
         let failed = failed.into_inner().unwrap();
-        if let Some(path) = std::env::var_os(CONFIG) {
-            let _ = std::fs::remove_file(path);
+        if made_config {
+            if let Some(path) = std::env::var_os(CONFIG) {
+                let _ = std::fs::remove_file(path);
+            }
         }
         if !failed.is_empty() {
             eprintln!("failed: {failed:?}");
