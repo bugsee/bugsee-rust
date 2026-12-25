@@ -394,21 +394,19 @@ fn serve(role: Role, engine: Box<dyn OopEngine>) -> i32 {
     let arm = || {
         if !armed.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let session = session.clone();
-            let _ = std::thread::Builder::new()
-                .name("bugsee-monitor-deadline".into())
-                .spawn(move || {
-                    watch_wind_down(
-                        || session.counter(),
-                        WIND_DOWN_STALL,
-                        WIND_DOWN_CEILING,
-                        std::time::Duration::from_millis(500),
-                    );
-                    // Not `exit`: its handlers and loader work can wait on the very
-                    // thread that is wedged. The endpoint of this monitor stays
-                    // behind (the next bind sweeps it on Unix); the kernel releases
-                    // the lock and the claim.
-                    sys::terminate_now(EXIT_FAILED);
-                });
+            crate::server::spawn_monitor_thread("bugsee-monitor-deadline", move || {
+                watch_wind_down(
+                    || session.counter(),
+                    WIND_DOWN_STALL,
+                    WIND_DOWN_CEILING,
+                    std::time::Duration::from_millis(500),
+                );
+                // Not `exit`: its handlers and loader work can wait on the very
+                // thread that is wedged. The endpoint of this monitor stays
+                // behind (the next bind sweeps it on Unix); the kernel releases
+                // the lock and the claim.
+                sys::terminate_now(EXIT_FAILED);
+            });
         }
     };
     server.run(|| {

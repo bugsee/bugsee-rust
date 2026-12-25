@@ -339,6 +339,14 @@ impl Server {
     }
 }
 
+/// Start a thread of the monitor process (the watchdog of `serve`). Lives here
+/// because this file is the one place of the crate that starts plain threads, all
+/// of them in the monitor process, which never installs crash handlers (the
+/// allow-list of the thread lint in the core crate names this file, not the crate).
+pub(crate) fn spawn_monitor_thread(name: &str, f: impl FnOnce() + Send + 'static) {
+    let _ = thread::Builder::new().name(name.into()).spawn(f);
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         // Close the socket first: a file that is still open cannot be removed on
