@@ -72,7 +72,7 @@ fn check_loader_lock_is_free() {
             VIOLATION.store(true, Ordering::Release);
             return; // stays disarmed
         }
-        std::hint::spin_loop();
+        std::thread::yield_now();
     }
     ARMED.with(|a| a.set(true));
 }

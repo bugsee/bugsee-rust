@@ -3047,6 +3047,9 @@ mod imp {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const NAME_COPY: usize = crate::modules::NAME_MAX + 4;
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const _: () = assert!(NAME_COPY <= u8::MAX as usize && BUILD_ID_BYTES <= u8::MAX as usize);
+
     /// One module as the loader reports it, in fixed-size storage: copied inside
     /// the `dl_iterate_phdr` callback, turned into strings after the walk.
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -6599,10 +6602,10 @@ mod imp {
             }
         }
 
-        /// A set that never fits (the loader keeps growing) ends after the bounded
-        /// number of walks with what the last walk held, not in a loop.
+        /// The callback never grows the storage it was given: a module past it is
+        /// counted, which is what the retry reads.
         #[test]
-        fn the_walks_are_bounded() {
+        fn the_callback_never_grows_its_storage() {
             let mut walk = Walk {
                 out: Vec::with_capacity(1),
                 seen: 0,
