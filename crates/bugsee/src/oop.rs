@@ -55,8 +55,9 @@ pub struct CrashBackendStatus {
     /// [`MonitorMode::InProcess`], with three exceptions that say what the process
     /// has instead: a launch with no native crash handler at all, a forked child,
     /// which always uses the in-process handler alone, and a relaunch whose
-    /// handler could not be installed (the earlier one stays, without a monitor). Meant for logs and
-    /// diagnostics, not for display to users.
+    /// handler could not be installed (on Unix the earlier one stays, without a
+    /// monitor; on Windows, where it was taken out for the install, there is
+    /// none). Meant for logs and diagnostics, not for display to users.
     pub fallback_reason: Option<String>,
 }
 
