@@ -406,7 +406,9 @@ pub enum HandlerCheck {
     /// (the check filled it; a host reading a slot by swapping looks the same) or
     /// a `SIGABRT` disposition found ignored for the first time (left until the
     /// next check). A replacement is still called after the SDK's handler, unless
-    /// its module has been unloaded by then: it is then dropped.
+    /// its module has been unloaded by then, or three more replacements have been
+    /// adopted since (the oldest is dropped), or the host installed between the
+    /// SDK's two swaps (the handler found is then left out of every chain).
     Checked {
         /// How many handlers had been replaced.
         replaced: u32,

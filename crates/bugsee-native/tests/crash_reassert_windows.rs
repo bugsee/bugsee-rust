@@ -562,25 +562,41 @@ fn run_as_child_if_requested() {
         // back) and whose code is then unloaded: a stop puts it back on top, so its
         // module must stay loaded.
         "stop_pins_the_restored_module" => {
-            let wide: Vec<u16> = "winmm.dll\0".encode_utf16().collect();
-            // SAFETY: plain loader calls; the module is looked up by name.
+            // A system DLL this process has not loaded, with a function it defines
+            // itself (not a forward to another module).
+            let mut found = None;
+            for (dll, func) in [
+                ("winmm.dll\0", c"timeGetTime"),
+                ("version.dll\0", c"GetFileVersionInfoSizeW"),
+                ("msimg32.dll\0", c"GradientFill"),
+            ] {
+                let wide: Vec<u16> = dll.encode_utf16().collect();
+                // SAFETY: plain loader calls; the module is looked up by name.
+                unsafe {
+                    if !GetModuleHandleW(wide.as_ptr()).is_null() {
+                        continue;
+                    }
+                    let module = LoadLibraryW(wide.as_ptr());
+                    if module.is_null() {
+                        continue;
+                    }
+                    let f = GetProcAddress(module, func.as_ptr().cast());
+                    let mut owner = std::ptr::null_mut();
+                    GetModuleHandleExW(
+                        FROM_ADDRESS | UNCHANGED_REFCOUNT,
+                        f as *const _,
+                        &mut owner,
+                    );
+                    if f != 0 && owner == module {
+                        found = Some((module, f));
+                        break;
+                    }
+                    FreeLibrary(module);
+                }
+            }
+            let (module, f) = found.expect("a system DLL to load for this case");
+            // SAFETY: filters registered and taken off with the documented calls.
             unsafe {
-                if !GetModuleHandleW(wide.as_ptr()).is_null() {
-                    // Already in use here: nothing to show.
-                    println!("PIN skipped");
-                    std::process::exit(SURVIVED);
-                }
-                let module = LoadLibraryW(wide.as_ptr());
-                assert!(!module.is_null());
-                let f = GetProcAddress(module, c"timeGetTime".as_ptr().cast());
-                assert_ne!(f, 0);
-                // A function forwarded to another module is not what this shows.
-                let mut owner = std::ptr::null_mut();
-                GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT, f as *const _, &mut owner);
-                if owner != module {
-                    println!("PIN skipped");
-                    std::process::exit(SURVIVED);
-                }
                 let h = install(marker).expect("install");
                 let ours = SetUnhandledExceptionFilter(f);
                 checked(1);
@@ -1138,7 +1154,7 @@ fn windows_reassert() {
     let r = spawn_child("stop_pins_the_restored_module");
     assert_eq!(r.code, Some(SURVIVED as u32), "{}", r.stderr);
     assert!(
-        r.stdout.contains("PIN skipped") || r.stdout.contains("PIN on_top=true still_loaded=true"),
+        r.stdout.contains("PIN on_top=true still_loaded=true"),
         "a stop left a handler on top whose module could be unloaded: {}",
         r.stdout
     );

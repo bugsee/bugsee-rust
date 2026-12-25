@@ -1307,7 +1307,7 @@ pub(crate) fn install(
 /// newest handler behind ours that is still loaded (a replacement a re-assert
 /// adopted, so the host's own is on top again; its module is pinned, so it cannot
 /// be unloaded under it), else what was there before [`install`] (index 0), which
-/// is also what goes back when that replacement's module cannot be pinned.
+/// is also what goes back when no replacement can be pinned.
 fn restore_target(slot: &Slot) -> (usize, usize) {
     for i in (1..slot.len()).rev() {
         let v = slot.get(i);
@@ -1325,7 +1325,8 @@ fn restore_target(slot: &Slot) -> (usize, usize) {
             if !is_function(v) || pin_module_of(v) {
                 return (v, i);
             }
-            break;
+            // In no module: an older replacement may still be pinned.
+            continue;
         }
     }
     let base = slot.base();

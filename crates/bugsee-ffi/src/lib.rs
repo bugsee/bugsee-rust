@@ -635,14 +635,16 @@ pub unsafe extern "C" fn bugsee_options_set_crash_signals(
 /// report. The SDK's handler runs first and takes the unhandled-exception filter
 /// it displaced to be terminal, as for one present at launch: a replacement that
 /// handles the exception and resumes afterwards leaves a crash report behind.
-/// Two limits: a CRT invalid-parameter event that reaches the SDK only through a
-/// host handler sitting on top of the SDK's (put there after the last check) and
-/// chaining to it is not reported (that handler ran first and decides; if it then
-/// ends the process the exit is abnormal, with no native report); and when the
+/// Two limits: when the CRT invalid-parameter handler that was in force at launch
+/// is set again over the SDK's after the last check, and a check had already
+/// adopted it, a call that reaches the SDK through it is not reported (that
+/// handler ran first and decides; if it then ends the process the exit is
+/// abnormal, with no native report); and when the
 /// SDK stops with a replacement it adopted still behind its handler, that
 /// replacement is put back on top and its module is pinned (a pinned DLL stays
-/// loaded for the rest of the process), or, for one in no module, the handler
-/// that was there before launch goes back instead.
+/// loaded for the rest of the process); one in no module (generated code) cannot be
+/// pinned and is not put back, an older pinnable one or the handler that was
+/// there before launch goes back instead.
 /// Pass 0 for a host that wants its handlers left exactly as it set
 /// them; `bugsee_reassert_crash_handlers` still checks on demand. It does not
 /// apply to `bugsee_start_early`, which has no housekeeping thread.
@@ -1327,7 +1329,9 @@ pub extern "C" fn bugsee_prepare_current_thread() -> BugseeStatus {
 /// found empty and filled, or a `SIGABRT` ignore seen for the first time and left
 /// until the next check); pass NULL to ignore it. A replacement stays in the
 /// chain behind the SDK's handler, so it still sees every event and decides what
-/// happens to it, unless its module has been unloaded by then (it is dropped).
+/// happens to it, unless its module has been unloaded by then, three more
+/// replacements have been adopted since (the oldest is dropped), or the host
+/// installed between the SDK's two swaps (that handler is left out of the chain).
 /// The SDK also checks by itself (see
 /// `bugsee_options_set_auto_reassert_crash_handlers`); call this at a moment of
 /// your own, such as right after loading a library that installs handlers.
