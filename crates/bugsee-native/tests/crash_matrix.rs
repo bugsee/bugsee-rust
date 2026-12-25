@@ -127,7 +127,30 @@ fn run_as_child_if_requested() {
             libc::SIGABRT
         });
     }
-    if kind == "survived_abort_then_segv" || kind == "survived_abort_then_late_segv" {
+    if kind == "survived_fault_then_late_ill" {
+        extern "C" fn fix(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+            let p = PAGE.load(std::sync::atomic::Ordering::Acquire);
+            // SAFETY: async-signal-safe.
+            unsafe {
+                libc::mprotect(
+                    p as *mut libc::c_void,
+                    1,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                )
+            };
+        }
+        // SAFETY: installing a one-shot handler, before the SDK's.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = fix as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESETHAND;
+            libc::sigemptyset(&mut sa.sa_mask);
+            // A protection fault is a `SIGBUS` on Apple.
+            libc::sigaction(libc::SIGSEGV, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGBUS, &sa, std::ptr::null_mut());
+        }
+    }
+    if kind.starts_with("survived_abort_then_") {
         extern "C" fn swallow(_: libc::c_int) {}
         // SAFETY: a plain handler that does nothing, installed before the SDK's.
         unsafe { libc::signal(libc::SIGABRT, swallow as *const () as usize) };
@@ -329,7 +352,7 @@ fn run_as_child_if_requested() {
                 .name("recovering".into())
                 .spawn(|| {
                     wait_for(&FIRST_ENDED);
-                    recover_two_bus_faults();
+                    bus_faults(2);
                     RECOVERED.store(true, std::sync::atomic::Ordering::Release);
                 })
                 .unwrap();
@@ -381,13 +404,36 @@ fn run_as_child_if_requested() {
             println!("SURVIVED_ABORT");
             fault_null();
         }
-        // The same, but the real crash is on another thread, long after.
-        "survived_abort_then_late_segv" => {
+        // The same, but the real crash is on another thread, at once: the report is
+        // of the crash, not of the abort the process survived.
+        "survived_abort_then_other_thread_segv" => {
             // SAFETY: a sent signal at this thread.
             unsafe { libc::raise(libc::SIGABRT) };
             println!("SURVIVED_ABORT");
-            std::thread::sleep(std::time::Duration::from_millis(1500));
             std::thread::spawn(fault_null).join().unwrap();
+        }
+        // A one-shot host fixes a write-protected page and the process survives a fault
+        // that was decided fatal; much later another thread dies of `SIGILL`.
+        "survived_fault_then_late_ill" => {
+            // SAFETY: a mapped page, written once the host has made it writable.
+            unsafe {
+                let size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+                let p = libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                );
+                PAGE.store(p as usize, std::sync::atomic::Ordering::Release);
+                std::ptr::write_volatile(p as *mut u8, 1);
+            }
+            println!("SURVIVED_SEGV");
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            std::thread::spawn(fault_illegal_instruction)
+                .join()
+                .unwrap();
         }
         // A sent `SIGSEGV` that the host swallows. Rust's own handler is the host here:
         // it resets the default action and returns, which for a sent signal does not
@@ -771,6 +817,7 @@ static FIRST_ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static SECOND_DECIDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SECOND_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+static PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static RECOVERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Hosts (installed before the SDK's) for `SIGSEGV`, which puts the default action
@@ -814,9 +861,9 @@ fn install_recovering_hosts() {
     }
 }
 
-/// Two `SIGBUS` faults, on two pages of a mapped file that is then emptied, each
-/// recovered by the host.
-fn recover_two_bus_faults() {
+/// `SIGBUS` faults, on as many pages of a mapped file that is then emptied (each
+/// recovered, or not, by whichever host there is).
+fn bus_faults(pages: usize) {
     use std::os::unix::io::AsRawFd;
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -827,13 +874,13 @@ fn recover_two_bus_faults() {
         .unwrap();
     // SAFETY: a plain query.
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-    file.set_len(2 * size as u64).unwrap();
+    file.set_len((pages * size) as u64).unwrap();
     // SAFETY: a shared mapping of the file; the pages are written after it is
     // emptied, which is the fault.
     unsafe {
         let p = libc::mmap(
             std::ptr::null_mut(),
-            2 * size,
+            pages * size,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_SHARED,
             file.as_raw_fd(),
@@ -844,8 +891,9 @@ fn recover_two_bus_faults() {
         let _ = std::fs::remove_file(
             std::env::temp_dir().join(format!("bugsee-bus-{}", std::process::id())),
         );
-        std::ptr::write_volatile(p, 1);
-        std::ptr::write_volatile(p.add(size), 1);
+        for i in 0..pages {
+            std::ptr::write_volatile(p.add(i * size), 1);
+        }
     }
 }
 
@@ -1775,16 +1823,31 @@ mod second_fault {
         );
     }
 
-    /// The same on another thread: within a second of the decision it could be the
-    /// process dying, after it, it is not.
+    /// The same on another thread, at once: the crash is what is reported, not the
+    /// abort the process survived.
     #[test]
-    fn a_crash_on_another_thread_long_after_a_swallowed_abort_is_reported() {
-        let c = crash("survived_abort_then_late_segv");
+    fn a_crash_on_another_thread_right_after_a_swallowed_abort_is_reported() {
+        let c = crash("survived_abort_then_other_thread_segv");
         assert!(c.stdout.contains("SURVIVED_ABORT"), "{:?}", c.stdout);
         assert_eq!(c.status.signal(), Some(libc::SIGSEGV), "{:?}", c.status);
         assert_eq!(
             recorded_signal(&c.marker),
             Some(libc::SIGSEGV),
+            "{:?}",
+            c.marker
+        );
+    }
+
+    /// A fault decided fatal that the process survived (a one-shot host fixed the
+    /// page) is no reason to drop a crash of another thread much later.
+    #[test]
+    fn a_crash_long_after_a_fault_the_process_survived_is_reported() {
+        let c = crash("survived_fault_then_late_ill");
+        assert!(c.stdout.contains("SURVIVED_SEGV"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGILL),
             "{:?}",
             c.marker
         );

@@ -5374,9 +5374,8 @@ mod imp {
             /// The generation of the header currently in `crash_info.bgsfile` (0 = none): a
             /// handler may delete or extend the marker only while it is still its own.
             static OWNER: AtomicU64 = AtomicU64::new(0);
-            /// The thread that last decided a fault fatal (0 = none), until its flight
-            /// ends (see `FATAL_ENDED`; a nested or sent abort never ends one: the
-            /// process is gone).
+            /// The thread that last decided a fault fatal that the process cannot
+            /// survive (0 = none), until its flight ends (see `FATAL_ENDED`).
             static DECIDED_BY: AtomicI32 = AtomicI32::new(0);
             /// The thread (high half) and the time in milliseconds on the monotonic
             /// clock (low half, wrapping) at which the last flight ended that its
@@ -5651,6 +5650,17 @@ mod imp {
 
                 #[inline(never)]
                 fn commit(&self, ev: &CrashEvent, t: Ticket) -> Outcome {
+                    // A fault of the interrupted instruction that the host declined to
+                    // fix is retried by the kernel and ends the process. Anything
+                    // else decided fatal (a sent signal, an abort, a breakpoint, a
+                    // trapped call) may be survived: that one is no proof of dying.
+                    if matches!(
+                        ev.signo,
+                        libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE
+                    ) && ev.code > 0
+                    {
+                        DECIDED_BY.store(gettid(), Ordering::Release);
+                    }
                     // Under a ticket the header is on disk and `unwind` completed it.
                     // With none, the whole report is written here.
                     if t.is_none() {
@@ -5662,7 +5672,6 @@ mod imp {
 
                 #[inline(never)]
                 fn fatal_decided(&self, t: Ticket) {
-                    DECIDED_BY.store(gettid(), Ordering::Release);
                     if !t.is_none() {
                         // The process is dying of this very fault now: it is no longer
                         // "possibly recovered", so a later report may not replace it.
