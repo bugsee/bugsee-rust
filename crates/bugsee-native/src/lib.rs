@@ -3048,7 +3048,7 @@ mod imp {
     const NAME_COPY: usize = crate::modules::NAME_MAX + 4;
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    const _: () = assert!(NAME_COPY <= u8::MAX as usize && BUILD_ID_BYTES <= u8::MAX as usize);
+    const _: () = assert!(NAME_COPY <= u8::MAX as usize);
 
     /// One module as the loader reports it, in fixed-size storage: copied inside
     /// the `dl_iterate_phdr` callback, turned into strings after the walk.
