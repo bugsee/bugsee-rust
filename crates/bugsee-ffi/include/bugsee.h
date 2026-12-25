@@ -584,8 +584,9 @@ BugseeStatus bugsee_options_set_end_early_at_exit(BugseeOptions *options, int32_
  alone (`SEPARATE_BINARY` logs that once; `AUTO` says nothing); `bugsee_launch*`
  does not fail for it. `bugsee_crash_backend` says which one a launch got. With a
  monitor, `bugsee_launch*` waits for it to start: normally a few tens of
- milliseconds, at worst about seven seconds before it gives up and runs
- in-process.
+ milliseconds, at worst about seven seconds (nine if a monitor that fails resists
+ being ended) before it gives up and runs in-process. The crash handler is
+ already installed during that wait.
 
  `AUTO` starts the monitor only when the dump level is not `OFF` and the monitor
  has an engine that writes real dumps, which this release does not: until one

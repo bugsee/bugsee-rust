@@ -94,15 +94,19 @@ struct PendingMonitor {
 /// can take seconds and none of that is to wait for it.
 #[cfg(feature = "native")]
 fn finish_monitor(p: PendingMonitor) {
+    // A `stop` or a newer launch that came since has replaced this launch's handler:
+    // there is nobody to give a monitor to, so none is started.
+    if NATIVE.lock().as_ref().map(|a| a.token) != Some(p.token) {
+        return;
+    }
     let (guard, reason) = crate::oop::start(Some(p.pending));
     let mut unused = guard;
     {
         let mut native = NATIVE.lock();
         if let Some(armed) = native.as_mut().filter(|a| a.token == p.token) {
             armed.monitor = unused.take();
-            if reason.is_some() {
-                armed.reason = reason;
-            }
+            // On success there is nothing to say any more.
+            armed.reason = reason;
         }
     }
     // Not taken: ended here, outside the lock.
@@ -167,7 +171,12 @@ fn install_native(
         NativeArmed {
             handler,
             monitor: None,
-            reason: armed.reason,
+            // Until the monitor is started (or fails to be) it is on its way.
+            reason: if token != 0 {
+                Some("the out-of-process monitor is starting".to_string())
+            } else {
+                armed.reason
+            },
             token,
         },
         pending,

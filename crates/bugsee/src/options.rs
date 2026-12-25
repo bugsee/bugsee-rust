@@ -578,7 +578,9 @@ impl LaunchOptions {
     /// command-line tool or a request-per-process script, pays that every time),
     /// started during `launch` and ended by `stop`. `launch` waits for it to be
     /// up: normally a few tens of milliseconds, and at worst about seven seconds
-    /// (lock, handshake and connect bounds) before it gives up and runs in-process.
+    /// (the lock, handshake and connect bounds; nine if a monitor that fails
+    /// resists being ended) before it gives up and runs in-process. The crash
+    /// handler, the panic hook and the recorder are all in place before that wait.
     pub fn monitor_mode(mut self, mode: MonitorMode) -> Self {
         self.monitor_mode = mode;
         self
