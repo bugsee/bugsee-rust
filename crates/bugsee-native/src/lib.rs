@@ -1389,11 +1389,19 @@ mod imp {
                 {
                     // A thread id can be reused: if the slot was freed and claimed anew
                     // between the reads above and the swap, its `tid` is not the one
-                    // that was checked, and it is live. Put it back.
+                    // that was checked, and it is live. Put it back, but only if it
+                    // is still marked: that activation may have returned and freed
+                    // the slot in the meantime, and the owner must not come back
+                    // over that.
                     if s.tid.load(Ordering::Acquire) == tid {
                         free_slot(s);
                     } else {
-                        s.owner.store(owner, Ordering::Release);
+                        let _ = s.owner.compare_exchange(
+                            CLEARING,
+                            owner,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
                     }
                 }
             }
