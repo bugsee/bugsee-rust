@@ -1191,16 +1191,16 @@ mod imp {
         // it was running under until that thread pivots again at the same depth, or
         // exits: the ring is sized for that (8 slots), and once it is used up the
         // handler runs where it was entered, as before. Signals left unblocked (on
-        // glibc and musl the C library's reserved real-time signals: cancellation
-        // and the setuid broadcast, whose handlers do not run on the alternate
-        // stack), and the `abort()` of the SDK's own code (which unblocks `SIGABRT`
-        // itself), would still build their frame over the live one when handled
-        // `SA_ONSTACK`. Which threads pivot depends on the room left, not on
-        // who made the stack: any alternate stack with under 16 KiB left once the
-        // kernel's frame is on it (Rust's 8 KiB, and where `SIGSTKSZ` is 16 KiB the
-        // whole stack), while a larger one is not pivoted. A stack armed with
-        // `SS_AUTODISARM` reads as disabled inside the handler, so it is not pivoted
-        // either (nor does it need the blocking: a nested signal is built below `sp`).
+        // glibc its reserved real-time signals: cancellation and the setuid
+        // broadcast, whose handlers do not run on the alternate stack), and the
+        // `abort()` of the SDK's own code (which unblocks `SIGABRT` itself), would
+        // still build their frame over the live one when handled `SA_ONSTACK`. Which
+        // threads pivot depends on the room left, not on who made the stack: any
+        // alternate stack with under 16 KiB left once the kernel's frame is on it
+        // (Rust's 8 KiB, and where `SIGSTKSZ` is 16 KiB the whole stack), while a
+        // larger one is not pivoted. A stack armed with `SS_AUTODISARM` reads as
+        // disabled inside the handler, so it is not pivoted either (nor does it need
+        // the blocking: a nested signal is built below `sp`).
         //
         // The code that needs the pivot to be a legal stack switch: CFI in the asm
         // keeps unwinders working across it; a shadow stack (CET) follows call and
@@ -1308,15 +1308,16 @@ mod imp {
                 }
                 // Everything (see the entry pivot's note): a signal sent to the thread
                 // while the handler is on a pivot waits, whatever it is. Except, on
-                // glibc and musl, the C library's reserved real-time signals
-                // (cancellation, the setuid broadcast): those are its to take, and
-                // its handlers for them do not run on the alternate stack. On
-                // Android nothing is spared: the runtime's and the debugger's
-                // signals do run there, and their senders wait with a timeout.
+                // glibc, its reserved real-time signals (cancellation, the setuid
+                // broadcast): those are its to take, and its handlers for them do
+                // not run on the alternate stack. musl's do, and so do Android's
+                // (the runtime's, the debugger's): their senders wait, bounded by
+                // the handler, so they are blocked too. (musl's `sigfillset` leaves
+                // them out, so the bits are set in the kernel's word directly.)
                 libc::sigfillset(BLOCK_SET.0.get());
-                #[cfg(not(target_os = "android"))]
+                #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
                 for sig in 32..libc::SIGRTMIN() {
-                    libc::sigdelset(BLOCK_SET.0.get(), sig);
+                    *BLOCK_SET.0.get().cast::<u64>() |= 1u64 << (sig - 1);
                 }
                 RING_PAGE.store(page, Ordering::Release);
                 RING_BASE.store(map as usize, Ordering::Release);
@@ -1782,6 +1783,10 @@ mod imp {
                     libc::SIGQUIT,
                     libc::SIGPIPE,
                     libc::SIGUSR1,
+                    // musl's and Android's reserved real-time signals (glibc's are left
+                    // to it, see `ensure_ring`).
+                    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+                    33,
                 ] {
                     // SAFETY: reads the set `ensure_ring` filled.
                     let blocked = unsafe { libc::sigismember(BLOCK_SET.0.get(), sig) };

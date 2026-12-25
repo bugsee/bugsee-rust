@@ -108,7 +108,9 @@ impl Watchdog {
             // it is pending (blocked now): it is OURS, the host's timer having been
             // replaced by it while we were armed, and the handler overran its budget.
             // So it ends the process now, as it would have a moment earlier, instead
-            // of being handed to the host's handler below.
+            // of being handed to the host's handler below. (Any `SIGALRM` pending
+            // here is taken for ours: one raised at the process by anything else
+            // while we were armed would have ended it as well.)
             let off: libc::itimerval = core::mem::zeroed();
             libc::setitimer(ITIMER_REAL as _, &off, core::ptr::null_mut());
             let mut pending: libc::sigset_t = core::mem::zeroed();
