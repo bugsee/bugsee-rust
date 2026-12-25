@@ -1165,15 +1165,24 @@ mod imp {
         // entry frame the outer activation still reads and returns through. So every
         // signal is blocked for that time (the mask is the host's again while its
         // handler runs). That includes the fault signals and `SIGABRT`, which can be
-        // SENT to a thread (`pthread_kill`, `tgkill`): one sent then waits until the
-        // activation is over, and a host that swallows it still does. Faults are not
-        // exempt because they cannot be: a signal blocked when a thread faults
-        // synchronously is not deferred but ends the process with its default action,
-        // so a fault in the SDK's own code on a pivot kills the process outright. That
-        // was already its end (a fault while writing the marker is ended by the latch,
-        // one elsewhere ran over the live frames), and what is already on disk stays:
+        // SENT to a thread (`pthread_kill`, `tgkill`): one sent then is held back
+        // and delivered once the mask opens again, which is on the original stack
+        // (when the host's handler is about to run, or as the pivot is left), where
+        // a host that swallows it still does, with the room that stack then has, as
+        // without the SDK. A signal that is blocked when the thread faults
+        // synchronously is not deferred: the kernel ends the process with its
+        // default action. So a fault in the SDK's own code on a pivot kills the
+        // process outright, as does a `SIGSYS` trap of a seccomp sandbox on a call
+        // the SDK makes there, and a debugger's breakpoint in that code. A fault
+        // there ended the process before (the latch for one while writing the marker,
+        // the overwritten frames for the rest), and what is already on disk stays:
         // the header is written before anything that can fault. SIGALRM, the
         // watchdog's, is blocked too; it unblocks it itself while it is armed.
+        //
+        // The mask is changed with the system call, not libc's wrapper: on Android a
+        // runtime's signal chain (ART's) wraps `sigprocmask` and `pthread_sigmask`
+        // and, outside its own handler, drops the signals it has claimed (the faults)
+        // from a request to block them, which would leave exactly those deliverable.
         //
         // Known limits. A host that leaves its handler by `siglongjmp` keeps the slot
         // it was running under until that thread pivots again at the same depth, or
@@ -1183,7 +1192,9 @@ mod imp {
         // the SDK's own code (which unblocks `SIGABRT` itself), would still build
         // their frame over the live one when handled `SA_ONSTACK`; the SDK's
         // own handler-stack case (a spawned thread's few KiB) is the one pivoted
-        // today, and the platform's own larger stacks are not.
+        // today, and the platform's own larger stacks are not. A stack armed with
+        // `SS_AUTODISARM` reads as disabled inside the handler, so it is not pivoted
+        // either (nor does it need the blocking: a nested signal is built below `sp`).
         //
         // The code that needs the pivot to be a legal stack switch: CFI in the asm
         // keeps unwinders working across it; a shadow stack (CET) follows call and
@@ -1200,6 +1211,17 @@ mod imp {
         const PIVOT_BELOW: usize = 16 * 1024;
         /// "No slot": the handler stays where it was entered.
         pub(super) const NONE: usize = usize::MAX;
+
+        /// Change the calling thread's signal mask by system call (see the entry
+        /// pivot's note on why not through libc). The kernel's set is the first 8
+        /// bytes of a `sigset_t`.
+        ///
+        /// # Safety
+        /// `set` and `old` are null or point to a `sigset_t`.
+        unsafe fn set_mask(how: libc::c_int, set: *const libc::sigset_t, old: *mut libc::sigset_t) {
+            // SAFETY: the caller's pointers; no libc state is touched.
+            unsafe { libc::syscall(libc::SYS_rt_sigprocmask, how, set, old, 8usize) };
+        }
 
         struct Cell<T>(core::cell::UnsafeCell<T>);
         // SAFETY: `BLOCK_SET` is written once before any handler is armed; a slot's
@@ -1279,8 +1301,13 @@ mod imp {
                     }
                 }
                 // Everything (see the entry pivot's note): a signal sent to the thread
-                // while the handler is on a pivot waits, whatever it is.
+                // while the handler is on a pivot waits, whatever it is. Not the
+                // C library's reserved real-time signals (cancellation, the setuid
+                // broadcast, runtime profiling, timers): those are its to take.
                 libc::sigfillset(BLOCK_SET.0.get());
+                for sig in 32..libc::SIGRTMIN() {
+                    libc::sigdelset(BLOCK_SET.0.get(), sig);
+                }
                 RING_PAGE.store(page, Ordering::Release);
                 RING_BASE.store(map as usize, Ordering::Release);
             }
@@ -1472,7 +1499,7 @@ mod imp {
             };
             // SAFETY: async-signal-safe calls; the slot is this thread's.
             unsafe {
-                libc::pthread_sigmask(libc::SIG_BLOCK, BLOCK_SET.0.get(), SLOTS[slot].mask.0.get());
+                set_mask(libc::SIG_BLOCK, BLOCK_SET.0.get(), SLOTS[slot].mask.0.get());
                 bugsee_native_switch_stack(
                     top_of(slot) & !15,
                     entry_trampoline,
@@ -1483,7 +1510,7 @@ mod imp {
             // caller that does not return through `sigreturn` is not left blocked.
             // SAFETY: as above.
             unsafe {
-                libc::pthread_sigmask(
+                set_mask(
                     libc::SIG_SETMASK,
                     SLOTS[slot].mask.0.get(),
                     core::ptr::null_mut(),
@@ -1517,16 +1544,12 @@ mod imp {
                     // frame at the top of the alternate stack, over the live one.
                     // SAFETY: the mask is the one the kernel entered the handler with.
                     unsafe {
-                        libc::pthread_sigmask(libc::SIG_SETMASK, h.mask, core::ptr::null_mut());
+                        set_mask(libc::SIG_SETMASK, h.mask, core::ptr::null_mut());
                     }
                     h.out = Some(f());
                     // SAFETY: as above.
                     unsafe {
-                        libc::pthread_sigmask(
-                            libc::SIG_BLOCK,
-                            BLOCK_SET.0.get(),
-                            core::ptr::null_mut(),
-                        );
+                        set_mask(libc::SIG_BLOCK, BLOCK_SET.0.get(), core::ptr::null_mut());
                     }
                 }
             }
@@ -1803,8 +1826,8 @@ mod imp {
                 ensure_ring();
                 let slot = claim(usize::MAX - 1, 0x3000);
                 assert_ne!(slot, NONE);
-                struct Out(usize, usize, bool);
-                let mut out = Out(0, 0, false);
+                struct Out(usize, usize, bool, bool);
+                let mut out = Out(0, 0, false, false);
                 unsafe extern "C" fn body(
                     _sig: libc::c_int,
                     _info: *mut libc::siginfo_t,
@@ -1819,6 +1842,12 @@ mod imp {
                         core::ptr::addr_of!(there) as usize
                     });
                     out.2 = slot_of(out.0).is_some() && slot_of(out.1).is_none();
+                    // What the kernel holds as the thread's mask on the pivot.
+                    let mut now: libc::sigset_t = core::mem::zeroed();
+                    set_mask(libc::SIG_BLOCK, core::ptr::null(), &mut now);
+                    out.3 = [libc::SIGSEGV, libc::SIGBUS, libc::SIGABRT, libc::SIGILL]
+                        .iter()
+                        .all(|&sig| libc::sigismember(&now, sig) == 1);
                 }
                 let before = 0u8;
                 let origin = core::ptr::addr_of!(before) as usize;
@@ -1839,6 +1868,7 @@ mod imp {
                 );
                 // The hop lands just below the caller's frame, on the test's own stack.
                 assert!(origin.abs_diff(out.1) < 64 * 1024);
+                assert!(out.3, "the fault signals and SIGABRT blocked on the pivot");
                 assert_eq!(SLOTS[slot].owner.load(Ordering::Acquire), 0, "given back");
             }
         }
