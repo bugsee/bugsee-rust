@@ -758,7 +758,7 @@ fn set_mtime(path: &std::path::Path, modified: std::time::SystemTime) -> bool {
 
 /// Copy `from` to `to`, keeping modification times of files and directories
 /// (recovery judges liveness and the age of a panic by them). Returns how many
-/// entries could not be copied or have a different time. Diagnostics only.
+/// entries could not be copied or could not have their time set. Diagnostics only.
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> usize {
     let mut failed = usize::from(std::fs::create_dir_all(to).is_err());
     match std::fs::read_dir(from) {
@@ -841,7 +841,7 @@ fn run_case(case: &Case) -> Result<(), String> {
         tl.mark("recovery preview begins");
         tl.mark(format!(
             "recovery, run on a copy of what the child left: {}",
-            // Diagnostics must never end the run.
+            // Diagnostics should not end the run.
             std::panic::catch_unwind(|| recovery_preview(&dir))
                 .unwrap_or_else(|_| "the preview itself panicked".into())
         ));
@@ -901,6 +901,7 @@ fn run_case(case: &Case) -> Result<(), String> {
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(dir.with_extension("preview"));
     result.map_err(|e| format!("{e}\n    timeline:\n      {}", tl.notes.join("\n      ")))
 }
 
