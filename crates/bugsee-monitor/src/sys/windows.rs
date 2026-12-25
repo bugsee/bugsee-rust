@@ -522,10 +522,10 @@ pub(crate) fn signal_ready(env: &RoleEnv) -> io::Result<()> {
 /// The monitor runs at normal priority, whatever class the host has. A child
 /// inherits an idle or below-normal class from its creator unless the creation
 /// flags name one, so `spawn` names `NORMAL_PRIORITY_CLASS`; this repeats it for a
-/// process started some other way (the monitor binary run by hand or by a
-/// supervisor). Below normal, a monitor on a machine whose cores are all busy was
-/// starved past its start and acknowledgement deadlines, and it is blocked on I/O
-/// whenever it has nothing to do, so normal priority costs an idle machine nothing.
+/// monitor process that arrives here at some other class. Below normal, a monitor
+/// on a machine whose cores are all busy was starved past its start and
+/// acknowledgement deadlines, and it is blocked on I/O whenever it has nothing to
+/// do, so normal priority costs an idle machine nothing.
 pub(crate) fn set_priority() {
     // SAFETY: this process's own pseudo handle; a failure is ignored.
     unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) };
