@@ -5373,43 +5373,48 @@ mod imp {
             /// The generation of the header currently in `crash_info.bgsfile` (0 = none): a
             /// handler may delete or extend the marker only while it is still its own.
             static OWNER: AtomicU64 = AtomicU64::new(0);
-            /// When (milliseconds on the monotonic clock, plus one: 0 is "never") and on
-            /// which thread the last flight ended that left a complete report of a fatal
-            /// fault: the process is then only dying of it, which takes microseconds
-            /// (see `dying`).
+            /// The thread that last decided a fault fatal (0 = none), until the flight
+            /// it decided ends (see `FATAL_ENDED`).
+            static DECIDED_BY: AtomicI32 = AtomicI32::new(0);
+            /// The thread (high half) and the time in milliseconds on the monotonic
+            /// clock (low half, wrapping) at which the last flight ended that its
+            /// thread had decided fatal, with a complete report: the process is then
+            /// only dying of it, which takes microseconds (see `dying_of_another`).
+            /// 0 = never.
             static FATAL_ENDED: AtomicU64 = AtomicU64::new(0);
-            static FATAL_ENDED_BY: AtomicI32 = AtomicI32::new(0);
             /// How long after that the process still counts as dying. A fault decided
             /// fatal that the process then survived (a host that swallowed a sent
             /// `SIGABRT`) must not stop the next real crash from being recorded.
-            const DYING_WINDOW_MS: u64 = 1000;
+            const DYING_WINDOW_MS: u32 = 1000;
 
-            fn monotonic_ms() -> u64 {
+            /// Milliseconds on the monotonic clock, wrapping at 32 bits; `None` when it
+            /// cannot be read.
+            fn monotonic_ms() -> Option<u32> {
                 let mut ts = libc::timespec {
                     tv_sec: 0,
                     tv_nsec: 0,
                 };
                 // SAFETY: async-signal-safe.
                 if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
-                    return 0;
+                    return None;
                 }
                 #[allow(clippy::unnecessary_cast)]
-                {
-                    ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
-                }
+                Some((ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000) as u32)
             }
 
-            /// Is the process on its way out of a fatal fault whose flight has ended
-            /// with its report complete, for a fault on a thread other than `tid`? Such
-            /// a report is not to be truncated for a header of a fault that enters now
-            /// (and could not be completed before the process is gone). A fault on the
-            /// thread that decided, or one long after, proves the process survived.
+            /// Is the process on its way out of a fatal fault of ANOTHER thread than
+            /// `tid`, whose flight has ended with its report complete? Such a report is
+            /// not to be truncated for a header of a fault that enters now (and could
+            /// not be completed before the process is gone). A fault on the thread that
+            /// decided, or one long after, proves the process survived.
             fn dying_of_another(tid: i32) -> bool {
                 let ended = FATAL_ENDED.load(Ordering::Acquire);
-                ended != 0
-                    && FATAL_ENDED_BY.load(Ordering::Acquire) != tid
-                    && monotonic_ms().saturating_sub(ended - 1) < DYING_WINDOW_MS
-                    && report_is_complete()
+                if ended == 0 || (ended >> 32) as i32 == tid {
+                    return false;
+                }
+                monotonic_ms().is_some_and(|now| {
+                    now.wrapping_sub(ended as u32) < DYING_WINDOW_MS && report_is_complete()
+                })
             }
 
             /// Take the marker latch (one thread writes or deletes at a time; another
@@ -5655,6 +5660,7 @@ mod imp {
 
                 #[inline(never)]
                 fn fatal_decided(&self, t: Ticket) {
+                    DECIDED_BY.store(gettid(), Ordering::Release);
                     if !t.is_none() {
                         // The process is dying of this very fault now: it is no longer
                         // "possibly recovered", so a later report may not replace it.
@@ -5675,9 +5681,19 @@ mod imp {
                     // once, with or without a ticket. (`fetch_update` is deprecated on
                     // newer toolchains and its replacement is newer than the MSRV, so
                     // the loop is spelled out.)
-                    if report_is_complete() {
-                        FATAL_ENDED_BY.store(gettid(), Ordering::Release);
-                        FATAL_ENDED.store(monotonic_ms() + 1, Ordering::Release);
+                    // Only a flight whose own fault was decided fatal, on this thread,
+                    // starts the dying window: the end of a recovered fault says
+                    // nothing about the process.
+                    let tid = gettid();
+                    if DECIDED_BY
+                        .compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                        && report_is_complete()
+                    {
+                        if let Some(now) = monotonic_ms() {
+                            FATAL_ENDED
+                                .store(((tid as u32 as u64) << 32) | now as u64, Ordering::Release);
+                        }
                     }
                     let mut n = IN_FLIGHT.load(Ordering::Acquire);
                     while n > 0 {

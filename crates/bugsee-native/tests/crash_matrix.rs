@@ -132,6 +132,10 @@ fn run_as_child_if_requested() {
         // SAFETY: a plain handler that does nothing, installed before the SDK's.
         unsafe { libc::signal(libc::SIGABRT, swallow as *const () as usize) };
     }
+    if kind == "second_fault_recovered_meanwhile" {
+        install_recovering_hosts();
+        tap_hold_first_flight_end();
+    }
     if kind == "second_fault_after_end" {
         install_releasing_host();
         tap_second_fault_phases();
@@ -318,6 +322,25 @@ fn run_as_child_if_requested() {
         // the second thread then faults, and its host puts the default action back and
         // returns, as Rust's own handler does. `second_fault_midwrite` ends the
         // process while the second report is half written.
+        // The first thread's fault is decided fatal, its report complete, and the
+        // process is dying of it (its flight is held at its end) while another thread
+        // takes two faults that its host recovers from.
+        "second_fault_recovered_meanwhile" => {
+            let first = std::thread::Builder::new()
+                .name("first-fault".into())
+                .spawn(fault_null)
+                .unwrap();
+            let recovering = std::thread::Builder::new()
+                .name("recovering".into())
+                .spawn(|| {
+                    wait_for(&FIRST_ENDED);
+                    recover_two_bus_faults();
+                    RECOVERED.store(true, std::sync::atomic::Ordering::Release);
+                })
+                .unwrap();
+            let _ = first.join();
+            let _ = recovering.join();
+        }
         "second_fault_replaces" | "second_fault_midwrite" | "second_fault_after_end" => {
             let first = std::thread::Builder::new()
                 .name("first-fault".into())
@@ -739,6 +762,100 @@ static SECOND_IN_BEGIN: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 static FIRST_ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SECOND_DECIDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SECOND_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+static RECOVERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Hosts (installed before the SDK's) for `SIGSEGV`, which puts the default action
+/// back and returns, and for `SIGBUS`, which recovers by mapping memory over the
+/// page that faulted.
+fn install_recovering_hosts() {
+    extern "C" fn segv(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        // SAFETY: async-signal-safe.
+        unsafe { libc::signal(libc::SIGSEGV, libc::SIG_DFL) };
+    }
+    extern "C" fn bus(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        // SAFETY: the kernel's siginfo; mmap is async-signal-safe.
+        unsafe {
+            let size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let page = ((*info).si_addr() as usize) & !(size - 1);
+            libc::mmap(
+                page as *mut libc::c_void,
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+        }
+    }
+    for (sig, f) in [
+        (
+            libc::SIGSEGV,
+            segv as extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void),
+        ),
+        (libc::SIGBUS, bus),
+    ] {
+        // SAFETY: installing a handler with a zeroed, then filled-in, sigaction.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = f as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Two `SIGBUS` faults, on two pages of a mapped file that is then emptied, each
+/// recovered by the host.
+fn recover_two_bus_faults() {
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(std::env::temp_dir().join(format!("bugsee-bus-{}", std::process::id())))
+        .unwrap();
+    // SAFETY: a plain query.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    file.set_len(2 * size as u64).unwrap();
+    // SAFETY: a shared mapping of the file; the pages are written after it is
+    // emptied, which is the fault.
+    unsafe {
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            2 * size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        ) as *mut u8;
+        assert_ne!(p as usize, usize::MAX);
+        file.set_len(0).unwrap();
+        let _ = std::fs::remove_file(
+            std::env::temp_dir().join(format!("bugsee-bus-{}", std::process::id())),
+        );
+        std::ptr::write_volatile(p, 1);
+        std::ptr::write_volatile(p.add(size), 1);
+    }
+}
+
+/// Hold the first flight to end, the first fault's, at its end until the other
+/// thread has recovered its faults.
+fn tap_hold_first_flight_end() {
+    use bugsee_native_api::EvidenceSink;
+    struct Hold;
+    // SAFETY: a test sink; it waits on flags and keeps nothing.
+    unsafe impl EvidenceSink for Hold {
+        fn end(&self) {
+            if !FIRST_ENDED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                wait_for(&RECOVERED);
+            }
+        }
+    }
+    bugsee_native::tap_primary_sink_for_test(std::sync::Arc::new(Hold));
+}
 
 /// Wait (bounded) until `flag` is set.
 fn wait_for(flag: &std::sync::atomic::AtomicBool) {
@@ -1648,6 +1765,21 @@ mod second_fault {
             "{:?}",
             c.marker
         );
+    }
+
+    /// While the process is dying of a fatal fault whose report is complete, a thread
+    /// whose faults its host recovers from must not end up with that report deleted:
+    /// the recovery of one of them says nothing about the process.
+    #[test]
+    fn recovered_faults_meanwhile_leave_the_complete_report() {
+        let c = crash("second_fault_recovered_meanwhile");
+        assert_eq!(c.status.signal(), Some(libc::SIGSEGV), "{:?}", c.status);
+        assert!(
+            c.marker.contains("thread=first-fault"),
+            "the report of the fault the process died of is gone: {:?}",
+            c.marker
+        );
+        assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);
     }
 
     /// The first fault's flight is over with its report complete, and the process is
