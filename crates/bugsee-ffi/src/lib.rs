@@ -1070,8 +1070,9 @@ pub unsafe extern "C" fn bugsee_crash_backend(out_backend: *mut i32) -> BugseeSt
 /// a larger buffer, or with `buf` NULL and `cap` 0 to ask for the length alone.
 /// Returns 0, and writes an empty string, when the SDK is not launched, when a
 /// monitor runs, or when none was asked for (`BUGSEE_MONITOR_IN_PROCESS`); the
-/// exceptions are a launch with no native crash handler at all and a forked child,
-/// which say that they have the in-process handler only (or none).
+/// exceptions are a launch with no native crash handler at all, a forked child, and
+/// a relaunch whose handler could not be installed: they say that they have the
+/// in-process handler only (or none).
 ///
 /// # Safety
 /// `buf` must be NULL or valid for writes of `cap` bytes.

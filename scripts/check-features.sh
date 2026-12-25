@@ -32,6 +32,11 @@ for f in "${lint_sets[@]}"; do
   cargo clippy -p bugsee --no-default-features --features "$f" --all-targets -- -D warnings
 done
 
+# `bugsee` itself as shipped (default features, no monitor): the workspace job
+# builds it with the monitor on, through the monitor crate's dev-dependencies.
+echo "=== clippy: bugsee (default features)"
+cargo clippy -p bugsee --all-targets -- -D warnings
+
 # The C API as shipped (no monitor) and with it compiled in. The workspace job turns
 # the feature on for both crates through the monitor's own dev-dependencies, so
 # neither default build is linted there.

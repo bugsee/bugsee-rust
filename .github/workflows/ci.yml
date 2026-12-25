@@ -85,14 +85,16 @@ jobs:
       # `--workspace` builds unify the monitor's own dev-dependencies (which turn the
       # out-of-process feature on for `bugsee` and `bugsee-ffi`) into every step above,
       # so the shipped configuration, with the feature off, is linted and tested here
-      # one package at a time. The other OSes get it from scripts/check-features.sh.
+      # one package at a time. The other OSes get it from scripts/check-features.sh (`bugsee` too).
       - name: Lint the shipped configuration
         if: matrix.os == 'windows-latest'
+        shell: bash
         run: |
           cargo clippy -p bugsee --all-targets -- -D warnings
           cargo clippy -p bugsee-ffi --all-targets -- -D warnings
       - name: Test the shipped configuration
         if: matrix.os == 'windows-latest'
+        shell: bash
         run: |
           cargo test -p bugsee --lib
           cargo test -p bugsee-ffi --lib

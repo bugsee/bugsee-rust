@@ -827,9 +827,9 @@ fn a_crash_while_the_monitor_is_starting_is_reported() -> Result<(), String> {
         &[(ENV_AS_HELPER, "hang")],
     );
     died_of_a_signal_or_fault(&run)?;
-    expect(!run.stdout().contains("LAUNCHED"), || {
-        format!("the launch was meant to still be waiting: {}", run.stdout())
-    })?;
+    // (Where the process takes seconds to die after the fault, as on Windows, the
+    // launch may have finished by then; the report is what matters. It is lost if
+    // the handler was installed only after the monitor's start, which takes 3 s.)
     let_the_start_window_pass();
     expect_one_native_segv(&run.dir)
 }

@@ -52,9 +52,10 @@ pub struct CrashBackendStatus {
     pub monitor_pid: Option<u32>,
     /// Why no monitor runs, when one was asked for or would have been chosen and
     /// none was started. `None` when the monitor runs and when the mode is
-    /// [`MonitorMode::InProcess`], with two exceptions that say what the process
-    /// has instead: a launch with no native crash handler at all, and a forked
-    /// child, which always uses the in-process handler alone. Meant for logs and
+    /// [`MonitorMode::InProcess`], with three exceptions that say what the process
+    /// has instead: a launch with no native crash handler at all, a forked child,
+    /// which always uses the in-process handler alone, and a relaunch whose
+    /// handler could not be installed (the earlier one stays, without a monitor). Meant for logs and
     /// diagnostics, not for display to users.
     pub fallback_reason: Option<String>,
 }
