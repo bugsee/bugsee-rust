@@ -919,7 +919,8 @@ pub unsafe extern "C" fn bugsee_options_set_end_early_at_exit(
 /// monitor, `bugsee_launch*` waits for it to start: normally a few tens of
 /// milliseconds, at worst about seven seconds (nine if a monitor that fails resists
 /// being ended) before it gives up and runs in-process. The crash handler is
-/// already installed during that wait.
+/// already installed during that wait. A relaunch first ends the previous launch's
+/// monitor, up to about five seconds more.
 ///
 /// `AUTO` starts the monitor only when the dump level is not `OFF` and the monitor
 /// has an engine that writes real dumps, which this release does not: until one

@@ -288,10 +288,13 @@ unsafe fn child_setup(p: &ChildPlan, raw: bool) -> Result<(), ()> {
 static LIFELINE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 /// Fork child only: replace the parent's lifeline write end with the null device,
-/// leaving the parent's descriptor alone. Async-signal-safe (an atomic load and
+/// leaving the parent's descriptor alone. Async-signal-safe (an atomic swap and
 /// `open`/`dup2`/`fcntl`/`close`), idempotent, and a no-op without a monitor.
 pub(crate) fn neuter_lifeline_in_fork_child() {
-    let fd = LIFELINE_FD.load(std::sync::atomic::Ordering::Acquire);
+    // Taken, not just read: this process never needs the number again, and a
+    // grandchild must not point it at the null device once the application has
+    // reused it.
+    let fd = LIFELINE_FD.swap(-1, std::sync::atomic::Ordering::AcqRel);
     if fd < 0 {
         return;
     }
