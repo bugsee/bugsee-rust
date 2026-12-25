@@ -569,7 +569,8 @@ fn relaunch_and_collect(
 }
 
 /// What recovery makes of the session the child left, decided on a COPY of the
-/// directory with the modification times kept (recovery judges a panic by them),
+/// directory with the modification times kept (recovery judges liveness and the
+/// age of a panic by them),
 /// so the real run is untouched. Diagnostics only.
 fn recovery_preview(dir: &std::path::Path) -> String {
     use bugsee::core::recovery;
@@ -735,8 +736,8 @@ fn evidence_listing(dir: &std::path::Path) -> String {
     found.join("\n      ")
 }
 
-/// Set the modification time of the file or directory at `path` (best effort).
-fn set_mtime(path: &std::path::Path, modified: std::time::SystemTime) {
+/// Set the modification time of the file or directory at `path`; whether it was set.
+fn set_mtime(path: &std::path::Path, modified: std::time::SystemTime) -> bool {
     let mut options = std::fs::File::options();
     options.write(true);
     // A directory can be opened for this on Windows only with backup semantics.
@@ -749,14 +750,15 @@ fn set_mtime(path: &std::path::Path, modified: std::time::SystemTime) {
     if path.is_dir() {
         options.write(false).read(true);
     }
-    if let Ok(f) = options.open(path) {
-        let _ = f.set_modified(modified);
-    }
+    options
+        .open(path)
+        .and_then(|f| f.set_modified(modified))
+        .is_ok()
 }
 
 /// Copy `from` to `to`, keeping modification times of files and directories
-/// (recovery judges a panic by them). Returns how many entries could not be
-/// copied. Diagnostics only.
+/// (recovery judges liveness and the age of a panic by them). Returns how many
+/// entries could not be copied or have a different time. Diagnostics only.
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> usize {
     let mut failed = usize::from(std::fs::create_dir_all(to).is_err());
     match std::fs::read_dir(from) {
@@ -767,8 +769,9 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> usize {
                 if p.is_dir() {
                     failed += copy_tree(&p, &t);
                 } else if std::fs::copy(&p, &t).is_ok() {
-                    if let Ok(modified) = e.metadata().and_then(|m| m.modified()) {
-                        set_mtime(&t, modified);
+                    match e.metadata().and_then(|m| m.modified()) {
+                        Ok(modified) if set_mtime(&t, modified) => {}
+                        _ => failed += 1,
                     }
                 } else {
                     failed += 1;
@@ -778,8 +781,9 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> usize {
         Err(_) => failed += 1,
     }
     // After the contents: copying into a directory moves its time.
-    if let Ok(modified) = std::fs::metadata(from).and_then(|m| m.modified()) {
-        set_mtime(to, modified);
+    match std::fs::metadata(from).and_then(|m| m.modified()) {
+        Ok(modified) if set_mtime(to, modified) => {}
+        _ => failed += 1,
     }
     failed
 }
@@ -837,7 +841,9 @@ fn run_case(case: &Case) -> Result<(), String> {
         tl.mark("recovery preview begins");
         tl.mark(format!(
             "recovery, run on a copy of what the child left: {}",
-            recovery_preview(&dir)
+            // Diagnostics must never end the run.
+            std::panic::catch_unwind(|| recovery_preview(&dir))
+                .unwrap_or_else(|_| "the preview itself panicked".into())
         ));
 
         // --- relaunch: exactly one usable report ---------------------------
@@ -857,8 +863,7 @@ fn run_case(case: &Case) -> Result<(), String> {
         }
         if bundles.len() != 1 {
             return Err(format!(
-                "expected exactly one report, got {} ({delivered} delivered before the \
-                 handled ones were set aside) (child stderr: {})\n    left behind by the \
+                "expected exactly one report, got {} ({delivered} delivered before any handled ones were set aside) (child stderr: {})\n    left behind by the \
                  relaunch:\n      {}",
                 bundles.len(),
                 String::from_utf8_lossy(&output.stderr),
