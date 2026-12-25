@@ -95,6 +95,16 @@ pub(crate) fn sdk_level(level: bugsee_evidence::format::DumpLevel) -> DumpLevel 
     }
 }
 
+/// Whether `dir` is there. Only "not found" says it is gone: any other failure to
+/// look (a permission error, a network filesystem hiccup) is not evidence that the
+/// session was collected, and must not abandon a dump or skip the done marker.
+fn dir_present(dir: &Path) -> bool {
+    match std::fs::metadata(dir) {
+        Ok(m) => m.is_dir(),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
 /// The least time between two writes of the progress file. A count of ticks is
 /// kept regardless; this only bounds how often the file is rewritten.
 pub const PROGRESS_WRITE_INTERVAL: Duration = Duration::from_millis(100);
@@ -201,13 +211,16 @@ impl Stamp {
         if !force && last.is_some_and(|t| t.elapsed() < PROGRESS_WRITE_INTERVAL) {
             return;
         }
-        let counter = self.counter.load(Ordering::Acquire);
-        // A failed write is retried by the next tick (the counter is still in memory).
-        // A session directory that is gone needs nothing here: the dump's own writes
-        // find that out, and the file is not recreated.
-        if store::write_monitor_progress(&self.crash, counter).is_ok() {
-            *last = Some(Instant::now());
+        if self.gone.load(Ordering::Acquire) {
+            // Nothing will read it, and nothing is recreated.
+            return;
         }
+        let counter = self.counter.load(Ordering::Acquire);
+        // A failed write is retried by a tick after the interval (the counter is
+        // still in memory), so a full disk costs a write attempt per interval, not
+        // one per tick.
+        *last = Some(Instant::now());
+        let _ = store::write_monitor_progress(&self.crash, counter);
         if self.beat {
             let _ = std::fs::write(self.crash.join(layout::ALIVE_BEAT_NAME), b"");
         }
@@ -238,7 +251,7 @@ impl Progress for Stamp {
             return false;
         }
         *checked = Some(Instant::now());
-        if self.crash.is_dir() {
+        if dir_present(&self.crash) {
             return false;
         }
         self.gone.store(true, Ordering::Release);
@@ -334,7 +347,7 @@ impl Session {
 
     /// Whether the session directory still exists.
     pub fn exists(&self) -> bool {
-        self.crash.is_dir()
+        dir_present(&self.crash)
     }
 
     /// The progress counter's current value.
@@ -443,6 +456,10 @@ impl Session {
             DumpOutcome::Skipped => DumpResult::Skipped,
             DumpOutcome::Empty => DumpResult::Empty,
             DumpOutcome::Dropped { .. } => DumpResult::Dropped,
+            // An abandoned dump surfaces as a failed write: say why.
+            DumpOutcome::Failed(_) if self.stamp.gone.load(Ordering::Acquire) => {
+                DumpResult::SessionGone
+            }
             DumpOutcome::Failed(e) => DumpResult::Failed(e.to_string()),
         }
     }
@@ -465,6 +482,12 @@ impl Session {
 
 /// Handles the host's fatal record: runs the engine under the session's claim and
 /// reports what became of the dump.
+///
+/// The monitor cannot tell a fault the host survives (a managed runtime that
+/// recovers from a signal) from a fatal one: it dumps the first record it accepts.
+/// Withdrawing that dump when the host carries on is the retract message of the
+/// wire protocol, which comes with the engine steps; until then a monitor holds at
+/// most one dump per generation, and a survived fault's dump would be the one.
 ///
 /// A panicking engine is caught and answered as a failure, so the host gets an
 /// answer. That needs unwinding: a monitor built with `panic = "abort"` ends
@@ -722,6 +745,54 @@ mod tests {
         s.progress().tick();
         assert!(!s.finish(), "no done marker for a session that is gone");
         assert!(!crash.exists(), "nothing was brought back");
+    }
+
+    #[test]
+    fn a_dump_ends_at_its_next_write_once_its_session_is_collected() {
+        let t = Tmp::new("abandon");
+        let crash = t.0.join("crash");
+        std::fs::create_dir(&crash).unwrap();
+        let s = Session::open(&crash).unwrap();
+        assert!(!s.progress().aborted());
+        // Removes the session after the first chunk, then keeps writing.
+        struct Collects {
+            dir: PathBuf,
+            written: usize,
+        }
+        impl OopEngine for Collects {
+            fn name(&self) -> &'static str {
+                "collects"
+            }
+            fn write_dump(
+                &mut self,
+                _: &DumpRequest,
+                dest: &mut DumpDest<'_>,
+            ) -> Result<(), EngineError> {
+                let mut out = dest.writer();
+                for i in 0..50 {
+                    out.write_all(&[1u8; 32])?;
+                    self.written += 1;
+                    if i == 0 {
+                        let _ = std::fs::remove_dir_all(&self.dir);
+                        // Past the interval at which the monitor looks again.
+                        std::thread::sleep(EXISTENCE_CHECK_INTERVAL * 2);
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut engine = Collects {
+            dir: crash.clone(),
+            written: 0,
+        };
+        let r = s.dump(&mut engine, &req(), DumpSizeCap::default());
+        assert!(matches!(r, DumpResult::SessionGone), "{r:?}");
+        assert_eq!(engine.written, 1, "the second write was refused");
+        assert!(s.progress().aborted());
+        assert!(!crash.exists(), "nothing was brought back");
+        // Not read as gone: a directory that is there, and one that never was.
+        assert!(dir_present(&t.0));
+        assert!(!dir_present(&t.0.join("never-there")));
     }
 
     #[test]

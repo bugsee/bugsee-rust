@@ -111,7 +111,15 @@ mod imp {
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    Ok(out.write_all(b" last chunk")?)
+                    match out.write_all(b" last chunk") {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            // The dump was refused its last write: say so, for the
+                            // test that collects the session under it.
+                            std::fs::write(gate.with_extension("aborted"), b"").ok();
+                            Err(e.into())
+                        }
+                    }
                 }
             }
         }
@@ -789,9 +797,17 @@ mod imp {
         let commit = commit_in_background(&host, 1);
         assert!(wait_for(PATIENT, || f.started().exists()));
         std::fs::remove_dir_all(&f.crash).unwrap();
+        // Longer than the interval at which the monitor looks for its directory.
+        std::thread::sleep(Duration::from_millis(200));
         f.open_gate();
         let _ = commit.join().unwrap();
         assert!(host.shutdown(PATIENT));
+        // The dump's last write was refused (it ended there), not merely never
+        // published.
+        assert!(
+            f.gate.with_extension("aborted").exists(),
+            "the dump kept writing into a collected session"
+        );
         // The monitor ended; nothing of it exists where the session was.
         assert!(!f.crash.exists(), "nothing was brought back");
     }

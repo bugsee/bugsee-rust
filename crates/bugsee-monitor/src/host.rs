@@ -296,7 +296,14 @@ impl MonitorHost {
             // Wait for it to be gone (it was just killed, so this is brief): it is
             // reaped, no zombie is left, and its endpoint can be removed, which a
             // killed monitor cannot do itself.
-            old.wait_timeout(Duration::from_secs(5));
+            if old.wait_timeout(Duration::from_secs(5)).is_none() {
+                // Still there after the kill (uninterruptible I/O): another monitor
+                // now would be a second one on the session, which on a filesystem
+                // without locks nothing else prevents. It is kept, killed again and
+                // waited for on the next tick; no budget is spent.
+                *self.process.lock().unwrap_or_else(|e| e.into_inner()) = Some(old);
+                return Tick::Down;
+            }
             crate::sys::remove_endpoint(old.endpoint());
         }
         if !self

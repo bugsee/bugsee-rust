@@ -20,6 +20,9 @@
 //! * [`platform`]: which targets can run a monitor at all. Every other target
 //!   compiles as an unsupported stub.
 //!
+//! * [`handshake`]: the monitor's side of the handshake with next-launch recovery:
+//!   the session lock, the progress counter, the dump published under the dump claim,
+//!   and the done marker written last;
 //! * [`spawn`]: starting the monitor and holding its process handle: the
 //!   child-side contract (clean signal state, no stray descriptors, the null
 //!   device for stdio), the start-up reservation, the handshake deadline and the

@@ -10,7 +10,8 @@
 //! A host starts a monitor with three things together: the reserved environment
 //! variable [`ROLE_ENV`], the hidden argument [`ROLE_ARG`] carrying the same
 //! session id, and an inherited descriptor (a handle on Windows) holding a
-//! one-shot frame with the session's secret and the host's pid. The environment
+//! one-shot frame with the session's secret, the host's pid, the generation's
+//! `crash/` directory, the dump level and the size cap. The environment
 //! variable alone proves nothing, since a host's child process inherits the host's
 //! environment, so a process takes the monitor role only when all of the
 //! following hold, and otherwise carries on as the program it is:
@@ -379,7 +380,10 @@ pub fn run_if_monitor_with_engine(engine: impl FnOnce() -> Box<dyn OopEngine>) {
 }
 
 /// The `main` of the separate monitor executable. Started by hand (no valid
-/// session) it explains itself and exits with status 2.
+/// session) it explains itself and exits with status 2. A monitor that serves
+/// returns 0 when its host is gone; 1 when it could not start (no endpoint, no
+/// lock, the host already gone), 3 when another monitor already holds the session,
+/// and 4 when the host's SDK is another version than this executable.
 pub fn run_monitor_executable() -> i32 {
     match claim_this_process() {
         Claim::Yes(role) => serve(role, Box::new(NoopEngine)),
