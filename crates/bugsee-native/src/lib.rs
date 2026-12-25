@@ -700,6 +700,21 @@ mod imp {
         pub(super) static PRIMARY_TAP: Mutex<Option<Shared>> = Mutex::new(None);
         pub(super) static FLUSH_TAP: core::sync::atomic::AtomicUsize =
             core::sync::atomic::AtomicUsize::new(0);
+        /// Called where a report that replaces another has its header on disk, before
+        /// anything more is written and before it is swapped in.
+        #[cfg(unix)]
+        pub(super) static REPLACE_TAP: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+
+        #[cfg(unix)]
+        #[inline(never)]
+        pub(super) fn replacement_written() {
+            let tap = REPLACE_TAP.load(core::sync::atomic::Ordering::SeqCst);
+            if tap != 0 {
+                // SAFETY: only ever stored from a `fn()` by `tap_replacement_for_test`.
+                unsafe { core::mem::transmute::<usize, fn()>(tap)() };
+            }
+        }
 
         /// The real writer, with every call mirrored to a recording sink first.
         pub(super) struct TappedPrimary {
@@ -725,8 +740,9 @@ mod imp {
                 WRITER.fatal_decided(t);
             }
             fn end(&self) {
-                self.tap.end();
+                // After the writer's: the tap sees the flight as over.
                 WRITER.end();
+                self.tap.end();
             }
             fn retract(&self, tid: u32, t: Ticket) {
                 self.tap.retract(tid, t);
@@ -749,6 +765,14 @@ mod imp {
         if let Ok(mut tap) = test_seams::PRIMARY_TAP.lock() {
             *tap = Some(sink);
         }
+    }
+
+    /// Call `f` where a report that replaces another has its header written, before
+    /// the frames and before it is swapped in. Tests only.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn tap_replacement_for_test(f: fn()) {
+        test_seams::REPLACE_TAP.store(f as usize, core::sync::atomic::Ordering::SeqCst);
     }
 
     /// Call `f` where the in-flight flush runs (just before it). Tests only.
@@ -5389,7 +5413,10 @@ mod imp {
                 lock_writing(tid);
                 let first = IN_FLIGHT.fetch_add(1, Ordering::AcqRel) == 0;
                 let mut generation = 0;
-                if first && !path.is_null() {
+                // A fault that was decided fatal has ended its flight with its report
+                // complete, and the process is only now dying of it: a fault that
+                // enters in that window must not truncate it for a header of its own.
+                if first && !path.is_null() && !report_is_complete() {
                     let watchdog = Watchdog::arm();
                     // SAFETY: the path is a leaked box.
                     unsafe { write_header(&*path, ev) };
@@ -5411,6 +5438,32 @@ mod imp {
                     && EARLY.load(Ordering::Acquire) != owner
             }
 
+            /// Room for `<marker>.tmp`, the name a replacement report is built under.
+            /// A static, not a stack buffer: the handler may be on a small stack.
+            struct ReplaceBuf(core::cell::UnsafeCell<[PathChar; 4096 + 8]>);
+            // SAFETY: only touched under the marker latch.
+            unsafe impl Sync for ReplaceBuf {}
+            static REPLACE_BUF: ReplaceBuf = ReplaceBuf(core::cell::UnsafeCell::new([0; 4096 + 8]));
+
+            /// `<marker>.tmp`, NUL-terminated, or `None` when it does not fit (the
+            /// report is then written in place, as it always was).
+            ///
+            /// # Safety
+            /// The marker latch is held, which makes the buffer exclusive.
+            unsafe fn replacement_path(marker: &[PathChar]) -> Option<&'static [PathChar]> {
+                // SAFETY: exclusive under the latch (see `ReplaceBuf`).
+                let buf = unsafe { &mut *REPLACE_BUF.0.get() };
+                let len = marker.iter().position(|&c| c == 0).unwrap_or(marker.len());
+                let suffix = b".tmp";
+                if len + suffix.len() + 1 > buf.len() {
+                    return None;
+                }
+                buf[..len].copy_from_slice(&marker[..len]);
+                buf[len..len + suffix.len()].copy_from_slice(suffix);
+                buf[len + suffix.len()] = 0;
+                Some(&buf[..len + suffix.len() + 1])
+            }
+
             /// A fault that has no header of its own on disk and is now known fatal:
             /// write its report now (the header alone for a sent `SIGABRT`, which asks
             /// for nothing more: the unwind is not async-signal-safe and that one runs
@@ -5430,21 +5483,53 @@ mod imp {
                 }
                 let watchdog = Watchdog::arm();
                 // SAFETY: the path is a leaked box.
-                unsafe { write_header(&*path, ev) };
-                let generation = GEN.fetch_add(1, Ordering::AcqRel) + 1;
-                HEADER_PATH.store(path, Ordering::Release);
-                OWNER.store(generation, Ordering::Release);
-                FRAMED.store(generation, Ordering::Release);
+                let marker: &[PathChar] = unsafe { &*path };
+                // A report already on disk (a provisional one, complete or not) is
+                // never truncated: the replacement is built BESIDE the marker and
+                // swapped in whole, so a process that dies while it is half written
+                // (the first fault's host returned with the default action back)
+                // still has the one it had. With nothing on disk the marker is
+                // written in place, so a re-fault while unwinding keeps the header.
+                // SAFETY: the marker latch is held.
+                let staged = if OWNER.load(Ordering::Acquire) != 0 {
+                    unsafe { replacement_path(marker) }
+                } else {
+                    None
+                };
+                let target = staged.unwrap_or(marker);
+                // SAFETY: as above.
+                unsafe { write_header(target, ev) };
+                test_seams::replacement_written();
                 if ev.frames == FrameDemand::Full {
-                    // SAFETY: as above.
                     on_crash_frames(
-                        unsafe { &*path },
+                        target,
                         Regs {
                             pc: ev.pc,
                             fp: ev.fp,
                         },
                     );
                 }
+                if let Some(tmp) = staged {
+                    // SAFETY: both are NUL-terminated paths.
+                    let swapped = unsafe {
+                        libc::rename(
+                            tmp.as_ptr() as *const libc::c_char,
+                            marker.as_ptr() as *const libc::c_char,
+                        )
+                    } == 0;
+                    if !swapped {
+                        // The previous report stands.
+                        // SAFETY: as above.
+                        unsafe { libc::unlink(tmp.as_ptr() as *const libc::c_char) };
+                        watchdog.disarm();
+                        WRITING.store(0, Ordering::Release);
+                        return;
+                    }
+                }
+                let generation = GEN.fetch_add(1, Ordering::AcqRel) + 1;
+                HEADER_PATH.store(path, Ordering::Release);
+                OWNER.store(generation, Ordering::Release);
+                FRAMED.store(generation, Ordering::Release);
                 watchdog.disarm();
                 WRITING.store(0, Ordering::Release);
             }
