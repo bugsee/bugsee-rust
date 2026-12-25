@@ -8,7 +8,8 @@
 //!
 //! A child inherits an idle or below-normal class from its creator unless the
 //! creation flags name one, and a below-normal monitor on a machine whose cores are
-//! all busy was starved past its start and acknowledgement deadlines. The test is
+//! all busy was starved far past its start deadline (and its acknowledgement is at
+//! risk when it has real work to do). The test is
 //! deterministic: no load, it reads the priority class (the class the process had
 //! at the first line of `main`, and the class it has once it serves).
 //!
