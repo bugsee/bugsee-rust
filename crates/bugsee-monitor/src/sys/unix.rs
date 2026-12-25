@@ -857,7 +857,7 @@ pub(crate) fn host_gone(env: &RoleEnv, host_pid: u32) -> bool {
 
 /// A monitor that is busy writing a dump must not compete with the host's own
 /// recovery (or with whatever else the machine is doing).
-pub(crate) fn lower_priority() {
+pub(crate) fn set_priority() {
     // SAFETY: `setpriority` on this process; a failure is ignored.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
 }

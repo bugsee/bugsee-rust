@@ -213,7 +213,7 @@ If the helper cannot be found or started, fall back as above. FFI hosts (PHP, Ru
 
 **Process-group fate.** The monitor can die together with the host (**[U]**): on Linux it lives in the host's cgroup, so a cgroup-wide kill (`memory.oom.group`, systemd `KillMode=control-group`) or the OOM killer can take it too, which limits the promise of immediate OOM detection (the in-process marker and the next-launch abnormal-exit path remain); on Windows a host inside a job with `KILL_ON_JOB_CLOSE` takes the monitor with it unless it is started with `CREATE_BREAKAWAY_FROM_JOB` where the job allows it. OOP-3 and OOP-8 must test both.
 
-Process attributes: monitor is started with stdio redirected to `/dev/null` (`NUL` on Windows) (the token travels on a separate inherited handle, never on stdio), in its own process group/session (Unix) so a terminal Ctrl-C does not kill it before the host (it must outlive the host by a short grace), low priority, no inherited sockets other than the IPC endpoint (close-on-exec everywhere).
+Process attributes: monitor is started with stdio redirected to `/dev/null` (`NUL` on Windows) (the token travels on a separate inherited handle, never on stdio), in its own process group/session (Unix) so a terminal Ctrl-C does not kill it before the host (it must outlive the host by a short grace), nice 10 on Unix and **normal priority on Windows** (an explicit `NORMAL_PRIORITY_CLASS`, because a child otherwise inherits an idle or below-normal class from a host that runs at one; a below-normal monitor was measured starved far past the start deadline on a busy machine, and its acknowledgement is at risk when it has real work to do, #232), no inherited sockets other than the IPC endpoint (close-on-exec everywhere).
 
 ### 5.3 IPC
 

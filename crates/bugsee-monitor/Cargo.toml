@@ -46,3 +46,10 @@ windows-sys = { version = "0.61", features = [
 name = "spawn"
 path = "tests/spawn/main.rs"
 harness = false
+
+# The priority test records the priority class it was created with, then becomes
+# the monitor: it is its own helper, as the spawn tests are.
+[[test]]
+name = "priority"
+path = "tests/priority.rs"
+harness = false

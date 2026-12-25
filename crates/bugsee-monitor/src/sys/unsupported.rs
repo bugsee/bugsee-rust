@@ -74,7 +74,7 @@ pub(crate) fn signal_ready(_env: &RoleEnv) -> io::Result<()> {
 pub(crate) fn host_gone(_env: &RoleEnv, _host_pid: u32) -> bool {
     true
 }
-pub(crate) fn lower_priority() {}
+pub(crate) fn set_priority() {}
 
 // ----------------------------------------------------------------------------
 // The endpoint: nothing to connect to on these targets
