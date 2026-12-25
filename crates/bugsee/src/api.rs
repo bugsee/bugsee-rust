@@ -474,16 +474,21 @@ impl Bugsee {
                         ));
                     }
                     Err(e) => {
-                        // An earlier launch's handler (and monitor) is out too: it
-                        // points at the generation this launch replaces, and its
-                        // monitor must end before that session does.
-                        let old = NATIVE.lock().take();
-                        drop(old);
-                        // No handler to reach: SDK threads need no alternate stack.
-                        bugsee_core::thread::set_prepare_hook(None);
+                        // An earlier launch's monitor must end before the session
+                        // this launch replaces does. Its handler stays where the
+                        // install keeps the running one on failure (Unix): it still
+                        // covers the process, and writes to this launch's marker.
+                        let old_monitor = NATIVE.lock().as_mut().and_then(|a| a.monitor.take());
+                        #[allow(clippy::drop_non_drop)]
+                        drop(old_monitor);
+                        if NATIVE.lock().is_none() {
+                            // No handler to reach: SDK threads need no alternate
+                            // stack.
+                            bugsee_core::thread::set_prepare_hook(None);
+                        }
                         // Said once; the launch goes on. Where the platform allows
-                        // only one handler (Windows), an early start's was taken
-                        // out first, so this process may have no native capture.
+                        // only one handler (Windows), an earlier one was taken out
+                        // first, so this process may have no native capture.
                         static WARNED: AtomicBool = AtomicBool::new(false);
                         bugsee_core::util::warn_once(
                             &WARNED,

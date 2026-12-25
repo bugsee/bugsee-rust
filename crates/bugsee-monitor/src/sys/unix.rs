@@ -276,8 +276,8 @@ unsafe fn child_setup(p: &ChildPlan, raw: bool) -> Result<(), ()> {
 /// the number is never one that something else has been given.
 ///
 /// Not covered: a fork from another thread while this monitor is being started
-/// (the descriptor is recorded when the spawn returns, and the sink the hook runs
-/// is not published before then), while a restarted monitor replaces an old one,
+/// (the descriptor is recorded only when the spawn returns, so a child forked
+/// before that keeps the end), while a restarted monitor replaces an old one,
 /// and for the rest of a monitor's life when two hosts' monitors overlap (a
 /// relaunch whose old keeping thread restarts its monitor after the new one began:
 /// the later spawn's descriptor is the one recorded, and it is cleared when that
