@@ -548,13 +548,9 @@ fn seed_panic_info(gen_dir: &Path, reason: &str) {
 
 #[test]
 fn every_crash_json_variant_identifies_its_source_sdk() {
-    // `source_sdk` makes crash.json self-describing so the backend can pick a
-    // processor from the document itself. This matters because the two documents
-    // do NOT travel together: on the backend's resymbolication path crash.json is
-    // fetched from storage while `environment` (the previous sole routing key) comes
-    // from a separate read, and an absent/partial environment leaves the
-    // crash unroutable. Every variant must carry it — a single one that doesn't
-    // is a report the backend can silently mis-route.
+    // `source_sdk` makes crash.json self-describing. This matters because the
+    // two documents do NOT always travel together. Every variant must carry it:
+    // a single one that doesn't is a document that cannot say where it came from.
     /// Seeds one generation's on-disk state to produce a given crash variant.
     type SeedFn = Box<dyn Fn(&Path)>;
 
@@ -715,8 +711,8 @@ fn no_panic_snapshot_still_reports_an_abnormal_exit() {
 
 #[test]
 fn native_crash_json_carries_modules_with_code_id_and_relative_frames() {
-    // The symbolication contract: the backend keys its symbol store on a module's
-    // code id (Mach-O LC_UUID / GNU build-id) and resolves `reladdr` within it.
+    // The symbolication contract: symbols are matched on a module's
+    // code id (Mach-O LC_UUID / GNU build-id), and `reladdr` is resolved within it.
     // Without these fields a native crash can never be symbolicated, no matter
     // what symbols the user uploads.
     let dir = TempDir::new();
@@ -746,7 +742,7 @@ fn native_crash_json_carries_modules_with_code_id_and_relative_frames() {
     assert_eq!(modules[0]["end_addr"], "0x2000");
     assert_eq!(
         modules[0]["code_id"], "abcdef0123456789abcdef0123456789",
-        "the symbol-store lookup key must reach the wire"
+        "the code id used to match symbols must reach the wire"
     );
     // A module with no build-id is still reported (address context) but carries
     // no code_id — it simply cannot resolve.

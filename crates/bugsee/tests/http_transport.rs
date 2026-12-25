@@ -287,7 +287,7 @@ fn http_503_maps_to_transient() {
 // miss degraded to "no endpoint in response", the report was abandoned, and the
 // server's explanation was discarded.
 //
-// The bodies below are the ones apidev.bugsee.com really returned.
+// The bodies below are the ones a development deployment really returned.
 // ---------------------------------------------------------------------------
 
 /// Drive `create_issue` against a canned response and return the mapped error.
@@ -308,8 +308,8 @@ fn issue_error_from(status: &str, body: &'static [u8]) -> TransportError {
 
 #[test]
 fn validation_error_on_http_200_surfaces_the_server_message() {
-    // Verbatim from apidev: a Rust report whose environment omits
-    // `platform.jailbreak`, which the backend aggregates into NaN.
+    // Verbatim from a server reply: a Rust report whose environment omits
+    // `platform.jailbreak`, which the server rejected.
     let err = issue_error_from(
         "200 OK",
         br#"{"ok":false,"error":{"type":"DataValidationError","message":"Cast to Number failed for value \"NaN\" (type number) at path \"statistics.jailbreak\"\n","code":99006}}"#,

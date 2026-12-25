@@ -260,7 +260,7 @@ Tests: `bugsee-core/tests/launch_recovery.rs` (a real abort-after-launch crash l
 
 **Boundary guards (`bugsee-panic`):** design: every exported FFI fn / SDK thread root / task root runs inside `catch_unwind` + a TLS scope guard (`sdk_scope_depth`, `foreign_callback_depth`, `operation_id`). A panic never unwinds across `extern "C"`. Caught panic → non-fatal event (`type:"error"`, `handled:true`). **As built:** the boundaries are the `catch_unwind` around every exported C function that can panic (through `bugsee_panic::guard`) and, inside SDK threads, plain `catch_unwind` around each capture-worker/uploader iteration, the launch-recovery pass and the crash-flush helper (among other internal sites); `guard`/`spawn_guarded` are also offered to hosts, but a thread started through `spawn_sdk_thread` has no wrapper of its own; one thread-local guard depth, raised only by `guard`, tells the hook a boundary will catch the panic; there is no scope attribution (`sdk_scope_depth`, `foreign_callback_depth`, `operation_id` do not exist), no task-root guard (the SDK runs no async tasks) and no quarantine (Class A–D, see §12; planned, #111).
 
-**Panic observer:** one chained global hook (`Once` + `take_hook`), installed once, never naively uninstalled; pre-unwind work (planned to be minimal, see below) — persist message/file/line/column/timestamp and resolved frames as a JSON snapshot file (`PanicInfo`, `panic_info.bgsfile`; header first, then rewritten with the frames), then call the previous hook. **As built, this is not allocation-free:** the hook allocates, captures and symbolicates a backtrace and does file I/O on the panicking thread; there is no preallocated `PanicSnapshot` (`EMPTY→WRITING→READY`) holding raw PCs (the frames are resolved in the hook), no `tid` and no `panic_id` (planned, #111; `docs/design/crash-pipeline.md` already keeps the hook an allocating, JSON-writing observer, so whether the preallocated form is still wanted is open). Planned, not built (#111): attribution of a panic to the SDK or to foreign code (`sdk_scope_depth>0 && foreign_callback_depth==0`); today the hook only tells a worker thread from the main thread and whether a `guard` is on the stack. Before a likely-fatal main-thread panic's hook returns, it also waits up to the crash-flush budget (50 ms) for the capture worker to drain.
+**Panic observer:** one chained global hook (`Once` + `take_hook`), installed once, never naively uninstalled; before unwinding it persists message/file/line/column/timestamp and resolved frames as a JSON snapshot file (`PanicInfo`, `panic_info.bgsfile`; header first, then rewritten with the frames), then calls the previous hook. **The hook is not allocation-free, and is not meant to be:** it allocates, captures and symbolicates a backtrace and does file I/O on the panicking thread. A preallocated, allocation-free `PanicSnapshot` holding raw PCs was once planned and has been dropped; the JSON snapshot file is the design. Next-launch recovery correlates the snapshot with a native `SIGABRT` by a time window (§9, *Correlation*). The hook records no thread id or `panic_id` (still planned, #111; whether to add a thread-id check to the time-window match is open). Planned, not built (#111): attribution of a panic to the SDK or to foreign code (`sdk_scope_depth>0 && foreign_callback_depth==0`); today the hook only tells a worker thread from the main thread and whether a `guard` is on the stack. Before a likely-fatal main-thread panic's hook returns, it also waits up to the crash-flush budget (50 ms) for the capture worker to drain.
 
 **Uncaught-panic reporting (mark-and-recover, default).** The hook only *captures* for a main-thread panic (a worker-thread panic is reported inline, below). Which path a panic takes is then decided by what actually happens to the process:
 - **caught** at a `guard` boundary (a plain `catch_unwind` is not one) → reported there as `handled`, and `report_caught` **deletes** the snapshot so nothing later misreads it as fatal (a guard entered while another panic unwinds, from a destructor, puts that outer panic's snapshot back instead, because the process may yet die of it);
@@ -349,7 +349,7 @@ Documented limits. Records of legacy and extra recovery directories are not surf
 | Report/upload worker | 1 | `reports/`, `queue/` | export → bundle (zstd-93) → 3-step upload → retry |
 | Crash-time context | any thread | — | native handler: stack buffers, preallocated statics and the marker file, then the bounded in-flight flush; panic observer: allocates and writes a snapshot file (see §9) |
 
-**Crash-time isolation rule (the native handler; the panic hook is not bound by it today, see §9):** the fault path never enqueues/allocates/locks (apart from spin latches, the Unix marker latch and the Windows one-event-at-a-time owner lock (below), and the Linux frame walk, which may take the allocator lock and is best effort, see "Native frame capture") — it writes only to fixed preallocated storage + a file-based crash marker (worker may be dead/frozen). **Back-pressure:** the depth-capped channel drops the newest entry when full (never blocks a producer); **reports** are bounded by a separate in-flight counter (heavier per message, so a report storm drops-newest **non-crash** reports over the cap while never dropping a crash); the worker holds no large in-RAM buffer (it frames one record at a time and `write_all`s it), so on-disk growth is bounded by `max_bytes`/`max_window` eviction rather than RSS. **Async-optional:** capture worker is always a `std` thread; only the uploader can become a task on the host runtime (`async` feature). **Shutdown:** guard `Drop` → persist + clean stop (see §8, "Shutdown and flush contract"); `Bugsee::shutdown(timeout)` = flush then stop.
+**Crash-time isolation rule (the native handler; the panic hook is not bound by it, see §9):** the fault path never enqueues/allocates/locks (apart from spin latches, the Unix marker latch and the Windows one-event-at-a-time owner lock (below), and the Linux frame walk, which may take the allocator lock and is best effort, see "Native frame capture") — it writes only to fixed preallocated storage + a file-based crash marker (worker may be dead/frozen). **Back-pressure:** the depth-capped channel drops the newest entry when full (never blocks a producer); **reports** are bounded by a separate in-flight counter (heavier per message, so a report storm drops-newest **non-crash** reports over the cap while never dropping a crash); the worker holds no large in-RAM buffer (it frames one record at a time and `write_all`s it), so on-disk growth is bounded by `max_bytes`/`max_window` eviction rather than RSS. **Async-optional:** capture worker is always a `std` thread; only the uploader can become a task on the host runtime (`async` feature). **Shutdown:** guard `Drop` → persist + clean stop (see §8, "Shutdown and flush contract"); `Bugsee::shutdown(timeout)` = flush then stop.
 
 ## 12. Crash-time safety, best-effort flush & edge cases
 
@@ -423,72 +423,37 @@ Tests: `crates/bugsee-native/tests/crash_windows.rs` pins the stack-overflow, CR
 
 **Gate:** a phase ships only when its E2E flows are green **and** unit + property tests pass under the CI job (build/test/clippy/fmt + MSRV). Fuzz/loom/miri are aspirational gates, tracked as planned follow-ups rather than currently enforced.
 
-## 15. Backend-coordination items — **resolved** (implemented in the Bugsee backend)
+## 15. Backend-coordination items — **resolved**
 
-The ingestion contract is now implemented end-to-end. The keystone is that routing
-keys off **`environment.sdk.type == "rust"`**, not `platform.type` — the same
-discriminator the JS SDK uses. This is required, not cosmetic: Rust reports an
-OS-typed platform, so a `macos` report would otherwise fall through to the
-backend's Apple/Mach-O branch and a handled Rust error into the managed generic path.
+The Bugsee backend accepts and processes Rust reports. This section records what
+the SDK sends so that it can.
 
-1. **`x-client-type: rust` + OS-typed `platform.type`** — *done*. The backend
-   gained a `rust` **umbrella application type**,
-   modelled on `javascript`: one app per project, with the per-session OS
-   (`linux`/`windows`/`macos`) riding `environment.platform.type`.
-   It accepts `x-client-type: rust` only for a `rust` app, and its
-   minimum-supported-SDK-version check uses a **flat** floor (one
-   crate family across every OS — unlike the JS per-runtime floor).
-2. **Rust `crash.json` shape** — *done*. Every `crash.json` this SDK writes carries
-   three **provenance** fields, making the document **self-describing**:
-   **`source_sdk`** (`"rust"`), **`source_platform`** (`linux`/`windows`/`macos`/
-   `android`/`ios`) and **`source_arch`** (`arm64`, `x86_64`, …). All three mirror
-   the corresponding `environment` values from a single source of truth
-   (`model/environment.rs`), so the two documents cannot disagree — and
-   `source_arch` deliberately uses the **symbol-pipeline spelling** (`arm64`, not
-   Rust's `aarch64`), otherwise a crash's arch would never string-match the arch
-   recorded on its own symbols (the backend's arch normalization strips ISA suffixes; it does not
-   translate vocabularies). The backend
-   picks its processor from the crash document itself rather than from a second
-   file. This matters because the two do not travel together — on the backend's
-   resymbolication path `crash.json` is read from storage while `environment` comes
-   from a separate lookup, so a missing or partial environment
-   previously left the crash unroutable (and, before the accompanying guard fix,
-   raised before routing even ran). `environment.sdk.type = "rust"`
-   (`model/environment.rs::SDK_TYPE`) remains as the **fallback**, so SDKs that do
-   not emit `source_sdk` yet route exactly as before. The backend
-   resolves the two and dispatches to a new
-   **dedicated Rust crash processor**, which handles both variants:
-   the *managed* one (panic / handled error: `exception` + `frames` + `cause`
-   chain) and the thin *native* one (`exception_type: "native"`, `signal{…}`,
-   plus the generic minidump processor when a dump was harvested).
-   The backend's platform detection is bypassed entirely for Rust, so its
-   iOS-fields-else-Android fingerprinting can no longer misclassify us.
-3. **Signature representation** — *resolved, and the client feed is kept.* The
-   contract is: **client signatures ride `signatures[]` unprefixed; the server
-   APPENDS its own `"s."`-prefixed ones**, and grouping matches on any element of that
-   flat array — so both are live grouping keys and neither clobbers the other.
-   (Precedent: the backend's Android native-crash path already emits an unprefixed,
-   client-style signature.) This closes the open question about the native
-   `signatures[]` placement: sending `[<client sig>]` is correct.
-   Rust-specific wrinkle handled in the backend's Rust processor: the shared managed signature
-   builder takes its location from the *deepest* `cause`, but a Rust `source()`
-   chain carries a backtrace only on the **outermost** error, so without a
-   fallback every handled error with a cause produced *no* server signature and an
-   "Unknown location" summary. The digest still covers the whole chain, so distinct
-   root causes at one call site keep grouping apart.
-4. Zstd **method-93** is already backend-validated — no change needed, noted for reference.
+1. **SDK identity.** Rust reports carry an OS-typed `platform.type`
+   (`linux`/`windows`/`macos`), which does not say which SDK produced them. The SDK
+   therefore sets `x-client-type: rust` on requests and `environment.sdk.type = "rust"`
+   (`model/environment.rs::SDK_TYPE`; it used to be absent).
+2. **Self-describing `crash.json`.** Every `crash.json` carries three provenance
+   fields: **`source_sdk`** (`"rust"`), **`source_platform`**
+   (`linux`/`windows`/`macos`/`android`/`ios`) and **`source_arch`** (`arm64`,
+   `x86_64`, ...). They mirror the corresponding `environment` values from a single
+   source of truth (`model/environment.rs`), so the two documents cannot disagree.
+   `source_arch` uses the **symbol-pipeline spelling** (`arm64`, not Rust's
+   `aarch64`), so a crash's arch matches the arch recorded on its own symbols. The
+   crash document identifies its SDK itself because it and `request.json` do not
+   always travel together. `environment.sdk.type = "rust"` remains the **fallback**
+   for documents that predate `source_sdk`.
+3. **Signatures.** The SDK sends its client signatures unprefixed in
+   `signatures[]` (the native variant too: `[<client sig>]` is correct).
+4. Zstd **method-93** is accepted as is; no change was needed.
 
-**Symbols.** A `rust` app rides the per-app **symbols** store and its symbol
-processing (alongside `ios`/`javascript`), not Android's ProGuard
-mapping-file path — the backend resolves a Rust minidump against that unified
-store, so the two halves must agree or every Rust minidump stays unsymbolicated.
+**Symbols.** Rust symbols are uploaded to the same per-application symbol store as
+the other native SDKs (`bugsee-cli`), not through Android's mapping-file path.
 
-**Still open, release health (#12):** the backend has no session end/status/duration ingest and counts a session only at session-create; see §10, *Release health*, for the contract the Rust SDK would need and why crash-free users also needs a stable anonymous device identifier.
+**Still open, release health (#12):** the backend has no session-health ingest yet; see §10, *Release health*, for the contract the Rust SDK would need and why crash-free users also needs a stable anonymous device identifier.
 
-**Still open (not required for ingestion):** the viewer dashboard has no
-Rust-specific rendering yet (reports display through the generic managed path),
-no Rust entry exists in the app-create wizard, and there is still no cross-repo
-E2E feeding a real `*.bundle.zip` to the backend's ingest (DESIGN §13).
+**Still open (not required for ingestion):** the viewer has no Rust-specific
+rendering yet, and there is still no cross-repo E2E feeding a real
+`*.bundle.zip` to the backend's ingest (DESIGN §13).
 
 ## 16. References
 
@@ -496,4 +461,4 @@ E2E feeding a real `*.bundle.zip` to the backend's ingest (DESIGN §13).
 - `rust_crash_panic_capture_design.md` — original crash/panic capture research (this repo).
 - The Bugsee Android SDK — options, issue-reporting request, report files and exception signature.
 - The Bugsee iOS SDK — export, persistence and crash-detection mechanics.
-- The Bugsee backend's ingestion code (archive handling, crash document types, crash processors) — ingestion ground truth.
+- The Bugsee backend's ingestion code — ingestion ground truth.

@@ -1,6 +1,7 @@
 # Crash and Panic Capture Architecture for an Embeddable Rust SDK
 
 **Status:** Proposed design  
+**Note:** an early design input, kept as written. Where it differs from what was built, `DESIGN.md` governs; the preallocated panic snapshot was dropped wherever it appears (for example sections 6.1, 8, 9, 16, 20, 24 and the decisions list at the end; notes mark the main places), and the `panic_id` and thread-id correlation keys are not built (still planned, #111).  
 **Research date:** 2026-07-24  
 **Target:** Linkable/embeddable SDK implemented partly or primarily in Rust  
 **Primary use case:** A production SDK such as Bugsee embedded into applications that may already use Sentry, Firebase Crashlytics, Bugsnag, Datadog, or another crash reporter.
@@ -482,6 +483,8 @@ The authoritative panic snapshot must be created by the panic hook before unwind
 
 ## 8. Layer 2 — Rust panic observer
 
+> **Note (dropped).** The planned allocation-free, preallocated panic snapshot of this section was dropped. As built, the panic hook allocates, resolves frames and writes a JSON snapshot file (`panic_info.bgsfile`), and next-launch recovery correlates it with a native `SIGABRT` by a time window. See `DESIGN.md` section 9.
+
 Install a global panic hook to capture pre-unwind context.
 
 ### 8.1 Hook lifecycle
@@ -538,6 +541,8 @@ This deliberately differs from Sentry Rust’s current panic integration, which 
 ---
 
 ## 9. Panic snapshot structure
+
+> **Note (dropped).** The planned allocation-free, preallocated panic snapshot of this section was dropped. As built, the panic hook allocates, resolves frames and writes a JSON snapshot file (`panic_info.bgsfile`), and next-launch recovery correlates it with a native `SIGABRT` by a time window. See `DESIGN.md` section 9.
 
 Use a fixed-size, versioned structure.
 
@@ -837,7 +842,7 @@ void bugsee_rust_mark_panic_caught(uint64_t panic_id);
 void bugsee_rust_mark_sdk_scope(uint32_t operation_id, int entering);
 ```
 
-Ideally the actual storage is shared/preallocated so the panic hook does not need to call complex native code.
+Ideally the actual storage is shared/preallocated so the panic hook does not need to call complex native code. *(Dropped: see the note in section 9.)*
 
 ---
 
@@ -960,6 +965,8 @@ Preferred:
 ---
 
 ## 20. Panic + native crash correlation
+
+> **Note.** Correlation as built is by time window only; the `panic_id` and thread-id keys below are not built (still planned, #111, see `DESIGN.md` section 9). The preallocated snapshot they were stored in was dropped.
 
 This is essential for `panic=abort` and any panic that ultimately results in `SIGABRT`.
 
@@ -1102,6 +1109,8 @@ Therefore native crash capture remains mandatory.
 ## 24. Symbols and stack representation
 
 ### Panic event
+
+> **Note (dropped).** Raw PCs in a preallocated snapshot were dropped: the hook resolves frames itself.
 
 Prefer storing raw PCs in the panic snapshot rather than formatted symbol strings.
 
@@ -1557,7 +1566,7 @@ The most robust approach is **not** to introduce “a Rust crash reporter.” In
 1. **Compile Rust SDK artifacts with unwind support where recovery is desired.**
 2. **Put `catch_unwind` around every externally callable SDK boundary and SDK-owned execution root.**
 3. **Install a chained global panic observer once, but keep it minimal.**
-4. **Capture original panic context before unwind into fixed/preallocated storage.**
+4. **Capture original panic context before unwind into fixed/preallocated storage.** *(Dropped: the hook allocates and writes a JSON snapshot file.)*
 5. **Never allow host callbacks to be misattributed as SDK panics.**
 6. **Do not continue blindly after a caught panic; quarantine or rebuild the affected subsystem.**
 7. **Do not install a second native crash handler when Bugsee already owns native crash capture.**
