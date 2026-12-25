@@ -100,7 +100,7 @@ fn install_native(
     crash_info_path: std::path::PathBuf,
     crash_signals: crate::CrashSignals,
     monitor: Option<&crate::oop::MonitorRequest>,
-    before_install: impl FnOnce(),
+    before_install: impl FnOnce() -> Option<crate::oop::MonitorGuard>,
 ) -> std::io::Result<NativeArmed> {
     let config =
         bugsee_native::BackendConfig::new(crash_info_path).with_crash_signals(crash_signals);
@@ -108,9 +108,16 @@ fn install_native(
     // taken out before the install (Windows keeps one set of hooks) is out for the
     // install alone, not for the monitor's start as well.
     let armed = crate::oop::arm(monitor, config);
-    before_install();
+    // The handler it takes out is gone; the monitor it hands back (an earlier
+    // launch's) ends after the install, so the process has no handler only for the
+    // install itself.
+    let old_monitor = before_install();
     // On an error the monitor guard is dropped here, which ends the monitor.
-    let handler = bugsee_native::install_with(&*bugsee_native::default_backend(), armed.config)?;
+    let installed = bugsee_native::install_with(&*bugsee_native::default_backend(), armed.config);
+    // Without the feature there is nothing in it to end.
+    #[allow(clippy::drop_non_drop)]
+    drop(old_monitor);
+    let handler = installed?;
     Ok(NativeArmed {
         handler,
         monitor: armed.guard,
@@ -370,12 +377,22 @@ impl Bugsee {
                 // launch's (with its monitor, which then ends before its session
                 // does), is taken out just before the install, after the new monitor
                 // is up, so the process has no handler only for the install itself.
-                let take_out_old = || {
+                let take_out_old = || -> Option<crate::oop::MonitorGuard> {
                     #[cfg(windows)]
                     {
                         let old = NATIVE.lock().take();
-                        drop(old);
+                        // The handler goes now; its monitor is handed back.
+                        old.and_then(
+                            |NativeArmed {
+                                 handler, monitor, ..
+                             }| {
+                                drop(handler);
+                                monitor
+                            },
+                        )
                     }
+                    #[cfg(not(windows))]
+                    None
                 };
                 match install_native(
                     recorder.crash_info_path(),
@@ -606,7 +623,9 @@ impl Bugsee {
             } else {
                 // No monitor before launch: the early window is covered by the
                 // in-process handler alone, and `launch` starts the monitor.
-                match install_native(early.crash_info_path(), options.crash_signals, None, || {}) {
+                match install_native(early.crash_info_path(), options.crash_signals, None, || {
+                    None
+                }) {
                     Ok(handler) => {
                         let old = NATIVE.lock().replace(handler);
                         drop(old);
@@ -682,9 +701,10 @@ impl Bugsee {
         {
             let native = NATIVE.lock();
             if let Some(armed) = native.as_ref() {
-                let pid = armed.monitor.as_ref().and_then(|m| m.pid());
+                let monitor = armed.monitor.as_ref().filter(|m| m.is_owner());
+                let pid = monitor.and_then(|m| m.pid());
                 return Some(CrashBackendStatus {
-                    backend: if armed.monitor.is_some() {
+                    backend: if monitor.is_some() {
                         CrashBackend::OutOfProcess
                     } else {
                         CrashBackend::InProcess
@@ -1828,7 +1848,9 @@ fn revive_after_fork(epoch: u64) {
             // belongs to the parent, and a monitor of its own per child would put
             // a process behind every worker a pre-forking server starts.
             if let Ok(mut handler) =
-                install_native(recorder.crash_info_path(), info.crash_signals, None, || {})
+                install_native(recorder.crash_info_path(), info.crash_signals, None, || {
+                    None
+                })
             {
                 handler.reason =
                     Some("a forked child uses the in-process handler only".to_string());

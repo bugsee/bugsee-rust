@@ -2193,6 +2193,20 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "out-of-process")]
+    #[test]
+    fn the_default_monitor_directory_is_where_this_code_was_loaded_from() {
+        // A C host that sets no path gets the directory of the library; in a test
+        // binary that is the binary's own directory, which holds the test itself.
+        let dir = library_dir().expect("a directory");
+        assert!(dir.is_absolute(), "{dir:?}");
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(
+            dir.canonicalize().unwrap(),
+            exe.parent().unwrap().canonicalize().unwrap()
+        );
+    }
+
     #[test]
     fn monitor_and_dump_setters_store_and_validate() {
         let handle = new_options(c"tok");

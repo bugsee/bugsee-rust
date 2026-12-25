@@ -44,7 +44,8 @@ pub struct CrashBackendStatus {
     /// What runs now. [`CrashBackend::OutOfProcess`] means a monitor was started
     /// for this launch; the in-process handler is installed in either case.
     pub backend: CrashBackend,
-    /// The monitor's process id while it is running. `None` for
+    /// The monitor's process id: the last one started, until the keeping thread
+    /// notices (within a second) that it died and restarts it or gives up. `None` for
     /// [`CrashBackend::InProcess`], and for an out-of-process launch whose monitor
     /// has died and is not (or not yet) restarted: crashes are then recorded by
     /// the in-process handler alone.
@@ -112,6 +113,10 @@ mod off {
         pub(crate) fn pid(&self) -> Option<u32> {
             None
         }
+
+        pub(crate) fn is_owner(&self) -> bool {
+            true
+        }
     }
 
     pub(crate) fn arm(req: Option<&MonitorRequest>, config: BackendConfig) -> Armed {
@@ -166,6 +171,12 @@ pub(super) mod on {
     impl MonitorGuard {
         pub(crate) fn pid(&self) -> Option<u32> {
             self.host.as_ref().and_then(|h| h.monitor_pid())
+        }
+
+        /// Whether this is the process that started the monitor: a fork child
+        /// holds a copy of its parent's guard, which is not its monitor.
+        pub(crate) fn is_owner(&self) -> bool {
+            std::process::id() == self.owner_pid
         }
     }
 
