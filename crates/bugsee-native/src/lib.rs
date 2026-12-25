@@ -5651,9 +5651,11 @@ mod imp {
                 #[inline(never)]
                 fn commit(&self, ev: &CrashEvent, t: Ticket) -> Outcome {
                     // A fault of the interrupted instruction that the host declined to
-                    // fix is retried by the kernel and ends the process. Anything
-                    // else decided fatal (a sent signal, an abort, a breakpoint, a
-                    // trapped call) may be survived: that one is no proof of dying.
+                    // fix is retried by the kernel and ends the process (unless a
+                    // one-shot host fixed it after all: the time bound and the thread
+                    // exemption of `dying_of_another` are for that). Anything else
+                    // decided fatal (a sent signal, an abort, a breakpoint, a trapped
+                    // call) may be survived: that one is no proof of dying.
                     if matches!(
                         ev.signo,
                         libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE

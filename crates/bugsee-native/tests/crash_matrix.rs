@@ -127,7 +127,7 @@ fn run_as_child_if_requested() {
             libc::SIGABRT
         });
     }
-    if kind == "survived_fault_then_late_ill" {
+    if kind == "survived_fault_then_late_ill" || kind == "survived_fault_then_ill_at_once" {
         extern "C" fn fix(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
             let p = PAGE.load(std::sync::atomic::Ordering::Acquire);
             // SAFETY: async-signal-safe.
@@ -351,8 +351,9 @@ fn run_as_child_if_requested() {
             let recovering = std::thread::Builder::new()
                 .name("recovering".into())
                 .spawn(|| {
+                    let mapping = emptied_mapping(2);
                     wait_for(&FIRST_ENDED);
-                    bus_faults(2);
+                    touch_pages(mapping, 2);
                     RECOVERED.store(true, std::sync::atomic::Ordering::Release);
                 })
                 .unwrap();
@@ -403,6 +404,25 @@ fn run_as_child_if_requested() {
             unsafe { libc::raise(libc::SIGABRT) };
             println!("SURVIVED_ABORT");
             fault_null();
+        }
+        // The same, on the same thread, at once.
+        "survived_fault_then_ill_at_once" => {
+            // SAFETY: a mapped page, written once the host has made it writable.
+            unsafe {
+                let size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+                let p = libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                );
+                PAGE.store(p as usize, std::sync::atomic::Ordering::Release);
+                std::ptr::write_volatile(p as *mut u8, 1);
+            }
+            println!("SURVIVED_SEGV");
+            fault_illegal_instruction();
         }
         // The same, but the real crash is on another thread, at once: the report is
         // of the crash, not of the abort the process survived.
@@ -861,39 +881,46 @@ fn install_recovering_hosts() {
     }
 }
 
-/// `SIGBUS` faults, on as many pages of a mapped file that is then emptied (each
-/// recovered, or not, by whichever host there is).
-fn bus_faults(pages: usize) {
+/// A mapping of `pages` pages of a file that is then emptied: writing to any of them
+/// is a `SIGBUS`. Returns its address and the page size. Made ahead of the faults,
+/// so that nothing but the faults themselves is left to do once they are due.
+fn emptied_mapping(pages: usize) -> (usize, usize) {
     use std::os::unix::io::AsRawFd;
+    let path = std::env::temp_dir().join(format!("bugsee-bus-{}", std::process::id()));
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(true)
-        .open(std::env::temp_dir().join(format!("bugsee-bus-{}", std::process::id())))
+        .open(&path)
         .unwrap();
     // SAFETY: a plain query.
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
     file.set_len((pages * size) as u64).unwrap();
-    // SAFETY: a shared mapping of the file; the pages are written after it is
-    // emptied, which is the fault.
-    unsafe {
-        let p = libc::mmap(
+    // SAFETY: a shared mapping of the file, which is emptied before it is written.
+    let p = unsafe {
+        libc::mmap(
             std::ptr::null_mut(),
             pages * size,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_SHARED,
             file.as_raw_fd(),
             0,
-        ) as *mut u8;
-        assert_ne!(p as usize, usize::MAX);
-        file.set_len(0).unwrap();
-        let _ = std::fs::remove_file(
-            std::env::temp_dir().join(format!("bugsee-bus-{}", std::process::id())),
-        );
-        for i in 0..pages {
-            std::ptr::write_volatile(p.add(i * size), 1);
-        }
+        )
+    };
+    assert_ne!(p, libc::MAP_FAILED);
+    file.set_len(0).unwrap();
+    let _ = std::fs::remove_file(&path);
+    (p as usize, size)
+}
+
+/// Write to each of the first `pages` pages of an [`emptied_mapping`]: a `SIGBUS` for
+/// each, recovered or not by whichever host there is.
+fn touch_pages(mapping: (usize, usize), pages: usize) {
+    let (p, size) = mapping;
+    for i in 0..pages {
+        // SAFETY: the page is mapped; the write is the fault.
+        unsafe { std::ptr::write_volatile((p + i * size) as *mut u8, 1) };
     }
 }
 
@@ -1833,6 +1860,21 @@ mod second_fault {
         assert_eq!(
             recorded_signal(&c.marker),
             Some(libc::SIGSEGV),
+            "{:?}",
+            c.marker
+        );
+    }
+
+    /// The same on the thread that decided it, at once: that proves the process
+    /// survived, and the crash is recorded.
+    #[test]
+    fn a_crash_on_the_same_thread_after_a_fault_the_process_survived_is_reported() {
+        let c = crash("survived_fault_then_ill_at_once");
+        assert!(c.stdout.contains("SURVIVED_SEGV"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGILL),
             "{:?}",
             c.marker
         );
