@@ -59,7 +59,9 @@ If the host needs crash capture before it can launch, `Bugsee::start_early(&opti
 observer ahead of `launch`, using the same options value. A crash in between is
 reported by the next launch, and `launch` takes the early start over. Call
 `stop` (or drop the returned guard) on every clean exit path if `launch` may
-never come, or the next launch reports one abnormal exit. Nothing logged before
+never come, or the next launch reports one abnormal exit; or opt in to
+`LaunchOptions::end_early_at_exit` (C: `bugsee_options_set_end_early_at_exit`),
+which ends the early session when the process exits. Nothing logged before
 `launch` is buffered, and there is no load-time constructor for the C library.
 
 ## Crates

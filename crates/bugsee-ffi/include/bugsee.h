@@ -482,6 +482,43 @@ BugseeStatus bugsee_options_set_launch_recovery_budget_ms(BugseeOptions *options
 BugseeStatus bugsee_options_set_flush_at_exit_ms(BugseeOptions *options, uint32_t timeout_ms);
 
 /*
+ End an early start (`bugsee_start_early`) cleanly when the process exits, so
+ a clean exit that no launch followed is not reported as an abnormal exit by
+ the next launch. Read by `bugsee_start_early` only; default off, any non-zero
+ `enabled` is true.
+
+ Covers `exit()` / return from `main` on Unix and, on Windows, `exit()` and
+ `ExitProcess` (so a Windows `_exit`, which ends there, counts too); not Unix
+ `_exit`, `exec` or a signal. The hook only ends the early
+ session: it never waits or spawns a thread and takes the SDK's lock with a
+ try-lock, giving up (an abnormal exit, the safe side) if it is held. It does
+ nothing after a launch has taken the early start over (the launched SDK has
+ its own exit handling, `bugsee_options_set_flush_at_exit_ms`), after
+ `bugsee_stop` or `bugsee_shutdown`, when a fault left crash evidence, or in a
+ forked child for its parent's session, so it is safe to run before or after the host's own exit
+ handlers, and runs at most once. The native handlers stay installed until
+ the process is gone, so a fault after the hook ran (in an exit handler that
+ runs later, such as a C++ static destructor or an interpreter finalizer, or
+ on a thread still running, or one still inside the native handler on another
+ thread when the hook runs) is not recovered, and a
+ host signal handler installed after the early start that ends the process
+ with `exit` looks like a clean exit. Call `bugsee_stop` before unloading the library
+ (`dlclose`). On Windows, an early start with it on pins the library in memory, and the
+ `ExitProcess` step allocates, so a host with a custom allocator that uses
+ user-mode spin locks should call `bugsee_stop` before exiting instead. The
+ hook allocates, so do not call `exit` from a signal handler with it on. On
+ Windows the default Ctrl+C, close and logoff handling of a console process
+ ends in `ExitProcess` and so counts as a deliberate exit; on Unix other than
+ macOS a raw exit system call (`exit_group` on Linux, as Go's `os.Exit` makes)
+ skips the hook, like a Unix `_exit`.
+
+ # Safety
+ `options` must be a live handle from `bugsee_options_new` that no other
+ thread is using (NULL is `INVALID_ARGUMENT`).
+ */
+BugseeStatus bugsee_options_set_end_early_at_exit(BugseeOptions *options, int32_t enabled);
+
+/*
  Launch the SDK with the settings in `options`. The handle is only read, not
  consumed: free it with `bugsee_options_free` afterwards. Launching while
  already launched replaces the running SDK.
@@ -513,8 +550,8 @@ BugseeStatus bugsee_launch_with_options(const BugseeOptions *options);
  If the launch never comes, call `bugsee_stop` on every clean exit path, an
  early return or an error exit included: it disarms the early start, and a
  process that ends without it is reported once as an abnormal exit by the next
- launch. `flush_at_exit` does not apply to an early start (an optional exit
- hook is tracked in #217).
+ launch. `flush_at_exit` does not apply to an early start; opt in to
+ `bugsee_options_set_end_early_at_exit` to have a clean process exit end it.
  Calling it again, or after the launch, is a no-op that returns `OK`. It
  returns `INTERNAL_ERROR` when there is no writable data directory or the
  session or the handlers cannot be set up. A forked

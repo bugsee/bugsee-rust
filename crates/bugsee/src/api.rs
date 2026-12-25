@@ -469,9 +469,10 @@ impl Bugsee {
     ///
     /// If `launch` never comes, drop the guard (or call [`Bugsee::stop_early`] or
     /// [`Bugsee::stop`]) on every clean exit path, including an early return or
-    /// an error exit; `flush_at_exit` does not apply to an early start (an optional exit hook is
-    /// tracked in #217). A process that ends without any of them
-    /// leaves the session behind, and the next launch reports one abnormal exit,
+    /// an error exit; `flush_at_exit` does not apply to an early start. Or opt in
+    /// to [`LaunchOptions::end_early_at_exit`], which ends the early session when
+    /// the process exits, without the host covering every exit path. A process
+    /// that ends without any of them leaves the session behind, and the next launch reports one abnormal exit,
     /// as it does for a launched SDK that was not stopped. A forked child does
     /// not inherit the early start: it runs uncovered until it starts one itself.
     pub fn start_early(options: &LaunchOptions) -> io::Result<EarlyGuard> {
@@ -484,6 +485,13 @@ impl Bugsee {
         #[cfg(feature = "native")]
         bugsee_native::prepare_fork_hook();
         check_fork();
+        // Registered ahead of the early lock, like the fork hook above: the
+        // exit-handler tables, the module pin and the loader take C-library locks.
+        // A registration for a start that turns out to be a no-op is harmless
+        // (the hook reads the flag, set under the lock below).
+        if options.end_early_at_exit {
+            register_early_exit_hook();
+        }
 
         let mut slot = EARLY.lock();
         if !matches!(*slot, EarlySlot::Idle) || RECORDER.lock().is_some() {
@@ -573,6 +581,9 @@ impl Bugsee {
             bugsee_panic::set_snapshot_path(early.panic_info_path());
         }
         let session = (early.data_dir().to_path_buf(), early.generation());
+        // Decided for this session (a stale value from an earlier one never
+        // applies), under the early lock the exit hook reads the slot under.
+        EARLY_EXIT_HOOK.store(options.end_early_at_exit, Ordering::SeqCst);
         *slot = EarlySlot::Armed(early);
         Ok(EarlyGuard {
             session: Some(session),
@@ -1100,6 +1111,13 @@ static EXIT_FLUSH_MS: AtomicU64 = AtomicU64::new(0);
 #[cfg(unix)]
 static EXIT_FLUSH_PID: AtomicU32 = AtomicU32::new(0);
 
+/// Whether the early start now armed asked for [`LaunchOptions::end_early_at_exit`].
+static EARLY_EXIT_HOOK: AtomicBool = AtomicBool::new(false);
+/// The process that armed that early start (a `fork` child inherits the exit
+/// registration but must never end its parent's session).
+#[cfg(unix)]
+static EARLY_EXIT_PID: AtomicU32 = AtomicU32::new(0);
+
 #[cfg(unix)]
 extern "C" {
     fn atexit(callback: extern "C" fn()) -> std::os::raw::c_int;
@@ -1112,6 +1130,78 @@ extern "C" fn flush_at_exit() {
         let _ = std::panic::catch_unwind(|| Bugsee::shutdown(Duration::from_millis(ms)));
     }
 }
+
+/// The early start's exit hook (see [`LaunchOptions::end_early_at_exit`]): end
+/// the early session if it is still armed. Does nothing if a launch took the
+/// session over or a stop ended it (the session is taken out of its slot, so it
+/// ends once, whoever gets there first), if a fault left evidence, or on a
+/// panicking thread. Never waits: the slot is `try_lock`ed, and a held lock
+/// leaves the exit abnormal. Handlers are left installed (taking them out waits
+/// on their lock); the process is going away.
+#[cfg(any(unix, windows))]
+fn run_early_exit_hook() {
+    if !EARLY_EXIT_HOOK.load(Ordering::SeqCst) || bugsee_core::crash_flush::is_dying() {
+        return;
+    }
+    // A fork child that has not touched the SDK since still holds its parent's
+    // slot: not its session to end (the pid check on Unix cannot tell a child
+    // forked into a new pid namespace that got the same pid).
+    if bugsee_core::fork::fork_epoch() != SEEN_FORK_EPOCH.load(Ordering::SeqCst) {
+        return;
+    }
+    // The lock is released before the session ends, as `stop` does.
+    let session = match EARLY.try_lock() {
+        // The flag is read again under the lock: the early start that set it
+        // may have ended and another, without the opt-in, armed since the
+        // unlocked read above.
+        Some(mut slot) if EARLY_EXIT_HOOK.load(Ordering::SeqCst) => {
+            match std::mem::replace(&mut *slot, EarlySlot::Idle) {
+                EarlySlot::Armed(session) => Some(session),
+                other => {
+                    *slot = other;
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    if let Some(session) = session {
+        session.end_at_exit();
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn early_end_at_exit() {
+    if EARLY_EXIT_PID.load(Ordering::SeqCst) == std::process::id() {
+        let _ = std::panic::catch_unwind(run_early_exit_hook);
+    }
+}
+
+/// Register the early start's exit handler, once per process (libc cannot
+/// unregister it; it consults [`EARLY_EXIT_HOOK`]).
+#[cfg(unix)]
+fn register_early_exit_hook() {
+    // An atomic, not a `Once`: a `fork` taken while another thread is inside the
+    // registration would leave a child waiting forever on a thread that does not
+    // exist there. A start racing the first one may return before the handler is
+    // installed; an exit in that gap reads as abnormal, the safe side.
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    EARLY_EXIT_PID.store(std::process::id(), Ordering::SeqCst);
+    if !REGISTERED.swap(true, Ordering::SeqCst) {
+        // SAFETY: registering a plain `extern "C"` function.
+        unsafe {
+            atexit(early_end_at_exit);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn register_early_exit_hook() {
+    windows_exit::register_early();
+}
+
+#[cfg(not(any(unix, windows)))]
+fn register_early_exit_hook() {}
 
 /// Arm (or, with `None`, disarm) the `atexit` handler. libc cannot unregister
 /// it, so it is registered once per process and consults the timeout.
@@ -1132,10 +1222,9 @@ fn register_exit_flush(timeout: Option<Duration>) {
 /// Windows: see [`windows_exit`].
 #[cfg(windows)]
 fn register_exit_flush(timeout: Option<Duration>) {
-    static REGISTERED: AtomicBool = AtomicBool::new(false);
     let ms = timeout.map_or(0, |t| t.as_millis().clamp(1, u64::MAX as u128) as u64);
     EXIT_FLUSH_MS.store(ms, Ordering::SeqCst);
-    if ms > 0 && !REGISTERED.swap(true, Ordering::SeqCst) {
+    if ms > 0 {
         windows_exit::register();
     }
 }
@@ -1176,6 +1265,12 @@ fn register_exit_flush(_timeout: Option<Duration>) {}
 /// the process after that): both stay a crash.
 /// `RtlDllShutdownInProgress` tells the two situations apart even when a
 /// handler is run late by a module-local table.
+///
+/// [`LaunchOptions::end_early_at_exit`] has its own `exit()` registration (made by
+/// the early start, so the flush above keeps the place in the exit order that
+/// registering at launch gives it) and shares the `ExitProcess` TLS callback: both
+/// end an early start nothing launched (`run_early_exit_hook`), which is a few file
+/// removals under a `try_lock`, with the same limits as above.
 #[cfg(windows)]
 mod windows_exit {
     use super::*;
@@ -1262,9 +1357,22 @@ mod windows_exit {
         });
     }
 
+    /// The early start's `exit()` hook: its own registration, made by the early
+    /// start, so the launched SDK's flush above keeps the place in the exit order
+    /// it gets from being registered at launch. An early start nothing launched
+    /// (a no-op once a launch took it over), with a `try_lock` and no waiting.
+    extern "C" fn early_at_exit() {
+        let _ = std::panic::catch_unwind(run_early_exit_hook);
+    }
+
     unsafe extern "system" fn on_tls_event(_module: *mut c_void, reason: u32, _: *mut c_void) {
-        if reason == DLL_PROCESS_DETACH && armed().is_some() && tearing_down() {
-            let _ = std::panic::catch_unwind(end_session_only);
+        if reason == DLL_PROCESS_DETACH && tearing_down() {
+            let _ = std::panic::catch_unwind(|| {
+                if armed().is_some() {
+                    end_session_only();
+                }
+                run_early_exit_hook();
+            });
         }
     }
 
@@ -1274,7 +1382,21 @@ mod windows_exit {
     #[used]
     static TLS_CALLBACK: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = on_tls_event;
 
+    /// Register the launched SDK's `exit()` hook, once per process.
     pub(super) fn register() {
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        REGISTERED.call_once(|| register_callback(at_exit));
+    }
+
+    /// Register the early start's `exit()` hook, once per process.
+    pub(super) fn register_early() {
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        REGISTERED.call_once(|| register_callback(early_at_exit));
+    }
+
+    /// Link in the TLS callback, pin this module and add `callback` to the
+    /// process-wide exit table.
+    fn register_callback(callback: extern "C" fn()) {
         // Referenced from code that runs, so the object holding the callback is
         // always linked in; so is the image's TLS directory, which the loader
         // reads the callbacks from.
@@ -1284,20 +1406,20 @@ mod windows_exit {
             #[cfg(target_env = "msvc")]
             let _ = std::ptr::read_volatile(std::ptr::addr_of!(_tls_used));
         }
-        // SAFETY: pinning the module that holds `at_exit`, then registering it.
+        // SAFETY: pinning the module that holds `callback`, then registering it.
         // A failed pin leaves a (rare) unload-before-exit window, no worse than
         // any `atexit` from a DLL.
         unsafe {
             let mut module = std::ptr::null_mut();
             GetModuleHandleExW(
                 GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                at_exit as *const () as *const u16,
+                callback as *const () as *const u16,
                 &mut module,
             );
             #[cfg(target_env = "msvc")]
-            _crt_atexit(at_exit);
+            _crt_atexit(callback);
             #[cfg(not(target_env = "msvc"))]
-            atexit(at_exit);
+            atexit(callback);
         }
     }
 }

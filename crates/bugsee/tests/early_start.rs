@@ -38,6 +38,10 @@ fn options(dir: &Path) -> LaunchOptions {
         .with_transport(Arc::new(MockTransport::default()))
 }
 
+fn hooked(dir: &Path) -> LaunchOptions {
+    options(dir).end_early_at_exit(true)
+}
+
 fn fault() -> ! {
     unsafe {
         let p: *mut u8 = std::hint::black_box(std::ptr::null_mut());
@@ -94,6 +98,199 @@ fn run_as_child_if_requested() {
             let guard = Bugsee::start_early(&options(&dir)).expect("early start");
             std::mem::forget(guard);
             std::process::exit(0);
+        }
+        // Opted in to the exit hook; the process ends through `exit`
+        // (`ExitProcess` on Windows) with nothing disarmed.
+        "hook_exit" => {
+            let guard = Bugsee::start_early(&hooked(&dir)).expect("early start");
+            std::mem::forget(guard);
+            std::process::exit(0);
+        }
+        // Opted in; the process ends through the C runtime's `exit` (on Windows
+        // that is the CRT hook, not the `ExitProcess` one).
+        "hook_crt_exit" => {
+            extern "C" {
+                fn exit(code: std::os::raw::c_int) -> !;
+            }
+            let guard = Bugsee::start_early(&hooked(&dir)).expect("early start");
+            std::mem::forget(guard);
+            // SAFETY: the C runtime's `exit`, as a C host would call it.
+            unsafe { exit(0) };
+        }
+        // A hooked early start is stopped, then an unhooked one is started and
+        // the process just ends: the earlier opt-in does not carry over.
+        "hook_then_unhooked" => {
+            drop(Bugsee::start_early(&hooked(&dir)).expect("first"));
+            let guard = Bugsee::start_early(&options(&dir)).expect("second");
+            std::mem::forget(guard);
+            std::process::exit(0);
+        }
+        // Opted in, but the host disarmed first: the hook finds nothing.
+        "hook_after_stop" => {
+            let guard = Bugsee::start_early(&hooked(&dir)).expect("early start");
+            drop(guard);
+            std::process::exit(0);
+        }
+        // Opted in, then launched without `flush_at_exit`: the launched SDK owns
+        // the session and the early hook must leave it alone (abnormal exit).
+        "hook_then_launch" => {
+            let guard = Bugsee::start_early(&hooked(&dir)).expect("early start");
+            let _launched = Bugsee::launch_with(options(&dir)).expect("launch");
+            std::mem::forget(guard);
+            std::process::exit(0);
+        }
+        // Opted in, launched with `flush_at_exit`: one clean end, by the launch.
+        "hook_then_launch_flush" => {
+            let guard = Bugsee::start_early(&hooked(&dir)).expect("early start");
+            let _launched = Bugsee::launch_with(hooked(&dir).flush_at_exit(Duration::from_secs(2)))
+                .expect("launch");
+            std::mem::forget(guard);
+            std::process::exit(0);
+        }
+        // A fault left evidence for the session (written here, as the native
+        // handler does) and the process then ends through a plain exit: the
+        // hook must leave the marker, so the exit stays a crash.
+        "hook_with_evidence" | "hook_with_evidence_crt" => {
+            let guard = Bugsee::start_early(&hooked(&dir)).expect("early start");
+            std::mem::forget(guard);
+            for g in std::fs::read_dir(dir.join("capture").join("generations"))
+                .expect("generations")
+                .flatten()
+            {
+                let crash = g.path().join("crash");
+                std::fs::write(crash.join("crash_info.bgsfile"), b"x").expect("evidence");
+            }
+            if scenario == "hook_with_evidence_crt" {
+                #[cfg(unix)]
+                unsafe {
+                    libc::exit(0)
+                };
+                #[cfg(windows)]
+                {
+                    extern "C" {
+                        fn exit(code: std::os::raw::c_int) -> !;
+                    }
+                    // SAFETY: the C runtime's `exit`.
+                    unsafe { exit(0) };
+                }
+            }
+            std::process::exit(0);
+        }
+        // A host SIGSEGV handler installed before the early start ends the
+        // process with a plain `exit` after ours recorded the fault: the hook
+        // must not turn that crash into a clean exit.
+        #[cfg(unix)]
+        "hook_host_exits_after_fault" => {
+            extern "C" fn host_handler(_: libc::c_int) {
+                // SAFETY: the host's choice, the point of the scenario.
+                unsafe { libc::exit(0) };
+            }
+            // SAFETY: installing a plain handler before the SDK's.
+            unsafe {
+                libc::signal(
+                    libc::SIGSEGV,
+                    host_handler as *const () as libc::sighandler_t,
+                )
+            };
+            let guard = Bugsee::start_early(&hooked(&dir)).expect("early start");
+            std::mem::forget(guard);
+            fault();
+        }
+        // A forked child that exits normally must not end its parent's session;
+        // the parent then dies of a fault, which is still reported.
+        #[cfg(unix)]
+        "hook_fork_child_exits" => {
+            let guard = Bugsee::start_early(&hooked(&dir)).expect("early start");
+            std::mem::forget(guard);
+            // SAFETY: the child only calls `exit`.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                unsafe { libc::exit(0) };
+            }
+            // A failed fork or an abnormal child must not pass as the hook
+            // having been exercised: end with a distinct, clean status.
+            let mut status = 0;
+            let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if pid <= 0
+                || waited != pid
+                || !libc::WIFEXITED(status)
+                || libc::WEXITSTATUS(status) != 0
+            {
+                std::process::exit(42);
+            }
+            fault();
+        }
+        // A host exit handler that stops the SDK, registered before the early
+        // start (so it runs after our hook) or after it (so it runs first).
+        "hook_host_atexit_before" | "hook_host_atexit_after" => {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::OnceLock;
+            static DIR: OnceLock<PathBuf> = OnceLock::new();
+            static EXPECT_ENDED: AtomicBool = AtomicBool::new(false);
+            fn live(dir: &Path) -> usize {
+                std::fs::read_dir(dir.join("capture").join("generations"))
+                    .map(|d| {
+                        d.flatten()
+                            .filter(|g| g.path().join("crash").join("alive.bgsmeta").exists())
+                            .count()
+                    })
+                    .unwrap_or(0)
+            }
+            extern "C" fn host_stop() {
+                // Proves the order: the session is already ended when the hook
+                // ran first, and still live when this handler runs first.
+                let ended = live(DIR.get().unwrap()) == 0;
+                if ended != EXPECT_ENDED.load(Ordering::SeqCst) {
+                    // The wrong order: end without the clean exit the parent expects.
+                    std::process::abort();
+                }
+                Bugsee::stop();
+            }
+            DIR.set(dir.clone()).unwrap();
+            #[cfg(windows)]
+            extern "C" {
+                // The table the C runtime's `exit` runs, as the SDK's own hook uses.
+                #[cfg(target_env = "msvc")]
+                fn _crt_atexit(callback: extern "C" fn()) -> std::os::raw::c_int;
+                #[cfg(not(target_env = "msvc"))]
+                fn atexit(callback: extern "C" fn()) -> std::os::raw::c_int;
+                fn exit(code: std::os::raw::c_int) -> !;
+            }
+            let register = || {
+                // SAFETY: registering a plain `extern "C"` function, in the
+                // process-wide table the CRT's `exit` runs (on Windows).
+                #[cfg(unix)]
+                unsafe {
+                    libc::atexit(host_stop)
+                };
+                #[cfg(all(windows, target_env = "msvc"))]
+                unsafe {
+                    _crt_atexit(host_stop)
+                };
+                #[cfg(all(windows, not(target_env = "msvc")))]
+                unsafe {
+                    atexit(host_stop)
+                };
+            };
+            if scenario == "hook_host_atexit_before" {
+                // Registered first, so it runs after our hook.
+                EXPECT_ENDED.store(true, Ordering::SeqCst);
+                register();
+            }
+            let guard = Bugsee::start_early(&hooked(&dir)).expect("early start");
+            std::mem::forget(guard);
+            if scenario == "hook_host_atexit_after" {
+                // Registered last, so it runs before our hook.
+                register();
+            }
+            // The C runtime's `exit` runs its handler table on Windows too.
+            #[cfg(unix)]
+            std::process::exit(0);
+            #[cfg(windows)]
+            // SAFETY: the C runtime's `exit`, as a C host would call it.
+            unsafe {
+                exit(0)
+            };
         }
         other => panic!("unknown scenario {other}"),
     }
@@ -175,6 +372,56 @@ fn never_launched_clean_child_entry() {
 fn never_launched_unclean_child_entry() {
     run_as_child_if_requested();
 }
+#[test]
+fn hook_exit_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
+fn hook_crt_exit_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
+fn hook_then_unhooked_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
+fn hook_host_atexit_before_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
+fn hook_host_atexit_after_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
+fn hook_with_evidence_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
+fn hook_with_evidence_crt_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
+fn hook_after_stop_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
+fn hook_then_launch_child_entry() {
+    run_as_child_if_requested();
+}
+#[test]
+fn hook_then_launch_flush_child_entry() {
+    run_as_child_if_requested();
+}
+#[cfg(unix)]
+#[test]
+fn hook_host_exits_after_fault_child_entry() {
+    run_as_child_if_requested();
+}
+#[cfg(unix)]
+#[test]
+fn hook_fork_child_exits_child_entry() {
+    run_as_child_if_requested();
+}
 
 #[test]
 fn a_crash_before_launch_is_reported_on_the_next_launch() {
@@ -245,6 +492,146 @@ fn an_early_start_that_is_never_disarmed_reads_as_one_abnormal_exit() {
     let bundles = relaunch_and_collect(&dir);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(bundles.len(), 1, "the session that was left behind");
+}
+
+#[test]
+fn the_exit_hook_ends_an_early_start_at_a_clean_exit() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("hook-exit");
+    let out = run_child("hook_exit", &dir);
+    assert!(out.status.success(), "{:?}", out);
+    let bundles = relaunch_and_collect(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(bundles.is_empty(), "the exit ended the session cleanly");
+}
+
+#[test]
+fn the_exit_hook_ends_an_early_start_through_the_c_runtime_exit() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("hook-crt");
+    let out = run_child("hook_crt_exit", &dir);
+    assert!(out.status.success(), "{:?}", out);
+    let bundles = relaunch_and_collect(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(bundles.is_empty());
+}
+
+/// The host's own exit handler stops the SDK, before or after our hook: either
+/// order ends the session once and cleanly.
+#[test]
+fn the_exit_hook_is_safe_in_either_order_with_a_host_exit_handler() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for scenario in ["hook_host_atexit_before", "hook_host_atexit_after"] {
+        let dir = tmp_dir(scenario);
+        let out = run_child(scenario, &dir);
+        assert!(out.status.success(), "{scenario}: {out:?}");
+        let bundles = relaunch_and_collect(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bundles.is_empty(), "{scenario}");
+    }
+}
+
+#[test]
+fn an_earlier_opt_in_does_not_carry_over_to_a_later_early_start() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("hook-reset");
+    let out = run_child("hook_then_unhooked", &dir);
+    assert!(out.status.success(), "{:?}", out);
+    let bundles = relaunch_and_collect(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(bundles.len(), 1, "the unhooked start was left behind");
+}
+
+/// Recorded evidence of a fault keeps the exit a crash on every platform, through
+/// both exit paths (on Windows `process::exit` and the CRT's `exit` differ).
+#[test]
+fn the_exit_hook_leaves_the_marker_when_a_fault_left_evidence() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for scenario in ["hook_with_evidence", "hook_with_evidence_crt"] {
+        let dir = tmp_dir(scenario);
+        let out = run_child(scenario, &dir);
+        assert!(out.status.success(), "{scenario}: {out:?}");
+        let marker_left = std::fs::read_dir(dir.join("capture").join("generations"))
+            .map(|d| {
+                d.flatten()
+                    .any(|g| g.path().join("crash").join("alive.bgsmeta").exists())
+            })
+            .unwrap_or(false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(marker_left, "{scenario}: the marker must survive");
+    }
+}
+
+#[test]
+fn the_exit_hook_is_harmless_after_the_host_disarmed() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("hook-stopped");
+    let out = run_child("hook_after_stop", &dir);
+    assert!(out.status.success(), "{:?}", out);
+    let bundles = relaunch_and_collect(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(bundles.is_empty());
+}
+
+#[test]
+fn the_exit_hook_leaves_a_launched_session_to_the_launch() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("hook-launch");
+    let out = run_child("hook_then_launch", &dir);
+    assert!(out.status.success(), "{:?}", out);
+    let bundles = relaunch_and_collect(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        bundles.len(),
+        1,
+        "a launched SDK without flush_at_exit is an abnormal exit, as ever"
+    );
+}
+
+#[test]
+fn the_exit_hook_and_a_launch_with_its_own_exit_handling_end_it_once() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("hook-launch-flush");
+    let out = run_child("hook_then_launch_flush", &dir);
+    assert!(out.status.success(), "{:?}", out);
+    let bundles = relaunch_and_collect(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(bundles.is_empty(), "one clean end, by the launch");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_exit_hook_keeps_a_fault_a_crash_when_the_host_exits_after_it() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("hook-fault");
+    let out = run_child("hook_host_exits_after_fault", &dir);
+    assert!(out.status.success(), "the host handler exits 0: {:?}", out);
+    let bundles = relaunch_and_collect(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(bundles.len(), 1, "the crash is reported, not a clean exit");
+    let crash: serde_json::Value =
+        serde_json::from_slice(&entry(&bundles[0], "crash.json").expect("crash.json")).unwrap();
+    assert_eq!(crash["signal"]["name"], "SIGSEGV", "{crash}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_exit_hook_does_nothing_in_a_forked_child() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("hook-fork");
+    let out = run_child("hook_fork_child_exits", &dir);
+    assert!(!out.status.success(), "the parent dies of the fault");
+    assert_ne!(out.status.code(), Some(42), "the fork or the child failed");
+    let bundles = relaunch_and_collect(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        bundles.len(),
+        1,
+        "the child's exit did not end the parent's session"
+    );
+    let crash: serde_json::Value =
+        serde_json::from_slice(&entry(&bundles[0], "crash.json").expect("crash.json")).unwrap();
+    assert_eq!(crash["signal"]["name"], "SIGSEGV", "{crash}");
 }
 
 #[test]

@@ -92,6 +92,42 @@ impl EarlySession {
         self.session.end();
     }
 
+    /// Whether a native crash handler has left evidence of a fault for this
+    /// session (a crash record or a minidump). A host's own handler may end the
+    /// process after that with a plain exit, and a clean end then would remove
+    /// the marker that makes recovery report it.
+    pub fn has_crash_evidence(&self) -> bool {
+        let dir = self.crash_dir();
+        [layout::CRASH_INFO_NAME, layout::MINIDUMP_NAME]
+            .iter()
+            .any(|name| dir.join(name).exists())
+    }
+
+    /// End the session for a process that is exiting: clean, bounded (a few
+    /// file removals; no wait, no thread, no lock of ours) and
+    /// safe to call with other threads gone. Does nothing, and returns `false`,
+    /// when the exit must stay a crash: a fault left evidence for this session,
+    /// or the calling thread is unwinding from a panic. The marker then stays
+    /// for the next launch to report.
+    pub fn end_at_exit(self) -> bool {
+        if std::thread::panicking() {
+            // As `end` does: the process is dying of that panic.
+            let _ = std::fs::write(self.crash_dir().join(layout::PANIC_UNWINDING_NAME), b"");
+            self.forget();
+            return false;
+        }
+        if self.has_crash_evidence() {
+            self.forget();
+            return false;
+        }
+        self.session.end();
+        // Never dropped: dropping the session takes the claim registry's lock,
+        // which a thread that is already gone could hold. The kernel releases
+        // the file lock with the process.
+        self.forget();
+        true
+    }
+
     /// End the session cleanly and remove its (empty) generation directory. The
     /// caller must have disarmed every handler that names it.
     pub fn end_and_remove(self) {
@@ -104,5 +140,76 @@ impl EarlySession {
     /// (a fork child, whose lock handle is the parent's).
     pub fn forget(self) {
         std::mem::forget(self.session);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn begin() -> (PathBuf, EarlySession) {
+        let dir = std::env::temp_dir().join(format!("bugsee-early-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let early = EarlySession::begin(&dir, &dir, App::default()).unwrap();
+        (dir, early)
+    }
+
+    fn marker(dir: &Path, early: &EarlySession) -> PathBuf {
+        Session::marker_path(dir, early.generation())
+    }
+
+    #[test]
+    fn ending_at_exit_removes_the_marker() {
+        let (dir, early) = begin();
+        let marker = marker(&dir, &early);
+        assert!(marker.exists());
+        assert!(early.end_at_exit());
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn crash_evidence_keeps_the_session_an_abnormal_exit_at_exit() {
+        for name in [layout::CRASH_INFO_NAME, layout::MINIDUMP_NAME] {
+            let (dir, early) = begin();
+            let marker = marker(&dir, &early);
+            assert!(!early.has_crash_evidence());
+            std::fs::write(early.crash_dir().join(name), b"x").unwrap();
+            assert!(early.has_crash_evidence());
+            assert!(!early.end_at_exit(), "{name}");
+            assert!(marker.exists(), "{name}: the marker stays for recovery");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_panicking_thread_does_not_end_the_session_at_exit() {
+        let (dir, early) = begin();
+        let marker = marker(&dir, &early);
+        // Held outside the unwind, so a regression fails here instead of
+        // panicking inside a destructor (which aborts the test binary).
+        let ended = std::rc::Rc::new(std::cell::Cell::new(None));
+        struct EndsAtExit(
+            Option<EarlySession>,
+            std::rc::Rc<std::cell::Cell<Option<bool>>>,
+        );
+        impl Drop for EndsAtExit {
+            fn drop(&mut self) {
+                self.1.set(Some(self.0.take().unwrap().end_at_exit()));
+            }
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = EndsAtExit(Some(early), ended.clone());
+            panic!("unwinding");
+        }));
+        assert!(result.is_err());
+        assert_eq!(ended.get(), Some(false));
+        assert!(marker.exists());
+        let note = marker.parent().unwrap().join(layout::PANIC_UNWINDING_NAME);
+        assert!(
+            note.exists(),
+            "recovery learns the process died of the panic"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
