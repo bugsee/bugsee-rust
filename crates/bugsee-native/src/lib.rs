@@ -15,7 +15,7 @@
 //! The crash-time path does no allocation, locking, or formatting through the
 //! standard library — only stack buffers and raw `open`/`write`/`close`.
 //!
-//! See `DESIGN.md` §5, §15.
+//! See `DESIGN.md` §5, §9, §12.
 
 //! # Coexisting with a host runtime
 //!

@@ -1,6 +1,6 @@
 # Out-of-process crash monitor (all platforms where it is possible) — design
 
-**Status:** Revised proposal for maintainer review. No implementation code. Tracks issue #17; relates to the closed #18 (Windows fast-fail, split into #26, #41, #42 and this issue), relates to #4 (mobile native capture), #14 (shared data dir, landed in #32) and #41 (Windows hooks, landed in PR #79).
+**Status:** Revised proposal for maintainer review, written before any implementation; the body still reads as a proposal. Since then OOP-1 (#152) and parts 1 to 4 of the five parts of OOP-2 (#158, #191, #215, #246) are merged; part 5, which turns the monitor on, is not. Tracks issue #17; relates to the closed #18 (Windows fast-fail, split into #26, #41, #42 and this issue), relates to #4 (mobile native capture), #14 (shared data dir, landed in #32) and #41 (Windows hooks, landed in PR #79).
 **Base:** `main` (2026-12-17, after #76, #78, #79 and #81). The `CrashBackend` contract (`crates/bugsee-native-api`) is on `main`. Revision 2 of this document; revision 1 (PR #28) was Windows-first and phased, with Android out of scope and the WER module optional.
 
 **Owner decision (2026-12-16).** Out-of-process handling is to be **designed and implemented with complete cross-platform support: any platform that can use it, does, where possible.** It is not folded into a Windows-only approach, and the Windows Error Reporting (WER) helper (fast-fail and `/GS` dumps) is part of Windows support, not deferred. Where a platform cannot do it (iOS), or doubtfully can (Android, sandboxed macOS), this document says so with evidence.
@@ -50,7 +50,7 @@ In-process capture ships on Linux, macOS, Windows and Android (**[V]** `crates/b
 
 **Goals**
 - Reliable fatal-crash reports for stack overflow, heap corruption and Windows fast-fail/`abort()`/`/GS` failures, on every platform where a second process can observe the first.
-- A crash artifact (minidump) that the backend already symbolicates **[V]** (DESIGN §15; PDB support exists).
+- A crash artifact (minidump) that the backend already symbolicates **[V]** (PDB support exists).
 - Opt-in at compile time; zero extra process for users who do not enable it (runtime default: #17-D4).
 - Graceful degradation: any failure to start or reach the monitor falls back to the in-process backend and never fails `launch`.
 - **No change to the wire format, to the meaning of `crash_info.bgsfile`/`minidump.bgsfile` (native crash), or to the report-precedence rules** (native > lone panic > abnormal exit). Next-launch recovery **does** change, in bounded ways (section 5.4): a `crash_exit.bgsfile` marker, the monitor handshake, and (later) a persisted crash-time context. Old SDK versions ignore the new files.

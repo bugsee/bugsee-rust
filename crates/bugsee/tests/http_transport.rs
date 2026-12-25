@@ -287,7 +287,7 @@ fn http_503_maps_to_transient() {
 // miss degraded to "no endpoint in response", the report was abandoned, and the
 // server's explanation was discarded.
 //
-// The bodies below are the ones apidev.bugsee.com really returned.
+// The bodies below are invented, but have the shape of such a response.
 // ---------------------------------------------------------------------------
 
 /// Drive `create_issue` against a canned response and return the mapped error.
@@ -308,17 +308,20 @@ fn issue_error_from(status: &str, body: &'static [u8]) -> TransportError {
 
 #[test]
 fn validation_error_on_http_200_surfaces_the_server_message() {
-    // Verbatim from apidev: a Rust report whose environment omits
-    // `platform.jailbreak`, which the backend aggregates into NaN.
+    // An `ok:false` body on HTTP 200 with an error type, a message that holds
+    // quotes and a newline, and a code the SDK does not know.
     let err = issue_error_from(
         "200 OK",
-        br#"{"ok":false,"error":{"type":"DataValidationError","message":"Cast to Number failed for value \"NaN\" (type number) at path \"statistics.jailbreak\"\n","code":99006}}"#,
+        br#"{"ok":false,"error":{"type":"SomeError","message":"bad \"input\" at field_x\n","code":1}}"#,
     );
     match err {
         TransportError::Permanent(detail) => {
-            assert!(detail.contains("99006"), "keeps the code: {detail}");
             assert!(
-                detail.contains("statistics.jailbreak"),
+                detail.contains("server error 1"),
+                "keeps the code: {detail}"
+            );
+            assert!(
+                detail.contains("bad \"input\" at field_x"),
                 "keeps the server's own words — the only account of why the \
                  report was dropped: {detail}"
             );
@@ -373,7 +376,7 @@ fn ok_false_without_any_detail_is_rejected_as_an_envelope_error() {
 fn register_session_also_honours_ok_false_on_200() {
     let err = error_from(
         "200 OK",
-        br#"{"ok":false,"error":{"code":99006,"message":"bad environment"}}"#,
+        br#"{"ok":false,"error":{"code":1,"message":"bad environment"}}"#,
     );
     match err {
         TransportError::Permanent(detail) => {

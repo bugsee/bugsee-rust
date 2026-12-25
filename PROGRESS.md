@@ -158,62 +158,32 @@ to the real backend code.
   ```
 - **Self-describing crash documents — the `source_*` triple.** Every `crash.json`
   now carries `source_sdk` (`"rust"`), `source_platform` and `source_arch`.
-  Routing previously depended solely on `request.json`'s `environment.sdk.type`,
-  but the two documents **do not travel together**: on the backend's
-  resymbolication path `crash.json` is fetched from storage while `environment` comes
-  from a separate lookup, so a missing environment left the
-  crash unroutable and it fell through to the platform-guessing branches.
-  `environment.sdk.type` remains the fallback. All three values come from one
-  source of truth shared with the `environment` builder, so a document cannot
+  The SDK was previously identified only by `request.json`'s `environment.sdk.type`,
+  but the two documents **do not always travel together**, so the crash document
+  now identifies its own SDK. `environment.sdk.type` remains the fallback. All
+  three values come from one source of truth shared with the `environment` builder, so a document cannot
   contradict its own environment. `source_arch` deliberately reports the
-  **symbol-pipeline** spelling (`aarch64` → `arm64`): the backend's
-  arch normalization only strips ISA suffixes, it does not translate between
-  vocabularies, so the Rust spelling would never match its own symbols.
+  **symbol-pipeline** spelling (`aarch64` → `arm64`), the one the uploaded
+  symbols carry, so that a crash's arch matches the arch of its symbols.
 - **Supporting work in the other repos:** the backend gained Windows **PDB** support
-  (MSF magic sniffing, `symbolic`-based debug-id
-  identification) and Rust native frame symbolication against the symbol store;
-  `bugsee-cli` gained PDB discovery + upload; the shared wire specification
-  documents the triple, including the load-bearing arch-normalization rule.
+  and Rust native frame symbolication; `bugsee-cli` gained PDB discovery + upload;
+  the shared wire specification documents the triple.
 - **Cross-repo integration harness** (`tests/integration/rust_worker_e2e.py`):
   generates a Cargo project, builds it **twice** (`panic = "abort"` and
   `"unwind"`) with `debug = 1` + `-Wl,--build-id`, crashes it three ways, recovers,
-  and feeds the real `crash.json` to the real backend Rust crash processor. Load-bearing
+  and feeds the real `crash.json` to the real backend code. Load-bearing
   assertion: the runtime `code_id` matches the one read back off the built binary,
-  proving three-way identity agreement (SDK runtime ↔ CLI upload ↔ backend
-  normalization).
+  proving three-way identity agreement (SDK runtime ↔ CLI upload ↔ backend).
 
-## Recent work — backend ingestion wired end-to-end (merged)
+## Recent work — the backend accepts Rust reports (merged)
 
-Cross-repo change landing the Rust ingestion contract (DESIGN §15, now closed).
-**All six changes are merged** — the ingestion
-path is live, not just code-complete. Routing keys off **`crash.json`'s
-`source_sdk`**, with `environment.sdk.type == "rust"` as the fallback for
-documents that predate the field — required because Rust reports an OS-typed
-`platform.type`, so a `macos` report would otherwise land in the backend's
-Apple/Mach-O branch.
-
-- **`rust` (this repo):** `Environment.sdk` now carries `type: "rust"`
-  (`model/environment.rs::SDK_TYPE`) — it previously had **no** `type` field at
-  all, so the backend had nothing to route on.
-- **Backend processing:** a new Rust crash processor handling the managed variant (panic /
-  handled error, `cause` chain) and the thin native variant (`signal{…}`,
-  minidump when present), routed from the bundle-ingest dispatch; the platform
-  handling documents that the bare OS names must not be folded into `web`; per-OS
-  SDK-version entries were added (their absence logged an *error* on every
-  Rust bundle). **24 tests** cover it, including 7 that
-  exercise the real ingest dispatch (mutation-checked: breaking the
-  discriminator fails 5 of them).
-- **Backend application model:** `rust` umbrella application type (per-session OS rides
-  `platform.type`, modelled on `javascript`), a flat minimum-SDK-version
-  floor, the matching version check, the MCP application-list enum, and
-  `rust` added to the **symbol-storage routing** (per-app symbol store and its
-  jobs, and the reprocess switch) so Rust minidumps can actually be symbolicated.
-- **Signature contract settled:** client signatures unprefixed, server appends
-  `"s."`-prefixed; grouping matches on any element of the flat array. Found + fixed a real
-  integration defect while testing: the shared managed signature builder takes
-  its location from the *deepest* `cause`, but Rust cause links carry no
-  backtrace, so every handled error with a source chain produced no server
-  signature and an "Unknown location" summary.
+The Bugsee backend accepts and processes Rust reports (DESIGN §15). What the SDK
+sends so that it can: every `crash.json` carries **`source_sdk`** (`"rust"`), and
+`environment.sdk.type` is `"rust"` (`model/environment.rs::SDK_TYPE`; it used to
+be absent). Rust reports carry an OS-typed `platform.type` (`linux`, `macos`,
+`windows`), which says nothing about which SDK produced the report, so these two
+fields identify it. `environment.sdk.type` is the fallback for documents that
+predate `source_sdk`.
 
 ## Recent work — 4th adversarial pass (Opus-verified), fully resolved (`68823c8`, `82a1fed`)
 
@@ -311,25 +281,21 @@ crash → recover → deliver → read the issue back). It passed, but only afte
 defects came out — every one of them invisible to the existing tests, because
 each sat in a seam between two repos.
 
-**What the run proves.** Issue `6a747da3…`: routed as a Rust native crash
+**What the run proves.** Issue `6a747da3…`: a Rust native crash
 (SIGSEGV), frames resolved, and both runs grouped onto one issue
 (`events_count: 2`). The resolution is not circumstantial — the SDK emits
 addresses only (`{addr, module, reladdr}`, no name/file/line key exists in the
 payload), yet the summary reads `core::ptr::write_volatile (mod.rs:2171)`, so
 the symbol and line can only have come from server-side symbolication against
 the dSYM we uploaded. The canonicalization chain held on real artifacts:
-`bugsee-cli` declared `ab98e80b-042c-…` (lower-dashed), the backend stores dSYM
-ids upper-dashed, the SDK reports dashless — three spellings reconciled on a
-byte-exact index.
+the symbol upload and the SDK report agreed on the same identity even though
+they spell it differently.
 
 The defects, in the order they blocked things:
 
-1. **Every Rust report was silently discarded** (backend, merged). The issue
-   service summed the `platform.jailbreak` flag; an absent value turned the
-   running total into `NaN`, which fails document validation and
-   throws the report away. iOS/Android never tripped it because they always send
-   the key. **Not Rust-specific** — the browser SDK omits it too. Fixed on both
-   sides: the backend tolerates absence, and the SDK now emits
+1. **Every Rust report was silently discarded** (backend, merged). The SDK left
+   out the `platform.jailbreak` key, which the mobile SDKs always send.
+   Fixed on both sides: the backend tolerates its absence, and the SDK now emits
    `platform.jailbreak: false` (`984c14e`).
 2. **The SDK could not see the rejection** (`66f0135`). The API answers
    application errors with `ok:false` and **HTTP 200**, but the transport only
@@ -342,26 +308,19 @@ The defects, in the order they blocked things:
    failure alike — so it returned `true` while the server accepted nothing.
    `LaunchOptions::on_report_dropped` now reports `DropReason`, and the e2e
    harness fails on a drop instead of reporting a clean run.
-4. **A fully symbolicated stack rendered empty** (backend and viewer fixes). The SDK sends the crashing thread as a bare top-level
-   `frames[]` — a symbolication input, not a display shape — and no consumer
-   reads that. The backend now reconstructs `threads: [{crashed: true, …}]`.
-5. **Frame data was an opaque string** (backend fix). Structured parsing was
-   skipped for *demangled* symbols, which is every Rust frame. Real document:
-   1 of 6 frames had structured data, now 5 of 6.
-6. **The user's own code was missing from the stack** (backend fix).
-   The symbol lookup returns the whole inline chain and the symbolicator kept
-   only the first result — the innermost inlined callee — so
-   `bugsee_deploy_e2e::main (main.rs:25)`, inlined at the crash address, appeared
-   nowhere. **73%** of addresses in a Rust binary carry a chain (0.05% in a real
-   iOS dSYM). The shared contract now returns chains; Rust expands them, Apple
-   deliberately does not (see below).
+4. **A fully symbolicated stack rendered empty** (backend and viewer fix, merged).
+   The SDK sends the crashing thread as a bare top-level `frames[]`, addresses
+   only; the SDK payload is unchanged.
+5. **Frame data was an opaque string** (backend fix, merged).
+6. **The user's own code was missing from the stack** (backend fix, merged): a
+   frame inlined at the crash address was not shown.
 
 **The environment was also near-empty** and is now populated: OS version, kernel,
 memory, disk and locale (`f69a041`, `89e28fe`), plus app identity via
 `package_id`/`version`/`build` and `LaunchOptions::app_version` (`205aa72`). Three
 fields the SDK sent were being dropped on ingest — `app.name`/`app.path` were
 Rust-only inventions (the other SDKs use `package_id`), while `hardware.arch` was
-right and the schema was missing it.
+right and was added on the receiving side.
 
 ## Recent work — Windows native capture, and the CI that made it verifiable
 
@@ -369,8 +328,7 @@ Windows was nominally supported and, for fatal crashes, entirely a stub: the
 handler installed, the process died, and nothing was recorded. Panics and
 handled errors worked (pure Rust), but an access violation produced no report.
 Meanwhile the *backend* half had been finished months earlier — `bugsee-cli`
-discovers and uploads PDBs, the backend has PDB handling with debug-id
-keying, and the canonicalization handles the GUID+age form. A whole symbol
+discovers and uploads PDBs and the backend handles them. A whole symbol
 pipeline sat idle waiting for crashes the client could not capture.
 
 **The CI matrix went in first, deliberately** (`ubuntu` / `macOS` / `windows`,
@@ -439,12 +397,6 @@ path interpolated into `path = "..."`, a TOML **basic** string, so `E:\bugsee\ru
 parsed as `E:<backspace>ugsee<CR>ust` — cleanly, pointing the dependency at a
 directory that does not exist and reporting a path that looks correct.
 
-**One finding is the backend's, not ours.** The issue came back
-`symbolication_status = "missing_sym"` with an empty key despite our module
-resolving, because a Windows module map necessarily includes ~25 Microsoft
-system DLLs whose symbols nobody can upload. So the issue is unaddressable by
-key via the MCP tools, permanently rather than transiently.
-
 **Two limitations, recorded rather than hidden.** Frames after index 0 may
 include a few handler frames — `RtlCaptureStackBackTrace` starts where it is
 called and no skip count is reliable across optimisation levels; they are
@@ -473,30 +425,18 @@ can fix.
   key it has no counterpart for. That is why only Rust emits `source_arch`.
   JavaScript is deferred (parallel work in flight).
 - **Symbol UUID canonicalization (backend)** — the backend now canonicalizes
-  symbol image UUIDs when it stores or reads them, plus a migration for stored
-  records, and it is live on staging. Those values are compared byte-exact; three producers wrote
-  three spellings of one identity and lookups silently found nothing.
-  **The Rust SDK needs no change** — `bugsee-native` already emits `LC_UUID` as
-  lowercase dashless hex (`hex_lower`), which *is* the canonical form. The
-  backend's ingestion-side port landed too, driven byte-for-byte from a
-  shared vector table.
+  symbol image UUIDs. **The Rust SDK needs no change** — `bugsee-native` already
+  emits `LC_UUID` as lowercase dashless hex (`hex_lower`), which *is* the
+  canonical form.
 
 ### Next up — actionable now
 
-1. **`missing_sym` never clears on Windows, and the issue never gets a key.**
-   Backend-side, surfaced by the round trip above. A Windows module map always
-   carries ~25 Microsoft system DLLs that no one can supply symbols for, so the
-   issue stays `missing_sym` and keyless even when the application's own frames
-   resolve — which means `get_issue` / `get_issue_resource` cannot address it at
-   all. Android NDK almost certainly has the same shape. Either
-   known-unsymbolicatable system modules should not count toward the status, or
-   key assignment should not wait on complete symbolication.
-2. **JavaScript `source_*` adoption** — deferred, not dropped: there is parallel
+1. **JavaScript `source_*` adoption** — deferred, not dropped: there is parallel
    work in flight on that SDK. Findings are held for whoever owns it. Note the
    browser SDK is also the remaining producer exposed to the
-   `platform.jailbreak` class of bug — the backend fix protects it now, but its
+   `platform.jailbreak` class of bug (the backend now tolerates the missing key), but its
    environment platform is still just `{type, os, locale}`.
-3. **Environment fields `utc_offset`, `hardware.model` and Windows `locale` are
+2. **Environment fields `utc_offset`, `hardware.model` and Windows `locale` are
    now populated** (#16), in `crates/bugsee/src/hostinfo.rs` — the one place in
    the host crate that calls the OS, so the `unsafe` stays out of core. No new
    dependencies: `libc` (already in the tree) on unix, hand-declared
@@ -510,43 +450,11 @@ can fix.
    variables are unset. Windows code is type-checked and clippy-clean but its
    tests have not been run on real hardware.
 
-### Decided against
-
-- **Expanding inline frames on the Apple path.** The chain plumbing is shared and
-  in place (backend side), but Apple deliberately keeps selecting
-  the first chain entry; the reasoning is recorded in the backend. **The decision is
-  about value, not risk** — the risk has a known fix, below.
-
-  *Value:* 0.05% of addresses in a real iOS dSYM carry a chain, and on the one
-  real iOS crash fixture **none** of the 3 app frames does (22 of its 25 frames
-  are system libraries, whose `.symcache` files we have no sample of).
-
-  *Risk, and its fix:* the signature takes its location from one frame chosen by
-  two index-sensitive steps — a fixed-size truncation of the last frames and `skipFrames` from
-  per-app merging rules. Both are fixed by counting **physical** call frames:
-  an inline entry consumes no skip budget and is skipped with the parent it
-  belongs to (expanded entries already carry `inlined: true`), with a sibling
-  option for anyone who wants the opposite. Both sites
-  should go through one shared physical-frame accessor — otherwise the rule
-  is an implicit invariant that nothing enforces and a future positional
-  heuristic would silently break.
-
-  *Why it is not a small change:* `mergingRules` is **client-supplied**, not a
-  backend setting — the backend has none, it rides the crash document from the
-  SDK (in both the iOS and Android SDKs). A new option is therefore public API in three SDKs, each needing a
-  release, and inert until expansion ships. `skipFrames` is also applied
-  **client-side** for Android's own signature, so skip semantics must stay
-  consistent across both sides or the two signatures diverge for one crash.
-
-  Revisit only if a real iOS case shows a hidden user frame.
-
 ### Deferred review findings — need a decision before building
 
-1. ~~**Native `signatures` wire placement (confirm).**~~ **RESOLVED** — the backend keeps
-   client signatures and *appends* its own `"s."`-prefixed ones; grouping matches on any element of
-   the flat array, so both are live keys. Sending `[<client sig>]` unprefixed is correct
-   (same convention as the backend's Android native-crash path). See DESIGN §15.
-2. **Cross-thread panic↔crash tid match** (DESIGN §195). Correlation is time-window only;
+1. ~~**Native `signatures` wire placement (confirm).**~~ **RESOLVED** — the SDK sends
+   its client signatures unprefixed in `signatures[]`, which is correct. See DESIGN §15.
+2. **Cross-thread panic↔crash tid match** (DESIGN §9, *Correlation*). Correlation is time-window only;
    no thread-id check. Practically mitigated (reliable snapshot cleanup + strict window),
    but a full fix needs a kernel tid on Linux — and Apple's mach-port vs pthread-id
    namespaces make a portable version fragile.
