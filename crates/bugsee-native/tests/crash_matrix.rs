@@ -127,7 +127,7 @@ fn run_as_child_if_requested() {
             libc::SIGABRT
         });
     }
-    if kind == "survived_abort_then_segv" {
+    if kind == "survived_abort_then_segv" || kind == "survived_abort_then_late_segv" {
         extern "C" fn swallow(_: libc::c_int) {}
         // SAFETY: a plain handler that does nothing, installed before the SDK's.
         unsafe { libc::signal(libc::SIGABRT, swallow as *const () as usize) };
@@ -317,11 +317,6 @@ fn run_as_child_if_requested() {
             );
         }
         "abort" => std::process::abort(),
-        // The first thread's fault is inside its host's handler (and, where the thread's
-        // alternate stack is tiny, its report is already complete and provisional);
-        // the second thread then faults, and its host puts the default action back and
-        // returns, as Rust's own handler does. `second_fault_midwrite` ends the
-        // process while the second report is half written.
         // The first thread's fault is decided fatal, its report complete, and the
         // process is dying of it (its flight is held at its end) while another thread
         // takes two faults that its host recovers from.
@@ -341,6 +336,11 @@ fn run_as_child_if_requested() {
             let _ = first.join();
             let _ = recovering.join();
         }
+        // The first thread's fault is inside its host's handler (and, where the thread's
+        // alternate stack is tiny, its report is already complete and provisional);
+        // the second thread then faults, and its host puts the default action back and
+        // returns, as Rust's own handler does. `second_fault_midwrite` ends the
+        // process while the second report is half written.
         "second_fault_replaces" | "second_fault_midwrite" | "second_fault_after_end" => {
             let first = std::thread::Builder::new()
                 .name("first-fault".into())
@@ -380,6 +380,14 @@ fn run_as_child_if_requested() {
             unsafe { libc::raise(libc::SIGABRT) };
             println!("SURVIVED_ABORT");
             fault_null();
+        }
+        // The same, but the real crash is on another thread, long after.
+        "survived_abort_then_late_segv" => {
+            // SAFETY: a sent signal at this thread.
+            unsafe { libc::raise(libc::SIGABRT) };
+            println!("SURVIVED_ABORT");
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            std::thread::spawn(fault_null).join().unwrap();
         }
         // A sent `SIGSEGV` that the host swallows. Rust's own handler is the host here:
         // it resets the default action and returns, which for a sent signal does not
@@ -1757,6 +1765,21 @@ mod second_fault {
     #[test]
     fn a_crash_after_a_swallowed_abort_is_still_reported() {
         let c = crash("survived_abort_then_segv");
+        assert!(c.stdout.contains("SURVIVED_ABORT"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGSEGV), "{:?}", c.status);
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGSEGV),
+            "{:?}",
+            c.marker
+        );
+    }
+
+    /// The same on another thread: within a second of the decision it could be the
+    /// process dying, after it, it is not.
+    #[test]
+    fn a_crash_on_another_thread_long_after_a_swallowed_abort_is_reported() {
+        let c = crash("survived_abort_then_late_segv");
         assert!(c.stdout.contains("SURVIVED_ABORT"), "{:?}", c.stdout);
         assert_eq!(c.status.signal(), Some(libc::SIGSEGV), "{:?}", c.status);
         assert_eq!(

@@ -722,7 +722,8 @@ mod imp {
             pub(super) tap: &'static (dyn EvidenceSink + Send + Sync),
         }
 
-        // SAFETY: test only; forwards to the real writer after the tap.
+        // SAFETY: test only; forwards to the real writer, after the tap (before it for
+        // `end`).
         unsafe impl EvidenceSink for TappedPrimary {
             fn begin(&self, ev: &CrashEvent) -> Ticket {
                 let _ = self.tap.begin(ev);
@@ -5373,8 +5374,9 @@ mod imp {
             /// The generation of the header currently in `crash_info.bgsfile` (0 = none): a
             /// handler may delete or extend the marker only while it is still its own.
             static OWNER: AtomicU64 = AtomicU64::new(0);
-            /// The thread that last decided a fault fatal (0 = none), until the flight
-            /// it decided ends (see `FATAL_ENDED`).
+            /// The thread that last decided a fault fatal (0 = none), until its flight
+            /// ends (see `FATAL_ENDED`; a nested or sent abort never ends one: the
+            /// process is gone).
             static DECIDED_BY: AtomicI32 = AtomicI32::new(0);
             /// The thread (high half) and the time in milliseconds on the monotonic
             /// clock (low half, wrapping) at which the last flight ended that its
@@ -5676,11 +5678,6 @@ mod imp {
 
                 #[inline(never)]
                 fn end(&self) {
-                    // The fault is decided (recovered or about to be fatal): it is no
-                    // longer in flight. Every fault `begin` counted is ended exactly
-                    // once, with or without a ticket. (`fetch_update` is deprecated on
-                    // newer toolchains and its replacement is newer than the MSRV, so
-                    // the loop is spelled out.)
                     // Only a flight whose own fault was decided fatal, on this thread,
                     // starts the dying window: the end of a recovered fault says
                     // nothing about the process.
@@ -5695,6 +5692,11 @@ mod imp {
                                 .store(((tid as u32 as u64) << 32) | now as u64, Ordering::Release);
                         }
                     }
+                    // The fault is decided (recovered or about to be fatal): it is no
+                    // longer in flight. Every fault `begin` counted is ended exactly
+                    // once, with or without a ticket. (`fetch_update` is deprecated on
+                    // newer toolchains and its replacement is newer than the MSRV, so
+                    // the loop is spelled out.)
                     let mut n = IN_FLIGHT.load(Ordering::Acquire);
                     while n > 0 {
                         match IN_FLIGHT.compare_exchange_weak(
