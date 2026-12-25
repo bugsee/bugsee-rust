@@ -3355,16 +3355,15 @@ impl Delivery<'_> {
     }
 
     /// Deliver the loaded report. An upload that goes on without us is settled by
-    /// [`claim`](Self::claim) in a later pass. Returns whether trying again at once, as
-    /// a forced flush does, makes sense if the report is still there. Once the
-    /// upload was begun, the flush waits for [`FLUSH_PAUSE`] first.
+    /// [`claim`](Self::claim) in a later pass. Returns how long a forced flush leaves
+    /// the report alone if it is still there, see [`flush_pause`].
     fn send(
         &self,
         claim: Option<crate::claim::Claim>,
         request_json: Vec<u8>,
         retry: u32,
         uploads: &mut Uploads,
-    ) -> bool {
+    ) -> Duration {
         let (shared, report) = (self.shared, self.report);
         let name = queue::bundle_name(report);
         let mut link = queue::link(report);
@@ -3387,9 +3386,10 @@ impl Delivery<'_> {
                 crate::uploads::forget(&name);
             },
         );
+        let pause = flush_pause(&result, put, retry, self.backoff_base);
         if let Ok(Upload::Started) = result {
             uploads.started(report, claim);
-            return false;
+            return pause;
         }
         // The answer counts, not what the transport may have posted besides.
         crate::uploads::forget(&name);
@@ -3397,7 +3397,7 @@ impl Delivery<'_> {
             queue::clear_uploading(report);
         }
         self.settle(result.map(|_| ()), link, &request_json, retry);
-        !put
+        pause
     }
 
     /// Update the report's durable retry/backoff state (or remove it) per the outcome
@@ -3610,6 +3610,26 @@ fn backoff_delay(retry: u32, base: Duration) -> i64 {
 /// whole bundle would go over the line again, or a new link be asked for.
 const FLUSH_PAUSE: Duration = Duration::from_secs(1);
 
+/// How long a flush leaves a report on disk alone after an attempt. It tries again at
+/// once if no upload was begun, and after [`FLUSH_PAUSE`] if one was. If the storage
+/// refused a link that was just made, another one is asked for only once the backoff is
+/// over, as in [`drain_memory`].
+fn flush_pause<T>(
+    result: &Result<T, TransportError>,
+    put: bool,
+    retry: u32,
+    backoff_base: Duration,
+) -> Duration {
+    match result {
+        Err(TransportError::LinkExpired) => {
+            let backoff = backoff_delay(retry + 1, backoff_base) as u64;
+            Duration::from_millis(backoff).max(FLUSH_PAUSE)
+        }
+        _ if put => FLUSH_PAUSE,
+        _ => Duration::ZERO,
+    }
+}
+
 /// Drain until the queue is empty or `deadline` elapses, ignoring backoff so a
 /// report in its backoff window is still attempted on an explicit flush. Forced
 /// attempts do NOT count toward the durable retry cap (`count_failure = false`),
@@ -3625,9 +3645,8 @@ fn drain_until_empty(
     uploads: &mut Uploads,
 ) -> bool {
     let start = Instant::now();
-    // When reports that are not to be tried again at once had their turn, see
-    // `Delivery::send`.
-    let mut had_their_turn: HashMap<PathBuf, Instant> = HashMap::new();
+    // Until when reports that had their turn are left alone, see `flush_pause`.
+    let mut paused: HashMap<PathBuf, Instant> = HashMap::new();
     loop {
         if shared.stopping.load(Ordering::SeqCst) {
             return false; // stop wins; what is queued stays queued
@@ -3666,16 +3685,15 @@ fn drain_until_empty(
                 if shared.stopping.load(Ordering::SeqCst) {
                     return false; // checked after the claim so no upload starts
                 }
-                let last = had_their_turn.get(&report.bundle);
-                if last.is_some_and(|last| last.elapsed() < FLUSH_PAUSE) {
+                let until = paused.get(&report.bundle);
+                if until.is_some_and(|until| Instant::now() < *until) {
                     continue;
                 }
                 let Ok((request_json, retry, _next)) = queue::load(&report) else {
                     continue;
                 };
-                if !delivery.send(claim, request_json, retry, uploads) {
-                    had_their_turn.insert(report.bundle.clone(), Instant::now());
-                }
+                let pause = delivery.send(claim, request_json, retry, uploads);
+                paused.insert(report.bundle.clone(), Instant::now() + pause);
                 if start.elapsed() >= deadline || shared.stopping.load(Ordering::SeqCst) {
                     break 'dirs;
                 }

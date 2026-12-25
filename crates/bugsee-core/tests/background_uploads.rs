@@ -498,9 +498,11 @@ fn a_refused_new_link_is_not_asked_for_again_and_again() {
     let (dir, host) = (TempDir::new(), Odd::new(Way::Refused, true));
     let recorder = Recorder::launch(RecorderConfig::new(&dir.0, "TOKEN"), host.clone()).unwrap();
     recorder.report(manual_upload_meta(), None);
-    assert!(!recorder.flush(Duration::from_millis(400)));
+    // Longer than the pause between two attempts of a flush.
+    assert!(!recorder.flush(Duration::from_millis(2500)));
     assert_eq!(host.count("create"), 1);
-    assert!(host.count("renew") <= 2, "{}", host.count("renew"));
+    assert_eq!(host.count("renew"), 1, "the next one waits for the backoff");
+    assert_eq!(host.count("put"), 2);
     assert!(dir.queued().bundle.exists(), "kept for later");
 
     // Without ids each attempt would be a new issue.
