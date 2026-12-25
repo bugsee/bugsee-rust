@@ -352,7 +352,7 @@ impl Server {
     }
 }
 
-/// Start the wind-down watchdog of `serve`: once the host is gone, it ends the
+/// Start the wind-down watchdog of `serve`: once the server has decided to stop (the host is gone, or the goodbye grace has passed), it ends the
 /// process if `session`'s progress counter stands still or the ceiling passes (see
 /// `role::watch_wind_down`). Lives here because this file is the one place of the
 /// crate that starts plain threads, all of them in the monitor process, which never

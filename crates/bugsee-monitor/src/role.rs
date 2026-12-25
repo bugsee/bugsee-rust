@@ -312,11 +312,11 @@ pub(crate) const EXIT_DUPLICATE: i32 = 3;
 /// The host's SDK and this executable are different versions.
 const EXIT_OTHER_VERSION: i32 = 4;
 
-/// A monitor whose counter has stood still this long, after its host died, is
+/// A monitor whose counter has stood still this long, once the monitor has decided to stop, is
 /// wedged: it ends. Longer than the ten seconds after which recovery stops
 /// waiting for a counter that does not move.
 pub(crate) const WIND_DOWN_STALL: std::time::Duration = std::time::Duration::from_secs(20);
-/// The most a monitor takes to wind down after its host died, whatever it is
+/// The most a monitor takes to wind down once it has decided to stop (its host is gone or said goodbye), whatever it is
 /// doing: a dump that keeps advancing is left to finish, but not for ever.
 pub(crate) const WIND_DOWN_CEILING: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -428,7 +428,7 @@ pub fn run_if_monitor_with_engine(engine: impl FnOnce() -> Box<dyn OopEngine>) {
 /// returns 0 when its host has ended; 1 when it could not start (no endpoint, no
 /// lock, the host already gone); 3 when another monitor already holds the
 /// session; 4 when the host's SDK is another version than this executable. A
-/// monitor still wedged after its host died (its progress still for 20 seconds,
+/// monitor still wedged after its host died or said goodbye (its progress still for 20 seconds,
 /// or ten minutes in all) is ended by the process with status 1, without
 /// returning.
 pub fn run_monitor_executable() -> i32 {
