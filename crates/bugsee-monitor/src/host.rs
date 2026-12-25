@@ -22,6 +22,7 @@
 
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -78,6 +79,9 @@ pub struct MonitorHost {
     /// Held for the whole of a restart, so two threads calling `tick` cannot both
     /// start a monitor.
     respawning: Mutex<()>,
+    /// A monitor that survived a kill is still held: waited for briefly from then
+    /// on, so that a tick does not block its caller for the full wait every time.
+    stuck: AtomicBool,
     owner_pid: u32,
 }
 
@@ -89,10 +93,25 @@ impl fmt::Debug for MonitorHost {
     }
 }
 
+/// Wait, a little, until nobody holds the session's `monitor.bgslock`.
+fn wait_for_monitor_lock(crash_dir: &std::path::Path) {
+    use bugsee_evidence::lock::{probe, Probe};
+    let lock = crash_dir.join(bugsee_evidence::layout::MONITOR_LOCK_NAME);
+    let end = Instant::now() + Duration::from_secs(2);
+    while probe(&lock) == Probe::Held && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn start_one(
     spawn: &SpawnOptions,
     link_opts: &LinkOptions,
 ) -> Result<(MonitorProcess, Link), StartError> {
+    // A dead monitor's session lock goes with its process, on Windows a moment
+    // later: a monitor that starts before that finds the lock held and refuses to
+    // run, which would waste a restart. Every start waits for it, whichever path
+    // ended the monitor before.
+    wait_for_monitor_lock(&spawn.crash_dir);
     let mut process = spawn_monitor(spawn).map_err(StartError::Spawn)?;
     match Link::open(
         process.session(),
@@ -148,6 +167,7 @@ impl MonitorHost {
             process: Mutex::new(Some(process)),
             budget: Mutex::new(RespawnBudget::new()),
             respawning: Mutex::new(()),
+            stuck: AtomicBool::new(false),
             owner_pid: std::process::id(),
         })
     }
@@ -281,7 +301,21 @@ impl MonitorHost {
             // Wait for it to be gone (it was just killed, so this is brief): it is
             // reaped, no zombie is left, and its endpoint can be removed, which a
             // killed monitor cannot do itself.
-            old.wait_timeout(Duration::from_secs(5));
+            let wait = if self.stuck.load(Ordering::Acquire) {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(5)
+            };
+            if old.wait_timeout(wait).is_none() {
+                self.stuck.store(true, Ordering::Release);
+                // Still there after the kill (uninterruptible I/O): another monitor
+                // now would be a second one on the session, which on a filesystem
+                // without locks nothing else prevents. It is kept, killed again and
+                // waited for on the next tick; no budget is spent.
+                *self.process.lock().unwrap_or_else(|e| e.into_inner()) = Some(old);
+                return Tick::Down;
+            }
+            self.stuck.store(false, Ordering::Release);
             crate::sys::remove_endpoint(old.endpoint());
         }
         if !self

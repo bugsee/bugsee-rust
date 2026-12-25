@@ -819,7 +819,7 @@ pub(crate) fn read_token_frame(env: &RoleEnv) -> Option<Vec<u8>> {
         if libc::poll(&mut p, 1, 1000) != 1 || p.revents & libc::POLLIN == 0 {
             return None;
         }
-        let mut buf = vec![0u8; 512];
+        let mut buf = vec![0u8; crate::role::FRAME_MAX + 256];
         let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
         if n <= 0 {
             return None;
@@ -853,6 +853,13 @@ pub(crate) fn signal_ready(env: &RoleEnv) -> io::Result<()> {
 /// never linger after its host.
 pub(crate) fn host_gone(env: &RoleEnv, host_pid: u32) -> bool {
     super::ipc_unix::host_gone_fd(fd_of(env.token), host_pid)
+}
+
+/// End this process at once, without running exit handlers of the host application
+/// (atexit hooks, static destructors) that another, wedged thread may block.
+pub(crate) fn terminate_now(code: i32) -> ! {
+    // SAFETY: `_exit` takes no pointers and does not return.
+    unsafe { libc::_exit(code) }
 }
 
 /// A monitor that is busy writing a dump must not compete with the host's own

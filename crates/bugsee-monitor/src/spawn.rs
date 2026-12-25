@@ -25,6 +25,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use bugsee_evidence::store;
+use bugsee_native_api::DumpLevel;
+
+use crate::engine::DumpSizeCap;
 
 use crate::locate;
 use crate::role::{self, RoleEnv, Token};
@@ -74,9 +77,18 @@ pub struct SpawnOptions {
     pub model: LaunchModel,
     /// How long to wait for the monitor to confirm it took the role.
     pub handshake_deadline: Duration,
+    /// How much of a dump the monitor takes. [`DumpLevel::Off`] makes it run no
+    /// engine at all; it still holds the session lock and writes its markers.
+    pub dump_level: DumpLevel,
+    /// The size cap of one dump.
+    pub dump_cap: DumpSizeCap,
     /// Skip the preferred spawn mechanism and use `std::process::Command` (tests).
     #[doc(hidden)]
     pub force_fallback: bool,
+    /// Start even when a monitor holds the session's lock, as a start that raced
+    /// one would (tests of the monitor's own refusal).
+    #[doc(hidden)]
+    pub skip_busy_probe: bool,
 }
 
 impl SpawnOptions {
@@ -86,7 +98,10 @@ impl SpawnOptions {
             crash_dir: crash_dir.into(),
             model,
             handshake_deadline: DEFAULT_HANDSHAKE_DEADLINE,
+            dump_level: DumpLevel::default(),
+            dump_cap: DumpSizeCap::default(),
             force_fallback: false,
+            skip_busy_probe: false,
         }
     }
 }
@@ -133,6 +148,11 @@ pub enum SpawnError {
     HandshakeTimeout,
     /// The process ended before it confirmed the role.
     ExitedEarly(Option<ExitStatus>),
+    /// A live monitor already holds this session's lock (never two monitors on one
+    /// session): nothing was started. A start that raced a live one may have
+    /// refreshed its reservation file; one that found the lock held first changed
+    /// nothing.
+    Busy,
     /// This process carries the reserved role variable, so it was itself started
     /// as a monitor and never diverted (a re-exec host without the
     /// `run_if_monitor` call). Spawning from it would start another copy of the
@@ -147,6 +167,7 @@ impl fmt::Display for SpawnError {
             SpawnError::HelperNotFound => f.write_str("monitor executable not found"),
             SpawnError::Reservation(e) => write!(f, "monitor start reservation failed: {e}"),
             SpawnError::Spawn(e) => write!(f, "monitor spawn failed: {e}"),
+            SpawnError::Busy => f.write_str("a monitor already serves this session"),
             SpawnError::HandshakeTimeout => f.write_str("monitor did not confirm its role in time"),
             SpawnError::ExitedEarly(s) => write!(f, "monitor exited before its handshake: {s:?}"),
             SpawnError::NestedMonitor => {
@@ -272,6 +293,47 @@ pub fn spawn_monitor(opts: &SpawnOptions) -> Result<MonitorProcess, SpawnError> 
 fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnError> {
     let session = role::random_hex().map_err(SpawnError::Spawn)?;
     let token = Token::generate().map_err(SpawnError::Spawn)?;
+    // The monitor learns where to hold its lock and write from the frame: an
+    // absolute path, since the monitor's working directory is not the host's.
+    let crash_dir = std::path::absolute(&opts.crash_dir).map_err(SpawnError::Spawn)?;
+
+    // A session that has a live monitor gets no second one, and nothing of its
+    // files is touched on the way to finding that out.
+    let lock = opts
+        .crash_dir
+        .join(bugsee_evidence::layout::MONITOR_LOCK_NAME);
+    if !opts.skip_busy_probe
+        && bugsee_evidence::lock::probe(&lock) == bugsee_evidence::lock::Probe::Held
+    {
+        return Err(SpawnError::Busy);
+    }
+
+    // A directory that cannot be named in the frame at all (not UTF-8, longer than
+    // the frame) is found out before any file of the session is touched; whether
+    // the endpoint fits beside it is found below, and gives the reservation back.
+    let trial = role::Frame {
+        session: session.clone(),
+        token: token.clone(),
+        host_pid: std::process::id(),
+        endpoint: PathBuf::from(if cfg!(windows) { "C:\\e" } else { "/e" }),
+        crash_dir: crash_dir.clone(),
+        level: opts.dump_level,
+        cap: opts.dump_cap.bytes(),
+    };
+    if role::encode_frame(&trial).is_none() {
+        return Err(SpawnError::Spawn(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the crash directory path cannot be passed to the monitor",
+        )));
+    }
+
+    // A done marker of a monitor that ended in this session would tell recovery,
+    // while the lock is held, that the monitor has finished. The monitor removes it
+    // too, as soon as it holds the lock; this is the earlier of the two.
+    let _ = std::fs::remove_file(
+        opts.crash_dir
+            .join(bugsee_evidence::layout::MONITOR_DONE_NAME),
+    );
 
     // The reservation first: recovery reads a monitor that started but never
     // finished as a failed monitor, and has to be able to tell it from none.
@@ -286,6 +348,23 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
         }
     };
 
+    let frame = role::Frame {
+        session: session.clone(),
+        token: token.clone(),
+        host_pid: std::process::id(),
+        endpoint: endpoint.clone(),
+        crash_dir,
+        level: opts.dump_level,
+        cap: opts.dump_cap.bytes(),
+    };
+    let Some(frame) = role::encode_frame(&frame) else {
+        store::remove_monitor_start(&opts.crash_dir);
+        sys::remove_endpoint(&endpoint);
+        return Err(SpawnError::Spawn(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the crash directory path cannot be passed to the monitor",
+        )));
+    };
     let plan = sys::SpawnPlan {
         exe,
         args: vec![role::role_arg(&session)],
@@ -295,7 +374,7 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
             ready: 0,
             host: 0,
         },
-        frame: role::encode_frame(&session, &token, std::process::id(), &endpoint),
+        frame,
         force_fallback: opts.force_fallback,
     };
 
@@ -340,11 +419,37 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
     // the attempt.
     child.kill_tree();
     let status = child.wait_timeout(Duration::from_secs(2));
+    // Two starts that raced: the monitor itself found the session held. Taken as
+    // that only when its exit code says so and the lock is held now (a program that
+    // merely exits with that status is a failed start like any other).
+    let duplicate_code = matches!(failure, SpawnError::ExitedEarly(_))
+        && status == Some(ExitStatus::Code(crate::role::EXIT_DUPLICATE));
+    let probed = if duplicate_code {
+        Some(bugsee_evidence::lock::probe(
+            &opts
+                .crash_dir
+                .join(bugsee_evidence::layout::MONITOR_LOCK_NAME),
+        ))
+    } else {
+        None
+    };
+    let raced = probed == Some(bugsee_evidence::lock::Probe::Held);
+    // A lock that cannot be read says nothing about whose reservation this is: it
+    // is left alone unless the lock is known to be free.
+    let keep_reservation = duplicate_code
+        && !matches!(
+            probed,
+            Some(bugsee_evidence::lock::Probe::Free | bugsee_evidence::lock::Probe::Vanished)
+        );
     let failure = match failure {
+        _ if raced => SpawnError::Busy,
         SpawnError::ExitedEarly(_) => SpawnError::ExitedEarly(status),
         other => other,
     };
-    store::remove_monitor_start(&opts.crash_dir);
+    if !keep_reservation {
+        // The reservation of a start that raced is the live monitor's.
+        store::remove_monitor_start(&opts.crash_dir);
+    }
     sys::remove_endpoint(&endpoint);
     Err(failure)
 }

@@ -233,11 +233,14 @@ dependencies = [
 name = "bugsee-monitor"
 version = "0.1.0"
 dependencies = [
+ "bugsee-core",
  "bugsee-evidence",
  "bugsee-native-api",
  "getrandom 0.4.4",
  "libc",
+ "serde_json",
  "windows-sys 0.61.2",
+ "zip 9.9.0",
 ]
 
 [[package]]

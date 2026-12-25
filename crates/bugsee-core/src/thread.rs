@@ -103,7 +103,7 @@ mod tests {
     /// Files that may start a plain thread, each named explicitly (no directory or
     /// crate wildcard). This file is the helper itself; `server.rs` of the monitor
     /// crate is the monitor process's side of the endpoint: its connection threads
-    /// run in the separate monitor process, which by contract (the host calls
+    /// and its wind-down watchdog run in the separate monitor process, which by contract (the host calls
     /// `run_if_monitor` first in `main`, or starts the separate binary) never
     /// installs crash handlers or starts an SDK session, so they are not SDK
     /// threads. The contract is documented, not enforced here: keep only

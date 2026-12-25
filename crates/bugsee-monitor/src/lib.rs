@@ -18,7 +18,10 @@
 //!   per-dump size cap with its over-cap behaviour, and the [`NoopEngine`] that
 //!   writes nothing;
 //! * [`platform`]: which targets can run a monitor at all. Every other target
-//!   compiles as an unsupported stub.
+//!   compiles as an unsupported stub;
+//! * [`handshake`]: the monitor's side of the handshake with next-launch recovery:
+//!   the session lock, the progress counter, the dump published under the dump claim,
+//!   and the done marker written last;
 //!
 //! * [`spawn`]: starting the monitor and holding its process handle: the
 //!   child-side contract (clean signal state, no stray descriptors, the null
@@ -47,6 +50,7 @@
 
 pub mod budget;
 pub mod engine;
+pub mod handshake;
 pub mod host;
 mod ipc;
 pub mod link;
@@ -71,10 +75,14 @@ pub use engine::{
     run_capped, CappedFile, DumpDest, DumpOutcome, DumpRequest, DumpSizeCap, EngineError,
     NoProgress, NoopEngine, OopEngine, Progress, DEFAULT_DUMP_SIZE_CAP,
 };
+pub use handshake::{DumpResult, EngineHandler, OpenError, Session, WriteError};
 pub use host::{MonitorHost, StartError, Tick};
 pub use link::{Link, LinkOptions, MonitorSink};
 pub use platform::{support, Support};
-pub use role::{run_if_monitor, run_monitor_executable, Role, Token, ROLE_ARG, ROLE_ENV};
+pub use role::{
+    run_if_monitor, run_if_monitor_with_engine, run_monitor_executable, Role, Token, ROLE_ARG,
+    ROLE_ENV,
+};
 pub use spawn::{
     spawn_monitor, ExitStatus, LaunchModel, MonitorProcess, SpawnError, SpawnOptions, SpawnPath,
     DEFAULT_HANDSHAKE_DEADLINE,

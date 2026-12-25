@@ -55,6 +55,23 @@ const MAX_DRAIN: usize = 64;
 /// The most a reply may take to send.
 const REPLY_DEADLINE: Duration = Duration::from_secs(2);
 
+/// What the monitor does with the one fatal record it accepts.
+///
+/// It runs on the connection's thread, outside every lock of the hub, while the host
+/// waits for the acknowledgement: it may take as long as a dump takes, and what it
+/// returns is the acknowledgement. A panic in it is the implementation's to catch.
+///
+/// The host does not wait for ever: it gives up after its acknowledgement timeout
+/// (two seconds by default, three at most) and carries on with its in-process
+/// evidence, so a dump that takes longer loses its acknowledgement, not its files
+/// (the monitor finishes and publishes regardless, and recovery waits for it). An
+/// engine is expected to suspend the faulting process for the dump (the dump
+/// engines to come will), so that carrying on costs nothing.
+pub trait CrashHandler: Send + Sync {
+    /// Handle the record of the host's fatal fault and say what became of it.
+    fn handle(&self, record: &CrashRecord) -> AckStatus;
+}
+
 /// What the monitor learned from the host.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Observed {
@@ -86,6 +103,7 @@ pub(crate) struct Hub {
     host_pid: u32,
     state: Mutex<Observed>,
     open: Mutex<[bool; 2]>,
+    handler: Option<Arc<dyn CrashHandler>>,
 }
 
 /// The result of the first message.
@@ -96,8 +114,19 @@ pub(crate) enum Admit {
 }
 
 impl Hub {
+    #[cfg(test)]
     pub(crate) fn new(session: &str, token: &str, host_pid: u32) -> Hub {
+        Hub::with_handler(session, token, host_pid, None)
+    }
+
+    pub(crate) fn with_handler(
+        session: &str,
+        token: &str,
+        host_pid: u32,
+        handler: Option<Arc<dyn CrashHandler>>,
+    ) -> Hub {
         Hub {
+            handler,
             session: session.to_owned(),
             token: token.to_owned(),
             host_pid,
@@ -137,9 +166,9 @@ impl Hub {
 
     /// Handle one message of an admitted connection. `Err` ends the connection.
     pub(crate) fn on_message(&self, channel: Channel, msg: Message) -> Result<Option<Message>, ()> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match (channel, msg) {
             (Channel::Context, Message::Heartbeat(h)) => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 // A heartbeat from another pid, or one that does not advance, is
                 // noise, not a reason to drop the connection.
                 let newer = st.last_heartbeat.is_none_or(|l| h.seq > l.seq);
@@ -151,20 +180,29 @@ impl Hub {
             }
             (Channel::Context, Message::Goodbye { pid }) => {
                 if pid == self.host_pid {
-                    st.goodbye = true;
+                    self.state.lock().unwrap_or_else(|e| e.into_inner()).goodbye = true;
                 }
                 Ok(None)
             }
             (Channel::Crash, Message::Crash(rec)) => {
-                let status = if rec.pid != self.host_pid || st.crash.is_some() {
+                let accepted = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     // A forked child that kept the descriptor, or a second record:
                     // refused, and the host's own marker stands.
-                    AckStatus::Rejected
-                } else {
-                    st.crash = Some(rec);
-                    // No engine yet: the record is kept and the host is told no dump
+                    let ok = rec.pid == self.host_pid && st.crash.is_none();
+                    if ok {
+                        st.crash = Some(rec);
+                    }
+                    ok
+                };
+                // The dump runs with no lock held: heartbeats and the observer
+                // must not wait for it.
+                let status = match (accepted, &self.handler) {
+                    (false, _) => AckStatus::Rejected,
+                    (true, Some(h)) => h.handle(&rec),
+                    // No handler: the record is kept and the host is told no dump
                     // was made, so it falls back to its in-process evidence.
-                    AckStatus::NoDump
+                    (true, None) => AckStatus::NoDump,
                 };
                 Ok(Some(Message::Ack(Ack {
                     fault_seq: rec.fault_seq,
@@ -195,11 +233,28 @@ impl Server {
         host_pid: u32,
         endpoint: &std::path::Path,
     ) -> io::Result<Server> {
+        Server::bind_with(session, token, host_pid, endpoint, None)
+    }
+
+    /// [`bind`](Self::bind) with the handler that takes the fatal record. Without
+    /// one the record is kept and acknowledged as "no dump".
+    pub fn bind_with(
+        session: &str,
+        token: &crate::role::Token,
+        host_pid: u32,
+        endpoint: &std::path::Path,
+        handler: Option<Arc<dyn CrashHandler>>,
+    ) -> io::Result<Server> {
         let listener = sys::bind(endpoint)?;
         Ok(Server {
             listener: Some(listener),
             path: endpoint.to_owned(),
-            hub: Arc::new(Hub::new(session, token.as_str(), host_pid)),
+            hub: Arc::new(Hub::with_handler(
+                session,
+                token.as_str(),
+                host_pid,
+                handler,
+            )),
         })
     }
 
@@ -210,7 +265,19 @@ impl Server {
 
     /// Serve until `host_gone` says so (or a goodbye was followed by the grace
     /// period), then stop every connection and return what was learned.
-    pub fn run(&self, mut host_gone: impl FnMut() -> bool) -> Observed {
+    pub fn run(&self, host_gone: impl FnMut() -> bool) -> Observed {
+        self.run_then(host_gone, || {})
+    }
+
+    /// As [`Server::run`], calling `on_stop` once the loop has decided to end, for
+    /// whatever reason (the host is gone, or it said goodbye), before the
+    /// connection threads are joined: a thread wedged in the engine would keep
+    /// the join from returning.
+    pub fn run_then(
+        &self,
+        mut host_gone: impl FnMut() -> bool,
+        on_stop: impl FnOnce(),
+    ) -> Observed {
         let Some(listener) = self.listener.as_ref() else {
             return self.hub.observed();
         };
@@ -277,11 +344,36 @@ impl Server {
             }
         }
         stop.store(true, Ordering::Release);
+        on_stop();
         for h in threads {
             let _ = h.join();
         }
         self.hub.observed()
     }
+}
+
+/// Start the wind-down watchdog of `serve`: once the server has decided to stop (the host is gone, or the goodbye grace has passed), it ends the
+/// process if `session`'s progress counter stands still or the ceiling passes (see
+/// `role::watch_wind_down`). Lives here because this file is the one place of the
+/// crate that starts plain threads, all of them in the monitor process, which never
+/// installs crash handlers (the allow-list of the thread lint in the core crate
+/// names this file, not the crate), and it is specific on purpose: it cannot become
+/// a general way to start a thread in the host.
+pub(crate) fn spawn_wind_down_watchdog(session: Arc<crate::handshake::Session>) {
+    let _ = thread::Builder::new()
+        .name("bugsee-monitor-deadline".into())
+        .spawn(move || {
+            crate::role::watch_wind_down(
+                || session.counter(),
+                crate::role::WIND_DOWN_STALL,
+                crate::role::WIND_DOWN_CEILING,
+                Duration::from_millis(500),
+            );
+            // Not `exit`: its handlers and loader work can wait on the very thread
+            // that is wedged. The endpoint of this monitor stays behind (the next
+            // bind sweeps it on Unix); the kernel releases the lock and the claim.
+            sys::terminate_now(crate::role::EXIT_FAILED);
+        });
 }
 
 impl Drop for Server {
@@ -435,6 +527,42 @@ mod tests {
             sp: 0,
             time_ms: 0,
         }
+    }
+
+    /// Counts the records it is given.
+    struct Counting(std::sync::atomic::AtomicUsize);
+    impl CrashHandler for Counting {
+        fn handle(&self, _: &CrashRecord) -> AckStatus {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            AckStatus::Dumped
+        }
+    }
+
+    #[test]
+    fn only_the_hosts_first_record_reaches_the_handler() {
+        let handler = Arc::new(Counting(AtomicUsize::new(0)));
+        let hub = Hub::with_handler(S, T, 100, Some(handler.clone()));
+        let status = |m: Result<Option<Message>, ()>| match m {
+            Ok(Some(Message::Ack(a))) => a.status,
+            other => panic!("{other:?}"),
+        };
+        // A forked child that kept the descriptor declares its own pid: refused, and
+        // nothing is written for it.
+        assert_eq!(
+            status(hub.on_message(Channel::Crash, Message::Crash(rec(101)))),
+            AckStatus::Rejected
+        );
+        assert_eq!(handler.0.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            status(hub.on_message(Channel::Crash, Message::Crash(rec(100)))),
+            AckStatus::Dumped,
+            "the handler's answer is the acknowledgement"
+        );
+        assert_eq!(
+            status(hub.on_message(Channel::Crash, Message::Crash(rec(100)))),
+            AckStatus::Rejected
+        );
+        assert_eq!(handler.0.load(Ordering::SeqCst), 1);
     }
 
     #[test]

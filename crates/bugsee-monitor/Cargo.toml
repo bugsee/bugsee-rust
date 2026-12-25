@@ -53,3 +53,15 @@ harness = false
 name = "priority"
 path = "tests/priority.rs"
 harness = false
+
+# The handshake tests run a real monitor against recovery's own code, so they need
+# `bugsee-core`: the one place this crate depends on it, and only for tests.
+[[test]]
+name = "handshake"
+path = "tests/handshake.rs"
+harness = false
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+bugsee-core = { workspace = true }
+serde_json = { workspace = true }
+zip = { version = "9.8", default-features = false, features = ["zstd"] }

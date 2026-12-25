@@ -491,7 +491,7 @@ pub(crate) fn read_token_frame(env: &RoleEnv) -> Option<Vec<u8>> {
     if pipe_available(h)? == 0 {
         return None;
     }
-    let mut buf = vec![0u8; 512];
+    let mut buf = vec![0u8; crate::role::FRAME_MAX + 256];
     let mut got = 0u32;
     // SAFETY: valid buffer and out-pointer; data is waiting so this cannot block.
     let ok = unsafe { ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, &mut got, null_mut()) };
@@ -517,6 +517,16 @@ pub(crate) fn signal_ready(env: &RoleEnv) -> io::Result<()> {
     // SAFETY: the handle this process was given for this purpose.
     unsafe { CloseHandle(h) };
     r
+}
+
+/// End this process at once, without the loader-lock work of `ExitProcess`, which
+/// a wedged thread of the process may block.
+pub(crate) fn terminate_now(code: i32) -> ! {
+    // SAFETY: the pseudo-handle of the current process, and no pointers.
+    unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    // Not reached: the process is gone. Should the call fail, stop in a way no
+    // handler can intercept.
+    std::process::abort()
 }
 
 /// The monitor runs at normal priority, whatever class the host has. A child
