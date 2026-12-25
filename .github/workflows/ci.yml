@@ -73,6 +73,13 @@ jobs:
       - name: Lint with the out-of-process feature
         run: cargo clippy -p bugsee -p bugsee-monitor --features bugsee/out-of-process --all-targets -- -D warnings
 
+      # Lints only see the code the active cfg selects, and so only the active
+      # features: the other combinations run on Linux in the `features` job, but
+      # Windows-only code needs its own pass without the default features.
+      - name: Lint without the default features
+        if: matrix.os == 'windows-latest'
+        run: cargo clippy -p bugsee --no-default-features --all-targets -- -D warnings
+
       # Shipped builds are optimised, and the handler's stack footprint is what
       # decides whether a small alternate stack is enough; debug needs about twice
       # as much. Run the signal-handler suite in release too.
@@ -104,6 +111,28 @@ jobs:
       - name: Check C header / exported symbols
         if: matrix.os == 'ubuntu-latest'
         run: scripts/ffi-header.sh check
+
+  # Feature-gated code is only compiled by the default build above, so a lint or a
+  # test that needs a feature (or its absence) would go unnoticed. One Linux job
+  # covers the combinations; scripts/check-features.sh holds the list.
+  features:
+    name: feature combinations (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: features
+
+      - name: Lint and test feature combinations
+        run: scripts/check-features.sh
 
   # Licences, bans and sources of everything that ships in a host binary (policy
   # in deny.toml). Blocking: these only change when the dependency graph does.

@@ -2,13 +2,14 @@
 # Runs, on a developer's Mac, everything CI used to run on hosted macOS runners.
 #
 #   scripts/ci-macos.sh                     all sections
-#   scripts/ci-macos.sh --quick             skip release builds and the desktop sample
+#   scripts/ci-macos.sh --quick             skip release builds, the desktop sample and the feature tests
 #   scripts/ci-macos.sh --section <name>    one section: workspace | private-api | ios | sample
 #                                           (repeatable)
 #   scripts/ci-macos.sh --help
 #
 # Mapping (job / step -> section / step below):
-#   ci.yml  test (macos-latest)           -> workspace: fmt, build, test, native-release, clippy
+#   ci.yml  test (macos-latest)           -> workspace: fmt, build, test, native-release, clippy, features
+#                                            (the features step mirrors the ubuntu-only `features` job)
 #   ci.yml  macos-no-private-api          -> private-api: build, imports
 #   ci.yml  ios (both targets)            -> ios: clippy + staticlib build per target
 #   desktop-sample.yml (macos-latest)     -> sample: build, test, clippy
@@ -151,6 +152,12 @@ if want workspace; then
     skip workspace/native-release quick
   fi
   step workspace/clippy cargo clippy --workspace --all-targets -- -D warnings
+  # ci.yml `features` job: non-default feature combinations of the facade.
+  if [ "$quick" = 0 ]; then
+    step workspace/features scripts/check-features.sh
+  else
+    step workspace/features scripts/check-features.sh --lint
+  fi
 fi
 
 # --- private-api: ci.yml `macos-no-private-api` job --------------------------

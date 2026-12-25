@@ -28,6 +28,7 @@ use bugsee::core::layout;
 #[cfg(feature = "native")]
 use bugsee::core::layout::GenerationId;
 use bugsee::core::transport::{Transport, TransportError};
+#[cfg(feature = "native")]
 use bugsee::core::MockTransport;
 use bugsee::{Bugsee, LaunchOptions, LogLevel};
 use serde_json::Value;

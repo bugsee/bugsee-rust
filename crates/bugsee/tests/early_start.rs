@@ -839,14 +839,15 @@ fn a_chdir_between_the_early_start_and_the_launch_keeps_the_adoption() {
 }
 
 /// Whether the calling thread has an alternate signal stack.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "panic"))]
 fn has_alt_stack() -> bool {
     let mut old: libc::stack_t = unsafe { std::mem::zeroed() };
     assert_eq!(unsafe { libc::sigaltstack(std::ptr::null(), &mut old) }, 0);
     old.ss_flags & libc::SS_DISABLE == 0
 }
 
-#[cfg(unix)]
+// `spawn_guarded` is part of the `panic` feature.
+#[cfg(all(unix, feature = "panic"))]
 #[test]
 fn a_thread_started_in_the_early_window_is_prepared_for_stack_overflow() {
     let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
