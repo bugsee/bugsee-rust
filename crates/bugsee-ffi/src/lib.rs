@@ -137,6 +137,9 @@ pub const BUGSEE_DUMP_LEVEL_STACKS: i32 = 2;
 pub const BUGSEE_CRASH_BACKEND_IN_PROCESS: i32 = 1;
 /// Result of `bugsee_crash_backend`: the in-process handler and a monitor process.
 pub const BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS: i32 = 2;
+/// Result of `bugsee_crash_backend`: no native crash handler is installed (native
+/// capture is off for this launch, or could not be installed).
+pub const BUGSEE_CRASH_BACKEND_NONE: i32 = 3;
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
@@ -917,7 +920,9 @@ pub unsafe extern "C" fn bugsee_options_set_end_early_at_exit(
 /// `BUGSEE_MONITOR` environment variable; never on `PATH`, and never in the current
 /// directory unless a relative path you gave is read against it. Not found, or any failure to start it, means the in-process handler
 /// alone (`SEPARATE_BINARY` logs that once; `AUTO` says nothing); `bugsee_launch*`
-/// does not fail for it. `bugsee_crash_backend` says which one a launch got. With a
+/// does not fail for it. The executable runs with the host's permissions and before
+/// it can say which version it is: install it where only your installer can write,
+/// as for the library itself. `bugsee_crash_backend` says which one a launch got. With a
 /// monitor, `bugsee_launch*` waits for it to start: normally a few tens of
 /// milliseconds, at worst about seven seconds (nine if a monitor that fails resists
 /// being ended) before it gives up and runs in-process. The crash handler is
@@ -1034,11 +1039,13 @@ pub unsafe extern "C" fn bugsee_options_set_dump_size_cap(
 }
 
 /// Which crash handler the launch runs, written to `*out_backend` as
-/// `BUGSEE_CRASH_BACKEND_IN_PROCESS` or `BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS`
-/// (the in-process handler is installed in both; the second also has a monitor
-/// process, which may have died since: crashes are then recorded by the
-/// in-process handler alone). `NOT_LAUNCHED` (and `*out_backend` = 0) before
-/// launch. Unknown values must be treated as in-process.
+/// `BUGSEE_CRASH_BACKEND_IN_PROCESS`, `BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS` or
+/// `BUGSEE_CRASH_BACKEND_NONE` (the in-process handler is installed in the first
+/// two; the second also has a monitor process, which may have died since: crashes
+/// are then recorded by the in-process handler alone; the third has no native
+/// handler at all, and `bugsee_crash_backend_reason` says why). `NOT_LAUNCHED`
+/// (and `*out_backend` = 0) before launch. Unknown values must be treated as "not
+/// out-of-process".
 ///
 /// # Safety
 /// `out_backend` must be a valid pointer to a writable `int32_t` (NULL is
@@ -1056,6 +1063,7 @@ pub unsafe extern "C" fn bugsee_crash_backend(out_backend: *mut i32) -> BugseeSt
         unsafe {
             *out_backend = match status.backend {
                 bugsee::CrashBackend::OutOfProcess => BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS,
+                bugsee::CrashBackend::NotInstalled => BUGSEE_CRASH_BACKEND_NONE,
                 _ => BUGSEE_CRASH_BACKEND_IN_PROCESS,
             }
         };
@@ -1106,11 +1114,61 @@ pub unsafe extern "C" fn bugsee_crash_backend_reason(buf: *mut c_char, cap: usiz
     bytes.len()
 }
 
-/// The directory of the loaded library (or of the executable, when the SDK is
-/// linked statically), where a packager puts `bugsee-monitor`.
+/// Whether `addr` lies in the main program rather than in a shared library. glibc
+/// and musl tell a statically linked host's code only by the name the process was
+/// started with (`argv[0]`), which whoever started it chose, so the loader's answer
+/// is not used for it: the first object `dl_iterate_phdr` reports, the one with no
+/// name, is the main program.
+#[cfg(all(feature = "out-of-process", target_os = "linux"))]
+fn address_is_in_main_program(addr: usize) -> bool {
+    struct Search {
+        addr: usize,
+        in_main: bool,
+    }
+    unsafe extern "C" fn visit(
+        info: *mut libc::dl_phdr_info,
+        _size: libc::size_t,
+        data: *mut libc::c_void,
+    ) -> libc::c_int {
+        // SAFETY: the loader passes a valid `dl_phdr_info` and our own `Search`.
+        let (info, search) = unsafe { (&*info, &mut *(data as *mut Search)) };
+        for i in 0..info.dlpi_phnum as usize {
+            // SAFETY: `i` is below the number of program headers the loader reports.
+            let ph = unsafe { &*info.dlpi_phdr.add(i) };
+            if ph.p_type != libc::PT_LOAD {
+                continue;
+            }
+            let start = (info.dlpi_addr as usize).wrapping_add(ph.p_vaddr as usize);
+            if search.addr >= start && search.addr - start < ph.p_memsz as usize {
+                // SAFETY: `dlpi_name` is a NUL-terminated string (or NULL).
+                search.in_main = info.dlpi_name.is_null() || unsafe { *info.dlpi_name } == 0;
+                return 1;
+            }
+        }
+        0
+    }
+    let mut search = Search {
+        addr,
+        in_main: false,
+    };
+    // SAFETY: the callback only reads what the loader passes and writes `search`.
+    unsafe {
+        libc::dl_iterate_phdr(Some(visit), (&mut search as *mut Search).cast());
+    }
+    search.in_main
+}
+
+/// The directory of the loaded library, where a packager puts `bugsee-monitor`.
+/// `None` when this code is in the main program (the host's own directory is
+/// looked at anyway), when the loader reports a relative name, or when it names
+/// no existing file.
 #[cfg(all(feature = "out-of-process", unix))]
 fn library_dir() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
+    #[cfg(target_os = "linux")]
+    if address_is_in_main_program(library_dir as *const () as usize) {
+        return None;
+    }
     // SAFETY: `dladdr` reads the address of a function of this library and fills
     // a plain struct; `dli_fname` is a NUL-terminated string owned by the loader,
     // copied before anything else runs.
@@ -1125,10 +1183,9 @@ fn library_dir() -> Option<PathBuf> {
     let path = PathBuf::from(path);
     // A relative name (the loader reports the name it was given) is read against
     // the current directory, which is not to be trusted.
-    // A statically linked host on glibc is told the name the process was started
-    // with (its `argv[0]`), which whoever started it chose: it is used only when
-    // it names a file that exists. Nothing is made of it beyond that; the
-    // executable's own directory is looked at next in any case.
+    // Where the loader still reports a name it was not given by a shared object
+    // (a statically linked host elsewhere than Linux's glibc and musl), it is used
+    // only when it names a file that exists.
     (path.is_absolute() && path.is_file()).then(|| path.parent().map(PathBuf::from))?
 }
 
@@ -2215,17 +2272,31 @@ mod tests {
     #[cfg(feature = "out-of-process")]
     #[test]
     fn the_default_monitor_directory_is_where_this_code_was_loaded_from() {
-        // A C host that sets no path gets the directory of the library; in a test
-        // binary that is the binary's own directory, which holds the test itself.
-        let dir = library_dir().expect("a directory");
-        assert!(dir.is_absolute(), "{dir:?}");
-        let exe = std::env::current_exe().unwrap();
-        assert_eq!(
-            dir.canonicalize().unwrap(),
-            exe.parent().unwrap().canonicalize().unwrap()
-        );
-        // The plain entry points carry it into the options too.
-        assert_eq!(plain_options("t").__monitor_dir(), Some(dir.as_path()));
+        // A C host that sets no path gets the directory of the library. In a test
+        // binary the code is in the main program: on Linux that is told apart from
+        // a shared library and gives no directory (the host's own is looked at
+        // anyway); elsewhere the loader reports the binary's real path.
+        #[cfg(target_os = "linux")]
+        {
+            assert!(address_is_in_main_program(
+                the_default_monitor_directory_is_where_this_code_was_loaded_from as *const ()
+                    as usize
+            ));
+            assert_eq!(library_dir(), None);
+            assert_eq!(plain_options("t").__monitor_dir(), None);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let dir = library_dir().expect("a directory");
+            assert!(dir.is_absolute(), "{dir:?}");
+            let exe = std::env::current_exe().unwrap();
+            assert_eq!(
+                dir.canonicalize().unwrap(),
+                exe.parent().unwrap().canonicalize().unwrap()
+            );
+            // The plain entry points carry it into the options too.
+            assert_eq!(plain_options("t").__monitor_dir(), Some(dir.as_path()));
+        }
     }
 
     #[test]
@@ -2366,9 +2437,10 @@ mod tests {
         assert_eq!(
             [
                 BUGSEE_CRASH_BACKEND_IN_PROCESS,
-                BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS
+                BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS,
+                BUGSEE_CRASH_BACKEND_NONE
             ],
-            [1, 2]
+            [1, 2, 3]
         );
         // `bugsee_crash_backend` before launch.
         let mut backend = 77;

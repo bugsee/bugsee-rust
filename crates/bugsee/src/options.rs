@@ -598,7 +598,9 @@ impl LaunchOptions {
     /// Never on `PATH`, and never in the current directory unless a relative path
     /// you give is read against it. It must be the
     /// executable of the same SDK version as the library: another version refuses
-    /// to start and the SDK runs in-process.
+    /// to start and the SDK runs in-process. It is run before it can say which
+    /// version it is, with the host's permissions: put it where only your
+    /// installer can write, as for the library itself.
     pub fn monitor_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.monitor_path = Some(path.into());
         self

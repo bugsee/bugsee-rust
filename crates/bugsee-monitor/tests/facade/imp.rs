@@ -192,6 +192,10 @@ fn child_options(dir: &str) -> LaunchOptions {
         Ok("inprocess") => o.monitor_mode(MonitorMode::InProcess),
         Ok("binary") => o.monitor_mode(MonitorMode::SeparateBinary),
         Ok("auto") => o,
+        // Native capture off: no handler, so no backend to speak of.
+        Ok("nosignals") => o
+            .crash_signals(bugsee::CrashSignals::NONE)
+            .monitor_mode(MonitorMode::InProcess),
         // Auto as the engine step will make it: with a real engine.
         Ok("auto_engine") => o.__monitor_auto_without_engine(true),
         Ok("auto_engine_off") => o
@@ -402,6 +406,8 @@ fn run_child(kind: &str) -> ! {
             // SAFETY: a plain fork; the child sleeps and is killed by the parent.
             let child = unsafe {
                 let pid = libc::fork();
+                // A failed fork must not reach `kill(-1, ...)` below.
+                assert!(pid >= 0, "fork failed");
                 if pid == 0 {
                     libc::sleep(60);
                     libc::_exit(0);
@@ -430,6 +436,7 @@ fn run_child(kind: &str) -> ! {
             // SAFETY: the standard fork-and-wait; the child ends with `_exit` or a fault.
             unsafe {
                 let pid = libc::fork();
+                assert!(pid >= 0, "fork failed");
                 if pid == 0 {
                     say_status("CHILD");
                     mark_fault();
@@ -853,6 +860,20 @@ fn a_crash_while_the_monitor_is_starting_is_reported() -> Result<(), String> {
     expect_one_native_segv(&run.dir)
 }
 
+fn a_launch_without_native_capture_says_so() -> Result<(), String> {
+    let run = host("nosignals", "clean", "nosignals", "none", &[]);
+    expect(run.out.status.success(), || {
+        format!("{}\n{}", run.stdout(), run.stderr())
+    })?;
+    expect(
+        run.field("LAUNCHED", "backend").as_deref() == Some("NotInstalled"),
+        || run.stdout(),
+    )?;
+    expect(run.reason("LAUNCHED").contains("not installed"), || {
+        run.stdout()
+    })
+}
+
 fn auto_is_in_process_until_an_engine_exists() -> Result<(), String> {
     // The helper is right there and Auto still starts nothing: it would add a
     // process and no crash data.
@@ -1145,6 +1166,10 @@ pub fn run_parent() -> ! {
     report(
         "a_stop_after_the_monitor_died_ends_the_restarted_one",
         a_stop_after_the_monitor_died_ends_the_restarted_one(),
+    );
+    report(
+        "a_launch_without_native_capture_says_so",
+        a_launch_without_native_capture_says_so(),
     );
     report(
         "a_crash_while_the_monitor_is_starting_is_reported",

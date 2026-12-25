@@ -210,6 +210,12 @@
 #define BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS 2
 
 /*
+ Result of `bugsee_crash_backend`: no native crash handler is installed (native
+ capture is off for this launch, or could not be installed).
+ */
+#define BUGSEE_CRASH_BACKEND_NONE 3
+
+/*
  Result of an FFI call. Callers must treat any value they do not know as an
  error: new codes may be added without an ABI version bump.
  */
@@ -584,7 +590,9 @@ BugseeStatus bugsee_options_set_end_early_at_exit(BugseeOptions *options, int32_
  `BUGSEE_MONITOR` environment variable; never on `PATH`, and never in the current
  directory unless a relative path you gave is read against it. Not found, or any failure to start it, means the in-process handler
  alone (`SEPARATE_BINARY` logs that once; `AUTO` says nothing); `bugsee_launch*`
- does not fail for it. `bugsee_crash_backend` says which one a launch got. With a
+ does not fail for it. The executable runs with the host's permissions and before
+ it can say which version it is: install it where only your installer can write,
+ as for the library itself. `bugsee_crash_backend` says which one a launch got. With a
  monitor, `bugsee_launch*` waits for it to start: normally a few tens of
  milliseconds, at worst about seven seconds (nine if a monitor that fails resists
  being ended) before it gives up and runs in-process. The crash handler is
@@ -652,11 +660,13 @@ BugseeStatus bugsee_options_set_dump_size_cap(BugseeOptions *options, uint64_t b
 
 /*
  Which crash handler the launch runs, written to `*out_backend` as
- `BUGSEE_CRASH_BACKEND_IN_PROCESS` or `BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS`
- (the in-process handler is installed in both; the second also has a monitor
- process, which may have died since: crashes are then recorded by the
- in-process handler alone). `NOT_LAUNCHED` (and `*out_backend` = 0) before
- launch. Unknown values must be treated as in-process.
+ `BUGSEE_CRASH_BACKEND_IN_PROCESS`, `BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS` or
+ `BUGSEE_CRASH_BACKEND_NONE` (the in-process handler is installed in the first
+ two; the second also has a monitor process, which may have died since: crashes
+ are then recorded by the in-process handler alone; the third has no native
+ handler at all, and `bugsee_crash_backend_reason` says why). `NOT_LAUNCHED`
+ (and `*out_backend` = 0) before launch. Unknown values must be treated as "not
+ out-of-process".
 
  # Safety
  `out_backend` must be a valid pointer to a writable `int32_t` (NULL is

@@ -804,7 +804,7 @@ impl Bugsee {
             }
         }
         Some(CrashBackendStatus {
-            backend: CrashBackend::InProcess,
+            backend: CrashBackend::NotInstalled,
             monitor_pid: None,
             fallback_reason: Some("native crash capture is not installed".to_string()),
         })

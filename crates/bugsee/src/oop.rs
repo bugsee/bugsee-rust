@@ -35,6 +35,11 @@ pub enum CrashBackend {
     InProcess,
     /// The in-process handler plus a monitor process that this launch started.
     OutOfProcess,
+    /// No native crash handler is installed: native capture is off for this launch
+    /// (no crash kinds apply on this platform, or there is no data directory to
+    /// write a marker to), or it could not be installed. Panics and handled errors
+    /// are still reported; [`CrashBackendStatus::fallback_reason`] says why.
+    NotInstalled,
 }
 
 /// The crash handler a launch ended up with, and why.
@@ -325,13 +330,33 @@ pub(super) mod on {
             let host = host.clone();
             let stop = stop.clone();
             bugsee_core::thread::spawn_sdk_thread("bugsee-monitor", move || tick_loop(&host, &stop))
-                .ok()
+        };
+        let ticker = match ticker {
+            Ok(t) => t,
+            Err(e) => {
+                // Nothing would restart the monitor or send it a heartbeat: not a
+                // monitor to rely on. It is ended (a guard made only to do that,
+                // with no thread to stop) and the handler stands alone.
+                drop(MonitorGuard {
+                    host: Some(host),
+                    stop: None,
+                    ticker: None,
+                    owner_pid: std::process::id(),
+                });
+                return (
+                    None,
+                    Some(say(
+                        p.mode,
+                        format!("could not start the thread that keeps the monitor: {e}"),
+                    )),
+                );
+            }
         };
         (
             Some(MonitorGuard {
                 host: Some(host),
                 stop: Some(stop),
-                ticker,
+                ticker: Some(ticker),
                 owner_pid: std::process::id(),
             }),
             None,
