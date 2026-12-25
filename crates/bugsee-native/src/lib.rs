@@ -5479,6 +5479,8 @@ mod imp {
                     generation = GEN.fetch_add(1, Ordering::AcqRel) + 1;
                     HEADER_PATH.store(path, Ordering::Release);
                     OWNER.store(generation, Ordering::Release);
+                    // The report the window protected is replaced: it protects nothing.
+                    FATAL_ENDED.store(0, Ordering::Release);
                 }
                 WRITING.store(0, Ordering::Release);
                 generation
@@ -5576,6 +5578,13 @@ mod imp {
                             unsafe { libc::unlink(tmp.as_ptr() as *const libc::c_char) };
                         }
                     }
+                }
+                // The first fault may have been decided fatal meanwhile (that does not
+                // take the latch): its complete report is not truncated.
+                if !swapped && report_is_complete() {
+                    watchdog.disarm();
+                    WRITING.store(0, Ordering::Release);
+                    return;
                 }
                 if !swapped {
                     // SAFETY: as above.

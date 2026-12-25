@@ -960,7 +960,8 @@ mod second_fault_support {
         bugsee_native::tap_primary_sink_for_test(std::sync::Arc::new(Hold));
     }
 
-    /// Wait (bounded) until `flag` is set.
+    /// Wait (bounded) until `flag` is set; a wait that runs out ends the child with a
+    /// code of its own, so a test cannot pass without the interaction it is about.
     pub(crate) fn wait_for(flag: &std::sync::atomic::AtomicBool) {
         let ts = libc::timespec {
             tv_sec: 0,
@@ -973,6 +974,8 @@ mod second_fault_support {
             // SAFETY: async-signal-safe.
             unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
         }
+        // SAFETY: async-signal-safe.
+        unsafe { libc::_exit(78) };
     }
 
     /// A host handler that lets the second thread fault while the first is inside it,
