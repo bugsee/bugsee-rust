@@ -931,15 +931,15 @@ mod imp {
                 a_clock_change_cannot_make_a_working_monitor_look_stalled,
             ),
         ];
+        tests.push((
+            "a_session_collected_mid_dump_gets_nothing_back",
+            a_session_collected_mid_dump_gets_nothing_back,
+        ));
         #[cfg(unix)]
         {
             tests.push((
                 "a_stopped_monitor_is_given_up_on",
                 a_stopped_monitor_is_given_up_on,
-            ));
-            tests.push((
-                "a_session_collected_mid_dump_gets_nothing_back",
-                a_session_collected_mid_dump_gets_nothing_back,
             ));
             tests.push((
                 "a_fork_child_causes_no_monitor_writes",
