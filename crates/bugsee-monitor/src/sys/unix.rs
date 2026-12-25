@@ -277,7 +277,11 @@ unsafe fn child_setup(p: &ChildPlan, raw: bool) -> Result<(), ()> {
 ///
 /// Not covered: a fork from another thread while this monitor is being started
 /// (the descriptor is recorded when the spawn returns, and the sink the hook runs
-/// is not published before then), or while a restarted monitor replaces an old one.
+/// is not published before then), while a restarted monitor replaces an old one,
+/// and for the rest of a monitor's life when two hosts' monitors overlap (a
+/// relaunch whose old keeping thread restarts its monitor after the new one began:
+/// the later spawn's descriptor is the one recorded, and it is cleared when that
+/// monitor ends).
 /// A child made in such a window keeps that monitor's write end until it exits: a
 /// clean stop then waits out the grace and ends the monitor by force, and a host
 /// that dies leaves it to its re-parenting check. Nothing is lost.

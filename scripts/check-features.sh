@@ -32,8 +32,11 @@ for f in "${lint_sets[@]}"; do
   cargo clippy -p bugsee --no-default-features --features "$f" --all-targets -- -D warnings
 done
 
-# The C API with the monitor compiled in (its default build is the workspace job).
-echo "=== clippy: bugsee-ffi --features out-of-process"
+# The C API as shipped (no monitor) and with it compiled in. The workspace job turns
+# the feature on for both crates through the monitor's own dev-dependencies, so
+# neither default build is linted there.
+echo "=== clippy: bugsee-ffi (default) and with out-of-process"
+cargo clippy -p bugsee-ffi --all-targets -- -D warnings
 cargo clippy -p bugsee-ffi --features out-of-process --all-targets -- -D warnings
 
 # Their dev-dependency on `bugsee` has the defaults on and cargo merges it into the
@@ -57,6 +60,8 @@ done
 # The default library (what is shipped) has no monitor: its setters say UNSUPPORTED.
 # Workspace runs unify the monitor tests' features into every crate, so it is run
 # on its own here.
+echo "=== test: bugsee (default features, which the workspace job no longer covers alone)"
+cargo test -p bugsee --lib
 echo "=== test: bugsee-ffi (default features) and with out-of-process"
 cargo test -p bugsee-ffi --lib
 cargo test -p bugsee-ffi --features out-of-process --lib

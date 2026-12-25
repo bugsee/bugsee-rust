@@ -35,7 +35,7 @@ pub const HELLO_DEADLINE: Duration = Duration::from_secs(2);
 /// How often the accept loop looks at its own stop conditions (the host is gone, or
 /// said goodbye): a clean stop of the host waits for this at most once, so it is also
 /// what a short-lived host pays at exit.
-const POLL: Duration = Duration::from_millis(50);
+const POLL: Duration = Duration::from_millis(100);
 /// How often an idle connection's thread looks at its stop conditions. Longer than
 /// [`POLL`] (an idle monitor should wake little, and a connection that ends does so
 /// by its peer closing, not by this), and the accept loop's wake is what a stop

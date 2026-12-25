@@ -1109,8 +1109,11 @@ fn library_dir() -> Option<PathBuf> {
     let path = PathBuf::from(path);
     // A relative name (the loader reports the name it was given) is read against
     // the current directory, which is not to be trusted.
-    path.is_absolute()
-        .then(|| path.parent().map(PathBuf::from))?
+    // A statically linked host on glibc is told the name the process was started
+    // with (its `argv[0]`), which whoever started it chose: it is used only when
+    // it names a file that exists. Nothing is made of it beyond that; the
+    // executable's own directory is looked at next in any case.
+    (path.is_absolute() && path.is_file()).then(|| path.parent().map(PathBuf::from))?
 }
 
 /// A target with neither: nowhere to look.

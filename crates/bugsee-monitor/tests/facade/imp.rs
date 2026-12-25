@@ -269,6 +269,9 @@ fn mark_fault() {
 
 fn run_child(kind: &str) -> ! {
     let dir = std::env::var(ENV_DIR).unwrap();
+    // An early start first: the launch that follows takes it over.
+    let _early = (kind == "early_then_launch")
+        .then(|| Bugsee::start_early(&child_options(&dir)).expect("start early"));
     let launch_began = Instant::now();
     let guard = if std::env::var_os(ENV_VIA_C).is_some() {
         c_launch(&dir);
@@ -312,6 +315,29 @@ fn run_child(kind: &str) -> ! {
             };
             println!("RESPAWNED first={first} second={second}");
             // The restarted monitor serves a crash like the first one did.
+            std::thread::sleep(Duration::from_millis(300));
+            mark_fault();
+            fault_null();
+        }
+        "relaunch" | "early_then_launch" => {
+            let first = monitor_pid;
+            let _second_guard = if kind == "relaunch" {
+                // A second launch while the first runs: the first one's handler
+                // and monitor are replaced (on Windows the handler is taken out
+                // just before the install).
+                Some(Bugsee::launch_with(child_options(&dir)).expect("relaunch"))
+            } else {
+                None
+            };
+            say_status("RELAUNCHED");
+            let now = Bugsee::crash_backend().and_then(|s| s.monitor_pid);
+            let end = Instant::now() + Duration::from_secs(10);
+            if let Some(first) = first.filter(|f| Some(*f) != now) {
+                while proc_::alive(first) && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                println!("FIRST_ALIVE={}", proc_::alive(first));
+            }
             std::thread::sleep(Duration::from_millis(300));
             mark_fault();
             fault_null();
@@ -887,6 +913,31 @@ fn a_stop_after_the_monitor_died_ends_the_restarted_one() -> Result<(), String> 
     })
 }
 
+fn a_relaunch_replaces_the_monitor_and_still_reports_a_crash() -> Result<(), String> {
+    for kind in ["relaunch", "early_then_launch"] {
+        let run = host(kind, kind, "binary", "bin", &[]);
+        died_of_a_signal_or_fault(&run)?;
+        expect(
+            run.field("RELAUNCHED", "backend").as_deref() == Some("OutOfProcess"),
+            || format!("{kind}: {}", run.stdout()),
+        )?;
+        let second = run.monitor_pid("RELAUNCHED").ok_or("no monitor after")?;
+        if kind == "relaunch" {
+            let first = run.monitor_pid("LAUNCHED").ok_or("no first monitor")?;
+            expect(first != second, || {
+                format!("the same monitor served both: {first}")
+            })?;
+            expect(run.stdout().contains("FIRST_ALIVE=false"), || {
+                format!("the first monitor was left running: {}", run.stdout())
+            })?;
+        }
+        gone(second)?;
+        let_the_start_window_pass();
+        expect_one_native_segv(&run.dir)?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn a_lingering_fork_child_does_not_hold_the_monitor() -> Result<(), String> {
     let run = host("fork-lingering", "fork_lingering", "binary", "bin", &[]);
@@ -899,7 +950,7 @@ fn a_lingering_fork_child_does_not_hold_the_monitor() -> Result<(), String> {
         .field("STOP_MS", "STOP_MS")
         .and_then(|p| p.parse().ok())
         .ok_or("no stop time")?;
-    // The goodbye alone ends the monitor, in about a tenth of a second; waiting out
+    // The goodbye alone ends the monitor, in well under a second; waiting out
     // its grace and killing it would take over a second.
     expect(stop_ms < 900, || format!("the stop took {stop_ms} ms"))?;
     expect(run.stdout().contains("DONE_AFTER_STOP=true"), || {
@@ -1048,6 +1099,10 @@ pub fn run_parent() -> ! {
     report(
         "a_stop_after_the_monitor_died_ends_the_restarted_one",
         a_stop_after_the_monitor_died_ends_the_restarted_one(),
+    );
+    report(
+        "a_relaunch_replaces_the_monitor_and_still_reports_a_crash",
+        a_relaunch_replaces_the_monitor_and_still_reports_a_crash(),
     );
     #[cfg(unix)]
     report(

@@ -710,7 +710,13 @@ impl Bugsee {
                         CrashBackend::InProcess
                     },
                     monitor_pid: pid,
-                    fallback_reason: armed.reason.clone(),
+                    // A copy of the parent's guard in a fork child is not the
+                    // child's monitor: say what the child has instead.
+                    fallback_reason: if armed.monitor.is_some() && monitor.is_none() {
+                        Some("a forked child uses the in-process handler only".to_string())
+                    } else {
+                        armed.reason.clone()
+                    },
                 });
             }
         }
@@ -773,8 +779,8 @@ impl Bugsee {
     /// rather than lost. The uploader does not gate the marker: an upload in
     /// flight (an HTTP call can outlast the 2 s) is abandoned and its report
     /// re-sent next launch. With an out-of-process monitor running, `stop` also
-    /// says goodbye to it and waits for it to end: normally about a tenth of a
-    /// second, at most about 3 s more (see [`MonitorMode`](crate::MonitorMode)).
+    /// says goodbye to it and waits for it to end: normally well under a
+    /// quarter of a second, at most about 3 s more (see [`MonitorMode`](crate::MonitorMode)).
     /// It is not async-signal-safe and must not be called from a signal
     /// handler (use [`Bugsee::install_termination_flush`]). In a `fork` child
     /// it acts on that child's own recorder.
