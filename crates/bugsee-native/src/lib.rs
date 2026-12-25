@@ -3208,15 +3208,26 @@ mod imp {
     /// executable's name are built after it returns.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn snapshot_modules() -> Vec<(usize, usize, String, String)> {
+        snapshot_modules_checked().0
+    }
+
+    /// `snapshot_modules`, and whether the list is complete. It is not when the
+    /// loader's set kept outgrowing the storage for every one of the bounded
+    /// walks, which takes more than `WALK_SLACK` libraries loading between each
+    /// pair of walks: the list then holds the first modules the last walk met.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn snapshot_modules_checked() -> (Vec<(usize, usize, String, String)>, bool) {
         snapshot_modules_reserving(count_modules() + WALK_SLACK)
     }
 
-    /// `snapshot_modules` starting from `reserve` slots; a set that does not fit
-    /// (or that grows between two walks) is walked again with room for what the
-    /// last walk saw, up to `WALK_ATTEMPTS` walks, then the last walk stands (a
-    /// module past it is left out, as one past a full table is).
+    /// `snapshot_modules_checked` starting from `reserve` slots; a set that does
+    /// not fit (or that grows between two walks) is walked again with room for
+    /// what the last walk saw, up to `WALK_ATTEMPTS` walks. If the last one still
+    /// overflowed, it stands, marked incomplete.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn snapshot_modules_reserving(mut reserve: usize) -> Vec<(usize, usize, String, String)> {
+    fn snapshot_modules_reserving(
+        mut reserve: usize,
+    ) -> (Vec<(usize, usize, String, String)>, bool) {
         let mut walk = Walk {
             out: Vec::new(),
             seen: 0,
@@ -3230,8 +3241,10 @@ mod imp {
             }
             reserve = walk.seen + WALK_SLACK;
         }
+        let complete = walk.seen <= walk.out.capacity();
         let mut exe_name: Option<String> = None;
-        walk.out
+        let list = walk
+            .out
             .iter()
             .map(|m| {
                 let code_id = hex_lower(&m.id[..m.id_len as usize]);
@@ -3256,7 +3269,8 @@ mod imp {
                 };
                 (m.base, m.extent, code_id, name)
             })
-            .collect()
+            .collect();
+        (list, complete)
     }
 
     // ---------------------------------------------------------------------------
@@ -3793,7 +3807,9 @@ mod imp {
         /// which a thread inside a library constructor holds), and applied only if
         /// no other writer changed the table meanwhile; otherwise it is read again.
         /// `live` is checked under the table's lock too: a poller that was stopped
-        /// meanwhile must not refill a table that `stop` just emptied.
+        /// meanwhile must not refill a table that `stop` just emptied. A list the
+        /// walks could not complete (see `snapshot_modules_checked`) is not applied,
+        /// and the state is not recorded, so the next call reads again.
         fn sync(live: impl Fn() -> bool) {
             for _ in 0..8 {
                 if !live() {
@@ -3804,7 +3820,13 @@ mod imp {
                 if SEEN.load(Ordering::Acquire) == now {
                     return;
                 }
-                let list = snapshot_modules();
+                let (list, complete) = snapshot_modules_checked();
+                if !complete {
+                    // The loader's set outgrew every walk: applying the list would
+                    // drop what it missed, and recording the state would stop the
+                    // next poll from trying again.
+                    continue;
+                }
                 if crate::modules::apply_if_unchanged(generation, &list, &live).is_some() {
                     SEEN.store(now, Ordering::Release);
                     return;
@@ -6599,7 +6621,8 @@ mod imp {
             // A zero reserve overflows whatever the process holds (a static
             // executable lists only itself).
             for reserve in [0, full.len() / 2] {
-                let got = snapshot_modules_reserving(reserve);
+                let (got, complete) = snapshot_modules_reserving(reserve);
+                assert!(complete, "reserve {reserve}");
                 assert_eq!(got.len(), full.len(), "reserve {reserve}");
                 assert_eq!(got, full, "reserve {reserve}");
             }
