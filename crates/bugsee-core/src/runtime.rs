@@ -25,7 +25,7 @@
 //!   under back-pressure) so a burst or a stalled worker cannot grow RSS without
 //!   limit.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -3284,7 +3284,7 @@ fn drain_disk(
             // durable retry cap.
             count_failure: true,
         };
-        let Some(claim) = delivery.claim(uploads, &mut in_progress) else {
+        let Turn::Send(claim) = delivery.claim(uploads, &mut in_progress) else {
             continue;
         };
         let Ok((request_json, retry, next_attempt)) = queue::load(&report) else {
@@ -3297,6 +3297,24 @@ fn drain_disk(
         delivery.send(claim, request_json, retry, uploads);
     }
     attempted
+}
+
+/// What [`Delivery::claim`] found.
+enum Turn {
+    /// The report is to be sent now.
+    Send(Option<crate::claim::Claim>),
+    /// Nothing to send: somebody else has it, or its upload is over.
+    Over,
+    /// The same, and the storage refused the link of that upload.
+    Refused,
+}
+
+/// How a flush goes on with a report that it has sent.
+struct Sent {
+    /// How long to leave it alone, see [`flush_pause`].
+    pause: Duration,
+    /// Whether the last upload had a link that was just made, not a kept one.
+    new_link: bool,
 }
 
 /// One pass over one queued report.
@@ -3320,13 +3338,9 @@ struct Delivery<'a> {
 impl Delivery<'_> {
     /// Claim the report if it is to be sent now. One whose upload went on without us
     /// is settled here, once its outcome is known.
-    fn claim(
-        &self,
-        uploads: &mut Uploads,
-        in_progress: &mut InProgress,
-    ) -> Option<Option<crate::claim::Claim>> {
+    fn claim(&self, uploads: &mut Uploads, in_progress: &mut InProgress) -> Turn {
         match uploads.next(self.report, &*self.shared.transport, in_progress) {
-            Next::Send(claim) => return Some(claim),
+            Next::Send(claim) => return Turn::Send(claim),
             // `Taken`: another process sharing the queue may be delivering this one.
             Next::Wait | Next::Taken => {}
             Next::Settle(_claim, outcome) => {
@@ -3335,6 +3349,7 @@ impl Delivery<'_> {
                 if outcome.is_err() {
                     queue::clear_uploading(self.report);
                 }
+                let refused = matches!(outcome, Err(TransportError::LinkExpired));
                 let mut link = queue::link(self.report);
                 if !matches!(outcome, Ok(()) | Err(TransportError::Transient(_))) {
                     link.endpoint = None;
@@ -3349,9 +3364,12 @@ impl Delivery<'_> {
                     ..*self
                 };
                 settled.settle(outcome, link, &request_json.unwrap_or_default(), retry);
+                if refused {
+                    return Turn::Refused;
+                }
             }
         }
-        None
+        Turn::Over
     }
 
     /// Deliver the loaded report. An upload that goes on without us is settled by
@@ -3363,11 +3381,12 @@ impl Delivery<'_> {
         request_json: Vec<u8>,
         retry: u32,
         uploads: &mut Uploads,
-    ) -> Duration {
+    ) -> Sent {
         let (shared, report) = (self.shared, self.report);
         let name = queue::bundle_name(report);
         let mut link = queue::link(report);
-        let mut put = false;
+        let kept_link = link.endpoint.is_some();
+        let mut puts = 0;
         let result = transport::deliver(
             &*shared.transport,
             &shared.app_token,
@@ -3379,17 +3398,21 @@ impl Delivery<'_> {
             // Kept before the PUT: if the process dies in it, the next launch goes on
             // with this issue, and asks first who is uploading the bundle.
             &mut |link| {
-                put = true;
+                puts += 1;
                 queue::set_link(report, link);
                 queue::set_uploading(report);
                 // Whatever is there is about an earlier upload of this bundle.
                 crate::uploads::forget(&name);
             },
         );
-        let pause = flush_pause(&result, put, retry, self.backoff_base);
+        let sent = Sent {
+            pause: flush_pause(&result, puts > 0, retry, self.backoff_base),
+            // A kept link has the first upload.
+            new_link: puts > usize::from(kept_link),
+        };
         if let Ok(Upload::Started) = result {
             uploads.started(report, claim);
-            return pause;
+            return sent;
         }
         // The answer counts, not what the transport may have posted besides.
         crate::uploads::forget(&name);
@@ -3397,7 +3420,7 @@ impl Delivery<'_> {
             queue::clear_uploading(report);
         }
         self.settle(result.map(|_| ()), link, &request_json, retry);
-        pause
+        sent
     }
 
     /// Update the report's durable retry/backoff state (or remove it) per the outcome
@@ -3621,13 +3644,16 @@ fn flush_pause<T>(
     backoff_base: Duration,
 ) -> Duration {
     match result {
-        Err(TransportError::LinkExpired) => {
-            let backoff = backoff_delay(retry + 1, backoff_base) as u64;
-            Duration::from_millis(backoff).max(FLUSH_PAUSE)
-        }
+        Err(TransportError::LinkExpired) => refused_pause(retry, backoff_base),
         _ if put => FLUSH_PAUSE,
         _ => Duration::ZERO,
     }
+}
+
+/// How long a flush asks for no other link after the storage refused a new one.
+fn refused_pause(retry: u32, backoff_base: Duration) -> Duration {
+    let backoff = backoff_delay(retry + 1, backoff_base) as u64;
+    Duration::from_millis(backoff).max(FLUSH_PAUSE)
 }
 
 /// Drain until the queue is empty or `deadline` elapses, ignoring backoff so a
@@ -3647,6 +3673,10 @@ fn drain_until_empty(
     let start = Instant::now();
     // Until when reports that had their turn are left alone, see `flush_pause`.
     let mut paused: HashMap<PathBuf, Instant> = HashMap::new();
+    // The reports that this flush sent with a new link. If the storage refuses it only
+    // after `Upload::Started`, the backoff applies as well; a kept link that is refused
+    // is renewed without it.
+    let mut new_links: HashSet<PathBuf> = HashSet::new();
     loop {
         if shared.stopping.load(Ordering::SeqCst) {
             return false; // stop wins; what is queued stays queued
@@ -3679,8 +3709,16 @@ fn drain_until_empty(
                 };
                 // One that a peer delivers, or that is being uploaded without us, is
                 // waited out by the loop.
-                let Some(claim) = delivery.claim(uploads, &mut in_progress) else {
-                    continue;
+                let claim = match delivery.claim(uploads, &mut in_progress) {
+                    Turn::Send(claim) => claim,
+                    Turn::Over => continue,
+                    Turn::Refused => {
+                        if new_links.contains(&report.bundle) {
+                            let pause = refused_pause(queue::retry_count(&report), backoff_base);
+                            paused.insert(report.bundle.clone(), Instant::now() + pause);
+                        }
+                        continue;
+                    }
                 };
                 if shared.stopping.load(Ordering::SeqCst) {
                     return false; // checked after the claim so no upload starts
@@ -3692,8 +3730,11 @@ fn drain_until_empty(
                 let Ok((request_json, retry, _next)) = queue::load(&report) else {
                     continue;
                 };
-                let pause = delivery.send(claim, request_json, retry, uploads);
-                paused.insert(report.bundle.clone(), Instant::now() + pause);
+                let sent = delivery.send(claim, request_json, retry, uploads);
+                paused.insert(report.bundle.clone(), Instant::now() + sent.pause);
+                if sent.new_link {
+                    new_links.insert(report.bundle.clone());
+                }
                 if start.elapsed() >= deadline || shared.stopping.load(Ordering::SeqCst) {
                     break 'dirs;
                 }

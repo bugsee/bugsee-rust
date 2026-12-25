@@ -383,12 +383,14 @@ enum Way {
     Busy,
     /// The storage refuses every link. The server gives no ids.
     Refused,
+    /// The same, but the host takes the bundle and tells it afterwards.
+    RefusedLater,
     /// The host takes it, and at that moment another process has the other report taken.
     WithPeer,
 }
 
 struct Odd {
-    way: Way,
+    way: Mutex<Way>,
     ids: bool,
     calls: Mutex<Vec<String>>,
     listed: Mutex<Vec<String>>,
@@ -397,7 +399,7 @@ struct Odd {
 impl Odd {
     fn new(way: Way, ids: bool) -> Arc<Self> {
         Arc::new(Odd {
-            way,
+            way: Mutex::new(way),
             ids,
             calls: Mutex::default(),
             listed: Mutex::default(),
@@ -455,7 +457,7 @@ impl Transport for Odd {
     fn upload_file(&self, _: &str, bundle: &Path) -> Result<Upload, TransportError> {
         self.calls.lock().unwrap().push("put".into());
         let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_string();
-        match self.way {
+        match *self.way.lock().unwrap() {
             Way::Offline => {
                 let offline = TransportError::Transient("offline".into());
                 uploads::finished(&name(bundle), Err(offline));
@@ -463,6 +465,10 @@ impl Transport for Odd {
             }
             Way::Busy => Err(TransportError::Transient("http 503".into())),
             Way::Refused => Err(TransportError::LinkExpired),
+            Way::RefusedLater => {
+                uploads::finished(&name(bundle), Err(TransportError::LinkExpired));
+                Ok(Upload::Started)
+            }
             Way::WithPeer => {
                 let data_dir = bundle.parent().unwrap().parent().unwrap();
                 for other in queue::list_pending(data_dir) {
@@ -495,15 +501,18 @@ fn an_offline_flush_does_not_use_up_the_attempts() {
 
 #[test]
 fn a_refused_new_link_is_not_asked_for_again_and_again() {
-    let (dir, host) = (TempDir::new(), Odd::new(Way::Refused, true));
-    let recorder = Recorder::launch(RecorderConfig::new(&dir.0, "TOKEN"), host.clone()).unwrap();
-    recorder.report(manual_upload_meta(), None);
-    // Longer than the pause between two attempts of a flush.
-    assert!(!recorder.flush(Duration::from_millis(2500)));
-    assert_eq!(host.count("create"), 1);
-    assert_eq!(host.count("renew"), 1, "the next one waits for the backoff");
-    assert_eq!(host.count("put"), 2);
-    assert!(dir.queued().bundle.exists(), "kept for later");
+    for way in [Way::Refused, Way::RefusedLater] {
+        let (dir, host) = (TempDir::new(), Odd::new(way, true));
+        let recorder =
+            Recorder::launch(RecorderConfig::new(&dir.0, "TOKEN"), host.clone()).unwrap();
+        recorder.report(manual_upload_meta(), None);
+        // Longer than the pause between two attempts of a flush.
+        assert!(!recorder.flush(Duration::from_millis(2500)));
+        assert_eq!(host.count("create"), 1);
+        assert_eq!(host.count("renew"), 1, "the next one waits for the backoff");
+        assert_eq!(host.count("put"), 2);
+        assert!(dir.queued().bundle.exists(), "kept for later");
+    }
 
     // Without ids each attempt would be a new issue.
     let (dir, host) = (TempDir::new(), Odd::new(Way::Refused, false));
@@ -512,6 +521,21 @@ fn a_refused_new_link_is_not_asked_for_again_and_again() {
     recorder.flush(Duration::from_millis(400));
     assert_eq!(host.count("create"), 1);
     assert!(dir.is_empty());
+}
+
+#[test]
+fn a_flush_renews_a_kept_link_that_is_refused_later() {
+    let (dir, host) = (TempDir::new(), Odd::new(Way::Busy, true));
+    let recorder = Recorder::launch(RecorderConfig::new(&dir.0, "TOKEN"), host.clone()).unwrap();
+    recorder.report(manual_upload_meta(), None);
+    assert!(!recorder.flush(Duration::from_millis(400)));
+    let puts = host.count("put");
+
+    *host.way.lock().unwrap() = Way::RefusedLater;
+    assert!(!recorder.flush(Duration::from_millis(3500)));
+    assert_eq!(host.count("create"), 1);
+    assert_eq!(host.count("renew"), 1, "at once for the old link only");
+    assert_eq!(host.count("put"), puts + 2);
 }
 
 #[test]
