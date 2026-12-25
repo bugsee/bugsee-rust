@@ -3738,7 +3738,7 @@ mod imp {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     mod track {
-        use super::snapshot_modules;
+        use super::snapshot_modules_checked;
         use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
         use std::time::Duration;
 
