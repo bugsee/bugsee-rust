@@ -379,6 +379,8 @@ fn an_expired_link_does_not_make_a_second_issue() {
 enum Way {
     /// The host waits for it and says that there was no answer.
     Offline,
+    /// The storage is busy, and the host waits for its answer.
+    Busy,
     /// The storage refuses every link. The server gives no ids.
     Refused,
     /// The host takes it, and at that moment another process has the other report taken.
@@ -447,7 +449,8 @@ impl Transport for Odd {
         })
     }
     fn upload_bundle(&self, _: &str, _: &[u8]) -> Result<(), TransportError> {
-        unreachable!("the bundle is on the disk")
+        self.calls.lock().unwrap().push("put".into());
+        Err(TransportError::Transient("http 503".into()))
     }
     fn upload_file(&self, _: &str, bundle: &Path) -> Result<Upload, TransportError> {
         self.calls.lock().unwrap().push("put".into());
@@ -458,6 +461,7 @@ impl Transport for Odd {
                 uploads::finished(&name(bundle), Err(offline));
                 Ok(Upload::Started)
             }
+            Way::Busy => Err(TransportError::Transient("http 503".into())),
             Way::Refused => Err(TransportError::LinkExpired),
             Way::WithPeer => {
                 let data_dir = bundle.parent().unwrap().parent().unwrap();
@@ -567,11 +571,27 @@ fn short_flushes_do_not_use_up_the_attempts_of_uploads_that_fail_later() {
 
 #[test]
 fn a_flush_tries_again_after_a_moment() {
-    let (dir, host) = (TempDir::new(), Odd::new(Way::Offline, true));
-    let recorder = Recorder::launch(RecorderConfig::new(&dir.0, "TOKEN"), host.clone()).unwrap();
+    for way in [Way::Offline, Way::Busy] {
+        let (dir, host) = (TempDir::new(), Odd::new(way, true));
+        let recorder =
+            Recorder::launch(RecorderConfig::new(&dir.0, "TOKEN"), host.clone()).unwrap();
+        recorder.report(manual_upload_meta(), None);
+        assert!(!recorder.flush(Duration::from_millis(2500)));
+        let puts = host.count("put");
+        assert!((2..=5).contains(&puts), "{puts}");
+        assert_eq!(host.count("create"), 1);
+    }
+}
+
+#[test]
+fn a_flush_without_a_disk_tries_again_after_a_moment_too() {
+    let (dir, host) = (TempDir::new(), Odd::new(Way::Busy, true));
+    let mut config = RecorderConfig::new(&dir.0, "TOKEN");
+    config.memory_only = Some("test".into());
+    let recorder = Recorder::launch(config, host.clone()).unwrap();
     recorder.report(manual_upload_meta(), None);
-    let before = host.count("put");
     assert!(!recorder.flush(Duration::from_millis(2500)));
-    let puts = host.count("put") - before;
-    assert!((2..=4).contains(&puts), "{puts}");
+    let puts = host.count("put");
+    assert!((2..=5).contains(&puts), "{puts}");
+    assert_eq!(host.count("create"), 1);
 }

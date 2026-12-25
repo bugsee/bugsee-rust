@@ -97,9 +97,9 @@ struct MemReport {
     /// What a failed attempt has learned, so a retry goes on from there instead of
     /// minting a duplicate issue (mirrors the disk queue).
     link: IssueLink,
-    /// The storage refused a link that was just made. Another one is asked for only once
-    /// the backoff is over, also by a forced drain.
-    refused: bool,
+    /// A forced drain, which does not wait for the backoff, leaves the entry alone until
+    /// then: see [`FLUSH_PAUSE`].
+    paused_until_ms: i64,
 }
 
 /// A callback run on every report before delivery. Mutate the metadata in place;
@@ -2797,7 +2797,7 @@ fn hold_in_memory(shared: &Shared, report: AssembledReport) {
                 retry: 0,
                 next_attempt_ms: 0,
                 link: IssueLink::default(),
-                refused: false,
+                paused_until_ms: 0,
             });
             false
         }
@@ -3300,9 +3300,8 @@ impl Delivery<'_> {
 
     /// Deliver the loaded report. An upload that goes on without us is settled by
     /// [`claim`](Self::claim) in a later pass. Returns whether trying again at once, as
-    /// a forced flush does, makes sense if the report is still there. When the bundle was
-    /// given away, or the storage refused a link that was just made, the flush waits for
-    /// [`FLUSH_PAUSE`] first.
+    /// a forced flush does, makes sense if the report is still there. Once the
+    /// upload was begun, the flush waits for [`FLUSH_PAUSE`] first.
     fn send(
         &self,
         claim: Option<crate::claim::Claim>,
@@ -3313,6 +3312,7 @@ impl Delivery<'_> {
         let (shared, report) = (self.shared, self.report);
         let name = queue::bundle_name(report);
         let mut link = queue::link(report);
+        let mut put = false;
         let result = transport::deliver(
             &*shared.transport,
             &shared.app_token,
@@ -3324,6 +3324,7 @@ impl Delivery<'_> {
             // Kept before the PUT: if the process dies in it, the next launch goes on
             // with this issue, and asks first who is uploading the bundle.
             &mut |link| {
+                put = true;
                 queue::set_link(report, link);
                 queue::set_uploading(report);
                 // Whatever is there is about an earlier upload of this bundle.
@@ -3339,9 +3340,8 @@ impl Delivery<'_> {
         if result.is_err() {
             queue::clear_uploading(report);
         }
-        let refused = matches!(result, Err(TransportError::LinkExpired));
         self.settle(result.map(|_| ()), link, &request_json, retry);
-        !refused
+        !put
     }
 
     /// Update the report's durable retry/backoff state (or remove it) per the outcome
@@ -3452,7 +3452,15 @@ fn drain_memory(
             .mem_queue
             .lock()
             .iter()
-            .find(|m| !tried.contains(&m.id) && ((force && !m.refused) || now >= m.next_attempt_ms))
+            .find(|m| {
+                !tried.contains(&m.id)
+                    && now
+                        >= if force {
+                            m.paused_until_ms
+                        } else {
+                            m.next_attempt_ms
+                        }
+            })
             .map(|m| (m.id, m.report.clone(), m.link.clone()));
         let Some((id, report, mut link)) = next else {
             break;
@@ -3460,6 +3468,7 @@ fn drain_memory(
         tried.push(id);
         attempted = true;
 
+        let mut put = false;
         let result = transport::deliver(
             &*shared.transport,
             &shared.app_token,
@@ -3468,7 +3477,7 @@ fn drain_memory(
             &report.request_json,
             Bundle::Memory(&report.zip),
             &mut link,
-            &mut |_| (),
+            &mut |_| put = true,
         );
 
         let refused = matches!(result, Err(TransportError::LinkExpired));
@@ -3490,9 +3499,12 @@ fn drain_memory(
             ) => {
                 let item = &mut queue[pos];
                 item.link = link;
-                item.refused = refused;
                 if refused {
+                    // Another link is asked for only once the backoff is over.
                     item.next_attempt_ms = now + backoff_delay(item.retry + 1, backoff_base);
+                    item.paused_until_ms = item.next_attempt_ms;
+                } else if put {
+                    item.paused_until_ms = epoch_ms() + FLUSH_PAUSE.as_millis() as i64;
                 }
                 if count_failure {
                     item.retry += 1;
@@ -3538,8 +3550,8 @@ fn backoff_delay(retry: u32, base: Duration) -> i64 {
     ms as i64
 }
 
-/// How long a flush leaves a report alone whose upload it has given to the host, or whose
-/// new link was refused.
+/// How long a flush leaves a report alone whose upload was begun and is not done: the
+/// whole bundle would go over the line again, or a new link be asked for.
 const FLUSH_PAUSE: Duration = Duration::from_secs(1);
 
 /// Drain until the queue is empty or `deadline` elapses, ignoring backoff so a

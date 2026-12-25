@@ -87,7 +87,7 @@ impl HttpTransport {
     }
 
     /// POST `body` to the API and return the `result` of the answer.
-    fn post(&self, path: &str, body: &Value) -> Result<Value, TransportError> {
+    fn post(&self, path: &str, body: &Value, renewing: bool) -> Result<Value, TransportError> {
         let body =
             serde_json::to_vec(body).map_err(|e| TransportError::Permanent(e.to_string()))?;
         let response = self
@@ -102,13 +102,13 @@ impl HttpTransport {
                 body: &body,
             })
             .map_err(TransportError::Transient)?;
-        check_status(&response)?;
+        check_status(&response, renewing)?;
         let mut answer: Value = serde_json::from_slice(&response.body)
             .map_err(|e| TransportError::Transient(e.to_string()))?;
         // The load-bearing one: an application error (e.g. a validation failure on some
         // environment field) arrives as HTTP 200 + `ok:false`. Without this the report
         // is dropped with the server's explanation discarded.
-        check_envelope(&answer)?;
+        check_envelope(&answer, renewing)?;
         Ok(answer
             .get_mut("result")
             .map(Value::take)
@@ -136,6 +136,7 @@ impl HttpTransport {
         let result = self.post(
             &format!("/issues?app_token={app_token}"),
             &Value::Object(body),
+            renew.is_some(),
         )?;
         let field = |name: &str| {
             let text = result.get(name)?.as_str()?;
@@ -172,13 +173,15 @@ fn app_error_parts(v: &Value) -> (Option<i64>, Option<String>) {
 ///
 /// The message is carried into the error rather than dropped: a rejected report
 /// is deleted from the queue (`runtime.rs`, "Duplicate / permanent — abandon the
-/// report"), so whatever the server said here is the only account of why.
-fn map_app_error(v: &Value) -> TransportError {
+/// report"), so whatever the server said here is the only account of why. That is also
+/// why an issue is only `renewing` said to be gone: elsewhere there is no issue to make
+/// again, and the codes are an error like any other.
+fn map_app_error(v: &Value, renewing: bool) -> TransportError {
     let (code, message) = app_error_parts(v);
     match code {
         Some(12003) => TransportError::DuplicateDropped,
         Some(12004) => TransportError::TooManySimilar { signatures: vec![] },
-        Some(12001 | 13001) => TransportError::IssueGone,
+        Some(12001 | 13001) if renewing => TransportError::IssueGone,
         _ => TransportError::Permanent(match (code, message) {
             (Some(c), Some(m)) => format!("server error {c}: {m}"),
             (Some(c), None) => format!("server error {c}"),
@@ -189,15 +192,15 @@ fn map_app_error(v: &Value) -> TransportError {
 }
 
 /// `Err` when the body carries `ok:false`, whatever the HTTP status was.
-fn check_envelope(v: &Value) -> Result<(), TransportError> {
+fn check_envelope(v: &Value, renewing: bool) -> Result<(), TransportError> {
     if v.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
-        return Err(map_app_error(v));
+        return Err(map_app_error(v, renewing));
     }
     Ok(())
 }
 
 /// `Ok` for 2xx/3xx or the matching [`TransportError`] for 4xx/5xx.
-fn check_status(response: &HttpResponse) -> Result<(), TransportError> {
+fn check_status(response: &HttpResponse, renewing: bool) -> Result<(), TransportError> {
     let code = response.status;
     if code < 400 {
         return Ok(());
@@ -215,21 +218,23 @@ fn check_status(response: &HttpResponse) -> Result<(), TransportError> {
         (401, _) => TransportError::SessionExpired,
         (_, Some(12003)) => TransportError::DuplicateDropped,
         (_, Some(12004)) => TransportError::TooManySimilar { signatures: vec![] },
-        (_, Some(12001 | 13001)) => TransportError::IssueGone,
+        (_, Some(12001 | 13001)) if renewing => TransportError::IssueGone,
         (429, _) | (500..=599, _) => TransportError::Transient(detail),
         _ => TransportError::Permanent(detail),
     })
 }
 
-/// What the storage's answer to a PUT means. A refusal is no verdict about the report:
-/// the storage has its own reasons, a slow connection (400) among them.
+/// What the storage's answer to a PUT means. What may pass is tried again, with the same
+/// URL: 400 is among that, the storage's word for a connection that was too slow. The
+/// other refusals (too large, no such place) would be the same every time.
 pub(crate) fn upload_outcome(status: u16) -> Result<(), TransportError> {
+    let detail = format!("http {status} from the storage");
     match status {
         200..=399 => Ok(()),
         401 | 403 => Err(TransportError::LinkExpired),
-        _ => Err(TransportError::Transient(format!(
-            "http {status} from the storage"
-        ))),
+        400 | 408 | 429 => Err(TransportError::Transient(detail)),
+        402..=499 | 501 => Err(TransportError::Permanent(detail)),
+        _ => Err(TransportError::Transient(detail)),
     }
 }
 
@@ -241,7 +246,7 @@ impl Transport for HttpTransport {
     ) -> Result<String, TransportError> {
         let env: Value = serde_json::from_slice(environment_json).unwrap_or(Value::Null);
         let body = serde_json::json!({ "app_token": app_token, "environment": env });
-        self.post("/sessions", &body)?
+        self.post("/sessions", &body, false)?
             .get("access_token")
             .and_then(Value::as_str)
             .map(str::to_string)

@@ -307,7 +307,7 @@ That last case previously produced **no report whatsoever** — the SDK shut dow
 **3-step delivery** (`https://api.bugsee.com/v2`, overridable; `x-client-type: rust`):
 1. `POST /v2/sessions` — `{app_token, environment}` → `access_token`.
 2. `POST /v2/issues?app_token=…` — body = `app_token + access_token + request.json` → `result.endpoint` (presigned URL).
-3. `PUT <presigned>` — raw ZIP bytes, `Content-Length`, no auth header. Success → delete bundle + cached URL. `401`/`403` → the URL has expired: step 2 again with `uploadDataRenew: {issueId, recordingId}`, which gives a new URL for the same issue. Any other answer is retried: it is the storage's, not a verdict about the report.
+3. `PUT <presigned>` — raw ZIP bytes, `Content-Length`, no auth header. Success → delete bundle + cached URL. `401`/`403` → the URL has expired: step 2 again with `uploadDataRenew: {issueId, recordingId}`, which gives a new URL for the same issue. What may pass (no answer, `400`, `408`, `429`, 5xx but `501`) is retried with the same URL, within a `flush` at most once a second. Any other refusal ends the report: it would be the same the next time.
 
 **Layers:** `Transport` (the three steps; replaced by tests) ← `HttpTransport` (the API above) ← `HttpClient` (one request; ureq by default, feature `net`, or the host's: `LaunchOptions::with_http_client`, `bugsee_options_set_network`). A bundle in the queue is given to the client by path, never read into memory.
 

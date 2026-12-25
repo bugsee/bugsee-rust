@@ -456,6 +456,19 @@ fn a_bundle_goes_from_the_disk_and_the_answer_decides_about_the_link() {
             "503 Slow Down",
             "Err(Transient(\"http 503 from the storage\"))",
         ),
+        // It would be the same the next time.
+        (
+            "413 Payload Too Large",
+            "Err(Permanent(\"http 413 from the storage\"))",
+        ),
+        (
+            "404 Not Found",
+            "Err(Permanent(\"http 404 from the storage\"))",
+        ),
+        (
+            "501 Not Implemented",
+            "Err(Permanent(\"http 501 from the storage\"))",
+        ),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/put", listener.local_addr().unwrap());
@@ -516,4 +529,32 @@ fn a_stored_bundle_counts_even_if_the_answer_is_cut_short() {
     let result = HttpTransport::new(None).upload_bundle(&url, b"zip");
     handle.join().unwrap();
     assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn the_codes_of_a_missing_issue_keep_their_message_where_no_issue_is_renewed() {
+    for (status, expected) in [
+        ("200 OK", "server error 12001: no such app"),
+        (
+            "400 Bad Request",
+            "http 400: server error 12001: no such app",
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = serve(listener, 2, move |_| {
+            let body = br#"{"ok":false,"error":{"code":12001,"message":"no such app"}}"#;
+            http_response(status, body)
+        });
+        let transport = HttpTransport::new(Some(base));
+        let issue = transport.create_issue_with_id("APP", Some("ACCESS"), b"{}");
+        let session = transport.register_session("APP", b"{}");
+        handle.join().unwrap();
+        for error in [issue.unwrap_err(), session.unwrap_err()] {
+            assert!(
+                matches!(&error, TransportError::Permanent(text) if text == expected),
+                "{error:?}"
+            );
+        }
+    }
 }
