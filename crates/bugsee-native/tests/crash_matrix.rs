@@ -256,13 +256,21 @@ fn run_as_child_if_requested() {
             // inside the host's handler, so the first fault's header is on disk
             // before a thread that has no stack to pivot to can end the process.
             let mut hs: Vec<_> = (0..RING_SLOTS_PLUS_TWO - 2).map(|_| spawn()).collect();
+            let mut full = false;
             for _ in 0..4000 {
                 if HOST_ARRIVED.load(std::sync::atomic::Ordering::Acquire)
                     >= RING_SLOTS_PLUS_TWO - 2
                 {
+                    full = true;
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            // Said only when the ring's worth really is inside the host's handler: the
+            // test must not take an early `_exit(77)` of a handler that gave up
+            // waiting for the rest for the case it is about.
+            if full {
+                println!("RING_FULL");
             }
             hs.extend((0..2).map(|_| spawn()));
             for h in hs {
@@ -1337,6 +1345,12 @@ mod small_altstack {
         let output = spawn_child("segv_small_altstack_exhausted", &marker);
         let written = std::fs::read_to_string(&marker).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("RING_FULL"),
+            "the ring was never filled, so nothing was exhausted: {:?} {:?}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        );
         // The threads past the ring run as before, on a stack too small for them, so
         // how the process ends (the host's exit, the fault, or the host's abort after
         // a refault) is not the point; a hang, ended by the watchdog, would be.

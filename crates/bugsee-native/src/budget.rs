@@ -104,6 +104,18 @@ impl Watchdog {
             libc::sigemptyset(&mut alarm);
             libc::sigaddset(&mut alarm, libc::SIGALRM);
             libc::pthread_sigmask(libc::SIG_BLOCK, &alarm, core::ptr::null_mut());
+            // The deadline may have expired already, and then it is pending (blocked
+            // now): it is OURS, the host's timer having been replaced by it while we
+            // were armed, and the handler overran its budget. So it ends the process
+            // now, as it would have a moment earlier, instead of being handed to the
+            // host's handler below.
+            let mut pending: libc::sigset_t = core::mem::zeroed();
+            libc::sigemptyset(&mut pending);
+            if libc::sigpending(&mut pending) == 0
+                && libc::sigismember(&pending, libc::SIGALRM) == 1
+            {
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &alarm, core::ptr::null_mut());
+            }
             // Put the host's timer back exactly (this also cancels ours).
             libc::setitimer(ITIMER_REAL as _, &self.timer, core::ptr::null_mut());
             libc::sigaction(libc::SIGALRM, &self.previous, core::ptr::null_mut());
@@ -113,7 +125,13 @@ impl Watchdog {
                 // the tick we swallowed is not lost.
                 libc::raise(libc::SIGALRM);
             }
-            libc::pthread_sigmask(libc::SIG_SETMASK, &self.old_mask, core::ptr::null_mut());
+            // Only SIGALRM's own state goes back: the mask as a whole may be someone
+            // else's to keep (on a pivot, everything is blocked, and a signal chain
+            // such as Android's would drop the claimed signals from a whole-mask
+            // request).
+            if libc::sigismember(&self.old_mask, libc::SIGALRM) != 1 {
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &alarm, core::ptr::null_mut());
+            }
         }
     }
 }

@@ -1169,7 +1169,10 @@ mod imp {
         // and delivered once the mask opens again, which is on the original stack
         // (when the host's handler is about to run, or as the pivot is left), where
         // a host that swallows it still does, with the room that stack then has, as
-        // without the SDK. A signal that is blocked when the thread faults
+        // without the SDK. (A `SIGABRT` is the exception: reaching us while the host's
+        // handler is about to run, it is taken for that host's own `abort()` and ends
+        // the process of `SIGABRT`, see `aborting_inside_host`.) A signal that is
+        // blocked when the thread faults
         // synchronously is not deferred: the kernel ends the process with its
         // default action. So a fault in the SDK's own code on a pivot kills the
         // process outright, as does a `SIGSYS` trap of a seccomp sandbox on a call
@@ -1187,12 +1190,15 @@ mod imp {
         // Known limits. A host that leaves its handler by `siglongjmp` keeps the slot
         // it was running under until that thread pivots again at the same depth, or
         // exits: the ring is sized for that (8 slots), and once it is used up the
-        // handler runs where it was entered, as before. Signals that cannot be
-        // blocked (a C library's reserved real-time signals), and the `abort()` of
-        // the SDK's own code (which unblocks `SIGABRT` itself), would still build
-        // their frame over the live one when handled `SA_ONSTACK`; the SDK's
-        // own handler-stack case (a spawned thread's few KiB) is the one pivoted
-        // today, and the platform's own larger stacks are not. A stack armed with
+        // handler runs where it was entered, as before. Signals left unblocked (a
+        // C library's reserved real-time signals, which it needs delivered at once:
+        // cancellation, the setuid broadcast, and on Android the runtime's and the
+        // debugger's), and the `abort()` of the SDK's own code (which unblocks
+        // `SIGABRT` itself), would still build their frame over the live one when
+        // handled `SA_ONSTACK`. Which threads pivot depends on the room left, not on
+        // who made the stack: any alternate stack with under 16 KiB left once the
+        // kernel's frame is on it (Rust's 8 KiB, and where `SIGSTKSZ` is 16 KiB the
+        // whole stack), while a larger one is not pivoted. A stack armed with
         // `SS_AUTODISARM` reads as disabled inside the handler, so it is not pivoted
         // either (nor does it need the blocking: a nested signal is built below `sp`).
         //
@@ -1347,24 +1353,25 @@ mod imp {
                 {
                     // A live outer activation of this thread entered ABOVE this one;
                     // one at or below it is dead (left by `siglongjmp`). (No signal
-                    // can arrive over a live pivot activation but the ones that
-                    // cannot be blocked, see the entry pivot's limits.)
+                    // can arrive over a live pivot activation but the ones left
+                    // unblocked, see the entry pivot's limits.)
                     free_slot(s);
                 }
             }
+            // SAFETY: plain syscall.
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
             for pass in 0..2 {
                 for (i, s) in SLOTS.iter().enumerate() {
                     if s.owner
                         .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
+                        // The thread id first: a slot left half set up (a host that
+                        // leaves a nested handler by `siglongjmp` in these few stores)
+                        // is then still taken back once the thread has exited.
+                        s.tid.store(tid, Ordering::Release);
                         s.entry_sp.store(entry_sp, Ordering::Release);
                         s.alt_lo.store(alt_lo, Ordering::Release);
-                        // SAFETY: plain syscall.
-                        s.tid.store(
-                            unsafe { libc::syscall(libc::SYS_gettid) } as i32,
-                            Ordering::Release,
-                        );
                         return i;
                     }
                 }
@@ -1506,17 +1513,32 @@ mod imp {
                     core::ptr::addr_of_mut!(e).cast::<core::ffi::c_void>(),
                 );
             }
-            // Back on the original stack: the mask the handler was entered with, so a
-            // caller that does not return through `sigreturn` is not left blocked.
-            // SAFETY: as above.
+            // Back on the original stack, the pivot no longer in use: the slot goes
+            // back before the mask opens (a host that leaves a nested handler by
+            // `siglongjmp` then cannot strand it), and the mask the handler was
+            // entered with is put back, so a caller that does not return through
+            // `sigreturn` is not left blocked. (The mask is read first: a slot that is
+            // free may be claimed, and its mask written, by another thread.)
+            // The kernel's mask is the first 8 bytes of the set: a word is all it
+            // takes, and little stack is left here to spend.
+            let mut entry_mask = 0u64;
+            // SAFETY: 8 bytes out of the slot's set into a word.
             unsafe {
-                set_mask(
-                    libc::SIG_SETMASK,
-                    SLOTS[slot].mask.0.get(),
-                    core::ptr::null_mut(),
+                core::ptr::copy_nonoverlapping(
+                    SLOTS[slot].mask.0.get().cast::<u8>(),
+                    core::ptr::addr_of_mut!(entry_mask).cast::<u8>(),
+                    8,
                 );
             }
             free_slot(&SLOTS[slot]);
+            // SAFETY: the word is a kernel-format mask, as `set_mask` reads it.
+            unsafe {
+                set_mask(
+                    libc::SIG_SETMASK,
+                    core::ptr::addr_of!(entry_mask).cast(),
+                    core::ptr::null_mut(),
+                )
+            };
         }
 
         /// Run `f` where the handler was entered when the handler is on a pivot: the
