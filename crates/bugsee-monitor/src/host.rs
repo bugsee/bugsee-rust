@@ -152,8 +152,27 @@ impl Drop for MonitorHost {
 impl MonitorHost {
     /// Start a monitor and connect to it.
     pub fn start(spawn: SpawnOptions, link_opts: LinkOptions) -> Result<MonitorHost, StartError> {
+        let sink = Self::new_sink(&link_opts);
+        Self::start_with_sink(sink, spawn, link_opts)
+    }
+
+    /// An empty sender sink for [`start_with_sink`](Self::start_with_sink). A
+    /// crash handler may be installed with it first (`BackendConfig::with_sink`),
+    /// so that a monitor that takes a while to start does not leave the process
+    /// without one; until a link is published the sink answers "failed" at once and
+    /// the handler's own evidence stands alone.
+    pub fn new_sink(link_opts: &LinkOptions) -> Arc<MonitorSink> {
+        Arc::new(MonitorSink::new(link_opts.clamped_ack()))
+    }
+
+    /// Start a monitor, connect to it and publish the connection into `sink` (made
+    /// by [`new_sink`](Self::new_sink) with the same `link_opts`).
+    pub fn start_with_sink(
+        sink: Arc<MonitorSink>,
+        spawn: SpawnOptions,
+        link_opts: LinkOptions,
+    ) -> Result<MonitorHost, StartError> {
         let (process, link) = start_one(&spawn, &link_opts)?;
-        let sink = Arc::new(MonitorSink::new(link_opts.clamped_ack()));
         if sink.publish(link).is_err() {
             // Cannot happen with a fresh sink; fail closed if it does.
             let mut process = process;

@@ -61,7 +61,7 @@ done
 # Workspace runs unify the monitor tests' features into every crate, so it is run
 # on its own here.
 echo "=== test: bugsee (default features, which the workspace job no longer covers alone)"
-cargo test -p bugsee --lib
+cargo test -p bugsee
 echo "=== test: bugsee-ffi (default features) and with out-of-process"
 cargo test -p bugsee-ffi --lib
 cargo test -p bugsee-ffi --features out-of-process --lib

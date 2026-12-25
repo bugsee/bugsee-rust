@@ -92,7 +92,7 @@ to a crash report, never replace what the in-process handler writes.
   other-version file means the in-process handler.
 - **Cost.** One extra process per launch, started by `launch` and ended by `stop`
   (about 35 ms to start and under 250 ms to stop in a debug build; a stop that has to end a
-  stuck monitor takes up to about 3 s more): worth knowing for hosts
+  stuck monitor takes up to about 5 s more): worth knowing for hosts
   that run many short-lived processes, such as command-line tools or one-process-per-request
   scripts. A monitor that died moments after it started, followed by a crash of the
   host within about three seconds, can put that crash's report off to a later launch

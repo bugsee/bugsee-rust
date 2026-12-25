@@ -104,24 +104,27 @@ fn install_native(
 ) -> std::io::Result<NativeArmed> {
     let config =
         bugsee_native::BackendConfig::new(crash_info_path).with_crash_signals(crash_signals);
-    // The monitor starts first (that can take seconds), so a handler that has to be
-    // taken out before the install (Windows keeps one set of hooks) is out for the
-    // install alone, not for the monitor's start as well.
+    // The monitor is prepared first and started after the handler is in: starting
+    // it can take seconds, and the process is not to be without a handler for
+    // that long (nor, where the previous handler had to be taken out first, for
+    // longer than the install itself). Its sink is in the handler from the
+    // install and answers "failed" until the monitor is connected.
     let armed = crate::oop::arm(monitor, config);
     // The handler it takes out is gone; the monitor it hands back (an earlier
     // launch's) ends after the install, so the process has no handler only for the
     // install itself.
     let old_monitor = before_install();
-    // On an error the monitor guard is dropped here, which ends the monitor.
     let installed = bugsee_native::install_with(&*bugsee_native::default_backend(), armed.config);
     // Without the feature there is nothing in it to end.
     #[allow(clippy::drop_non_drop)]
     drop(old_monitor);
     let handler = installed?;
+    // The handler is in: now the monitor (an earlier launch's has ended).
+    let (monitor, started_reason) = crate::oop::start(armed.pending);
     Ok(NativeArmed {
         handler,
-        monitor: armed.guard,
-        reason: armed.reason,
+        monitor,
+        reason: started_reason.or(armed.reason),
     })
 }
 
@@ -411,12 +414,13 @@ impl Bugsee {
                         ));
                     }
                     Err(e) => {
-                        if NATIVE.lock().is_none() {
-                            // No handler to reach (an earlier launch's, if any, is
-                            // still armed and keeps the hook): SDK threads need no
-                            // alternate stack.
-                            bugsee_core::thread::set_prepare_hook(None);
-                        }
+                        // An earlier launch's handler (and monitor) is out too: it
+                        // points at the generation this launch replaces, and its
+                        // monitor must end before that session does.
+                        let old = NATIVE.lock().take();
+                        drop(old);
+                        // No handler to reach: SDK threads need no alternate stack.
+                        bugsee_core::thread::set_prepare_hook(None);
                         // Said once; the launch goes on. Where the platform allows
                         // only one handler (Windows), an early start's was taken
                         // out first, so this process may have no native capture.
@@ -780,7 +784,7 @@ impl Bugsee {
     /// flight (an HTTP call can outlast the 2 s) is abandoned and its report
     /// re-sent next launch. With an out-of-process monitor running, `stop` also
     /// says goodbye to it and waits for it to end: normally well under a
-    /// quarter of a second, at most about 3 s more (see [`MonitorMode`](crate::MonitorMode)).
+    /// quarter of a second, at most about 5 s more (see [`MonitorMode`](crate::MonitorMode)).
     /// It is not async-signal-safe and must not be called from a signal
     /// handler (use [`Bugsee::install_termination_flush`]). In a `fork` child
     /// it acts on that child's own recorder.
@@ -844,7 +848,7 @@ impl Bugsee {
     /// undelivered reports stay in the durable queue for the next launch (in
     /// disk mode) — and also covers "not launched". Idempotent. Worst-case time is
     /// `timeout` plus about 4 s (the two 2 s acknowledgement bounds on `stop`), and
-    /// up to about 3 s more while an out-of-process monitor is ended.
+    /// up to about 5 s more while an out-of-process monitor is ended.
     pub fn shutdown(timeout: Duration) -> bool {
         let flushed = Self::flush(timeout);
         Self::stop();
@@ -894,7 +898,7 @@ impl Bugsee {
     /// Idempotent; a second call only updates `timeout`. Works before `launch`
     /// (it flushes nothing until there is something to flush). Choose `timeout`
     /// below your orchestrator's grace period (Kubernetes defaults to 30 s) by
-    /// at least the ~4 s stop bounds (about 7 s with an out-of-process monitor).
+    /// at least the ~4 s stop bounds (about 9 s with an out-of-process monitor).
     pub fn install_termination_flush(timeout: Duration) -> io::Result<()> {
         crate::termination::install(timeout)
     }

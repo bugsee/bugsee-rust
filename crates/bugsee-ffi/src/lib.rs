@@ -1529,7 +1529,7 @@ pub extern "C" fn bugsee_flush(timeout_ms: u32) -> BugseeStatus {
 /// launch in disk mode; the SDK is stopped either way), or `NOT_LAUNCHED` (an
 /// early start (`bugsee_start_early`) that no launch took over is ended too).
 /// Worst-case blocking time is `timeout_ms` plus about 4 seconds, and up to about
-/// 3 seconds more while an out-of-process monitor is ended.
+/// 5 seconds more while an out-of-process monitor is ended.
 #[no_mangle]
 pub extern "C" fn bugsee_shutdown(timeout_ms: u32) -> BugseeStatus {
     guarded(|| {
@@ -1605,7 +1605,7 @@ pub extern "C" fn bugsee_prepare_current_thread() -> BugseeStatus {
 /// (Windows), waiting up to `timeout_ms`. Never on by default and it never
 /// takes the signal from the host: the previous handler still runs. Idempotent
 /// (a second call only updates the timeout) and valid before launch. Choose a
-/// timeout below the orchestrator's grace period by at least 4 seconds (about 7
+/// timeout below the orchestrator's grace period by at least 4 seconds (about 9
 /// with an out-of-process monitor).
 #[no_mangle]
 pub extern "C" fn bugsee_install_termination_flush(timeout_ms: u32) -> BugseeStatus {

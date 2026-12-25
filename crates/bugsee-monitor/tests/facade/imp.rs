@@ -272,6 +272,15 @@ fn run_child(kind: &str) -> ! {
     // An early start first: the launch that follows takes it over.
     let _early = (kind == "early_then_launch")
         .then(|| Bugsee::start_early(&child_options(&dir)).expect("start early"));
+    if kind == "segv_during_start" {
+        // Another thread crashes while `launch` is still waiting for a monitor
+        // that is slow to start: the handler is already in, and reports it.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(1200));
+            mark_fault();
+            fault_null();
+        });
+    }
     let launch_began = Instant::now();
     let guard = if std::env::var_os(ENV_VIA_C).is_some() {
         c_launch(&dir);
@@ -807,6 +816,24 @@ fn a_wrong_helper_falls_back() -> Result<(), String> {
     expect_one_native_segv(&run.dir)
 }
 
+fn a_crash_while_the_monitor_is_starting_is_reported() -> Result<(), String> {
+    // A monitor that takes seconds to start (it never answers) does not leave the
+    // process without its handler meanwhile.
+    let run = host(
+        "slow-start",
+        "segv_during_start",
+        "binary",
+        "self",
+        &[(ENV_AS_HELPER, "hang")],
+    );
+    died_of_a_signal_or_fault(&run)?;
+    expect(!run.stdout().contains("LAUNCHED"), || {
+        format!("the launch was meant to still be waiting: {}", run.stdout())
+    })?;
+    let_the_start_window_pass();
+    expect_one_native_segv(&run.dir)
+}
+
 fn auto_is_in_process_until_an_engine_exists() -> Result<(), String> {
     // The helper is right there and Auto still starts nothing: it would add a
     // process and no crash data.
@@ -1099,6 +1126,10 @@ pub fn run_parent() -> ! {
     report(
         "a_stop_after_the_monitor_died_ends_the_restarted_one",
         a_stop_after_the_monitor_died_ends_the_restarted_one(),
+    );
+    report(
+        "a_crash_while_the_monitor_is_starting_is_reported",
+        a_crash_while_the_monitor_is_starting_is_reported(),
     );
     report(
         "a_relaunch_replaces_the_monitor_and_still_reports_a_crash",

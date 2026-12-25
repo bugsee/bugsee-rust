@@ -90,17 +90,19 @@ pub(crate) struct Armed {
     /// The configuration to install the native handler with (the monitor's sink
     /// added when one runs).
     pub(crate) config: BackendConfig,
-    /// The running monitor, to keep for as long as the handler is installed.
-    pub(crate) guard: Option<MonitorGuard>,
+    /// A monitor still to be started, once the handler is installed (see
+    /// [`start`]): the handler goes in first, so that a monitor that is slow to
+    /// start does not leave the process without one.
+    pub(crate) pending: Option<Pending>,
     /// Why there is none, for [`CrashBackendStatus::fallback_reason`].
     pub(crate) reason: Option<String>,
 }
 
 #[cfg(not(feature = "out-of-process"))]
 #[allow(unused_imports)]
-pub(crate) use off::{arm, MonitorGuard};
+pub(crate) use off::{arm, start, MonitorGuard, Pending};
 #[cfg(feature = "out-of-process")]
-pub(crate) use on::{arm, MonitorGuard};
+pub(crate) use on::{arm, start, MonitorGuard, Pending};
 
 #[cfg(not(feature = "out-of-process"))]
 mod off {
@@ -108,6 +110,13 @@ mod off {
 
     /// Nothing runs a monitor in this build.
     pub(crate) struct MonitorGuard(());
+
+    /// Nothing is ever pending in this build.
+    pub(crate) struct Pending(());
+
+    pub(crate) fn start(_pending: Option<Pending>) -> (Option<MonitorGuard>, Option<String>) {
+        (None, None)
+    }
 
     impl MonitorGuard {
         pub(crate) fn pid(&self) -> Option<u32> {
@@ -124,7 +133,7 @@ mod off {
             .is_some_and(|r| matches!(r.mode, MonitorMode::SeparateBinary | MonitorMode::ReExec));
         Armed {
             config,
-            guard: None,
+            pending: None,
             reason: explicit.then(|| {
                 "this build has no out-of-process monitor (feature `out-of-process`)".into()
             }),
@@ -227,34 +236,21 @@ pub(super) mod on {
         let Some(req) = req else {
             return Armed {
                 config,
-                guard: None,
+                pending: None,
                 reason: None,
             };
         };
         let mut config = config.with_dump_level(req.dump_level);
-        let say = |why: String| {
-            // Said once, and only when the host asked for the monitor by name.
-            static WARNED: AtomicBool = AtomicBool::new(false);
-            if explicit_mode(req.mode) {
-                bugsee_core::util::warn_once(
-                    &WARNED,
-                    &format!(
-                        "out-of-process monitor not started ({why}); using the in-process handler"
-                    ),
-                );
-            }
-            why
-        };
         let fell_back = |config: BackendConfig, why: String| Armed {
             config,
-            guard: None,
-            reason: Some(say(why)),
+            pending: None,
+            reason: Some(say(req.mode, why)),
         };
 
         if req.mode == MonitorMode::InProcess {
             return Armed {
                 config,
-                guard: None,
+                pending: None,
                 reason: None,
             };
         }
@@ -293,11 +289,35 @@ pub(super) mod on {
         if !bugsee_monitor::dump_engine_available() {
             link.ack_timeout = NOOP_ENGINE_ACK;
         }
-        let host = match MonitorHost::start(spawn, link) {
-            Ok(h) => Arc::new(h),
-            Err(e) => return fell_back(config, e.to_string()),
+        // The sink goes into the handler's configuration now; the monitor is
+        // started after the handler is installed (see `start`).
+        let sink = MonitorHost::new_sink(&link);
+        config = config.with_sink(sink.clone());
+        Armed {
+            config,
+            pending: Some(Pending {
+                sink,
+                spawn,
+                link,
+                mode: req.mode,
+            }),
+            reason: None,
+        }
+    }
+
+    /// Start the monitor `arm` prepared, now that the handler is installed. The
+    /// guard (and no reason) when it runs; otherwise no guard and why not. A monitor
+    /// that fails to start leaves its sink in the handler without a link, which
+    /// answers "failed" at once: the in-process handler alone, as for a monitor
+    /// that died.
+    pub(crate) fn start(pending: Option<Pending>) -> (Option<MonitorGuard>, Option<String>) {
+        let Some(p) = pending else {
+            return (None, None);
         };
-        config = host.attach(config);
+        let host = match MonitorHost::start_with_sink(p.sink, p.spawn, p.link) {
+            Ok(h) => Arc::new(h),
+            Err(e) => return (None, Some(say(p.mode, e.to_string()))),
+        };
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let ticker = {
             let host = host.clone();
@@ -305,16 +325,37 @@ pub(super) mod on {
             bugsee_core::thread::spawn_sdk_thread("bugsee-monitor", move || tick_loop(&host, &stop))
                 .ok()
         };
-        Armed {
-            config,
-            guard: Some(MonitorGuard {
+        (
+            Some(MonitorGuard {
                 host: Some(host),
                 stop: Some(stop),
                 ticker,
                 owner_pid: std::process::id(),
             }),
-            reason: None,
+            None,
+        )
+    }
+
+    /// Why no monitor runs, said once and only when the host asked for one by name.
+    fn say(mode: MonitorMode, why: String) -> String {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if explicit_mode(mode) {
+            bugsee_core::util::warn_once(
+                &WARNED,
+                &format!(
+                    "out-of-process monitor not started ({why}); using the in-process handler"
+                ),
+            );
         }
+        why
+    }
+
+    /// What `arm` decided to start, kept until the handler is installed.
+    pub(crate) struct Pending {
+        sink: Arc<bugsee_monitor::MonitorSink>,
+        spawn: SpawnOptions,
+        link: LinkOptions,
+        mode: MonitorMode,
     }
 
     /// What the monitor is started with: the session's crash directory, the dump
@@ -422,10 +463,10 @@ mod tests {
     fn in_process_mode_and_no_request_never_start_anything() {
         let config = BackendConfig::new("/d/crash/crash_info.bgsfile");
         let a = on::arm(None, config.clone());
-        assert!(a.guard.is_none() && a.reason.is_none());
+        assert!(a.pending.is_none() && a.reason.is_none());
         let r = request(|r| r.mode = MonitorMode::InProcess);
         let a = on::arm(Some(&r), config);
-        assert!(a.guard.is_none() && a.reason.is_none());
+        assert!(a.pending.is_none() && a.reason.is_none());
     }
 
     #[test]
@@ -434,7 +475,7 @@ mod tests {
         // is the one to change: it must then start a monitor.)
         let config = BackendConfig::new("/d/crash/crash_info.bgsfile");
         let a = on::arm(Some(&request(|_| {})), config);
-        assert!(a.guard.is_none());
+        assert!(a.pending.is_none());
         assert!(a.reason.unwrap().contains("no dump engine"));
     }
 }
