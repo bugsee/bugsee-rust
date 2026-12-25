@@ -392,7 +392,9 @@ impl Session {
 
     /// Run `f` on the `crash/` directory, if it still exists. `f` must create files
     /// by atomic rename of a temporary name, as [`store`] does, and must not create
-    /// the directory.
+    /// the directory. `f` runs while the session cannot finish: it must not call
+    /// back into this `Session` (a nested call can deadlock against a waiting
+    /// [`Session::finish`]), and neither may an engine run by [`Session::dump`].
     pub fn write<T>(&self, f: impl FnOnce(&Path) -> io::Result<T>) -> Result<T, WriteError> {
         self.while_open(|| self.write_inner(f))
             .unwrap_or(Err(WriteError::Finished))
@@ -435,6 +437,9 @@ impl Session {
         cap: DumpSizeCap,
     ) -> DumpResult {
         if req.level == DumpLevel::Off {
+            // Accepted and handled: no dump, but the counter shows a monitor that
+            // has begun.
+            self.begin();
             return DumpResult::Skipped;
         }
         self.while_open(|| self.dump_inner(engine, req, cap))
@@ -516,6 +521,10 @@ impl Session {
         if claim.is_none() {
             return false;
         }
+        // A progress tick may come from any holder of `progress()`, outside the
+        // claim: taking the stamp's write lock here waits for one in flight, and
+        // none that follows passes the `closed` check.
+        let _stamp = self.stamp.last.lock().unwrap_or_else(|e| e.into_inner());
         let written = self.write_inner(store::write_monitor_done).is_ok();
         // No tick publishes after the marker; the lock goes after it, never before.
         self.stamp.closed.store(true, Ordering::Release);
@@ -658,9 +667,13 @@ mod tests {
         let t = Tmp::new("lock");
         let lock = t.0.join(layout::MONITOR_LOCK_NAME);
         let s = Session::open(&t.0).unwrap();
+        // Sentinels the refused attempt would remove or rewrite if it touched them.
+        store::write_monitor_done(&t.0).unwrap();
+        store::write_monitor_progress(&t.0, 77).unwrap();
         assert!(matches!(Session::open(&t.0), Err(OpenError::Held)));
         // The refused attempt changed nothing of the first one's.
-        assert!(!t.0.join(layout::MONITOR_DONE_NAME).exists());
+        assert!(t.0.join(layout::MONITOR_DONE_NAME).is_file());
+        assert_eq!(counter_on_disk(&t.0), Some(77));
         assert!(s.exists());
         assert!(s.finish());
         assert!(t.0.join(layout::MONITOR_DONE_NAME).is_file());
@@ -736,6 +749,10 @@ mod tests {
             std::thread::spawn(move || s.finish())
         };
         std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !finisher.is_finished(),
+            "finish waits for the dump in flight"
+        );
         assert!(
             !t.0.join(layout::MONITOR_DONE_NAME).exists(),
             "the done marker waits for the dump in flight"

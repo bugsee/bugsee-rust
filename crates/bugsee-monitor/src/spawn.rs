@@ -393,6 +393,12 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
     child.kill_tree();
     let status = child.wait_timeout(Duration::from_secs(2));
     let failure = match failure {
+        // Two starts that raced: the monitor itself found the session held.
+        SpawnError::ExitedEarly(_)
+            if status == Some(ExitStatus::Code(crate::role::EXIT_DUPLICATE)) =>
+        {
+            SpawnError::Busy
+        }
         SpawnError::ExitedEarly(_) => SpawnError::ExitedEarly(status),
         other => other,
     };

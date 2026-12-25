@@ -726,6 +726,9 @@ mod imp {
         assert!(wait_for(PATIENT, || f.started().exists()));
         let before = f.counter();
         let reservation = std::fs::read(f.crash.join(layout::MONITOR_START_NAME)).unwrap();
+        // A sentinel the refused start would remove if it touched the files (the
+        // done marker of a dead predecessor is removed by a start that proceeds).
+        std::fs::write(f.crash.join(layout::MONITOR_DONE_NAME), b"sentinel").unwrap();
         let mut opts = SpawnOptions::new(&f.crash, LaunchModel::ReExec);
         opts.handshake_deadline = PATIENT;
         match spawn_monitor(&opts) {
@@ -739,7 +742,11 @@ mod imp {
             std::fs::read(f.crash.join(layout::MONITOR_START_NAME)).unwrap(),
             reservation
         );
-        assert!(!f.done());
+        assert!(
+            f.crash.join(layout::MONITOR_DONE_NAME).is_file(),
+            "the refused start left the files alone"
+        );
+        std::fs::remove_file(f.crash.join(layout::MONITOR_DONE_NAME)).unwrap();
         assert!(
             wait_for(PATIENT, || f.counter() > before),
             "the first monitor is still working"

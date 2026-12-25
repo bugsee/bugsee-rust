@@ -154,7 +154,7 @@ fn helper_main() {
             };
             std::thread::sleep(HELPER_LIFETIME);
         }
-        "exit" => std::process::exit(3),
+        "exit" => std::process::exit(7),
         // A monitor that is slow to start.
         "slow" => {
             let ms = std::env::var("BGS_TEST_SLOW_MS")

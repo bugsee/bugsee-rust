@@ -307,9 +307,12 @@ fn claim_this_process() -> Claim {
 /// operator reading a log) tell a refused second monitor from a failed start.
 const EXIT_FAILED: i32 = 1;
 /// Another live monitor holds this session's lock: never two on one session.
-const EXIT_DUPLICATE: i32 = 3;
+pub(crate) const EXIT_DUPLICATE: i32 = 3;
 /// The host's SDK and this executable are different versions.
 const EXIT_OTHER_VERSION: i32 = 4;
+
+/// How long a monitor whose host is gone may take to wind down before it is ended.
+const WIND_DOWN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Serve as the monitor until the host is gone. Returns the process exit code.
 fn serve(role: Role, engine: Box<dyn OopEngine>) -> i32 {
@@ -349,7 +352,30 @@ fn serve(role: Role, engine: Box<dyn OopEngine>) -> i32 {
         // marker: nothing was handled, and the lock goes with the process.
         return EXIT_FAILED;
     }
-    server.run(|| sys::host_gone(&role.env, role.host_pid));
+    // The host is gone: the monitor ends once its connection
+    // threads have. A dump wedged in an engine would keep them (and so the process
+    // and its lock) for ever, and nothing else ends a monitor whose host died; so
+    // from that moment a deadline stands, after which the process ends without a
+    // done marker, which recovery reads as a monitor that died. It is past the
+    // ceiling at which recovery stops waiting for a held lock.
+    let armed = std::sync::atomic::AtomicBool::new(false);
+    let arm = || {
+        if !armed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let _ = std::thread::Builder::new()
+                .name("bugsee-monitor-deadline".into())
+                .spawn(|| {
+                    std::thread::sleep(WIND_DOWN_DEADLINE);
+                    std::process::exit(EXIT_FAILED);
+                });
+        }
+    };
+    server.run(|| {
+        let gone = sys::host_gone(&role.env, role.host_pid);
+        if gone {
+            arm();
+        }
+        gone
+    });
     // Every connection thread is joined, so no write of this monitor is in flight:
     // the done marker is the last of them, and the lock goes after it.
     session.finish();
