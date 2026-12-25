@@ -902,7 +902,7 @@ fn the_c_api_chooses_and_reports_the_monitor() -> Result<(), String> {
     expect(run.stdout().contains("C_BACKEND=1"), || run.stdout())?;
     expect(
         run.stdout()
-            .contains("C_REASON=the monitor executable was not found"),
+            .contains("C_REASON=monitor executable not found"),
         || format!("the reason is available to a C host: {}", run.stdout()),
     )?;
     expect_one_native_segv(&run.dir)?;
