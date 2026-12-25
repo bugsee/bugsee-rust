@@ -519,7 +519,11 @@ impl Timeline {
 /// Launch the SDK over `dir` with a mock transport and return what it delivered.
 /// `tl` records how long each step took and, when nothing arrived, whether
 /// anything did later.
-fn relaunch_and_collect(dir: &std::path::Path, tl: &mut Timeline) -> Vec<Vec<u8>> {
+fn relaunch_and_collect(
+    dir: &std::path::Path,
+    tl: &mut Timeline,
+    diagnose_late: bool,
+) -> Vec<Vec<u8>> {
     let mock = Arc::new(MockTransport::default());
     tl.mark("relaunch: launch begins");
     let guard = Bugsee::launch_with(
@@ -542,9 +546,11 @@ fn relaunch_and_collect(dir: &std::path::Path, tl: &mut Timeline) -> Vec<Vec<u8>
         "relaunch: flush returned {drained}, {} delivered",
         delivered()
     ));
-    if delivered() == 0 {
-        // Diagnostics only (the assertion is on what was delivered by now): does
-        // a report arrive if the test simply waits longer?
+    // What the assertion is made on: fixed here, before any diagnostic waiting.
+    let bundles = mock.uploaded_bundles.lock().unwrap().clone();
+    if diagnose_late && bundles.is_empty() {
+        // Diagnostics only (the bundles above are what is judged): does a report
+        // arrive if the test simply waits longer?
         for _ in 0..40 {
             std::thread::sleep(Duration::from_millis(250));
             if delivered() > 0 {
@@ -556,7 +562,6 @@ fn relaunch_and_collect(dir: &std::path::Path, tl: &mut Timeline) -> Vec<Vec<u8>
             delivered()
         ));
     }
-    let bundles = mock.uploaded_bundles.lock().unwrap().clone();
     drop(guard);
     bundles
 }
@@ -724,7 +729,27 @@ fn evidence_listing(dir: &std::path::Path) -> String {
     found.join("\n      ")
 }
 
-/// Copy `from` to `to`, keeping modification times (diagnostics only).
+/// Set the modification time of the file or directory at `path` (best effort).
+fn set_mtime(path: &std::path::Path, modified: std::time::SystemTime) {
+    let mut options = std::fs::File::options();
+    options.write(true);
+    // A directory can be opened for this on Windows only with backup semantics.
+    #[cfg(windows)]
+    if path.is_dir() {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
+    }
+    #[cfg(unix)]
+    if path.is_dir() {
+        options.write(false).read(true);
+    }
+    if let Ok(f) = options.open(path) {
+        let _ = f.set_modified(modified);
+    }
+}
+
+/// Copy `from` to `to`, keeping modification times of files and directories
+/// (recovery judges a panic by them). Diagnostics only.
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
     let _ = std::fs::create_dir_all(to);
     if let Ok(rd) = std::fs::read_dir(from) {
@@ -732,16 +757,17 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
             let p = e.path();
             let t = to.join(e.file_name());
             if p.is_dir() {
-                copy_tree(&p, &t)
+                copy_tree(&p, &t);
             } else if std::fs::copy(&p, &t).is_ok() {
-                // The age of a file is evidence (recovery judges a panic by it).
                 if let Ok(modified) = e.metadata().and_then(|m| m.modified()) {
-                    if let Ok(f) = std::fs::File::options().write(true).open(&t) {
-                        let _ = f.set_modified(modified);
-                    }
+                    set_mtime(&t, modified);
                 }
             }
         }
+    }
+    // After the contents: copying into a directory moves its time.
+    if let Ok(modified) = std::fs::metadata(from).and_then(|m| m.modified()) {
+        set_mtime(to, modified);
     }
 }
 
@@ -800,7 +826,7 @@ fn run_case(case: &Case) -> Result<(), String> {
         ));
 
         // --- relaunch: exactly one usable report ---------------------------
-        let mut bundles = relaunch_and_collect(&dir, &mut tl);
+        let mut bundles = relaunch_and_collect(&dir, &mut tl, true);
         let delivered = bundles.len();
         // A worker-thread panic is also reported inline as a handled error, and
         // the crash-time flush (#13) now lets that report survive the abort. It
@@ -845,7 +871,7 @@ fn run_case(case: &Case) -> Result<(), String> {
         }
 
         // --- and it is reported ONCE, not on every launch ------------------
-        let again = relaunch_and_collect(&dir, &mut tl);
+        let again = relaunch_and_collect(&dir, &mut tl, false);
         if !again.is_empty() {
             return Err(format!(
                 "the crash was reported again on the next launch ({} bundles)",
