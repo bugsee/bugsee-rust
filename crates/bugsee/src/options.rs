@@ -682,10 +682,10 @@ impl LaunchOptions {
     }
 
     /// **Experimental.** Release health: register this launch
-    /// as a session immediately (rather than with the first report), so it
-    /// counts toward crash-free sessions even if the run never uploads
-    /// anything, and keep a local record of how the session ended (clean,
-    /// errored, crashed, abnormal exit) in the data directory. Off by default.
+    /// as a session immediately (rather than with the first report), so a run
+    /// that never uploads anything still registers its session, and keep a local
+    /// record of how the session ended (clean, errored, crashed, abnormal exit)
+    /// in the data directory. Off by default.
     ///
     /// There is no endpoint for session end/status yet, so the record is
     /// local only and not exposed as stable API; the registration is best

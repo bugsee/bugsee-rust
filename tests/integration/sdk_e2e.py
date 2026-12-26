@@ -309,10 +309,14 @@ def check_code_id_matches_binary(modules: list, exe: Path, allow_skip: bool = Fa
         archive = Archive.open(str(exe))
         objects = list(archive.iter_objects())
     except Exception as e:
+        if not allow_skip:
+            raise Failure(f"symbolic could not open the binary: {e}")
         print(f"  ~ skipping symbolic cross-check (could not open binary: {e})")
         return
 
     if not objects:
+        if not allow_skip:
+            raise Failure("symbolic found no objects in the binary")
         print("  ~ skipping symbolic cross-check (no objects in binary)")
         return
 
