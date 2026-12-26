@@ -160,7 +160,7 @@ Why not skip step 1: it is a `cfg` change plus a test job, it de-risks the simul
 - Build all four ABIs, link for 16 KB pages, and verify the build-id note survives packaging.
 - Data directory: depend on PR #24 and the Phase 0 work (section 2.3, item 6).
 
-**Phase B (conditional):** Crashpad behind `CrashBackend` (`name() == "crashpad"`), only if Phase A shows a gap that matters (all-thread stacks, heap corruption, stack overflow, Java frames) **and** scenario C is a goal. The costs are the ones any Android Crashpad integration pays **[U]**. A prerequisite decision is whether to **share one Crashpad source tree** with other Bugsee Android components instead of vendoring a second copy (D7). The OOP design doc recommends *against* Crashpad for desktop v1; if desktop picks `minidumper`, Android would be the only Crashpad user and "one engine everywhere" is not a benefit.
+**Phase B (conditional):** Crashpad behind `CrashBackend` (`name() == "crashpad"`), only if Phase A shows a gap that matters (all-thread stacks, heap corruption, stack overflow, Java frames) **and** scenario C is a goal. The costs are the ones any Android Crashpad integration pays **[U]**. A prerequisite decision is the Crashpad source of truth (D7). The OOP design doc recommends *against* Crashpad for desktop v1; if desktop picks `minidumper`, Android would be the only Crashpad user and "one engine everywhere" is not a benefit.
 
 **Phase C (deferred):** `ApplicationExitInfo` merge and Java-frame capture. Both need Java code, so they belong in an AAR shipped with the Rust SDK, which is a packaging decision (D9).
 
@@ -249,7 +249,7 @@ Phases are ordered by dependency and risk, not by calendar. Each ends in somethi
 | Missing build-id (Android) or dSYM mismatch makes every mobile issue unsymbolicatable. | Medium / high | Build-id acceptance check in Phase 1; document uploading the unstripped artifact; reuse the existing `bugsee-cli` flow. |
 | System modules, for which no one can upload symbols, may keep mobile issues from being fully symbolicated. | High / medium | A backend matter; track it as a Phase 1 dependency. |
 | Crashpad on Android pushes packaging (handler library, linker launch, APK extraction) onto every host. | High if chosen / medium | Phase 4 is conditional; ship as an optional feature. |
-| Vendored engine copies diverge from the SDKs' (bug fixes, notices). | Medium / medium | D7 single source of truth; re-vendor script with provenance. |
+| Vendored engine copies diverge from upstream (bug fixes, notices). | Medium / medium | D7 single source of truth; re-vendor script with provenance. |
 | 32-bit ABIs untested (`u64` atomics, `cfg` branches). | Medium / medium | Phase 1 builds all four and runs two. |
 | Rust target tiers shift (tvOS/visionOS/watchOS). | Low / low | Re-check at the start of each phase; not in scope for Phase 2. |
 | The Rust report path is untested end to end for Android and iOS. | Medium / high | An end-to-end check per platform in Phases 1 and 2, before any engine work. |
@@ -260,13 +260,13 @@ Phases are ordered by dependency and risk, not by calendar. Each ends in somethi
 
 | # | Decision | Options | Recommendation |
 |---|---|---|---|
-| **D1** | Who is the mobile consumer? (section 4) | A pure Rust apps; B libraries in native apps; C shared layer under Bugsee's SDKs; D under cross-platform wrappers | Serve A and B now; treat C as a later gate. Without C there is little case for Crashpad, and PLCrashReporter is a nice-to-have. |
+| **D1** | Who is the mobile consumer? (section 4) | A pure Rust apps; B libraries in native apps; C shared layer under native SDKs; D under cross-platform wrappers | Serve A and B now; treat C as a later gate. Without C there is little case for Crashpad, and PLCrashReporter is a nice-to-have. |
 | **D2** | Apple report shape | (a) thin variant extended additively with threads and registers; (b) emit the backend's existing Apple report variant | (a), with backend owners' sign-off on the additive fields; revisit (b) if they prefer one Apple path. |
-| **D3** | Symbol prefix of the vendored PLCrashReporter | Distinct from any other bundled copy; or other Bugsee Apple SDKs consume the Rust layer | Distinct, unless D1 resolves to C with those SDKs adopting this layer. |
+| **D3** | Symbol prefix of the vendored PLCrashReporter | Distinct from any other copy bundled in the host app | Distinct. |
 | **D4** | Native-capture mode and its default on mobile | Keep `native_crash_capture` default `true` everywhere; default off for the C ABI (a behaviour change, since it is armed today); auto | Reuse the existing `native_crash_capture` option and expose it in the C ABI. Keep `true` for a Rust-API launch. Whether the C ABI flips to off on mobile is the maintainers' call; I lean to off for iOS/Android FFI hosts until Phase 1, accepting the change. Do not rely on auto-detecting other reporters **[U]**. |
 | **D5** | Ownership of `NSUncaughtExceptionHandler` / the C++ hook | Install only if free; install and chain; never | Install and chain, in Phase 5, with the contract stated in the `CrashBackend` docs. |
 | **D6** | Is the iOS Simulator a supported crash-capture target? | Test our handler and record the result; follow common practice (disabled) | Test it in Phase 2. If it works, enable it for development and CI; if not, record why. |
-| **D7** | Crashpad source of truth | Share one tree with other Bugsee Android components; vendor a second copy; do not adopt | Decide after Phase 1; prefer sharing. Do not vendor a second copy without an owner for both. |
+| **D7** | Crashpad source of truth | Vendor one tree; do not adopt | Decide after Phase 1. |
 | **D8** | How backend-private parameters reach `BackendConfig` | Typed `#[non_exhaustive]` fields; a string map | Typed per-backend config structs carried by an enum, so misuse is a compile error. |
 | **D9** | Ship a Java/Kotlin AAR with the SDK? | Yes (for `ApplicationExitInfo`, Java stacks, `filesDir` discovery); no (native only) | **No for Phase 0**: the host-supplied C ABI path (Phase 0) is sufficient, with `TempFallback` as the no-directory behaviour. Revisit before Phase 5, when `ApplicationExitInfo` and Java stacks need Java code; an AAR could then also remove the need for the host to pass a path. It is a distribution commitment. |
 | **D10** | Early-crash recovery ("finish export and upload before host code can crash again") | Keep worker-thread recovery; add a synchronous launch-path step | Keep for A and B. Needed only for C and for Crashpad (Phase 4). |
