@@ -437,9 +437,9 @@ fn build_native(
     options: &BuildOptions,
     timestamp: i64,
 ) -> RecoveredReport {
-    // Thin native variant: frames/threads are reconstructed from the
-    // minidump. When the crash handler captured the crashing thread's frames, we
-    // ALSO compute a stable client-side dedup signature from module-relative
+    // Thin native variant: the report carries module-relative addresses;
+    // full thread data would come from a minidump. When the crash handler
+    // captured the crashing thread's frames, we ALSO compute a stable client-side dedup signature from module-relative
     // offsets (mirroring the other native feeds) — this is what lets the
     // local blacklist suppress a native crash-on-launch loop.
     let signal = read_signal_info(evidence);
@@ -555,7 +555,7 @@ fn cxx_exception_text(signal: &SignalInfo) -> Option<String> {
 /// Compute a native crash dedup signature from the crashing thread's frame PCs
 /// resolved to `(module, offset)` via the install-time module map. Returns `None`
 /// when no frames or module map are available (recovery then sends no client
-/// signature, leaving dedup to the server, rather than a too-coarse one).
+/// signature rather than a too-coarse one).
 fn native_frame_signature(modules: &[ModuleEntry], signal: Option<&SignalInfo>) -> Option<String> {
     let signal = signal?;
     if signal.frames.is_empty() {
