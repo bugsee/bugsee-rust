@@ -27,7 +27,7 @@ out-of-process = ["bugsee/out-of-process", "dep:libc", "dep:windows-sys"]
 libc = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.101", optional = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
