@@ -39,6 +39,10 @@ for p in bugsee-log bugsee-tracing bugsee-reqwest; do
   cargo clippy -p "$p" --lib -- -D warnings
 done
 
+# A host that does the HTTP requests itself can leave ureq and rustls out.
+echo "=== clippy: bugsee-ffi without the built-in HTTP client"
+cargo clippy -p bugsee-ffi --no-default-features --all-targets -- -D warnings
+
 [ "$lint_only" = 1 ] && exit 0
 
 for f in "${test_sets[@]}"; do

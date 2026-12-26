@@ -13,8 +13,13 @@ description = "C ABI for the Bugsee Rust SDK — embed into iOS/Android and othe
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
-bugsee = { path = "../bugsee", version = "0.1.0" }
+bugsee = { path = "../bugsee", version = "0.1.0", default-features = false, features = ["panic", "native", "telemetry"] }
 serde_json = { workspace = true }
+
+[features]
+default = ["net"]
+# The built-in HTTP client. A host that sets `bugsee_options_set_network` can do without.
+net = ["bugsee/net"]
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

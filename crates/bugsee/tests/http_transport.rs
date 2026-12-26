@@ -17,7 +17,7 @@ use std::net::{TcpListener, TcpStream};
 use std::thread::{self, JoinHandle};
 
 use bugsee::transport::HttpTransport;
-use bugsee::{Transport, TransportError};
+use bugsee::{Transport, TransportError, Upload};
 use serde_json::Value;
 
 /// A parsed HTTP request as seen by the mock server.
@@ -274,7 +274,18 @@ fn http_503_maps_to_transient() {
         "503 Service Unavailable",
         br#"{"ok":false,"error":{"code":0}}"#,
     );
-    assert!(matches!(err, TransportError::Transient(_)), "got {err:?}");
+    assert!(
+        matches!(&err, TransportError::Transient(text) if text == "http 503"),
+        "got {err:?}"
+    );
+    let err = error_from(
+        "503 Service Unavailable",
+        br#"{"ok":false,"error":{"code":503,"message":"maintenance"}}"#,
+    );
+    assert!(
+        matches!(&err, TransportError::Transient(text) if text == "http 503: server error 503: maintenance"),
+        "keeps the server's words: {err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -407,4 +418,146 @@ fn a_successful_envelope_is_untouched() {
         .expect("ok:true must pass through");
     handle.join().unwrap();
     assert_eq!(ep, "http://example.invalid/put");
+}
+
+#[test]
+fn the_issue_id_comes_with_the_endpoint_when_the_server_sends_one() {
+    for (field, id) in [
+        (r#","issue_id":"6b216c33""#, Some("6b216c33")),
+        (r#","issue_id":"""#, None),
+        ("", None),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let body = format!(r#"{{"ok":true,"result":{{"endpoint":"http://e/put"{field}}}}}"#);
+        let handle = serve(listener, 1, move |_| {
+            http_response("200 OK", body.as_bytes())
+        });
+        let issue = HttpTransport::new(Some(base))
+            .create_issue_with_id("APP_TOKEN", Some("ACCESS"), b"{}")
+            .unwrap();
+        handle.join().unwrap();
+        assert_eq!(issue.endpoint, "http://e/put");
+        assert_eq!(issue.id.as_deref(), id);
+    }
+}
+
+#[test]
+fn a_bundle_goes_from_the_disk_and_the_answer_decides_about_the_link() {
+    let file = std::env::temp_dir().join(format!("{}.zip", bugsee::core::util::random_hex(8)));
+    let bundle = vec![7u8; 300_000];
+    std::fs::write(&file, &bundle).unwrap();
+    for (status, expected) in [
+        ("200 OK", "Ok(Done)"),
+        ("403 Forbidden", "Err(LinkExpired)"),
+        // The storage's word for a connection that was too slow, among others.
+        (
+            "400 Bad Request",
+            "Err(Transient(\"http 400 from the storage\"))",
+        ),
+        (
+            "503 Slow Down",
+            "Err(Transient(\"http 503 from the storage\"))",
+        ),
+        // It would be the same the next time.
+        (
+            "413 Payload Too Large",
+            "Err(Permanent(\"http 413 from the storage\"))",
+        ),
+        (
+            "404 Not Found",
+            "Err(Permanent(\"http 404 from the storage\"))",
+        ),
+        (
+            "501 Not Implemented",
+            "Err(Permanent(\"http 501 from the storage\"))",
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/put", listener.local_addr().unwrap());
+        let handle = serve(listener, 1, move |_| http_response(status, b""));
+        let result: Result<Upload, _> = HttpTransport::new(None).upload_file(&url, &file);
+        assert_eq!(format!("{result:?}"), expected);
+        let request = handle.join().unwrap().remove(0);
+        assert_eq!(request.method, "PUT");
+        assert_eq!(request.headers["content-length"], "300000");
+        assert_eq!(request.headers.get("transfer-encoding"), None);
+        assert_eq!(request.headers.get("content-type"), None);
+        assert!(request.body == bundle);
+    }
+    std::fs::remove_file(&file).unwrap();
+    assert!(matches!(
+        HttpTransport::new(None).upload_file("http://127.0.0.1:1", &file),
+        Err(TransportError::Transient(_))
+    ));
+}
+
+#[test]
+fn a_new_link_is_asked_for_by_the_ids_of_the_issue() {
+    for (answer, expected) in [
+        (
+            r#"{"ok":true,"result":{"endpoint":"http://e/2"}}"#,
+            r#"Ok(CreatedIssue { endpoint: "http://e/2", id: None, recording_id: None })"#,
+        ),
+        (
+            r#"{"ok":false,"error":{"code":12001,"message":"gone"}}"#,
+            "Err(IssueGone)",
+        ),
+        (r#"{"ok":false,"error":{"code":13001}}"#, "Err(IssueGone)"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = serve(listener, 1, move |_| {
+            http_response("200 OK", answer.as_bytes())
+        });
+        let result =
+            HttpTransport::new(Some(base)).renew_link("APP", Some("ACCESS"), b"{}", "i", "r");
+        assert_eq!(format!("{result:?}"), expected);
+        let request = handle.join().unwrap().remove(0);
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(
+            body["uploadDataRenew"],
+            serde_json::json!({"issueId": "i", "recordingId": "r"})
+        );
+    }
+}
+
+#[test]
+fn a_stored_bundle_counts_even_if_the_answer_is_cut_short() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/put", listener.local_addr().unwrap());
+    let handle = serve(listener, 1, |_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\nConnection: close\r\n\r\nabc".to_vec()
+    });
+    let result = HttpTransport::new(None).upload_bundle(&url, b"zip");
+    handle.join().unwrap();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn the_codes_of_a_missing_issue_keep_their_message_where_no_issue_is_renewed() {
+    for (status, expected) in [
+        ("200 OK", "server error 12001: no such app"),
+        (
+            "400 Bad Request",
+            "http 400: server error 12001: no such app",
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = serve(listener, 2, move |_| {
+            let body = br#"{"ok":false,"error":{"code":12001,"message":"no such app"}}"#;
+            http_response(status, body)
+        });
+        let transport = HttpTransport::new(Some(base));
+        let issue = transport.create_issue_with_id("APP", Some("ACCESS"), b"{}");
+        let session = transport.register_session("APP", b"{}");
+        handle.join().unwrap();
+        for error in [issue.unwrap_err(), session.unwrap_err()] {
+            assert!(
+                matches!(&error, TransportError::Permanent(text) if text == expected),
+                "{error:?}"
+            );
+        }
+    }
 }

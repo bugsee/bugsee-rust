@@ -35,7 +35,6 @@ mod report;
 #[cfg(feature = "telemetry")]
 mod telemetry;
 mod termination;
-#[cfg(feature = "net")]
 pub mod transport;
 
 /// Your application's version, read from `CARGO_PKG_VERSION` at the call site.
@@ -95,4 +94,4 @@ pub use bugsee_core::model::enums::{
 pub use bugsee_core::model::perf::Status;
 pub use bugsee_core::reporting::{Attachment, ReportMeta};
 pub use bugsee_core::runtime::{DropReason, StorageMode};
-pub use bugsee_core::transport::{Transport, TransportError};
+pub use bugsee_core::transport::{CreatedIssue, Transport, TransportError, Upload};

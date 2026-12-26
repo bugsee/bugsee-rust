@@ -10,12 +10,15 @@
 //! bundle ZIP plus a `.req` sidecar (the `request.json` body), a `.meta`
 //! sidecar (the retry counter) and, once identical recovered crashes have been
 //! collapsed into it, a `.repeats` sidecar (one byte per collapsed copy). The uploader drains this directory
-//! with retry caps; a fresh launch resumes it (DESIGN.md §10).
+//! with retry caps; a fresh launch resumes it (DESIGN.md §10). Once the server has an issue for
+//! the report there are an `.endpoint` and an `.issue` sidecar ([`IssueLink`]), and while somebody else
+//! uploads the bundle an empty `.uploading` one ([`crate::uploads`]).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::reporting::AssembledReport;
+use crate::transport::IssueLink;
 
 /// Sub-directory holding queued bundles.
 const QUEUE_DIR: &str = "queue";
@@ -35,6 +38,12 @@ impl QueuedReport {
     }
     fn endpoint_path(&self) -> PathBuf {
         sibling(&self.bundle, "endpoint")
+    }
+    fn issue_path(&self) -> PathBuf {
+        sibling(&self.bundle, "issue")
+    }
+    fn uploading_path(&self) -> PathBuf {
+        sibling(&self.bundle, "uploading")
     }
     fn lock_path(&self) -> PathBuf {
         sibling(&self.bundle, "lock")
@@ -249,13 +258,14 @@ pub fn admit_recovered(data_dir: &Path, signatures: &[String]) -> Admission {
     }
 }
 
-/// Load a queued report's bundle bytes, request body, retry count, and the
-/// earliest next-attempt time (epoch ms).
-pub fn load(report: &QueuedReport) -> std::io::Result<(Vec<u8>, Vec<u8>, u32, i64)> {
-    let zip = std::fs::read(&report.bundle)?;
+/// Load a queued report's request body, retry count, and the earliest next-attempt
+/// time (epoch ms). Fails if the bundle cannot be read: there is nothing to make an
+/// issue for then.
+pub fn load(report: &QueuedReport) -> std::io::Result<(Vec<u8>, u32, i64)> {
+    std::fs::File::open(&report.bundle)?;
     let request = std::fs::read(report.req_path())?;
     let (retry, next_attempt_ms) = read_meta(report);
-    Ok((zip, request, retry, next_attempt_ms))
+    Ok((request, retry, next_attempt_ms))
 }
 
 fn read_meta(report: &QueuedReport) -> (u32, i64) {
@@ -264,6 +274,11 @@ fn read_meta(report: &QueuedReport) -> (u32, i64) {
     let retry = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let next = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     (retry, next)
+}
+
+/// How many attempts have failed so far.
+pub fn retry_count(report: &QueuedReport) -> u32 {
+    read_meta(report).0
 }
 
 /// Record a report's retry count and next-attempt time.
@@ -277,25 +292,48 @@ pub fn next_attempt(report: &QueuedReport) -> i64 {
     read_meta(report).1
 }
 
-/// The cached presigned upload endpoint for a report, if a prior attempt created
-/// the issue but the PUT failed transiently. A retry resumes at the PUT (step 3)
-/// instead of re-POSTing `create_issue` (which would mint a duplicate issue, or
-/// trip server dedup and drop the bundle without ever uploading it).
-pub fn endpoint(report: &QueuedReport) -> Option<String> {
-    std::fs::read_to_string(report.endpoint_path())
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+/// What earlier attempts have learned about the report's issue. A retry resumes at the
+/// PUT (step 3) instead of re-POSTing `create_issue` (which would mint a duplicate
+/// issue, or trip server dedup and drop the bundle without ever uploading it).
+pub fn link(report: &QueuedReport) -> IssueLink {
+    let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+    let text = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    let ids = read(report.issue_path());
+    let mut ids = ids.split('\n');
+    IssueLink {
+        endpoint: text(&read(report.endpoint_path())),
+        issue_id: ids.next().and_then(text),
+        recording_id: ids.next().and_then(text),
+    }
 }
 
-/// Cache the presigned upload endpoint so the next attempt resumes at the PUT.
-pub fn set_endpoint(report: &QueuedReport, endpoint: &str) {
-    let _ = std::fs::write(report.endpoint_path(), endpoint);
+/// Keep `link` for the next attempt. `.endpoint` is the bare URL, or absent, as SDK
+/// versions without `.issue` expect it; `.issue` has the two ids, a line each.
+pub fn set_link(report: &QueuedReport, link: &IssueLink) {
+    let line = |s: &Option<String>| s.clone().unwrap_or_default();
+    let ids = [&link.issue_id, &link.recording_id].map(line).join("\n");
+    let keep = |path: PathBuf, text: &str| {
+        let _ = match text.trim() {
+            "" => std::fs::remove_file(path),
+            _ => std::fs::write(path, text),
+        };
+    };
+    keep(report.issue_path(), &ids);
+    keep(report.endpoint_path(), &line(&link.endpoint));
 }
 
-/// Drop any cached presigned endpoint (it expired, or the issue must be recreated).
-pub fn clear_endpoint(report: &QueuedReport) {
-    let _ = std::fs::remove_file(report.endpoint_path());
+/// Whether somebody else was given the bundle to upload and has not said how it went.
+pub fn is_uploading(report: &QueuedReport) -> bool {
+    report.uploading_path().exists()
+}
+
+/// Mark the report before its bundle is given away.
+pub fn set_uploading(report: &QueuedReport) {
+    let _ = std::fs::write(report.uploading_path(), "");
+}
+
+pub fn clear_uploading(report: &QueuedReport) {
+    let _ = std::fs::remove_file(report.uploading_path());
 }
 
 /// Delete a queued report (bundle + all sidecars).
@@ -304,13 +342,15 @@ pub fn remove(report: &QueuedReport) {
     let _ = std::fs::remove_file(report.req_path());
     let _ = std::fs::remove_file(report.meta_path());
     let _ = std::fs::remove_file(report.endpoint_path());
+    let _ = std::fs::remove_file(report.issue_path());
     let _ = std::fs::remove_file(report.repeats_path());
+    clear_uploading(report);
     // The delivering claimant's own lock file (removing a held lock file is fine:
     // the item is gone, so no one will look for it).
     let _ = std::fs::remove_file(report.lock_path());
 }
 
-/// The bundle file's base name (for reconstructing an [`AssembledReport`]).
+/// The bundle file's base name, which is unique.
 pub fn bundle_name(report: &QueuedReport) -> String {
     report
         .bundle
@@ -319,9 +359,9 @@ pub fn bundle_name(report: &QueuedReport) -> String {
         .unwrap_or_default()
 }
 
-/// The crash dedup signatures a report carries (parsed from its `request.json`).
-pub fn signatures_of(report: &AssembledReport) -> Vec<String> {
-    serde_json::from_slice::<serde_json::Value>(&report.request_json)
+/// The crash dedup signatures a report carries, from its `request.json`.
+pub fn signatures_of(request_json: &[u8]) -> Vec<String> {
+    serde_json::from_slice::<serde_json::Value>(request_json)
         .ok()
         .and_then(|v| {
             v.get("signatures").and_then(|s| s.as_array()).map(|a| {
@@ -422,6 +462,8 @@ pub fn gc_orphans(data_dir: &Path) {
             .or_else(|| name.strip_suffix(".meta"))
             .or_else(|| name.strip_suffix(".endpoint"))
             .or_else(|| name.strip_suffix(".repeats"))
+            .or_else(|| name.strip_suffix(".issue"))
+            .or_else(|| name.strip_suffix(".uploading"))
             .or_else(|| name.strip_suffix(".lock"))
             // Leftovers of an earlier claim scheme.
             .or_else(|| name.strip_suffix(".claim"))

@@ -17,12 +17,14 @@
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
-use std::os::raw::c_char;
-use std::path::PathBuf;
+use std::os::raw::{c_char, c_void};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bugsee::core::errors::Cause;
 use bugsee::core::model::crash::{Frame, FrameData};
+use bugsee::transport::{FileUpload, HttpClient, HttpRequest, HttpResponse};
 use bugsee::{Bugsee, LaunchOptions, LogLevel, StorageMode};
 use serde_json::{Map, Value};
 
@@ -299,6 +301,7 @@ pub struct BugseeOptions {
     sample_rate: Option<f64>,
     launch_recovery_budget: Option<Duration>,
     flush_at_exit: Option<Duration>,
+    network: Option<HostNetwork>,
     end_early_at_exit: Option<bool>,
 }
 
@@ -322,6 +325,7 @@ impl BugseeOptions {
             sample_rate: None,
             launch_recovery_budget: None,
             flush_at_exit: None,
+            network: None,
             end_early_at_exit: None,
         }
     }
@@ -373,6 +377,9 @@ impl BugseeOptions {
         }
         if let Some(v) = self.flush_at_exit {
             o = o.flush_at_exit(v);
+        }
+        if let Some(network) = self.network {
+            o = o.with_http_client(Arc::new(network));
         }
         if let Some(v) = self.end_early_at_exit {
             o = o.end_early_at_exit(v);
@@ -1177,8 +1184,9 @@ pub extern "C" fn bugsee_upload() -> BugseeStatus {
     })
 }
 
-/// Block until pending work drains, or `timeout_ms` elapses. Returns `Ok` on a
-/// full drain, `Timeout` if the SDK is launched but the queue did not drain in
+/// Block until pending work drains, or `timeout_ms` elapses. Returns `Ok` when nothing
+/// is left for this process to send (an upload that the host has taken over, see
+/// `bugsee_options_set_network`, is not waited for), `Timeout` if the SDK is launched but the queue did not drain in
 /// time, or `NotLaunched` if the SDK is not launched (never launched, or
 /// stopped).
 #[no_mangle]
@@ -1531,6 +1539,268 @@ fn level_from_int(level: i32) -> Option<LogLevel> {
         BUGSEE_LEVEL_VERBOSE => Some(LogLevel::Verbose),
         _ => None,
     }
+}
+
+/// A header of a `BugseeHttpRequest`.
+#[repr(C)]
+pub struct BugseeHttpHeader {
+    pub name: *const c_char,
+    pub value: *const c_char,
+}
+
+/// A request for the host to do. Everything in it is valid for the call only.
+#[repr(C)]
+pub struct BugseeHttpRequest {
+    /// "POST" or "PUT".
+    pub method: *const c_char,
+    pub url: *const c_char,
+    /// `Content-Length` is not among them.
+    pub headers: *const BugseeHttpHeader,
+    pub header_count: usize,
+    pub body: *const u8,
+    pub body_len: usize,
+}
+
+/// The answer to a `BugseeHttpRequest`; valid only inside the callback.
+pub struct BugseeHttpResponse {
+    answer: Result<HttpResponse, String>,
+}
+
+/// Give the server's answer, whatever its status. `body` is copied; it may be NULL if
+/// `body_len` is 0.
+///
+/// # Safety
+/// `response` must be the pointer the callback got; `body` must point at `body_len`
+/// readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_http_response_set(
+    response: *mut BugseeHttpResponse,
+    status: i32,
+    body: *const u8,
+    body_len: usize,
+) -> BugseeStatus {
+    guarded_result(|| {
+        let response =
+            unsafe { response.as_mut() }.ok_or_else(|| invalid("response must not be NULL"))?;
+        let status = http_status(status)?;
+        let body = match (body.is_null(), body_len) {
+            (_, 0) => Vec::new(),
+            (true, _) => return Err(invalid("body must not be NULL")),
+            (false, len) => unsafe { std::slice::from_raw_parts(body, len) }.to_vec(),
+        };
+        response.answer = Ok(HttpResponse { status, body });
+        Ok(())
+    })
+}
+
+const NO_ANSWER: &str = "the host got no answer";
+
+fn http_status(status: i32) -> Result<u16, BugseeStatus> {
+    match u16::try_from(status) {
+        Ok(status @ 100..=599) => Ok(status),
+        _ => Err(invalid("not an HTTP status")),
+    }
+}
+
+/// The uploads that are in progress; valid only inside the callback.
+pub struct BugseeUploadList {
+    names: Vec<String>,
+}
+
+/// Add an upload to the list, by the `name` that `BugseeUploadFileCallback` got.
+///
+/// # Safety
+/// `list` must be the pointer the callback got; `name` must be a valid NUL-terminated
+/// UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_upload_list_add(
+    list: *mut BugseeUploadList,
+    name: *const c_char,
+) -> BugseeStatus {
+    guarded_result(|| {
+        let list = unsafe { list.as_mut() }.ok_or_else(|| invalid("list must not be NULL"))?;
+        list.names.push(unsafe { cstr_required(name, "name") }?);
+        Ok(())
+    })
+}
+
+/// Do `request`, wait for the answer and give it with `bugsee_http_response_set`. Without
+/// that call there was no answer, and the request is tried again later.
+///
+/// These are the short requests of the report API, and a report's bundle if there was
+/// no disk to keep it on. Needs a time limit of its own. `bugsee_stop` waits for it up
+/// to 2 seconds: a host that stops the SDK while it shuts down should cut it short.
+pub type BugseeSendCallback = Option<
+    unsafe extern "C" fn(
+        request: *const BugseeHttpRequest,
+        response: *mut BugseeHttpResponse,
+        user_data: *mut c_void,
+    ),
+>;
+
+/// Start to upload the file at `path` to `url` with a PUT, and return 1 without
+/// waiting for it, or 0 if it cannot be started now (it is tried again later). Tell
+/// `bugsee_upload_finished` the outcome once it is known; calling that from in here is
+/// fine, for a host that does wait.
+///
+/// The upload may outlive the process. The outcome can then be told after the next
+/// launch, by `name`, which is unique. Until it is, the file stays where it is,
+/// and nothing else is done about the report, so give up on an upload at some time.
+/// `bugsee_flush` and `bugsee_shutdown` do not wait for it. Strings are valid for the call
+/// only.
+pub type BugseeUploadFileCallback = Option<
+    unsafe extern "C" fn(
+        name: *const c_char,
+        path: *const c_char,
+        url: *const c_char,
+        user_data: *mut c_void,
+    ) -> i32,
+>;
+
+/// Add the names of all uploads in progress to `list`, also of those that an earlier
+/// process started, and return 1. Return 0 if that is not known now.
+///
+/// Asked about reports whose outcome is missing. One that is not in the list is sent
+/// again, so an upload that is over must be told to `bugsee_upload_finished` before it
+/// stops being listed.
+pub type BugseeUploadsInProgressCallback =
+    Option<unsafe extern "C" fn(list: *mut BugseeUploadList, user_data: *mut c_void) -> i32>;
+
+#[derive(Debug, Clone, Copy)]
+struct HostNetwork {
+    send: unsafe extern "C" fn(*const BugseeHttpRequest, *mut BugseeHttpResponse, *mut c_void),
+    upload_file:
+        unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, *mut c_void) -> i32,
+    uploads_in_progress: unsafe extern "C" fn(*mut BugseeUploadList, *mut c_void) -> i32,
+    user_data: *mut c_void,
+}
+
+// The header tells the host that the callbacks run on an SDK thread.
+unsafe impl Send for HostNetwork {}
+unsafe impl Sync for HostNetwork {}
+
+impl HttpClient for HostNetwork {
+    fn send(&self, request: HttpRequest) -> Result<HttpResponse, String> {
+        let text = |s: &str| CString::new(s).map_err(|e| e.to_string());
+        let (method, url) = (text(request.method)?, text(request.url)?);
+        let headers = request
+            .headers
+            .iter()
+            .map(|(name, value)| Ok((text(name)?, text(value)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        let headers: Vec<_> = headers
+            .iter()
+            .map(|(name, value)| BugseeHttpHeader {
+                name: name.as_ptr(),
+                value: value.as_ptr(),
+            })
+            .collect();
+        let request = BugseeHttpRequest {
+            method: method.as_ptr(),
+            url: url.as_ptr(),
+            headers: headers.as_ptr(),
+            header_count: headers.len(),
+            body: request.body.as_ptr(),
+            body_len: request.body.len(),
+        };
+        let mut response = BugseeHttpResponse {
+            answer: Err(NO_ANSWER.to_string()),
+        };
+        unsafe { (self.send)(&request, &mut response, self.user_data) };
+        response.answer
+    }
+
+    fn upload_file(&self, url: &str, file: &Path) -> Result<FileUpload, String> {
+        let text = |s: Option<&str>| {
+            let s = s.ok_or("the path is not valid UTF-8")?;
+            CString::new(s).map_err(|e| e.to_string())
+        };
+        let name = text(file.file_name().and_then(|name| name.to_str()))?;
+        let (path, url) = (text(file.to_str())?, text(Some(url))?);
+        let started = unsafe {
+            (self.upload_file)(name.as_ptr(), path.as_ptr(), url.as_ptr(), self.user_data)
+        };
+        match started {
+            0 => Err("the host could not start the upload".to_string()),
+            _ => Ok(FileUpload::Started),
+        }
+    }
+
+    fn uploads_in_progress(&self) -> Option<Vec<String>> {
+        let mut list = BugseeUploadList { names: Vec::new() };
+        let known = unsafe { (self.uploads_in_progress)(&mut list, self.user_data) };
+        (known != 0).then_some(list.names)
+    }
+}
+
+/// Let the host do the HTTP requests, with the network stack of its platform. The SDK
+/// keeps everything else: what to send, when to try again, what an answer means. All
+/// three callbacks, or NULL for all three: the built-in client, if the library has it.
+///
+/// They run on an SDK thread, one at a time per launch, must not throw, and must not call
+/// the SDK except for the functions named with them. That thread can outlive
+/// `bugsee_stop`: `user_data` must stay valid until the process ends, and after a relaunch
+/// a callback of the launch before may run at the same time as one of the new launch.
+///
+/// # Safety
+/// `options` must be a live handle from `bugsee_options_new` that no other
+/// thread is using (NULL is `INVALID_ARGUMENT`).
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_options_set_network(
+    options: *mut BugseeOptions,
+    send: BugseeSendCallback,
+    upload_file: BugseeUploadFileCallback,
+    uploads_in_progress: BugseeUploadsInProgressCallback,
+    user_data: *mut c_void,
+) -> BugseeStatus {
+    guarded_result(|| {
+        let options = unsafe { options_mut(options) }?;
+        options.network = match (send, upload_file, uploads_in_progress) {
+            (None, None, None) => None,
+            (Some(send), Some(upload_file), Some(uploads_in_progress)) => Some(HostNetwork {
+                send,
+                upload_file,
+                uploads_in_progress,
+                user_data,
+            }),
+            _ => return Err(invalid("all three callbacks are needed")),
+        };
+        Ok(())
+    })
+}
+
+/// Tell how an upload went that `BugseeUploadFileCallback` started, in this process or
+/// an earlier one. `http_status` is the status of the answer, whatever it was; 0 if
+/// there was none, then `error` says why (a short text, or NULL; for diagnostics, not used
+/// yet).
+///
+/// From any thread and at any time, also before a launch and after a stop: it is kept
+/// until the next launch in this process. Does not block.
+///
+/// It is kept in memory only, so a process that ends right after this call may send the
+/// report again. One that the system has woken just for its uploads should launch the SDK,
+/// and call `bugsee_flush` before it lets the system suspend or end it. For the same reason
+/// the process that gets the outcomes has to be the one that uses the data directory.
+///
+/// # Safety
+/// `name` must be a valid NUL-terminated UTF-8 string (NULL is `INVALID_ARGUMENT`);
+/// `error` must be NULL or one.
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_upload_finished(
+    name: *const c_char,
+    http_status: i32,
+    error: *const c_char,
+) -> BugseeStatus {
+    guarded_result(|| {
+        let name = unsafe { cstr_required(name, "name") }?;
+        let error = unsafe { cstr_optional(error, "error") }?;
+        let answer = match http_status {
+            0 => Err(error.unwrap_or_else(|| NO_ANSWER.to_string())),
+            status => Ok(self::http_status(status)?),
+        };
+        Bugsee::upload_finished(&name, answer);
+        Ok(())
+    })
 }
 
 #[cfg(test)]

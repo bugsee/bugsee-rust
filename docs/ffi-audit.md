@@ -168,6 +168,13 @@ Behaviour (verified in `crates/bugsee/src/api.rs`) vs. what the header says
   it must not call back into the SDK; its buffers are valid only for the call;
   and what a callback failure means (retryable vs. permanent) must be explicit
   in its return value.
+- **Done** as `bugsee_options_set_network`: `send` is the primitive above, without
+  response headers (nothing needs them). Bundles do not go through it: they can
+  outlive the process when the platform has a background transfer service, so
+  there are `upload_file` (path and URL, returns at once),
+  `bugsee_upload_finished` for the outcome, and `uploads_in_progress` for what an
+  earlier process started. A failure is always retryable; what is permanent
+  follows from the server's answer.
 
 ### 2.8 Missing coverage vs. the Rust API — P1/P2
 
