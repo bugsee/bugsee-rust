@@ -40,7 +40,8 @@ Options:
 ## Requirements
 
 - a Rust toolchain (`cargo`)
-- Python 3 for the harness itself
+- Python 3 for the harness itself; on Python older than 3.14 also `zstandard`
+  or `pyzstd` (`pip install zstandard`), to read the Zstd-compressed bundle entries
 - the `symbolic` Python package (`pip install symbolic`) for the `code_id`
   cross-check, which is the load-bearing check; if the check cannot run, the run fails unless
   `--allow-skip-symbolic` is passed, in which case that check is skipped with a
