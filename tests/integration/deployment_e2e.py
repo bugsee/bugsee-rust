@@ -12,7 +12,7 @@ This script drives the whole path a real user does:
       -> upload symbols with bugsee-cli
       -> crash the binary against the deployment
       -> relaunch so next-launch recovery delivers the bundle
-      -> repeat, so grouping has two events to merge
+      -> repeat, so there are two events to compare
 
 It deliberately does NOT assert on the result. Whether the frames resolved and
 whether the two runs grouped are facts that live on the deployment, so the

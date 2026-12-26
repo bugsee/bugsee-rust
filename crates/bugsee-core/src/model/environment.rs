@@ -594,7 +594,7 @@ mod tests {
 
     #[test]
     fn jailbreak_is_always_emitted() {
-        // Not a nicety: a report without this field was rejected on ingest
+        // Not a nicety: a report without this field was rejected
         // and accepted with it.
         let env = Environment::detect("1.0.0");
         let v = serde_json::to_value(&env).unwrap();
@@ -699,8 +699,8 @@ mod tests {
 
     #[test]
     fn every_emitted_key_is_one_the_schema_declares() {
-        // The shared environment schema is strict: sending an undeclared key
-        // is dead weight at best. This list mirrors the keys it declares.
+        // Only keys of the shared environment schema may be emitted. This list
+        // mirrors the keys it declares.
         const DECLARED: &[(&str, &[&str])] = &[
             (
                 "platform",

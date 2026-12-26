@@ -84,10 +84,11 @@ Current handler facts **[V]** (`crates/bugsee-native/src/lib.rs`): Unix uses the
 
 ## 4. Precedent and engine options
 
+(Subsections 4.1 and 4.2 were removed; the numbering of 4.3 and 4.4 is kept so that citations stay valid.)
 
 **What the Bugsee mobile SDKs do today.** Owner rule: for every behavioural decision, check the Bugsee mobile SDKs first and recommend matching them unless there is a desktop or server reason not to. Their sources are not public, so only the shape is given here, marked **[V: Bugsee mobile SDK]**.
 
-- **Android SDK.** A crash handler that runs **out of process** and is started **at crash time**, not pre-started; the dump is written by that helper, and a small in-process marker is the safety net for the gap before the helper is ready. It never replaces the runtime's alternate signal stack. Kills nothing can intercept (low memory, ANR) are recovered on the **next launch** from the OS exit reasons. Reports are delivered on the next launch.
+- **Android SDK.** A crash handler that runs **out of process** and is started **at crash time**, not pre-started; the dump is written by that helper, and a small in-process marker is the safety net for the gap before the helper is ready. The SDK never replaces the runtime's alternate signal stack. Kills nothing can intercept (low memory, ANR) are recovered on the **next launch** from the OS exit reasons. Reports are delivered on the next launch.
 - **iOS SDK.** In-process crash reporting; **no helper process of its own**, and an optional system-launched companion on recent OS versions that helps with kills the app cannot see. Kills nothing can intercept are reconstructed on the **next launch** as stackless documents. Reports are delivered on the next launch.
 
 ### 4.3 What this means for the desktop design
@@ -278,7 +279,7 @@ Each subsection states what out-of-process capture can do, with which mechanism,
   - **No `/proc/<pid>/mem` access** under some hardening (`hidepid`): degrade as above **[U]**.
   - Alternate stack: our handler is on a possibly 8 KiB signal stack; section 5.3 pins what it may do there.
 - **Falls back to in-process** when: spawn fails, the probe fails, Yama scope 2/3, the process is non-dumpable (at install or at crash time) and the host did not opt in, the monitor is gone at crash time, the ack times out.
-- **Mobile parity:** the Android SDK's handler is also out of process **[V: Bugsee mobile SDK]** (section 4), so the mechanism is the same one, started at a different time.
+- **Mobile parity:** the Android SDK's handler is also out of process **[V: Bugsee mobile SDK]** (section 4), so it is the same approach, started at a different time.
 
 ### 6.2 macOS
 
@@ -614,7 +615,7 @@ Revision 1 listed D1 to D14. Status under the owner decision of 2026-12-16: **an
 | **D11** | Monitor per process vs shared per data dir | **Open: maintainers** | n/a (one handler per app process) | per process / per data dir | **Per process** in the first cut |
 | **D12** | `BackendConfig` growth and composition | **Open: maintainers** (the contract is on `main`) | n/a | typed fields vs generic map; one backend vs composite/observer slot | Typed fields (`#[non_exhaustive]`) plus an observer slot (needed by OOP-3) |
 | **D13** | Crash-time context in recovered reports | **Mostly answered by #66 and #78** (the crashed session's own scope is persisted and applied, and the dead session's app identity is persisted in `context.bgsfile` and used by every recovered report kind, **[V]**); **open: owner** for the environment block only | The mobile SDKs attach the dead session's context to exit reports **[V: Bugsee mobile SDK]** | leave the OS/hardware `shared.env` from the new process (app identity already comes from the dead session since #78) / also persist the crashed process's environment and prefer it | **Persist the environment** with the session (small), as its own item independent of the monitor |
-| **D14** | `crash_exit.bgsfile` marker and exit-class grouping | **Open: owner** (backend owners) | Android groups exits by `ApplicationExitInfo` reason **[V: Bugsee mobile SDK]** | approve / other mechanism | **Approve**; grouping change needs the backend owners' agreement |
+| **D14** | `crash_exit.bgsfile` marker and exit-class grouping | **Open: owner** (owners of the receiving side) | Android groups exits by `ApplicationExitInfo` reason **[V: Bugsee mobile SDK]** | approve / other mechanism | **Approve**; grouping change needs the receiving side's agreement |
 | **D15** | **Android out-of-process capture vs #4's deferral** | **Open: owner, conflict flagged, not resolved here** | The Android SDK already ships it (Crashpad at crash) **[V: Bugsee mobile SDK]** | 1) keep deferred with #4; 2) take it into this plan as OOP-11 using the Android SDK's approach; 3) at-crash fork with our own writer | **2, scheduled last**, after the in-process handler has run on an emulator. Feasible but expensive (6.4) |
 | **D16** | Apple Crash Report Extension companion | **Resolved (owner): our own documented format** | **iOS SDK ships it** (opt-in, next-launch recovery) **[V: Bugsee mobile SDK]** | ship / defer; reuse the iOS SDK's format / our own | **Ship as OOP-12 after the desktop work, with this SDK's own documented format** (specified in the shared Bugsee specs and described field by field in this repo's docs when OOP-12 lands; it neither reuses nor matches the iOS SDK's private format); opt-in for hosts. The only out-of-process route on Apple and it is possible; a Swift target is new to this repo |
 | **D17** | WER helper registration | **Open: owner** (narrowed by E8) | n/a | A) the SDK registers the helper under `HKCU` at runtime, opt-in, with a documented removal; B) documented installer step writing `HKLM` (needed for services running as other accounts); C) do not ship the helper | **A for desktop apps, B for services**, both opt-in. Registration is a persistent per-user registry write from a library, so it must be an explicit option and visible in the docs |

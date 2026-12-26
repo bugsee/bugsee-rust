@@ -405,8 +405,7 @@ can fix.
   the same source of truth, never an independent probe, and a producer omits any
   key it has no counterpart for. That is why only Rust emits `source_arch`.
   JavaScript is deferred (parallel work in flight).
-- **Symbol UUID canonicalization** — image UUIDs are canonicalized on the
-  receiving side. **The Rust SDK needs no change** — `bugsee-native` already
+- **Symbol UUID canonicalization** — image UUIDs are canonicalized when symbols are matched. **The Rust SDK needs no change** — `bugsee-native` already
   emits `LC_UUID` as lowercase dashless hex (`hex_lower`), which *is* the
   canonical form.
 
@@ -441,7 +440,7 @@ can fix.
    namespaces make a portable version fragile.
 3. **Cross-instance queue/recovery exclusivity.** Multiple processes sharing a data dir can
    double-deliver a recovered/queued report. A lock-file fix risks a *permanent block* if
-   the holder dies, so it needs real design (a duplicate may be sent).
+   the holder dies, so it needs real design.
 4. ~~**`crash-handler` crate resolves a private Apple libproc symbol** (App-Store sensitivity).~~
    **RESOLVED (#15).** The symbol is `proc_get_wakemon_params`, `dlsym`'d from libproc in
    `crash-handler` 0.8 `src/mac/state.rs` (no public header; used to lift the wakeups

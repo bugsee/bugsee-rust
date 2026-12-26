@@ -2273,7 +2273,7 @@ fn recover_one(
         match queue::admit_recovered(data_dir, &built.meta.signatures) {
             queue::Admission::Admit => {}
             // A crash loop reports the same crash on every start: the first one
-            // is already queued, and another copy adds nothing the server keeps.
+            // is already queued, and another copy adds nothing.
             queue::Admission::Duplicate => {
                 recovery::settle(data_dir, pending);
                 return;
