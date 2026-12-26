@@ -276,3 +276,55 @@ fn end_early_at_exit_through_the_c_abi() {
         let _ = std::fs::remove_dir_all(&data);
     }
 }
+
+/// `bugsee_reassert_crash_handlers`: nothing to check before launch, the target's
+/// answer while launched, and an out pointer that may be NULL.
+#[test]
+fn reassert_crash_handlers_reports_its_outcome() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let token = c(&format!("ffiReassert{}", std::process::id()));
+    let endpoint = c("http://127.0.0.1:1");
+    let data = std::env::temp_dir().join(format!("bugsee-ffi-reassert-{}", std::process::id()));
+    std::env::set_var(bugsee::DATA_DIR_ENV, &data);
+
+    // Not launched: no handler is installed (and on a target without the check,
+    // there is never one to look at).
+    let mut replaced = 99u32;
+    let before = unsafe { bugsee_reassert_crash_handlers(&mut replaced) };
+    assert_eq!(replaced, 0, "the out value is cleared on every outcome");
+    assert_eq!(
+        before,
+        if cfg!(windows) {
+            BugseeStatus::NotLaunched
+        } else {
+            BugseeStatus::Unsupported
+        }
+    );
+
+    assert_eq!(
+        unsafe { bugsee_launch_with_endpoint(token.as_ptr(), endpoint.as_ptr()) },
+        BugseeStatus::Ok
+    );
+    // NULL is accepted.
+    let during = unsafe { bugsee_reassert_crash_handlers(std::ptr::null_mut()) };
+    let mut replaced = 99u32;
+    assert_eq!(
+        unsafe { bugsee_reassert_crash_handlers(&mut replaced) },
+        during
+    );
+    if cfg!(windows) {
+        assert_eq!(during, BugseeStatus::Ok);
+        assert_eq!(replaced, 0, "nothing replaced the handlers");
+    } else {
+        assert_eq!(during, BugseeStatus::Unsupported);
+    }
+    assert_eq!(bugsee_stop(), BugseeStatus::Ok);
+
+    let mut replaced = 99u32;
+    assert_eq!(
+        unsafe { bugsee_reassert_crash_handlers(&mut replaced) },
+        before
+    );
+    assert_eq!(replaced, 0);
+    let _ = std::fs::remove_dir_all(&data);
+}

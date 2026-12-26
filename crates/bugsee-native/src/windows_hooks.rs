@@ -35,10 +35,12 @@
 
 use crate::sinks::SinkSet;
 use bugsee_native_api::{EventKind, Origin, SetTicket, Ticket};
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// `EXCEPTION_RECORD`. The layout is identical on every Windows architecture.
 #[repr(C)]
@@ -124,7 +126,50 @@ unsafe extern "system" {
     fn SetUnhandledExceptionFilter(filter: Option<ExceptionFilter>) -> Option<ExceptionFilter>;
     fn AddVectoredExceptionHandler(first: u32, handler: Option<ExceptionFilter>) -> *mut c_void;
     fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32;
+    fn VirtualQuery(
+        address: *const c_void,
+        buffer: *mut MemoryBasicInformation,
+        length: usize,
+    ) -> usize;
+    fn GetModuleHandleExW(flags: u32, address: *const c_void, module: *mut *mut c_void) -> i32;
 }
+
+/// `GetModuleHandleExW` flags: keep the module loaded for the life of the process
+/// (the reference count is not changed), looked up by an address inside it.
+const MODULE_PIN: u32 = 0x1;
+const MODULE_FROM_ADDRESS: u32 = 0x4;
+
+/// Keep the module that holds the code at `addr` loaded for good. False when the
+/// address is in no module (generated code) or the call failed.
+fn pin_module_of(addr: usize) -> bool {
+    let mut module: *mut c_void = core::ptr::null_mut();
+    // SAFETY: documented Win32 call; the address is only looked up.
+    unsafe {
+        GetModuleHandleExW(
+            MODULE_PIN | MODULE_FROM_ADDRESS,
+            addr as *const c_void,
+            &mut module,
+        ) != 0
+    }
+}
+
+/// `MEMORY_BASIC_INFORMATION`.
+#[repr(C)]
+struct MemoryBasicInformation {
+    BaseAddress: *mut c_void,
+    AllocationBase: *mut c_void,
+    AllocationProtect: u32,
+    #[cfg(target_pointer_width = "64")]
+    PartitionId: u16,
+    RegionSize: usize,
+    State: u32,
+    Protect: u32,
+    Type: u32,
+}
+
+const MEM_COMMIT: u32 = 0x1000;
+/// `PAGE_EXECUTE`, `_READ`, `_READWRITE` and `_WRITECOPY`.
+const PAGE_EXECUTE_ANY: u32 = 0xF0;
 
 unsafe extern "C" {
     fn _set_invalid_parameter_handler(
@@ -221,12 +266,95 @@ static SELECTED_BITS: AtomicU16 = AtomicU16::new(0);
 /// Whether the CRT hooks and the heap-corruption handler were installed.
 static CRT_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// What was in force when we installed (0 = none). Kept after [`uninstall`] so a
-/// hook that is still reachable keeps chaining to the right place.
-static PREV_FILTER: AtomicUsize = AtomicUsize::new(0);
-static PREV_IPH: AtomicUsize = AtomicUsize::new(0);
-static PREV_PURECALL: AtomicUsize = AtomicUsize::new(0);
-static PREV_ABORT: AtomicUsize = AtomicUsize::new(0);
+/// How many handlers a hook remembers behind its own: what was in force at install
+/// and up to three replacements adopted since.
+const SLOT_CAP: usize = 4;
+
+/// What is behind our hook, oldest first. Index 0 is what was in force when we
+/// installed (0 = none): what the hook chains to when nothing has replaced it, and
+/// where the chain ends. Each later entry is a replacement a re-assert found on top
+/// of ours (see [`reassert`]) and put behind ours, newest last. Kept after
+/// [`uninstall`] so a hook that is still reachable keeps chaining to the right
+/// place.
+///
+/// Written only by [`install`], [`uninstall`] and [`reassert`] (under
+/// [`lifecycle`]), and by the `SIGABRT` hook when a one-shot host function is spent;
+/// read by the hooks, which wait for a re-assert in progress.
+struct Slot {
+    chain: [AtomicUsize; SLOT_CAP],
+    len: AtomicUsize,
+}
+
+impl Slot {
+    const fn new() -> Slot {
+        Slot {
+            chain: [const { AtomicUsize::new(0) }; SLOT_CAP],
+            len: AtomicUsize::new(1),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len.load(Ordering::Acquire).clamp(1, SLOT_CAP)
+    }
+
+    fn get(&self, i: usize) -> usize {
+        self.chain[i].load(Ordering::Acquire)
+    }
+
+    fn base(&self) -> usize {
+        self.get(0)
+    }
+
+    /// Forget every replacement: `base` is all that is behind ours.
+    fn reset(&self, base: usize) {
+        self.chain[0].store(base, Ordering::Release);
+        self.len.store(1, Ordering::Release);
+    }
+
+    /// A host handler that was adopted and has since put itself on top again was
+    /// left there by a stop: ours, reached through it, continues with what was
+    /// adopted before it, as it was already called.
+    fn cut_at(&self, handler: usize) {
+        if let Some(at) = (1..self.len()).find(|&i| self.get(i) == handler) {
+            self.truncate(at);
+        }
+    }
+
+    /// Forget the entries from `len` on (the handler at `len` and those after it).
+    fn truncate(&self, len: usize) {
+        self.len.store(len.clamp(1, SLOT_CAP), Ordering::Release);
+    }
+
+    /// Put a replacement behind ours, in front of what was adopted before. A handler
+    /// adopted before moves to the front (a host that installs the same one again);
+    /// the install-time one is adopted like any other (a host that put it back, or
+    /// installed it again with ours as its previous, is then guarded against too);
+    /// when the list is full the oldest replacement is dropped.
+    fn adopt(&self, handler: usize) {
+        let len = self.len();
+        let mut items = [0usize; SLOT_CAP + 1];
+        let mut n = 0;
+        for i in 0..len {
+            let v = self.get(i);
+            if i == 0 || v != handler {
+                items[n] = v;
+                n += 1;
+            }
+        }
+        items[n] = handler;
+        n += 1;
+        let skip = usize::from(n > SLOT_CAP);
+        for (i, v) in items[..n].iter().enumerate().skip(1 + skip) {
+            self.chain[i - skip].store(*v, Ordering::Release);
+        }
+        self.len.store(n - skip, Ordering::Release);
+    }
+}
+
+static FILTER: Slot = Slot::new();
+static IPH: Slot = Slot::new();
+static PURECALL: Slot = Slot::new();
+static ABORT: Slot = Slot::new();
 
 /// The vectored handler's registration, or 0 when it is not installed.
 static VEH_HANDLE: AtomicUsize = AtomicUsize::new(0);
@@ -280,6 +408,328 @@ fn wait_installed() {
         // SAFETY: plain Win32 call.
         unsafe { Sleep(1) };
         waited += 1;
+    }
+}
+
+/// Serialises [`install`], [`uninstall`] and [`reassert`], which all swap hook
+/// slots: a re-assert must never put our hook back over the host's after an
+/// uninstall restored it, and two swaps of one slot must not interleave. Taken only
+/// by those entry points, never by a hook (a hook runs in an exception context).
+static LIFECYCLE: Mutex<()> = Mutex::new(());
+
+fn lifecycle() -> MutexGuard<'static, ()> {
+    LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How many `SIGABRT` deliveries are inside [`abort_signal`]. The CRT resets the
+/// disposition to the default for each, so a swap then would read that reset as
+/// the host's doing.
+static IN_ABORT: AtomicU32 = AtomicU32::new(0);
+
+/// A check found the `SIGABRT` disposition ignored (`SIG_IGN`). Reading the
+/// disposition by setting it to ignore and putting it back is a common idiom (a
+/// scripting runtime does it for every signal when it starts up), so an ignore is
+/// adopted only if the check after it finds it again.
+static ABORT_IGN_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// How many [`found_above`] probes are between their two swaps. [`uninstall`] waits
+/// for them, so that a probe's second swap cannot land after the restore and take
+/// the host's handler off the top.
+static PROBES: AtomicU32 = AtomicU32::new(0);
+
+/// Counts a probe for its length.
+struct Probing;
+
+impl Probing {
+    fn begin() -> Probing {
+        PROBES.fetch_add(1, Ordering::SeqCst);
+        Probing
+    }
+}
+
+impl Drop for Probing {
+    fn drop(&mut self) {
+        PROBES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Consecutive checks that found something replaced, and how many of the next
+/// periodic checks are skipped (see [`tick`]).
+static STREAK: AtomicU32 = AtomicU32::new(0);
+static SKIP: AtomicU32 = AtomicU32::new(0);
+
+/// A hook's own chain. The CRT hooks and the filter each have a slot.
+#[derive(Clone, Copy)]
+enum Hook {
+    Filter = 0,
+    InvalidParameter = 1,
+    Purecall = 2,
+    Abort = 3,
+}
+
+/// How many nested passes of one hook a thread can have at once.
+const ACTIVE_CAP: usize = 6;
+/// An `ACTIVE` entry that is a handler this pass called.
+const CALLED: usize = 1;
+/// An `ACTIVE` entry that is a handler found on top of ours: it is what called us.
+const ABOVE: usize = 2;
+
+thread_local! {
+    /// Per hook, per thread: the handlers that are running above this point of the
+    /// stack, as `[handler, stack position of the pass that noted it, kind]`.
+    /// Const-initialised with no destructor, so reading it in an exception context
+    /// allocates nothing and cannot fail on a thread that is going away.
+    static ACTIVE: [Cell<[[usize; 3]; ACTIVE_CAP]>; 4] =
+        const { [const { Cell::new([[0; 3]; ACTIVE_CAP]) }; 4] };
+}
+
+/// What a hook does after reporting.
+enum Next {
+    /// Run this handler (a function, or for `SIGABRT` a disposition value).
+    Call(usize),
+    /// Nothing was installed behind ours: the default action.
+    Default,
+    /// Everything behind ours is already running above this call: end it here.
+    Stop,
+}
+
+/// The stack position of the caller, for telling a nested call from a stale
+/// record: the stack grows down, so a call nested inside another is lower.
+#[inline(always)]
+fn stack_position() -> usize {
+    let marker = 0u8;
+    core::hint::black_box(&marker) as *const u8 as usize
+}
+
+fn is_function(addr: usize) -> bool {
+    addr > SIG_IGN && addr != SIG_ERR
+}
+
+/// Whether `addr` is committed, executable memory: a handler a host installed from
+/// a module that has since been unloaded is not.
+fn callable(addr: usize) -> bool {
+    // SAFETY: an all-zero record is valid; `VirtualQuery` only reads the address.
+    unsafe {
+        let mut info: MemoryBasicInformation = core::mem::zeroed();
+        let got = VirtualQuery(
+            addr as *const c_void,
+            &mut info,
+            core::mem::size_of::<MemoryBasicInformation>(),
+        );
+        got != 0 && info.State == MEM_COMMIT && info.Protect & PAGE_EXECUTE_ANY != 0
+    }
+}
+
+/// Whatever is on top of the hook's slot, when that is not our hook. Windows can
+/// only swap, so this puts ours in and the other back (a hook that is already on top
+/// is left as it is). Never called once the hooks are uninstalled, and never for
+/// `SIGABRT`, whose disposition the CRT has already reset by the time it calls us.
+fn found_above(hook: Hook) -> usize {
+    let _probing = Probing::begin();
+    if !ENABLED.load(Ordering::SeqCst) {
+        return 0;
+    }
+    if !matches!(hook, Hook::Filter) && !CRT_INSTALLED.load(Ordering::Acquire) {
+        // Not installed by this launch (the selection left them out): not touched.
+        return 0;
+    }
+    // SAFETY: documented Win32/CRT registration calls with valid handlers; each puts
+    // back the value it displaced.
+    unsafe {
+        match hook {
+            Hook::Filter => {
+                let ours = unhandled_filter as ExceptionFilter as usize;
+                let cur = as_usize(SetUnhandledExceptionFilter(Some(unhandled_filter)));
+                if cur == ours {
+                    return 0;
+                }
+                let back = as_usize(SetUnhandledExceptionFilter(from_usize::<ExceptionFilter>(
+                    cur,
+                )));
+                if back != ours {
+                    // A host installed its own between the two swaps: leave it on
+                    // top (the next check adopts it).
+                    SetUnhandledExceptionFilter(from_usize::<ExceptionFilter>(back));
+                }
+                cur
+            }
+            Hook::InvalidParameter => {
+                let ours = invalid_parameter as InvalidParameterHandler as usize;
+                let cur = as_usize(_set_invalid_parameter_handler(Some(invalid_parameter)));
+                if cur == ours {
+                    return 0;
+                }
+                let back = as_usize(_set_invalid_parameter_handler(from_usize::<
+                    InvalidParameterHandler,
+                >(cur)));
+                if back != ours {
+                    _set_invalid_parameter_handler(from_usize::<InvalidParameterHandler>(back));
+                }
+                cur
+            }
+            Hook::Purecall => {
+                let ours = pure_virtual_call as PurecallHandler as usize;
+                let cur = as_usize(_set_purecall_handler(Some(pure_virtual_call)));
+                if cur == ours {
+                    return 0;
+                }
+                let back = as_usize(_set_purecall_handler(from_usize::<PurecallHandler>(cur)));
+                if back != ours {
+                    _set_purecall_handler(from_usize::<PurecallHandler>(back));
+                }
+                cur
+            }
+            Hook::Abort => 0,
+        }
+    }
+}
+
+/// One pass of a hook through its chain, with the loop guard.
+///
+/// After [`reassert`] put a host's replacement behind ours, a replacement that
+/// chains to "its previous" calls our hook again from inside the call we made to it
+/// (or, when the host installed it again, it calls ours first). Calling the same
+/// handler again would loop for ever, and the report was already made by the outer
+/// pass. So a pass notes, per thread, which handlers are running above it - the one
+/// it is about to call, and the one it found on top of ours if that is not us (that
+/// one called us) - and continues with the newest handler behind ours that is not
+/// among them, down to what was behind ours at install, and ends there. With
+/// nothing behind ours at install and nothing adopted, the hook takes none of this
+/// (it has no handler to call). With only the install-time handler it does the
+/// bookkeeping but no probe, and the handler is called as it always was (unless its
+/// module has been unloaded, see `callable`), except that a call that reaches the
+/// hook from inside that handler, on the same thread, is a nested pass: it is not
+/// reported again and does not call the handler again.
+///
+/// The notes carry the stack position of their pass, so a host handler that leaves
+/// by `longjmp` without unwinding (x86) cannot leave a thread marked for good: a
+/// later call at the same depth or shallower sees them as stale. Until then a call
+/// that is deeper than the abandoned pass is taken for a nested one (its event is
+/// not reported and its handler is skipped). A thread that switches stacks (fibers,
+/// green threads) can fool that comparison the same way. An event raised inside a
+/// replacement the SDK called (an invalid parameter in a host's own handler) is
+/// taken for a nested pass of the same event.
+///
+/// Limits: the `SIGABRT` disposition cannot be read, so a host `SIGABRT` function
+/// put back over ours after a check may run twice until the next check; the probe
+/// is two swaps, so a pass that enters between them does not see a host handler on
+/// top (an invalid-parameter or pure-call event on another thread in that window
+/// goes to the handler behind ours, not to one a host installed after the last
+/// check; and a host installing between the two swaps leaves the handler found on
+/// top out of every chain, for good, unless an earlier check had adopted it); a check that runs while a
+/// host handler that is already handling an event is yet to call ours adopts it,
+/// after which that handler runs a second time when it does; a replacement the
+/// host later removes by putting back what it displaced (which is ours, after
+/// adoption) stays in the chain. A handler a host sets only for a moment and that a
+/// check catches meanwhile stays in the chain (until three later replacements push
+/// it out, and a stop puts the newest back on top, pinning its module), which for
+/// one that ignores invalid parameters means they no longer fail fast. Two copies of the SDK in one
+/// process adopt each other's handlers and are not guarded against. A stop after a
+/// host put an older adopted handler back on top drops the replacements adopted
+/// after it from the chain. A host
+/// filter that leaves by `longjmp` without unwinding, through the SDK's filter
+/// frame, is outside what that frame can cope with. A handler that
+/// was in force at install and that its owner sets again afterwards (so it calls
+/// ours) runs twice for an event until the first check adopts it, as nothing is
+/// probed while the slot holds only the install-time handler.
+struct Chain {
+    hook: Hook,
+    /// The `ACTIVE` entries this pass made, cleared when it ends.
+    marks: [Option<usize>; 2],
+    next: Next,
+    /// This entry is nested inside another pass of the same hook on this thread: the
+    /// event was reported by the outer one.
+    reentered: bool,
+}
+
+impl Chain {
+    /// `sp` is the caller's [`stack_position`].
+    fn enter(hook: Hook, slot: &Slot, sp: usize) -> Chain {
+        let len = slot.len();
+        if len <= 1 && slot.base() == 0 {
+            return Chain {
+                hook,
+                marks: [None, None],
+                next: Next::Default,
+                reentered: false,
+            };
+        }
+        let mut table = ACTIVE
+            .try_with(|a| a[hook as usize].get())
+            .unwrap_or([[0; 3]; ACTIVE_CAP]);
+        // A pass that is still running is above this one on the stack. What is not
+        // was left behind by a handler that did not return.
+        for e in table.iter_mut() {
+            if sp >= e[1] {
+                *e = [0; 3];
+            }
+        }
+        let reentered = table.iter().any(|e| e[0] != 0 && e[2] == CALLED);
+        let put = |table: &mut [[usize; 3]; ACTIVE_CAP], v: usize, kind: usize| {
+            let idx = table.iter().position(|e| e[0] == 0)?;
+            table[idx] = [v, sp, kind];
+            Some(idx)
+        };
+        let mut marks = [None, None];
+        // Probing swaps handlers: only once something was adopted, which is when a
+        // host can be above ours. A nested pass has the outer pass's note already.
+        let above = if len > 1 && !reentered {
+            found_above(hook)
+        } else {
+            0
+        };
+        if above != 0 && !table.iter().any(|e| e[0] == above) {
+            marks[0] = put(&mut table, above, ABOVE);
+        }
+        let mut next = Next::Stop;
+        for i in (0..len).rev() {
+            let v = slot.get(i);
+            if v == 0 {
+                next = Next::Default;
+                break;
+            }
+            let running = table.iter().any(|e| e[0] == v);
+            if running {
+                continue;
+            }
+            if is_function(v) && !callable(v) {
+                // Gone from memory. What was behind ours at install ends the chain:
+                // there is nothing further back to call.
+                if i == 0 {
+                    next = Next::Default;
+                    break;
+                }
+                continue;
+            }
+            // With the table full the handler still runs (a guard that cannot be
+            // kept is better than a lost event); only the loop protection is gone.
+            marks[1] = put(&mut table, v, CALLED);
+            next = Next::Call(v);
+            break;
+        }
+        let _ = ACTIVE.try_with(|a| a[hook as usize].set(table));
+        Chain {
+            hook,
+            marks,
+            next,
+            reentered,
+        }
+    }
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        if self.marks.iter().all(Option::is_none) {
+            return;
+        }
+        let _ = ACTIVE.try_with(|a| {
+            let cell = &a[self.hook as usize];
+            let mut table = cell.get();
+            for idx in self.marks.iter().flatten() {
+                table[*idx] = [0; 3];
+            }
+            cell.set(table);
+        });
     }
 }
 
@@ -485,12 +935,15 @@ fn code_of(info: *const ExceptionPointers) -> i32 {
 
 unsafe extern "system" fn unhandled_filter(info: *const ExceptionPointers) -> i32 {
     wait_installed();
+    let chain = Chain::enter(Hook::Filter, &FILTER, stack_position());
+    // A replacement that chains back to us has the event already reported by the
+    // outer pass; this one only hands it on (see `Chain`).
     // Heap corruption is reported by the vectored handler, which runs first for
     // every exception; reporting it again here would repeat the flush wait. Only
     // when that handler could not be installed does the filter report it.
     let seen_by_veh =
         code_of(info) == STATUS_HEAP_CORRUPTION && VEH_HANDLE.load(Ordering::Acquire) != 0;
-    if !seen_by_veh {
+    if !seen_by_veh && !chain.reentered {
         dispatch(
             info,
             code_of(info),
@@ -503,17 +956,22 @@ unsafe extern "system" fn unhandled_filter(info: *const ExceptionPointers) -> i3
     // process from here on (a host filter further down that aborts) is the same
     // event. Not recorded by the vectored handler, which sees exceptions that
     // frame-based handlers may still handle.
-    // SAFETY: plain Win32 call with no arguments.
-    FATAL_EXC_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
-    let result = match PREV_FILTER.load(Ordering::Acquire) {
-        0 => EXCEPTION_CONTINUE_SEARCH,
+    if !chain.reentered {
+        // SAFETY: plain Win32 call with no arguments.
+        FATAL_EXC_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+    }
+    let result = match chain.next {
+        Next::Default | Next::Stop => EXCEPTION_CONTINUE_SEARCH,
         // SAFETY: only ever stored from a filter the OS returned.
-        prev => unsafe { core::mem::transmute::<usize, ExceptionFilter>(prev)(info) },
+        Next::Call(prev) => unsafe { core::mem::transmute::<usize, ExceptionFilter>(prev)(info) },
     };
     // The host filter returned, so nothing in it aborted: whatever follows is not
     // this event's `abort()`, and a later unrelated one on this thread (the host
-    // may have recovered, `EXCEPTION_CONTINUE_EXECUTION`) must be reported.
-    FATAL_EXC_THREAD.store(0, Ordering::Release);
+    // may have recovered, `EXCEPTION_CONTINUE_EXECUTION`) must be reported. The
+    // outer pass of a nested one is still running the host's filter.
+    if !chain.reentered {
+        FATAL_EXC_THREAD.store(0, Ordering::Release);
+    }
     result
 }
 
@@ -538,7 +996,18 @@ unsafe extern "C-unwind" fn invalid_parameter(
     reserved: usize,
 ) {
     wait_installed();
-    let host = PREV_IPH.load(Ordering::Acquire);
+    let chain = Chain::enter(Hook::InvalidParameter, &IPH, stack_position());
+    // Every handler that could be called is already running above this call (a host
+    // handler that sits on top of ours and called ours as its "previous", or a pass
+    // that came back to us from inside the chain): nothing is reported here. Whatever
+    // runs above decides what happens, and nothing of ours runs when it returns, so
+    // a report written now could not be settled if it survives (the marker would be a
+    // false crash at the next launch) nor kept if it ends the process.
+    let host = match chain.next {
+        Next::Call(h) => h,
+        Next::Default => 0,
+        Next::Stop => return,
+    };
     // With a host handler the event is the host's to settle: report it (the host
     // may end the process from its handler) but do not claim the process is dying.
     // A host that keeps surviving these events evidently treats them as ordinary
@@ -547,8 +1016,15 @@ unsafe extern "C-unwind" fn invalid_parameter(
     // Nothing is reported (and no recovery guard made, which would delete a marker
     // this event never wrote) by a hook left over from an install whose CRT hooks
     // are not the current ones (`ABRT` clear).
+    // A nested pass that ends the process (nothing is left to call: a host handler
+    // that chained to us was the last) reports it as the fatal event it now is; the
+    // outer pass reported it as one a host may recover, and the later report wins.
     let report = CRT_INSTALLED.load(Ordering::Acquire)
-        && (host == 0 || RECOVERED_IPH.load(Ordering::Relaxed) < RECOVERED_IPH_REPORT_LIMIT);
+        && if chain.reentered {
+            host == 0
+        } else {
+            host == 0 || RECOVERED_IPH.load(Ordering::Relaxed) < RECOVERED_IPH_REPORT_LIMIT
+        };
     let mut guard = if report && host != 0 {
         IPH_PENDING.fetch_add(1, Ordering::AcqRel);
         Some(RecoveredIph { admitted: false })
@@ -591,8 +1067,12 @@ unsafe extern "C-unwind" fn invalid_parameter(
 
 unsafe extern "C-unwind" fn pure_virtual_call() {
     wait_installed();
-    let reported = dispatch_synthetic(STATUS_PURECALL, false).is_some();
-    let prev = PREV_PURECALL.load(Ordering::Acquire);
+    let chain = Chain::enter(Hook::Purecall, &PURECALL, stack_position());
+    let reported = !chain.reentered && dispatch_synthetic(STATUS_PURECALL, false).is_some();
+    let prev = match chain.next {
+        Next::Call(p) => p,
+        Next::Default | Next::Stop => 0,
+    };
     if prev != 0 {
         // SAFETY: only ever stored from a handler the CRT returned.
         unsafe { core::mem::transmute::<usize, PurecallHandler>(prev)() };
@@ -608,12 +1088,21 @@ unsafe extern "C-unwind" fn pure_virtual_call() {
 }
 
 unsafe extern "C-unwind" fn abort_signal(sig: i32) {
+    // Before anything that can wait: a re-assert must see a delivery that has begun.
+    IN_ABORT.fetch_add(1, Ordering::AcqRel);
+    let _in_abort = InAbort;
     wait_installed();
+    let chain = Chain::enter(Hook::Abort, &ABORT, stack_position());
     let ours = abort_signal as *const () as usize;
     // Hooked only when the CRT hooks were installed (`ABRT` selected): a hook left
     // reachable through a host's chain by an earlier install must stay inert.
     let enabled = ENABLED.load(Ordering::Acquire) && CRT_INSTALLED.load(Ordering::Acquire);
-    let prev = PREV_ABORT.load(Ordering::Acquire);
+    let prev = match chain.next {
+        Next::Call(p) => p,
+        Next::Default => SIG_DFL,
+        // Reached again from inside the chain: nothing more to do.
+        Next::Stop => SIG_IGN,
+    };
     let host_fn = prev != SIG_DFL && prev != SIG_IGN && prev != SIG_ERR && prev != ours;
 
     // A pure virtual call was already reported; the `abort()` the CRT makes right
@@ -624,7 +1113,9 @@ unsafe extern "C-unwind" fn abort_signal(sig: i32) {
         .compare_exchange(me, 0, Ordering::AcqRel, Ordering::Relaxed)
         .is_ok();
     let after_fatal = FATAL_EXC_THREAD.load(Ordering::Acquire) == me;
-    if enabled && !pending && !after_fatal {
+    // A nested pass reports only when it ends the process (the default action),
+    // for the reason the same pass of the invalid-parameter hook does.
+    if enabled && !pending && !after_fatal && (!chain.reentered || prev == SIG_DFL) {
         // A host function may return and let the process live (`raise` from the
         // host's own code), so only a default disposition means "dying".
         dispatch_synthetic(STATUS_FATAL_APP_EXIT, prev != SIG_DFL);
@@ -633,7 +1124,8 @@ unsafe extern "C-unwind" fn abort_signal(sig: i32) {
     // The process may live on (including when the host's function leaves by an
     // exception): put the hook back when this call ends, however it ends.
     let rearm = Rearm {
-        enabled,
+        // A nested pass leaves the disposition to the outer one.
+        enabled: enabled && !chain.reentered,
         host_fn,
         prev,
         ours,
@@ -659,6 +1151,14 @@ unsafe extern "C-unwind" fn abort_signal(sig: i32) {
     drop(rearm);
 }
 
+struct InAbort;
+
+impl Drop for InAbort {
+    fn drop(&mut self) {
+        IN_ABORT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Puts the `SIGABRT` hook back after an event the process lived through.
 struct Rearm {
     enabled: bool,
@@ -679,7 +1179,7 @@ impl Drop for Rearm {
                 if self.host_fn {
                     // A host function that did not re-install itself was one-shot,
                     // as without the SDK.
-                    PREV_ABORT.store(SIG_DFL, Ordering::Release);
+                    ABORT.reset(SIG_DFL);
                 }
             } else if current != self.ours && current != self.prev && current != SIG_ERR {
                 // SAFETY: CRT call restoring what the host put there.
@@ -725,14 +1225,14 @@ unsafe fn from_usize<T: Copy>(v: usize) -> Option<T> {
 /// `current`. `true`: a host handler left behind by [`uninstall`] is still on top,
 /// so put it back and keep what was stored. Otherwise note `current` as the thing
 /// to chain to (unless it is our own hook, handed back by a host that captured it).
-fn settle(slot: &AtomicUsize, left: &AtomicUsize, current: usize, ours: usize) -> bool {
+fn settle(slot: &Slot, left: &AtomicUsize, current: usize, ours: usize) -> bool {
     let l = left.load(Ordering::Acquire);
     if l != 0 && current == l {
         return true;
     }
     left.store(0, Ordering::Release);
     if current != ours {
-        slot.store(current, Ordering::Release);
+        slot.reset(current);
     }
     false
 }
@@ -743,6 +1243,7 @@ pub(crate) fn install(
     on_event: OnEvent,
     selection: Selection,
 ) -> std::io::Result<()> {
+    let _lifecycle = lifecycle();
     if INSTALLED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
@@ -753,6 +1254,9 @@ pub(crate) fn install(
         ));
     }
     INSTALLING.store(true, Ordering::Release);
+    STREAK.store(0, Ordering::Release);
+    SKIP.store(0, Ordering::Release);
+    ABORT_IGN_SEEN.store(false, Ordering::Release);
     FATAL_REPORTED.store(false, Ordering::Release);
     FATAL_EXC_THREAD.store(0, Ordering::Release);
     ON_EVENT.store(on_event as usize, Ordering::Release);
@@ -768,23 +1272,23 @@ pub(crate) fn install(
     unsafe {
         let ours = unhandled_filter as ExceptionFilter as usize;
         let current = as_usize(SetUnhandledExceptionFilter(Some(unhandled_filter)));
-        if settle(&PREV_FILTER, &LEFT_FILTER, current, ours) {
+        if settle(&FILTER, &LEFT_FILTER, current, ours) {
             SetUnhandledExceptionFilter(from_usize::<ExceptionFilter>(current));
         }
         if selection.crt_hooks {
             let ours = invalid_parameter as InvalidParameterHandler as usize;
             let current = as_usize(_set_invalid_parameter_handler(Some(invalid_parameter)));
-            if settle(&PREV_IPH, &LEFT_IPH, current, ours) {
+            if settle(&IPH, &LEFT_IPH, current, ours) {
                 _set_invalid_parameter_handler(from_usize::<InvalidParameterHandler>(current));
             }
             let ours = pure_virtual_call as PurecallHandler as usize;
             let current = as_usize(_set_purecall_handler(Some(pure_virtual_call)));
-            if settle(&PREV_PURECALL, &LEFT_PURECALL, current, ours) {
+            if settle(&PURECALL, &LEFT_PURECALL, current, ours) {
                 _set_purecall_handler(from_usize::<PurecallHandler>(current));
             }
             let ours = abort_signal as *const () as usize;
             let current = signal(SIGABRT, ours);
-            if current != SIG_ERR && settle(&PREV_ABORT, &LEFT_ABORT, current, ours) {
+            if current != SIG_ERR && settle(&ABORT, &LEFT_ABORT, current, ours) {
                 signal(SIGABRT, current);
             }
             // Position 1: ahead of every handler that was already there, so heap
@@ -799,15 +1303,105 @@ pub(crate) fn install(
     Ok(())
 }
 
-/// Put back what was there before [`install`]. A slot a host has since replaced is
-/// left alone (taking the host's handler out from under it would be worse than
-/// leaving ours reachable), and our hook, still reachable through the host's
-/// chain, passes through.
+/// What [`uninstall`] puts back over a hook, and where in its slot that was: the
+/// newest handler behind ours that is still loaded (a replacement a re-assert
+/// adopted, so the host's own is on top again; its module is pinned, so it cannot
+/// be unloaded under it), else what was there before [`install`] (index 0), which
+/// is also what goes back when no replacement can be pinned.
+fn restore_target(slot: &Slot) -> (usize, usize) {
+    for i in (1..slot.len()).rev() {
+        let v = slot.get(i);
+        if !is_function(v) || callable(v) {
+            // The install-time handler adopted again is the install-time handler.
+            if v == slot.base() {
+                return (v, 0);
+            }
+            // A replacement adopted from the host. Whether the host still wants it
+            // is not known (the code that installed it may have taken it off again
+            // and be unloaded next), so a handler that goes back on top because of
+            // this stop must not be left pointing into a module that can go away:
+            // the module is pinned. A handler in no module cannot be pinned, and
+            // the install-time handler goes back instead.
+            if !is_function(v) || pin_module_of(v) {
+                return (v, i);
+            }
+            // In no module: an older replacement may still be pinned.
+            continue;
+        }
+    }
+    let base = slot.base();
+    if is_function(base) && !callable(base) {
+        (0, 0)
+    } else {
+        (base, 0)
+    }
+}
+
+/// After [`uninstall`] put `restored` (from [`restore_target`], at index `at`) back
+/// over our hook. A replacement a re-assert had adopted may still call ours as its
+/// previous: it is the host's handler left on top (so a later [`install`] leaves
+/// it there), and the replacements adopted before it stay behind ours, so ours,
+/// reached through it, continues down the chain without running it twice. When the
+/// install-time handler was put back (the replacements were all gone, or it was
+/// itself adopted because a host installed it again over ours), nothing is left on
+/// top that is the host's to keep, and ours leads nowhere further if it is reached.
+fn left_on_top(slot: &Slot, left: &AtomicUsize, restored: usize, at: usize) {
+    if slot.len() <= 1 {
+        return;
+    }
+    if at > 0 {
+        if is_function(restored) {
+            left.store(restored, Ordering::Release);
+            slot.truncate(at);
+        } else {
+            // An ignore (`SIGABRT`) is nothing that could call ours: the next
+            // install hooks over it as it would over any other disposition.
+            slot.reset(restored);
+        }
+    } else {
+        let base = slot.base();
+        if !(1..slot.len()).any(|i| slot.get(i) == base) {
+            slot.reset(base);
+            return;
+        }
+        // The install-time handler went back on top over replacements adopted
+        // before it, and it calls ours: ours leads to those and ends there, never
+        // back to the install-time handler.
+        let mut kept = [0usize; SLOT_CAP];
+        let mut n = 1;
+        for i in 1..slot.len() {
+            let v = slot.get(i);
+            if v != base {
+                kept[n] = v;
+                n += 1;
+            }
+        }
+        for (i, v) in kept.iter().enumerate().take(n).skip(1) {
+            slot.chain[i].store(*v, Ordering::Release);
+        }
+        slot.chain[0].store(0, Ordering::Release);
+        slot.len.store(n, Ordering::Release);
+    }
+}
+
+/// Put back what is behind our hook: what was there before [`install`], or the
+/// newest replacement a re-assert adopted, which is the host's own handler to have
+/// on top again. A slot a host has since replaced is left alone (taking the host's
+/// handler out from under it would be worse than leaving ours reachable), and our
+/// hook, still reachable through the host's chain, passes through.
 pub(crate) fn uninstall() {
+    let _lifecycle = lifecycle();
     if !INSTALLED.load(Ordering::Acquire) {
         return;
     }
     ENABLED.store(false, Ordering::SeqCst);
+    // A probe that began before this is between its two swaps: let it put back
+    // what it displaced before the slots are restored (bounded: it is a few calls).
+    let waited = std::time::Instant::now();
+    let limit = std::time::Duration::from_secs(1);
+    while PROBES.load(Ordering::SeqCst) != 0 && waited.elapsed() < limit {
+        std::thread::yield_now();
+    }
     // No event is waiting for a settle point any more, and no new event can enter
     // the set; it is released as soon as the events already running are done.
     release_held();
@@ -823,7 +1417,7 @@ pub(crate) fn uninstall() {
         }
 
         let ours = unhandled_filter as ExceptionFilter as usize;
-        let prev = PREV_FILTER.load(Ordering::Acquire);
+        let (prev, at) = restore_target(&FILTER);
         let current = as_usize(SetUnhandledExceptionFilter(if prev == 0 {
             None
         } else {
@@ -831,17 +1425,20 @@ pub(crate) fn uninstall() {
         }));
         if current != ours {
             LEFT_FILTER.store(current, Ordering::Release);
+            FILTER.cut_at(current);
             SetUnhandledExceptionFilter(if current == 0 {
                 None
             } else {
                 Some(core::mem::transmute::<usize, ExceptionFilter>(current))
             });
+        } else {
+            left_on_top(&FILTER, &LEFT_FILTER, prev, at);
         }
 
         // Only if they were installed: with `ABRT` clear the CRT was never touched.
         if CRT_INSTALLED.swap(false, Ordering::AcqRel) {
             let ours = invalid_parameter as InvalidParameterHandler as usize;
-            let prev = PREV_IPH.load(Ordering::Acquire);
+            let (prev, at) = restore_target(&IPH);
             let current = as_usize(_set_invalid_parameter_handler(if prev == 0 {
                 None
             } else {
@@ -849,6 +1446,7 @@ pub(crate) fn uninstall() {
             }));
             if current != ours {
                 LEFT_IPH.store(current, Ordering::Release);
+                IPH.cut_at(current);
                 _set_invalid_parameter_handler(if current == 0 {
                     None
                 } else {
@@ -856,10 +1454,12 @@ pub(crate) fn uninstall() {
                         current,
                     ))
                 });
+            } else {
+                left_on_top(&IPH, &LEFT_IPH, prev, at);
             }
 
             let ours = pure_virtual_call as PurecallHandler as usize;
-            let prev = PREV_PURECALL.load(Ordering::Acquire);
+            let (prev, at) = restore_target(&PURECALL);
             let current = as_usize(_set_purecall_handler(if prev == 0 {
                 None
             } else {
@@ -867,20 +1467,175 @@ pub(crate) fn uninstall() {
             }));
             if current != ours {
                 LEFT_PURECALL.store(current, Ordering::Release);
+                PURECALL.cut_at(current);
                 _set_purecall_handler(if current == 0 {
                     None
                 } else {
                     Some(core::mem::transmute::<usize, PurecallHandler>(current))
                 });
+            } else {
+                left_on_top(&PURECALL, &LEFT_PURECALL, prev, at);
             }
 
             let ours = abort_signal as *const () as usize;
-            let current = signal(SIGABRT, PREV_ABORT.load(Ordering::Acquire));
+            let (prev, at) = restore_target(&ABORT);
+            let current = signal(SIGABRT, prev);
             if current != ours && current != SIG_ERR {
-                LEFT_ABORT.store(current, Ordering::Release);
+                // An ignore is nothing that could call ours: it is not "left on
+                // top" for the next install, which hooks over it.
+                if is_function(current) {
+                    LEFT_ABORT.store(current, Ordering::Release);
+                    ABORT.cut_at(current);
+                }
                 signal(SIGABRT, current);
+            } else if current == ours {
+                left_on_top(&ABORT, &LEFT_ABORT, prev, at);
             }
         }
     }
     INSTALLED.store(false, Ordering::Release);
+}
+
+// ---------------------------------------------------------------------------
+// Re-assert.
+// ---------------------------------------------------------------------------
+
+/// What [`reassert`] found replaced, as bits.
+pub(crate) const REPLACED_FILTER: u8 = 1;
+pub(crate) const REPLACED_INVALID_PARAMETER: u8 = 2;
+pub(crate) const REPLACED_PURECALL: u8 = 4;
+pub(crate) const REPLACED_ABORT: u8 = 8;
+
+/// The replaced hooks named for a message.
+pub(crate) fn describe(mask: u8) -> String {
+    let mut names = Vec::new();
+    for (bit, name) in [
+        (REPLACED_FILTER, "unhandled-exception filter"),
+        (REPLACED_INVALID_PARAMETER, "invalid-parameter handler"),
+        (REPLACED_PURECALL, "pure-call handler"),
+        (REPLACED_ABORT, "SIGABRT handler"),
+    ] {
+        if mask & bit != 0 {
+            names.push(name);
+        }
+    }
+    names.join(", ")
+}
+
+/// Take back the slot a replacement now holds: it goes behind ours, in front of
+/// what is already there.
+fn adopt(slot: &Slot, left: &AtomicUsize, current: usize) {
+    // A replacement that is already gone from memory (its module unloaded after it
+    // installed it) is nothing to chain to.
+    if !is_function(current) || callable(current) {
+        slot.adopt(current);
+    }
+    // Whatever an earlier uninstall left on top is taken over now.
+    left.store(0, Ordering::Release);
+}
+
+/// Swap each hook back into its slot, and put whatever was there behind ours.
+/// Windows has no way to read a slot, so the swap is also the check: the value it
+/// returns is ours (nothing to do), nothing (see below), or somebody else's.
+///
+/// A slot found empty is not counted as a replacement and nothing is forgotten:
+/// reading a slot by swapping in nothing and putting the value back is the usual
+/// idiom, and this swap can land in between.
+///
+/// Returns the hooks that had been replaced, or `None` when nothing is installed.
+fn reassert_locked() -> Option<u8> {
+    if !INSTALLED.load(Ordering::Acquire) || !ENABLED.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut replaced = 0u8;
+    // A fault in the window between a swap and the store that follows it would
+    // chain to the stale handler (skipping the replacement): the hooks wait for
+    // this flag, as they do while installing.
+    INSTALLING.store(true, Ordering::Release);
+    // SAFETY: documented Win32/CRT registration calls with valid handlers.
+    unsafe {
+        let ours = unhandled_filter as ExceptionFilter as usize;
+        let current = as_usize(SetUnhandledExceptionFilter(Some(unhandled_filter)));
+        if current != ours && current != 0 {
+            adopt(&FILTER, &LEFT_FILTER, current);
+            replaced |= REPLACED_FILTER;
+        }
+        // Only the hooks that were installed: with `ABRT` clear the CRT is not
+        // touched at all.
+        if CRT_INSTALLED.load(Ordering::Acquire) {
+            let ours = invalid_parameter as InvalidParameterHandler as usize;
+            let current = as_usize(_set_invalid_parameter_handler(Some(invalid_parameter)));
+            if current != ours && current != 0 {
+                adopt(&IPH, &LEFT_IPH, current);
+                replaced |= REPLACED_INVALID_PARAMETER;
+            }
+            let ours = pure_virtual_call as PurecallHandler as usize;
+            let current = as_usize(_set_purecall_handler(Some(pure_virtual_call)));
+            if current != ours && current != 0 {
+                adopt(&PURECALL, &LEFT_PURECALL, current);
+                replaced |= REPLACED_PURECALL;
+            }
+            // Not while a `SIGABRT` is being delivered: the CRT has reset the
+            // disposition to the default for the length of the host's function.
+            // That default is not told apart from a host that set it itself, so
+            // it is never taken for a replacement (ours is put back either way).
+            if IN_ABORT.load(Ordering::Acquire) == 0 {
+                let ours = abort_signal as *const () as usize;
+                let current = signal(SIGABRT, ours);
+                if current == SIG_IGN && !ABORT_IGN_SEEN.swap(true, Ordering::AcqRel) {
+                    // Leave the host's ignore as it set it, for now.
+                    signal(SIGABRT, SIG_IGN);
+                } else if current != ours && current != SIG_ERR && current != SIG_DFL {
+                    ABORT_IGN_SEEN.store(false, Ordering::Release);
+                    adopt(&ABORT, &LEFT_ABORT, current);
+                    replaced |= REPLACED_ABORT;
+                } else {
+                    ABORT_IGN_SEEN.store(false, Ordering::Release);
+                }
+            }
+        }
+    }
+    INSTALLING.store(false, Ordering::Release);
+    Some(replaced)
+}
+
+/// Check every installed hook now and put back any that another component
+/// replaced. `None`: no hooks are installed.
+pub(crate) fn reassert() -> Option<u8> {
+    let _lifecycle = lifecycle();
+    reassert_locked()
+}
+
+/// What one periodic check found.
+pub(crate) struct Tick {
+    pub replaced: u8,
+    /// How many checks in a row found something replaced.
+    pub streak: u32,
+}
+
+/// The periodic check: [`reassert`], except that a host which keeps replacing the
+/// hooks (it re-installs its own on a timer, say) does not turn into a fight. From
+/// the third consecutive check that finds a replacement, the following checks are
+/// skipped in growing numbers, up to 29 skipped; a check that finds everything in
+/// place resets that. `None`: nothing installed, or this check was skipped.
+pub(crate) fn tick() -> Option<Tick> {
+    let _lifecycle = lifecycle();
+    let skip = SKIP.load(Ordering::Acquire);
+    if skip > 0 {
+        SKIP.store(skip - 1, Ordering::Release);
+        return None;
+    }
+    let replaced = reassert_locked()?;
+    let streak = if replaced == 0 {
+        0
+    } else {
+        STREAK.load(Ordering::Acquire).saturating_add(1)
+    };
+    STREAK.store(streak, Ordering::Release);
+    if streak >= 3 {
+        // 1, 2, 4, 8, 16, then 29.
+        let skip = (1u32 << (streak - 3).min(5)).min(29);
+        SKIP.store(skip, Ordering::Release);
+    }
+    Some(Tick { replaced, streak })
 }

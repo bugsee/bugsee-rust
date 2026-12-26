@@ -64,6 +64,15 @@ never come, or the next launch reports one abnormal exit; or opt in to
 which ends the early session when the process exits. Nothing logged before
 `launch` is buffered, and there is no load-time constructor for the C library.
 
+On Windows, a library the host loads later can replace the unhandled-exception
+filter (or a CRT handler) the SDK installed, and the SDK then stops seeing
+crashes unless that library calls the filter it displaced. The SDK checks for
+this at the end of `launch` and every couple of seconds, and puts its filter back
+in front with the replacement still called after it. `LaunchOptions::auto_reassert_crash_handlers(false)`
+(C: `bugsee_options_set_auto_reassert_crash_handlers`) turns that off, and
+`Bugsee::reassert_crash_handlers()` (C: `bugsee_reassert_crash_handlers`) checks at a
+moment of your own. A fault in the gap between two checks is not reported.
+
 ## Crates
 
 | Crate | Role |

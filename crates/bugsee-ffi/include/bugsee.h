@@ -193,7 +193,7 @@ enum BugseeStatus
   BUGSEE_STATUS_ABI_MISMATCH = 6,
   /*
    The call does nothing on this platform (see
-   `bugsee_prepare_current_thread`).
+   `bugsee_prepare_current_thread` and `bugsee_reassert_crash_handlers`).
    */
   BUGSEE_STATUS_UNSUPPORTED = 7,
 };
@@ -383,6 +383,41 @@ BugseeStatus bugsee_options_set_native_crash_capture(BugseeOptions *options, int
  thread is using (NULL is `INVALID_ARGUMENT`).
  */
 BugseeStatus bugsee_options_set_crash_signals(BugseeOptions *options, uint32_t signals);
+
+/*
+ Keep the crash handlers in front of ones another component installs after
+ launch. Default on; Windows only (no effect elsewhere).
+
+ A host or a library it loads can replace the unhandled-exception filter (or a
+ CRT handler) after the SDK installed its own, and the SDK then no longer sees
+ crashes unless the replacement calls the handler it displaced. With this on,
+ the SDK checks at the end of `bugsee_launch*` and every couple of seconds, on
+ a thread it already has, by putting its handler back; the replacement stays
+ in the chain behind it and still decides what happens to each event. A
+ replacement found is noted on stderr, a few lines at most, and added to no
+ report. The SDK's handler runs first and takes the unhandled-exception filter
+ it displaced to be terminal, as for one present at launch: a replacement that
+ handles the exception and resumes afterwards leaves a crash report behind.
+ Two limits: when the CRT invalid-parameter handler that was in force at launch
+ is set again over the SDK's after the last check, and a check had already
+ adopted it, a call that reaches the SDK through it is not reported (that
+ handler ran first and decides; if it then ends the process the exit is
+ abnormal, with no native report); and when the
+ SDK stops with a replacement it adopted still behind its handler, that
+ replacement is put back on top and its module is pinned (a pinned DLL stays
+ loaded for the rest of the process); one in no module (generated code) cannot be
+ pinned and is not put back, an older pinnable one or the handler that was
+ there before launch goes back instead.
+ Pass 0 for a host that wants its handlers left exactly as it set
+ them; `bugsee_reassert_crash_handlers` still checks on demand. It does not
+ apply to `bugsee_start_early`, which has no housekeeping thread.
+
+ # Safety
+ `options` must be a live handle from `bugsee_options_new` that no other
+ thread is using (NULL is `INVALID_ARGUMENT`). Any non-zero `enabled` is true.
+ */
+BugseeStatus bugsee_options_set_auto_reassert_crash_handlers(BugseeOptions *options,
+                                                             int32_t enabled);
 
 /*
  System telemetry sampling (battery, memory, network, ...). Default on.
@@ -732,6 +767,36 @@ BugseeStatus bugsee_shutdown(uint32_t timeout_ms);
  * Allocates, so never call it from a signal handler.
  */
 BugseeStatus bugsee_prepare_current_thread(void);
+
+/*
+ Check now that the crash handlers are still the ones in force, and put back
+ any that another component replaced (Windows: an unhandled-exception filter
+ or CRT handler installed after launch). Writes how many had been replaced to
+ `*out_replaced` (0: all were in place, or the only differences were a slot
+ found empty and filled, or a `SIGABRT` ignore seen for the first time and left
+ until the next check); pass NULL to ignore it. A replacement stays in the
+ chain behind the SDK's handler, so it still sees every event and decides what
+ happens to it, unless its module has been unloaded by then, three more
+ replacements have been adopted since (the oldest is dropped), or the host
+ installed between the SDK's two swaps (that handler is left out of the chain).
+ The SDK also checks by itself (see
+ `bugsee_options_set_auto_reassert_crash_handlers`); call this at a moment of
+ your own, such as right after loading a library that installs handlers.
+
+ * `OK`: checked.
+ * `NOT_LAUNCHED`: no crash handler is installed (before launch, unless
+   `bugsee_start_early` armed capture; after `bugsee_stop`; with no crash kind
+   selected; with no usable data directory; or when the handler could not be
+   installed). `*out_replaced` is 0.
+ * `UNSUPPORTED`: this target has no such check (anything but Windows); a
+   harmless no-op, so treat it as success. `*out_replaced` is 0.
+
+ Valid at any time, from any thread; not for use inside a crash handler.
+
+ # Safety
+ `out_replaced` must be NULL or a valid pointer to a writable `uint32_t`.
+ */
+BugseeStatus bugsee_reassert_crash_handlers(uint32_t *out_replaced);
 
 /*
  Opt in to a flush on `SIGTERM` / `SIGINT` (unix) or console control events

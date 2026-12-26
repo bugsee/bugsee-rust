@@ -388,6 +388,33 @@ impl BackendConfig {
     }
 }
 
+/// The outcome of checking that the crash handlers are still the ones in force
+/// (see the facade's `Bugsee::reassert_crash_handlers`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HandlerCheck {
+    /// No check here: a target other than Windows (only Windows needs one: there a
+    /// slot can only be swapped and never read, so the SDK has no other way to see
+    /// a replacement), or a build without native capture.
+    Unsupported,
+    /// No crash handler is installed (the SDK is not launched or was stopped, no
+    /// crash kind is selected, or the handler could not be installed).
+    NotInstalled,
+    /// The handlers were checked. `replaced` is how many of them another
+    /// component had taken over and the SDK put back in front. It is 0 when all
+    /// were in place, and also when the only differences were a slot found empty
+    /// (the check filled it; a host reading a slot by swapping looks the same) or
+    /// a `SIGABRT` disposition found ignored for the first time (left until the
+    /// next check). A replacement is still called after the SDK's handler, unless
+    /// its module has been unloaded by then, or three more replacements have been
+    /// adopted since (the oldest is dropped), or the host installed between the
+    /// SDK's two swaps (the handler found is then left out of every chain).
+    Checked {
+        /// How many handlers had been replaced.
+        replaced: u32,
+    },
+}
+
 /// Keeps an installed backend active. Dropping it uninstalls the backend.
 ///
 /// `Send` because the SDK stores the guard in a process-wide slot that is
