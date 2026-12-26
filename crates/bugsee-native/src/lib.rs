@@ -5567,7 +5567,13 @@ mod imp {
                 if cur.sa_sigaction == handler as *const () as usize {
                     return ARMED.load(Ordering::Acquire) != 0;
                 }
-                reinstall(sig)
+                // Over the default only: any other handler is another component's
+                // and is not touched, not even for a moment.
+                if cur.sa_sigaction == libc::SIG_DFL {
+                    reinstall(sig)
+                } else {
+                    false
+                }
             }
         }
 
