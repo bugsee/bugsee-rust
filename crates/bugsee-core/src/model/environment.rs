@@ -530,7 +530,7 @@ impl Environment {
             platform: Platform {
                 os_type,
                 // Not optional in practice: the mobile SDKs always send it, and
-                // a report without it was rejected.
+                // the shared schema expects it.
                 jailbreak: Some(false),
                 ..Default::default()
             },
@@ -594,8 +594,7 @@ mod tests {
 
     #[test]
     fn jailbreak_is_always_emitted() {
-        // Not a nicety: a report was rejected without this field
-        // and accepted with it.
+        // Not a nicety: the shared schema expects this field.
         let env = Environment::detect("1.0.0");
         let v = serde_json::to_value(&env).unwrap();
         assert!(

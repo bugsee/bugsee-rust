@@ -282,7 +282,7 @@ from symbolication of the uploaded symbols.
 
 The SDK-side defects, in the order they blocked things:
 
-1. **A report was rejected for a missing field.** The SDK left out the
+1. **A required field was missing.** The SDK left out the
    `platform.jailbreak` key, which the mobile SDKs always send. The SDK now
    emits `platform.jailbreak: false` (`984c14e`).
 2. **The SDK could not see the rejection** (`66f0135`). The API answers
@@ -410,8 +410,7 @@ can fix.
 
 ### Next up — actionable now
 
-1. **JavaScript `source_*` adoption** — not part of this repo's work.
-2. **Environment fields `utc_offset`, `hardware.model` and Windows `locale` are
+1. **Environment fields `utc_offset`, `hardware.model` and Windows `locale` are
    now populated** (#16), in `crates/bugsee/src/hostinfo.rs` — the one place in
    the host crate that calls the OS, so the `unsafe` stays out of core. No new
    dependencies: `libc` (already in the tree) on unix, hand-declared
