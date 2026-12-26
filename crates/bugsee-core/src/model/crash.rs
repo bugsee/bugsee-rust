@@ -207,9 +207,9 @@ mod tests {
 
     #[test]
     fn hides_the_panic_runtime_and_hook_trampolines() {
-        // The exact frame once seen being reported as the
-        // crash site instead of the user's code: the panic hook is invoked
-        // through a boxed-closure call, which sits directly above app code.
+        // The exact frame that was once reported as the crash site instead of
+        // the user's code: the panic hook is invoked through a boxed-closure
+        // call, which sits directly above app code.
         assert!(is_internal_frame(
             "<alloc::boxed::Box<F,A> as core::ops::function::Fn<Args>>::call::h21e5ac2990050c81"
         ));
