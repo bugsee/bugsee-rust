@@ -399,20 +399,18 @@ can fix.
   the case that mattered: a correctly-configured macOS build puts a **symlinked**
   `.dSYM` at the profile root, and the first implementation told the user to fix
   settings that were already correct.
-- **Cross-SDK `source_*` adoption** — merged in the Android SDK; in progress
-  in the iOS SDK (not yet released); the shared wire specification documents the
+- **Cross-SDK `source_*` keys** — the shared wire specification documents the
   **mirror rule** — each `source_*` key is a *copy* of an environment value from
   the same source of truth, never an independent probe, and a producer omits any
   key it has no counterpart for. That is why only Rust emits `source_arch`.
-  JavaScript is deferred (parallel work in flight).
+  JavaScript is deferred.
 - **Symbol UUID form** — the canonical form of an image UUID is lowercase hex
   without dashes. **The Rust SDK needs no change** — `bugsee-native` already
   emits `LC_UUID` that way (`hex_lower`).
 
 ### Next up — actionable now
 
-1. **JavaScript `source_*` adoption** — deferred, not dropped: there is parallel
-   work in flight on that SDK. Findings are held for whoever owns it. Note the
+1. **JavaScript `source_*` adoption** — deferred, not dropped. Note the
    browser SDK is also the remaining producer exposed to the
    `platform.jailbreak` class of bug, but its
    environment platform is still just `{type, os, locale}`.

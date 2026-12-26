@@ -214,7 +214,7 @@ Phases are ordered by dependency and risk, not by calendar. Each ends in somethi
   5. the answer to D6 is recorded.
 
 ### Phase 3 — PLCrashReporter backend (Apple)
-- `-sys` crate (vendored, trimmed, licence notices, provenance naming only the public upstream, a re-vendor script, built through `cc` in `build.rs`) and a wrapper crate implementing `CrashBackend`. Distinct symbol prefix (D3). A storage directory that cannot collide with the host's. BSD signals only.
+- `-sys` crate (vendored, trimmed, licence notices, provenance pointing at the upstream project, a re-vendor script, built through `cc` in `build.rs`) and a wrapper crate implementing `CrashBackend`. Distinct symbol prefix (D3). A storage directory that cannot collide with the host's. BSD signals only.
 - Next-launch conversion into the chosen report shape (D2), including threads and registers.
 - The backend must leave a `crash_info.bgsfile` in the recovery grammar (section 2.3, item 8): numeric `signal=<i32>` (6 for abort, not `SIGABRT`), `time=<epoch ms>` nonzero and from the crash itself, plus `code`, `address` and `frame` lines where known. If a PLCrashReporter report is converted at next launch instead, the converter writes that file before `build_report` runs, and the `time` must be the crash time from the report, not the conversion time (or it falls outside the 10 s window).
 - **Acceptance:**
@@ -270,7 +270,7 @@ Phases are ordered by dependency and risk, not by calendar. Each ends in somethi
 | **D8** | How backend-private parameters reach `BackendConfig` | Typed `#[non_exhaustive]` fields; a string map | Typed per-backend config structs carried by an enum, so misuse is a compile error. |
 | **D9** | Ship a Java/Kotlin AAR with the SDK? | Yes (for `ApplicationExitInfo`, Java stacks, `filesDir` discovery); no (native only) | **No for Phase 0**: the host-supplied C ABI path (Phase 0) is sufficient, with `TempFallback` as the no-directory behaviour. Revisit before Phase 5, when `ApplicationExitInfo` and Java stacks need Java code; an AAR could then also remove the need for the host to pass a path. It is a distribution commitment. |
 | **D10** | Early-crash recovery ("finish export and upload before host code can crash again") | Keep worker-thread recovery; add a synchronous launch-path step | Keep for A and B. Needed only for C and for Crashpad (Phase 4). |
-| **D11** | Vendoring mechanics for third-party engines | Trimmed copy, notices, provenance naming only the public upstream, re-vendor script, `cargo deny` | Adopt as written in #4 and add `cargo deny` (the OOP doc reaches the same conclusion). |
+| **D11** | Vendoring mechanics for third-party engines | Trimmed copy, notices, provenance pointing at the upstream project, re-vendor script, `cargo deny` | Adopt as written in #4 and add `cargo deny` (the OOP doc reaches the same conclusion). |
 | **D12** | Target scope of the first pass | iOS device and simulator, Android four ABIs; tvOS/visionOS/watchOS and Mac Catalyst (`macabi`) excluded | Exactly that; the `cfg` must exclude `target_abi = "macabi"` explicitly. |
 
 ---
