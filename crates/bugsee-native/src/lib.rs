@@ -915,8 +915,8 @@ mod imp {
     /// The loaded-module map, exposed for tests only.
     ///
     /// Lets a test cross-check the identity this crate reports at crash time
-    /// against `symbolic` — the crate the CLI keys an upload on. A mismatch there is silent: symbolication simply
-    /// resolves nothing.
+    /// against `symbolic` — the crate the CLI keys an upload on. A mismatch
+    /// there is silent: symbolication simply resolves nothing.
     #[doc(hidden)]
     pub fn snapshot_modules_for_test() -> Vec<(usize, usize, String, String)> {
         snapshot_modules()

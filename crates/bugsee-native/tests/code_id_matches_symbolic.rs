@@ -29,7 +29,8 @@
 use std::path::Path;
 
 /// The canonical form: lowercase, no dashes. Both sides are reduced to it
-/// before comparing, because both spellings reduce to it.
+/// before comparing, because the same id can be spelled with dashes or
+/// differently cased.
 fn canonical(id: &str) -> String {
     id.replace('-', "").to_lowercase()
 }
