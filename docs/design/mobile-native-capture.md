@@ -84,7 +84,7 @@ What mobile needs that the contract does not yet carry:
 - **ART owns `SIGSEGV`.** ART uses faults for implicit null checks, stack-overflow probing and GC barriers **[U]**, through its sigchain library, which runs ART's special handlers before user handlers and is meant to be the registration path for everyone **[U]**. Our chaining logic handles a host that recovers (section 2.2); the unknown is how our `sigaction` call interposes.
 - **bionic and `debuggerd`.** bionic installs `debuggerd`'s handler for fatal signals in every process **[U]**; it dumps a tombstone, resets to default and returns, so the fault re-executes and kills the process. That matches our "host declined, restored default" branch **[U]**. Tombstones and `ApplicationExitInfo` (API 30+) are the system's record and a safety net for ANR, OOM kills and native crashes we could not catch. Reading `ApplicationExitInfo` needs Java/JNI **[U]** and so a Kotlin/AAR shim.
 - **`sigaltstack`.** Never replace ART's **[U]**: use the existing one with `SA_ONSTACK`, and do not install one on a thread we do not own.
-- **Handler launch constraints (Crashpad) [U].** The handler must be started after extracting it from the APK; API 29+ starts it through the system linker, API 21-28 use a Java `app_process` path; an in-process interim handler covers the extraction window; an early-startup crash must finish export and upload on the launch path. These are the costs of "Crashpad on Android".
+- **Handler launch constraints (Crashpad) [U].** The handler must be started after extracting it from the APK; API 29+ starts it through the system linker, API 21-28 use a Java `app_process` path. These are the costs of "Crashpad on Android".
 - **ABIs.** `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64` are the usual Android ABIs **[U]**. The Rust equivalents (`aarch64`, `armv7`, `i686`, `x86_64` `*-linux-android`) are tier 2 **[U]**. 32-bit ABIs matter for 64-bit atomics (torn reads are the known hazard **[U]**); the Rust handler uses `AtomicU64` generation counters, which must be tested on `armv7` **[U]**.
 - **16 KB pages.** Android native libraries need `-z max-page-size=16384` **[U]**. #4 states the Play requirement as "from 2027-02-01" for API 35+ updates; I did not verify the date **[U]**. A Rust cdylib needs the same linker flags (or a recent NDK default **[U]**). The handler already reads the page size at runtime.
 - **Where Rust runs.** Either a pure Rust app (NativeActivity / `android-activity`, Tauri, Bevy, Slint) where Rust owns the process, or a Rust library loaded by a Kotlin/Java host through JNI. They have different crash-reporter owners (section 4).
@@ -94,8 +94,8 @@ What mobile needs that the contract does not yet carry:
 | | Own in-process handler (today) | PLCrashReporter (Apple) | Crashpad (Android) |
 |---|---|---|---|
 | Platforms | Linux, Android, macOS; iOS by `cfg` widening | iOS, macOS, tvOS **[U]** | Android, desktop; iOS in-process **[U]** |
-| Process model | In-process | In-process | Out-of-process helper on Android **[V]** |
-| Records | Marker, crashing-thread PCs, module map | All threads, registers, images with UUIDs, `NSException`; Mach or BSD **[U]** | Minidump: all threads, registers, modules, stacks **[V]**; the backend already stackwalks these |
+| Process model | In-process | In-process | Out-of-process helper on Android **[U]** |
+| Records | Marker, crashing-thread PCs, module map | All threads, registers, images with UUIDs, `NSException`; Mach or BSD **[U]** | Minidump: all threads, registers, modules, stacks **[V]** |
 | Stack overflow | Header only, frames best effort | Mach mode only **[U]** | Yes, separate process |
 | Heap corruption | Frames may be lost | Same exposure as in-process | Yes |
 | Packaging | None | C/ObjC/asm plus protobuf-c, buildable with the `cc` crate per #4 **[U]** | C++ tree plus a handler and a launch path **[V]** |
@@ -147,7 +147,7 @@ Only scenario C demands engine parity (all threads, registers, ANR/OOM, `NSExcep
 2. Label it tier 2 / experimental: crashing thread only, frame-pointer unwinding (leaf-frame gap), no Mach, no `NSException`. Do not claim parity.
 3. Then build the PLCrashReporter backend as its own `-sys` plus wrapper crate pair, selected by `default_backend()` on device targets, falling back to the in-process handler where PLCrashReporter is unavailable (simulator, if confirmed).
 
-Why not skip step 1: it is a `cfg` change plus a test job, it de-risks the simulator and CI plumbing PLCrashReporter needs anyway, and it is the fallback. Why not stop there: leaf-frame loss, no all-thread stacks, no `NSException`, and no parity with what Bugsee's other Apple SDKs send.
+Why not skip step 1: it is a `cfg` change plus a test job, it de-risks the simulator and CI plumbing PLCrashReporter needs anyway, and it is the fallback. Why not stop there: leaf-frame loss, no all-thread stacks, no `NSException`, and no data comparable to established Apple crash reporters.
 
 **Report shape (D2).** A PLCrashReporter crash can become (a) our thin native variant plus additive threads and registers, or (b) the existing Apple report variant of the shared report format. (b) gives parity immediately but needs a large converter and a receiving-side change **[U]**. Recommend (a), because the Rust path already carries `modules` plus `reladdr` and it keeps one report shape across desktop and mobile; revisit (b) if one Apple path is preferred.
 

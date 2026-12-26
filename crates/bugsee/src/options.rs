@@ -550,7 +550,7 @@ impl LaunchOptions {
     /// recovered in the background).
     /// `Duration::ZERO` disables the pass: everything is recovered in the
     /// background. Recovered crashes are queued newest first, so they may upload
-    /// in that order; the same signatures are still recognised whatever the order.
+    /// in that order.
     pub fn launch_recovery_budget(mut self, budget: Duration) -> Self {
         self.launch_recovery_budget = budget;
         self

@@ -50,7 +50,7 @@ In-process capture ships on Linux, macOS, Windows and Android (**[V]** `crates/b
 
 **Goals**
 - Reliable fatal-crash reports for stack overflow, heap corruption and Windows fast-fail/`abort()`/`/GS` failures, on every platform where a second process can observe the first.
-- A crash artifact (minidump) that the backend already symbolicates **[V]** (PDB support exists).
+- A standard crash artifact (minidump).
 - Opt-in at compile time; zero extra process for users who do not enable it (runtime default: #17-D4).
 - Graceful degradation: any failure to start or reach the monitor falls back to the in-process backend and never fails `launch`.
 - **No change to the wire format, to the meaning of `crash_info.bgsfile`/`minidump.bgsfile` (native crash), or to the report-precedence rules** (native > lone panic > abnormal exit). Next-launch recovery **does** change, in bounded ways (section 5.4): a `crash_exit.bgsfile` marker, the monitor handshake, and (later) a persisted crash-time context. Old SDK versions ignore the new files.
@@ -94,7 +94,7 @@ Current handler facts **[V]** (`crates/bugsee-native/src/lib.rs`): Unix uses the
 ### 4.3 What this means for the desktop design
 
 - **Next-launch delivery is the house pattern** on both mobile SDKs: matches #17-D5 (the monitor writes evidence, the next launch runs `before_send` and uploads; section 7). The mobile report-handler contract is mapped in 7.6.
-- **Crash-time capture with a sidecar marker as safety net** is the Android pattern; our design is the same shape (in-process header marker first, dump artifacts only when `crash_done.bgsmeta` exists, `crash_exit.bgsfile` when present).
+- **Crash-time capture with a sidecar marker as safety net** is the shape of our design (in-process header marker first, dump artifacts only when `crash_done.bgsmeta` exists, `crash_exit.bgsfile` when present).
 - **Exit-reason recovery** (`ApplicationExitInfo` on Android, kill reconstruction on iOS) is the mobile analogue of our `crash_exit.bgsfile`; on desktop the monitor is the source of the reason, since there is no OS-provided exit reason comparable to `ApplicationExitInfo` on Linux, macOS or Windows (Windows has the WER report store and event log, macOS has DiagnosticReports, neither gives a uniform last-exit reason) **[U]**.
 - **Where desktop differs on purpose:** the Android handler is started at crash time because Android constrains background child processes and executables in app data **[U]**; desktop can pre-start a monitor (cheaper at crash time, and the only way to read a stack-overflowed process without allocating in it).
 
@@ -132,7 +132,7 @@ Cons: smaller user base than Crashpad **[U]**; the 0.x API has changed between 0
 Apache-2.0 **[U]**. A separate handler executable (or, on Android, a handler library) with its own database and upload format. Windows has `crashpad_wer.dll`, a WER helper, for the crashes that bypass the unhandled-exception filter **[U]**, which is the module our E2 re-creates in miniature.
 - Pros: most battle-tested.
 - Cons: a C++ toolchain inside a Rust workspace; a mandatory separate executable on desktop (the re-exec trick is unavailable); its own database; large third-party surface.
-- Role: **Android** (if #17-D15 says yes). Not chosen for desktop: the reasons for matching mobile (Android's exec restrictions) do not apply there, and our recovery contract already consumes plain minidumps.
+- Role: **Android** (if #17-D15 says yes). Not chosen for desktop: Android's exec restrictions do not apply there, and our recovery contract already consumes plain minidumps.
 
 #### C. Breakpad
 Superseded by Crashpad **[U]**. Not recommended.
@@ -155,7 +155,6 @@ A launcher (`bugsee-run -- ./app`, or PID 1 in a container) owns the host and ge
 | Extra binary to ship | none (re-exec) or small | mandatory | a DLL plus a registry entry (per-user is enough) | none/small | launcher |
 | Build cost | Rust only | C++ toolchain | small Rust `cdylib` | Rust | Rust |
 | Android | possible, unproven (section 6.4) | **yes** | n/a | n/a | n/a |
-| Matches the mobile SDKs | Android: no; iOS: n/a | Android: **yes** | n/a | n/a | n/a |
 
 ---
 
@@ -321,7 +320,7 @@ Three tiers, all part of the plan, shipping as separate PRs (OOP-3, OOP-4, OOP-5
 - **Why the desktop model does not transfer:**
   - **No re-exec.** `current_exe()` in an Android app is `app_process`, i.e. a new Java VM, not our code **[U]**. A helper has to be a separate packaged native artifact.
   - **Executing the helper.** The helper cannot be run from app data on current Android versions **[U]**, so it has to be started through the platform (a linker-started library, or `app_process` plus a Java trampoline on older API levels). Either needs a Java/NDK glue layer that a Rust-only SDK does not have today (#4 section 2.3: no JNI surface).
-  - **A pre-started monitor is the wrong model.** Android may kill background child processes (the phantom-process limit, Android 12+) **[U]**. The at-crash fork model is the proven one.
+  - **A pre-started monitor is the wrong model.** Android may kill background child processes (the phantom-process limit, Android 12+) **[U]**. Crashpad on Android starts its handler at crash time **[U]**.
   - **ptrace and SELinux.** The crashed app and the handler share a uid and an SELinux domain, and the forked child can be given `PR_SET_PTRACER` (**[U]** on the exact SELinux rule); ptracing *another* app is denied. **Dumpable on Android:** app processes are typically non-dumpable unless debuggable **[U]** (the uid change after the zygote fork clears the flag), so the Android path sets the dumpable flag itself as part of the helper hand-off (decided in OOP-11, #17-D15) and does not use the Linux opt-in gate of 6.1.
   - **`sigaltstack` and ART's signal chain.** Our `ensure_alt_stack` replaces a thread's stack below 64 KiB (`mobile-native-capture.md` section 2.3 item 1).
 - **What it would cost** (roughly, to be refined by OOP-11's spike): the `-sys` engine crate or a Rust at-crash helper; an NDK/Gradle packaging story for the helper `.so` for all four ABIs; Java-less arming (needs the host's `JavaVM`/`Context` for the app-process path, or API 29+ only); an emulator CI job; and the SDK's own findings (module map frozen at install, resolved by #109; data directory: the C ABI now has `bugsee_options_set_data_dir` (#69), so that finding is resolved).
@@ -329,7 +328,7 @@ Three tiers, all part of the plan, shipping as separate PRs (OOP-3, OOP-4, OOP-5
   1. **Keep Android deferred with #4** (the status quo), and document that the Android in-process handler is the only native capture in the Rust SDK. Contradicts "any platform that can use it does".
   2. **Take Android into this plan as OOP-11**, using Crashpad, delivered after the in-process Android handler has run on an emulator (#4's own first step). Highest cost, lowest risk.
   3. **At-crash fork plus `minidump-writer`** (our engine, no Crashpad): lowest vendoring cost, unproven on device, diverges from option 2.
-  - **Recommendation: option 2, scheduled last, gated on #4's emulator work**; and fold #4's "out-of-process capture on mobile" deferral into this plan's OOP-11 for Android only. Rationale: the Android SDK already shows the approach works.
+  - **Recommendation: option 2, scheduled last, gated on #4's emulator work**; and fold #4's "out-of-process capture on mobile" deferral into this plan's OOP-11 for Android only. Rationale: Crashpad's Android handler model is established upstream **[U]**.
 - **Falls back to in-process** (the existing Android handler plus the exit-reason report below).
 - **Exit reasons without a helper:** `ApplicationExitInfo` (API 30+ **[U]**) already gives the OS's own reason for ANR, native crash, low-memory and `SIGKILL` deaths next launch. The Rust SDK does not yet; that is JNI and belongs with OOP-11, not with the monitor.
 
@@ -603,14 +602,14 @@ Revision 1 listed D1 to D14. Status under the owner decision of 2026-12-16: **an
 | # | Decision | Status | Mobile SDKs | Options | Recommendation |
 |---|---|---|---|---|---|
 | **D1** | Proceed with an out-of-process backend | **Answered: yes**, complete cross-platform | Android: yes. iOS: no helper (in process) **[V: Bugsee mobile SDK]** | n/a | Done; see section 11 |
-| **D2** | Engine | **Open: owner** (narrowed) | Android: out of process; iOS: in process **[V: Bugsee mobile SDK]** | A) minidump-writer family on desktop, Crashpad on Android; B) Crashpad everywhere; C) decide per PR | **A for Linux/macOS/Windows, Crashpad for Android.** Desktop reason not to match: Crashpad needs a C++ toolchain, a mandatory executable and its own database, and re-exec is unavailable with it; Android's reasons (exec restrictions) do not apply to desktop |
+| **D2** | Engine | **Open: owner** (narrowed) | Android: out of process; iOS: in process **[V: Bugsee mobile SDK]** | A) minidump-writer family on desktop, Crashpad on Android; B) Crashpad everywhere; C) decide per PR | **A for Linux/macOS/Windows, Crashpad for Android.** Desktop reasons against Crashpad: it needs a C++ toolchain, a mandatory executable and its own database, and re-exec is unavailable with it; Android's reasons (exec restrictions) do not apply to desktop |
 | **D3** | Launch model | **Open: owner** | Android: out of process (no re-exec possible) **[V: Bugsee mobile SDK]** | re-exec / separate binary / both | **Both.** Re-exec for Rust hosts that opt in explicitly (never chosen by `Auto`), separate binary for FFI hosts and as the `Auto` choice; confirm whether FFI hosts (PHP/Ruby/.NET/Dart) are day-one targets |
 | **D4** | Opt-in surface and runtime default | **Open: owner** | Both: crash capture on by default **[V: Bugsee mobile SDK]** | A) cargo feature + explicit runtime switch, default off; B) cargo feature compiles it in, runtime default **`Auto`** (use it where the platform supports it, fall back silently); C) always on | **B**: matches mobile's on-by-default, honours "any platform that can use it does", and `InProcess` remains an explicit opt-out. Desktop reason for care: a second process is visible to ops (process lists, containers) |
 | **D5** | Who uploads, and hosts that never relaunch (section 7) | **Open: owner** (partly answered: the monitor never uploads on its own; option C is the open part) | Both mobile SDKs: next launch only **[V: Bugsee mobile SDK]** | A) next launch only, monitor writes evidence (section 7); B) A plus guidance for hosts that never relaunch; C) A plus an explicit, default-off, opt-in monitor delivery after a grace period, without `before_send` | **A and B now (matches mobile); C only if the owner accepts that it skips `before_send`**, strictly opt-in. The old "monitor uploads immediately" is withdrawn: it cannot run the host's callbacks (7.1) |
 | **D6** | Minidump privacy (stack memory can contain secrets) | **Open: owner** | Both mobile SDKs upload their own crash reports **[V: Bugsee mobile SDK]** | always attach / attach when enabled / strip stacks | **Attaching the dump is a separate explicit option that defaults to off** (recovery bundles no dump; the report carries the marker, the monitor's `frame=` lines and `crash_exit.bgsfile`; the WER helper tier then yields `signal` only, since the helper has no unwinder, so tier 3's full value needs the option on), so a host that merely enables the feature uploads no stack memory and DESIGN §3 (minidump opt-in) is unchanged; a host that turns the option on gets a small stack-only dump, documented as not redactable by `before_send`. Making it default-on would knowingly relax DESIGN §3 and needs security/privacy sign-off and a DESIGN.md update |
 | **D7** | Windows fast-fail dumps via a WER helper | **Answered: do** (OOP-5) | n/a (no WER on mobile) | n/a | Done. Installation story is new: #17-D17 |
 | **D8** | Supervisor wrapper for exact OOM/SIGKILL cause | **Answered: do** (OOP-8), "possible, so it is done"; scheduled after the dump work | Both recover exit reasons next launch **[V: Bugsee mobile SDK]** | n/a | Done; server-oriented, opt-in binary |
-| **D9** | Support matrix commitment | **Answered in principle**: everything in 6.6 is supported where its constraints hold; the rest falls back silently | Both mobile SDKs fall back to in-process silently **[V: Bugsee mobile SDK]** | n/a | Publish 6.6 (with Yama, seccomp, sandbox, WER-registration caveats) in OOP-10; do not promise sandboxed macOS or serverless |
+| **D9** | Support matrix commitment | **Answered in principle**: everything in 6.6 is supported where its constraints hold; the rest falls back silently | n/a | n/a | Publish 6.6 (with Yama, seccomp, sandbox, WER-registration caveats) in OOP-10; do not promise sandboxed macOS or serverless |
 | **D10** | Licence posture | **Open: maintainers** (low risk) | n/a (a dependency question for this SDK only) | accept MIT/Apache deps + `cargo deny` | **Yes.** All five crates are MIT or MIT/Apache **[V]**; add the gate in OOP-2 |
 | **D11** | Monitor per process vs shared per data dir | **Open: maintainers** | n/a (one handler per app process) | per process / per data dir | **Per process** in the first cut |
 | **D12** | `BackendConfig` growth and composition | **Open: maintainers** (the contract is on `main`) | n/a | typed fields vs generic map; one backend vs composite/observer slot | Typed fields (`#[non_exhaustive]`) plus an observer slot (needed by OOP-3) |
