@@ -252,7 +252,7 @@ fn recover_native_document(text: &str) -> (Value, serde_json::Map<String, Value>
     (crash, report.meta.attrs)
 }
 
-/// The fields of the document that name the crash (what a title is built from):
+/// The fields of the document that name the crash (the kind of crash):
 /// not the free-text `cause`, nor the `code` details. The hedge of a sent or
 /// indeterminate signal lives only in `signal.cause`.
 fn crash_title_fields(doc: &Value) -> (Value, Value, Value) {

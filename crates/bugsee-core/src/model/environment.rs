@@ -599,8 +599,8 @@ mod tests {
         let v = serde_json::to_value(&env).unwrap();
         assert!(
             v["platform"].get("jailbreak").is_some(),
-            "platform.jailbreak must be PRESENT, not skipped — a report without \
-             it was rejected"
+            "platform.jailbreak must be PRESENT, not skipped — the shared schema \
+             expects it"
         );
         assert_eq!(
             v["platform"]["jailbreak"], false,
