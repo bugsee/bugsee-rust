@@ -158,6 +158,15 @@ fn run_as_child_if_requested() {
             // SAFETY: a plain handler that does nothing, installed before the SDK's.
             unsafe { libc::signal(libc::SIGABRT, swallow as *const () as usize) };
         }
+        if kind == "second_fault_recovered_meanwhile" || kind == "second_fault_after_end" {
+            // These two are about what a fault entering as the process dies finds once
+            // the gate no longer holds it (a hold of a millisecond is none).
+            bugsee_native::set_gate_wait_for_test(1);
+        }
+        if kind.starts_with("gate_") {
+            install_giving_up_host(kind == "gate_host_reinstalls");
+            setup_gate_case(&kind);
+        }
         if kind == "second_fault_recovered_meanwhile" {
             install_recovering_hosts();
             tap_hold_first_flight_end();
@@ -344,6 +353,126 @@ fn run_as_child_if_requested() {
             );
         }
         "abort" => std::process::abort(),
+        // The first thread's host gives its fault up (puts the default action back and
+        // returns, as Rust's own handler does for a fault that is not a stack
+        // overflow). While its report is being written the second thread faults: it
+        // must wait for the first, not end the process under it.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        "gate_second_thread"
+        | "gate_second_thread_small"
+        | "gate_wait_is_bounded"
+        | "gate_stop_while_waiting" => {
+            let first = std::thread::Builder::new()
+                .name("first-fault".into())
+                .spawn(|| {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    if std::env::var(KIND_ENV).is_ok_and(|k| k == "gate_second_thread_small") {
+                        // Too small for the phases (they run on a pivot stack), big enough
+                        // for a host's small handler.
+                        small_altstack(6 * 1024);
+                    }
+                    fault_null();
+                })
+                .unwrap();
+            let second = std::thread::Builder::new()
+                .name("second-fault".into())
+                .spawn(|| {
+                    wait_for(&SECOND_GO);
+                    fault_null();
+                })
+                .unwrap();
+            // (An `if`, not `then`: the closure of that would take the handler, and
+            // drop it, whether or not the condition holds.)
+            let stopper = if kind == "gate_stop_while_waiting" {
+                Some(std::thread::spawn(move || {
+                    wait_for(&GATE_WAITING);
+                    drop(_handler);
+                }))
+            } else {
+                None
+            };
+            let _ = first.join();
+            let _ = second.join();
+            if let Some(s) = stopper {
+                let _ = s.join();
+            }
+        }
+        // The thread that holds the gate faults again, in its own handler.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        "gate_not_for_itself" => {
+            let _ = std::thread::Builder::new()
+                .name("first-fault".into())
+                .spawn(fault_null)
+                .unwrap()
+                .join();
+        }
+        // The host gives the fault up, and the page is then fixed by someone else.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        "gate_host_recovers_later" | "gate_host_reinstalls" | "gate_handler_put_meanwhile" => {
+            // SAFETY: a mapped page that cannot be written until the fault is fixed.
+            unsafe {
+                let size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+                let p = libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                );
+                PAGE.store(p as usize, std::sync::atomic::Ordering::Release);
+                std::ptr::write_volatile(p as *mut u8, 1);
+                println!("SURVIVED_FAULT");
+                // The fault is a SIGSEGV, or a SIGBUS on Apple.
+                let disposition = |sig| {
+                    let mut cur: libc::sigaction = std::mem::zeroed();
+                    libc::sigaction(sig, std::ptr::null(), &mut cur);
+                    cur.sa_sigaction
+                };
+                let (a, b) = (disposition(libc::SIGSEGV), disposition(libc::SIGBUS));
+                println!(
+                    "DISPOSITION_DEFAULT={}",
+                    (a == libc::SIG_DFL || b == libc::SIG_DFL) as u8
+                );
+                let other = other_host as *const () as usize;
+                println!("OTHER_HANDLER={}", (a == other || b == other) as u8);
+            }
+            // Dies of something else, so that the parent has a report to read.
+            std::thread::spawn(fault_illegal_instruction)
+                .join()
+                .unwrap();
+        }
+        // A forked child faults while its parent holds the gate.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        "gate_fork_child" => {
+            let first = std::thread::Builder::new()
+                .name("first-fault".into())
+                .spawn(fault_null)
+                .unwrap();
+            let forker = std::thread::spawn(|| {
+                wait_for(&A_HELD);
+                let t0 = std::time::Instant::now();
+                // SAFETY: the child only faults.
+                unsafe {
+                    let pid = libc::fork();
+                    if pid == 0 {
+                        fault_null();
+                        libc::_exit(0);
+                    }
+                    let mut st = 0;
+                    libc::waitpid(pid, &mut st, 0);
+                    let sig = if libc::WIFSIGNALED(st) {
+                        libc::WTERMSIG(st)
+                    } else {
+                        -1
+                    };
+                    println!("FORK_SIGNAL={sig} FORK_MS={}", t0.elapsed().as_millis());
+                }
+                FORK_DONE.store(true, std::sync::atomic::Ordering::Release);
+            });
+            let _ = first.join();
+            let _ = forker.join();
+        }
         // The first thread's fault is decided fatal, its report complete, and the
         // process is dying of it (its flight is held at its end) while another thread
         // takes two faults that its host recovers from.
@@ -1075,6 +1204,136 @@ mod second_fault_support {
         }
     }
 
+    pub(crate) static GATE_WAITING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    pub(crate) static A_HELD: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    pub(crate) static NEVER: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    pub(crate) static FORK_DONE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    pub(crate) static HOLD_ONCE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    /// What the first fault's report does at the point where its fault is decided
+    /// fatal: 0 waits for another thread to reach the gate, 1 also waits for ever
+    /// (bounded by the wait itself), 2 faults again, 3 fixes the page, 4 waits for a
+    /// forked child, 5 has another component put a handler that fixes the page.
+    pub(crate) static HOLD_MODE: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// A host handler (installed before the SDK's) that gives the fault up, as Rust's
+    /// own does for a fault that is not a stack overflow: the default action back,
+    /// then return. With `reinstalls` it puts a handler of its own there instead,
+    /// which fixes the page.
+    pub(crate) fn install_giving_up_host(reinstalls: bool) {
+        static REINSTALLS: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        REINSTALLS.store(reinstalls, std::sync::atomic::Ordering::Release);
+        extern "C" fn host(sig: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+            // SAFETY: async-signal-safe.
+            unsafe {
+                if REINSTALLS.load(std::sync::atomic::Ordering::Acquire) {
+                    let mut sa: libc::sigaction = std::mem::zeroed();
+                    sa.sa_sigaction = crate::other_host as *const () as usize;
+                    sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+                    libc::sigemptyset(&mut sa.sa_mask);
+                    libc::sigaction(sig, &sa, std::ptr::null_mut());
+                } else {
+                    libc::signal(sig, libc::SIG_DFL);
+                }
+            }
+        }
+        for sig in [libc::SIGSEGV, libc::SIGBUS] {
+            // SAFETY: installing a handler with a zeroed, then filled-in, sigaction.
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = host as *const () as usize;
+                sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(sig, &sa, std::ptr::null_mut());
+            }
+        }
+    }
+
+    /// Taps for the gate cases: the sink where the first fault is decided fatal
+    /// (its frames are not written yet), and the point where a thread starts to wait.
+    pub(crate) fn setup_gate_case(kind: &str) {
+        use bugsee_native_api::EvidenceSink;
+        use std::sync::atomic::Ordering;
+        struct Hold;
+        // SAFETY: a test sink; it waits on flags and keeps nothing.
+        unsafe impl EvidenceSink for Hold {
+            fn fatal_decided(&self, _: bugsee_native_api::Ticket) {
+                if HOLD_ONCE.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                A_HELD.store(true, Ordering::Release);
+                SECOND_GO.store(true, Ordering::Release);
+                match HOLD_MODE.load(Ordering::Acquire) {
+                    0 | 1 => {
+                        wait_for(&GATE_WAITING);
+                        // SAFETY: async-signal-safe.
+                        unsafe { libc::write(1, b"GATED\n".as_ptr().cast(), 6) };
+                        if HOLD_MODE.load(Ordering::Acquire) == 1 {
+                            wait_for(&NEVER);
+                        }
+                    }
+                    2 => crate::fault_illegal_instruction(),
+                    3 => {
+                        let p = PAGE.load(Ordering::Acquire);
+                        // SAFETY: async-signal-safe.
+                        unsafe {
+                            libc::mprotect(
+                                p as *mut libc::c_void,
+                                1,
+                                libc::PROT_READ | libc::PROT_WRITE,
+                            )
+                        };
+                    }
+                    5 => {
+                        // Another component puts a handler of its own over ours while
+                        // the report is written; it fixes the page.
+                        for sig in [libc::SIGSEGV, libc::SIGBUS] {
+                            // SAFETY: async-signal-safe.
+                            unsafe {
+                                let mut sa: libc::sigaction = std::mem::zeroed();
+                                sa.sa_sigaction = crate::other_host as *const () as usize;
+                                sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+                                libc::sigemptyset(&mut sa.sa_mask);
+                                libc::sigaction(sig, &sa, std::ptr::null_mut());
+                            }
+                        }
+                    }
+                    _ => wait_for(&FORK_DONE),
+                }
+            }
+        }
+        bugsee_native::tap_primary_sink_for_test(std::sync::Arc::new(Hold));
+        fn waiting() {
+            // SAFETY: async-signal-safe.
+            unsafe { libc::write(1, b"WAITING\n".as_ptr().cast(), 8) };
+            GATE_WAITING.store(true, std::sync::atomic::Ordering::Release);
+        }
+        fn waited_for_itself() {
+            // SAFETY: async-signal-safe.
+            unsafe { libc::_exit(76) };
+        }
+        let (mode, tap, wait_ms): (usize, fn(), u32) = match kind {
+            "gate_wait_is_bounded" => (1, waiting, 2_000),
+            "gate_stop_while_waiting" => (1, waiting, 20_000),
+            "gate_not_for_itself" => (2, waited_for_itself, 20_000),
+            "gate_host_recovers_later" | "gate_host_reinstalls" => (3, waiting, 0),
+            "gate_handler_put_meanwhile" => (5, waiting, 0),
+            "gate_fork_child" => (4, waiting, 20_000),
+            _ => (0, waiting, 0),
+        };
+        HOLD_MODE.store(mode, Ordering::Release);
+        bugsee_native::tap_gate_wait_for_test(tap);
+        if wait_ms != 0 {
+            bugsee_native::set_gate_wait_for_test(wait_ms);
+        }
+    }
+
     /// Ends the process on the spot, as the first fault's default action does when its
     /// host has returned. (`_exit`, not a signal: a signal to oneself is not delivered
     /// at once on every platform.)
@@ -1085,6 +1344,21 @@ mod second_fault_support {
 }
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 use second_fault_support::*;
+
+/// The second handler a host puts in place of its first (see `install_giving_up_host`):
+/// it fixes the page.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+extern "C" fn other_host(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    let p = PAGE.load(std::sync::atomic::Ordering::Acquire);
+    // SAFETY: async-signal-safe.
+    unsafe {
+        libc::mprotect(
+            p as *mut libc::c_void,
+            1,
+            libc::PROT_READ | libc::PROT_WRITE,
+        )
+    };
+}
 
 /// How many times the stand-in hosts of the nested-signal cases swallowed their
 /// signal: the first (`SIGSEGV`) and the second (`SIGBUS` or `SIGABRT`).
@@ -1920,6 +2194,121 @@ mod second_fault {
             "{:?}",
             c.marker
         );
+    }
+
+    /// The first thread's host gives its fault up and returns; its report is still
+    /// being written when a second thread faults. The second waits: the process dies
+    /// of the first fault, whose report has its frames.
+    #[test]
+    fn a_second_thread_faulting_during_the_first_report_waits_for_it() {
+        let c = crash("gate_second_thread");
+        assert!(c.stdout.contains("GATED"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGSEGV), "{:?}", c.status);
+        assert!(
+            c.marker.contains("thread=first-fault"),
+            "the report is not the first fault's: {:?}",
+            c.marker
+        );
+        assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);
+    }
+
+    /// The same on a thread whose alternate stack is too small for the phases (they
+    /// run on a pivot stack).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_second_thread_faulting_during_a_pivoted_report_waits_for_it() {
+        let c = crash("gate_second_thread_small");
+        assert!(c.stdout.contains("GATED"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGSEGV), "{:?}", c.status);
+        assert!(
+            c.marker.contains("thread=first-fault"),
+            "the report is not the first fault's: {:?}",
+            c.marker
+        );
+        assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);
+    }
+
+    /// The wait ends: when the first thread does not finish, the second goes on to
+    /// die of its own fault and the process ends (by that, not by the test's limit).
+    #[test]
+    fn the_wait_for_the_first_report_is_bounded() {
+        let started = std::time::Instant::now();
+        let c = crash("gate_wait_is_bounded");
+        assert!(c.stdout.contains("GATED"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGSEGV), "{:?}", c.status);
+        assert!(started.elapsed().as_secs() < 8, "{:?}", started.elapsed());
+        assert!(c.marker.contains("thread=second-fault"), "{:?}", c.marker);
+    }
+
+    /// A fault in the first thread's own handler, while it holds the gate, does not
+    /// wait for itself.
+    #[test]
+    fn the_thread_that_holds_the_gate_does_not_wait_for_itself() {
+        let c = crash("gate_not_for_itself");
+        assert_ne!(c.status.code(), Some(76), "it waited for itself");
+        assert!(c.status.signal().is_some(), "{:?}", c.status);
+    }
+
+    /// Stopping the SDK releases a thread that waits.
+    #[test]
+    fn stopping_the_sdk_releases_a_waiting_thread() {
+        let started = std::time::Instant::now();
+        let c = crash("gate_stop_while_waiting");
+        assert!(c.stdout.contains("WAITING"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGSEGV), "{:?}", c.status);
+        assert!(started.elapsed().as_secs() < 8, "{:?}", started.elapsed());
+    }
+
+    /// A host that gave a fault up, and whose page is then fixed by someone else, goes
+    /// on: the disposition is as the host left it (the default), not ours.
+    #[test]
+    fn a_fault_given_up_and_then_fixed_leaves_the_disposition_as_the_host_left_it() {
+        let started = std::time::Instant::now();
+        let c = crash("gate_host_recovers_later");
+        // The thread that lived on does not hold the gate for the whole bound: the
+        // later fault of another thread is let through after a short grace.
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        assert!(c.stdout.contains("SURVIVED_FAULT"), "{:?}", c.stdout);
+        assert!(c.stdout.contains("DISPOSITION_DEFAULT=1"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
+    }
+
+    /// A host that puts a handler of its own back is left alone.
+    #[test]
+    fn a_host_that_puts_its_own_handler_back_keeps_it() {
+        let c = crash("gate_host_reinstalls");
+        assert!(c.stdout.contains("SURVIVED_FAULT"), "{:?}", c.stdout);
+        assert!(c.stdout.contains("OTHER_HANDLER=1"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
+    }
+
+    /// A handler another component puts in place while the report is written is not
+    /// replaced by the default action afterwards: it recovers the fault.
+    #[test]
+    fn a_handler_put_in_place_during_the_report_is_left_alone() {
+        let c = crash("gate_handler_put_meanwhile");
+        assert!(c.stdout.contains("SURVIVED_FAULT"), "{:?}", c.stdout);
+        assert!(c.stdout.contains("OTHER_HANDLER=1"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
+    }
+
+    /// A forked child inherits no hold: it faults and dies at once.
+    #[test]
+    fn a_forked_child_does_not_wait_for_its_parents_report() {
+        let c = crash("gate_fork_child");
+        let ms: u64 = c
+            .stdout
+            .split("FORK_MS=")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(u64::MAX);
+        assert!(
+            c.stdout.contains(&format!("FORK_SIGNAL={}", libc::SIGSEGV)),
+            "{:?}",
+            c.stdout
+        );
+        assert!(ms < 10_000, "the child waited: {:?}", c.stdout);
     }
 
     /// While the process is dying of a fatal fault whose report is complete, a thread
