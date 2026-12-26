@@ -66,7 +66,7 @@ Any fatal native failure
 └─────────────────────────────────────────────────────────────┘
 ```
 
-For Bugsee specifically, the preferred implementation is to **reuse the host application's existing native crash layer on iOS/Android rather than install a second independent native crash handler from Rust**. Rust adds a language-aware panic layer and shared metadata to an already-existing crash pipeline.
+When the Rust core is embedded under an SDK that already owns native crash capture on iOS/Android, the preferred implementation is to **reuse that SDK's crash layer rather than install a second independent native crash handler from Rust**. Rust adds a language-aware panic layer and shared metadata to an already-existing crash pipeline.
 
 ---
 
@@ -862,7 +862,7 @@ Providers:
 
 ```text
 ExistingHostProvider     no handlers; host integrates shared metadata
-BugseeNativeProvider     existing host crash implementation
+EmbeddingSdkProvider     the crash implementation of the SDK this core is embedded in
 CrashpadProvider         desktop/server where deployable
 InProcessMobileProvider  iOS/Android specialized recorder
 NoopProvider             panic-only deployments
