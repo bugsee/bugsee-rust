@@ -267,6 +267,49 @@ unsafe fn child_setup(p: &ChildPlan, raw: bool) -> Result<(), ()> {
 // The parent side
 // ----------------------------------------------------------------------------
 
+/// The descriptor number of the live monitor's lifeline write end, or -1. A fork
+/// child inherits that end (it is close-on-exec only), and the monitor decides
+/// the host is gone when every copy is closed: a child that outlives a clean stop
+/// would hold the monitor for its whole goodbye grace. The fork hook points this
+/// descriptor at the null device in the child (see
+/// [`neuter_lifeline_in_fork_child`]). Cleared before the descriptor is closed, so
+/// the number is never one that something else has been given.
+///
+/// Not covered: a fork from another thread while this monitor is being started
+/// (the descriptor is recorded only when the spawn returns, so a child forked
+/// before that keeps the end), while a restarted monitor replaces an old one,
+/// and for the rest of a monitor's life when two hosts' monitors overlap (a
+/// relaunch whose old keeping thread restarts its monitor after the new one began:
+/// the later spawn's descriptor is the one recorded, and it is cleared when that
+/// monitor ends).
+/// A child made in such a window keeps that monitor's write end until it exits: a
+/// clean stop then waits out the grace and ends the monitor by force, and a host
+/// that dies leaves it to its re-parenting check. Nothing is lost.
+static LIFELINE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Fork child only: replace the parent's lifeline write end with the null device,
+/// leaving the parent's descriptor alone. Async-signal-safe (an atomic swap and
+/// `open`/`dup2`/`fcntl`/`close`), idempotent, and a no-op without a monitor.
+pub(crate) fn neuter_lifeline_in_fork_child() {
+    // Taken, not just read: this process never needs the number again, and a
+    // grandchild must not point it at the null device once the application has
+    // reused it.
+    let fd = LIFELINE_FD.swap(-1, std::sync::atomic::Ordering::AcqRel);
+    if fd < 0 {
+        return;
+    }
+    // SAFETY: as `Fd::neuter`: path literal and descriptors this process owns; a
+    // failure leaves the descriptor as it was.
+    unsafe {
+        let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+        if null >= 0 {
+            libc::dup2(null, fd);
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::close(null);
+        }
+    }
+}
+
 pub(crate) struct Child {
     pid: libc::pid_t,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -332,6 +375,7 @@ pub(crate) fn spawn(plan: &SpawnPlan) -> io::Result<Child> {
 
     // The child has its own copies now.
     drop((token_r, ready_w, token_src, ready_src, null));
+    LIFELINE_FD.store(token_w.as_raw_fd(), std::sync::atomic::Ordering::Release);
     Ok(Child {
         pid: spawned.pid,
         pidfd: spawned.pidfd,
@@ -774,6 +818,20 @@ impl Child {
     }
 
     pub(crate) fn close_lifeline(&mut self) {
+        self.release_lifeline();
+    }
+
+    /// Close the lifeline, first forgetting its number if it is the one the fork
+    /// hook would neuter.
+    fn release_lifeline(&mut self) {
+        if let Some(fd) = &self.lifeline {
+            let _ = LIFELINE_FD.compare_exchange(
+                fd.as_raw_fd(),
+                -1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            );
+        }
         self.lifeline = None;
     }
 }
@@ -783,7 +841,7 @@ impl Drop for Child {
         // The host is done with it: closing the lifeline tells it to finish. A short,
         // bounded wait reaps it in the usual case; one that is slow is left to end on
         // its own (its zombie goes with the host).
-        self.lifeline = None;
+        self.release_lifeline();
         let _ = self.wait_timeout(Duration::from_millis(500));
     }
 }

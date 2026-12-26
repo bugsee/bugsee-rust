@@ -26,6 +26,10 @@ pub(crate) struct SpawnPlan {
 
 enum Never {}
 
+/// There is no monitor to hold a lifeline on this target.
+#[allow(dead_code)]
+pub(crate) fn neuter_lifeline_in_fork_child() {}
+
 pub(crate) struct Child(Never);
 
 pub(crate) fn spawn(_plan: &SpawnPlan) -> io::Result<Child> {

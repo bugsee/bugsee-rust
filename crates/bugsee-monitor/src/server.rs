@@ -32,8 +32,15 @@ use crate::sys;
 
 /// How long a new connection has to present a valid first message.
 pub const HELLO_DEADLINE: Duration = Duration::from_secs(2);
-/// How often a connection thread looks at the stop flag.
-const POLL: Duration = Duration::from_millis(250);
+/// How often the accept loop looks at its own stop conditions (the host is gone, or
+/// said goodbye): a clean stop of the host waits for this at most once, so it is also
+/// what a short-lived host pays at exit.
+const POLL: Duration = Duration::from_millis(100);
+/// How often an idle connection's thread looks at its stop conditions. Longer than
+/// [`POLL`] (an idle monitor should wake little, and a connection that ends does so
+/// by its peer closing, not by this), and the accept loop's wake is what a stop
+/// waits for.
+const CONN_POLL: Duration = Duration::from_millis(250);
 /// The most admitted connections: one per channel. Threads of connections that are
 /// still waiting for their first message are bounded separately.
 const MAX_CONNECTIONS: usize = 2;
@@ -428,7 +435,7 @@ fn serve_conn(
                     break;
                 }
             }
-            let wait = if stopping { Duration::ZERO } else { POLL };
+            let wait = if stopping { Duration::ZERO } else { CONN_POLL };
             match reader.next(conn, Instant::now() + wait) {
                 Ok(msg) => match hub.on_message(channel, msg) {
                     Ok(Some(reply)) => {

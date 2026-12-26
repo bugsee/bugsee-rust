@@ -165,6 +165,57 @@
 #define BUGSEE_CRASH_SIGNAL_DEFAULT (1 << 15)
 
 /*
+ Crash handler for `bugsee_options_set_monitor_mode`: use the out-of-process
+ monitor where it is supported and worthwhile, and fall back to the in-process
+ handler silently where it is not. The default.
+ */
+#define BUGSEE_MONITOR_AUTO 0
+
+/*
+ Crash handler: the in-process handler only; never start a monitor.
+ */
+#define BUGSEE_MONITOR_IN_PROCESS 1
+
+/*
+ Crash handler: start the separate `bugsee-monitor` executable. If it cannot be
+ found or started the SDK runs in-process; the launch does not fail.
+ */
+#define BUGSEE_MONITOR_SEPARATE_BINARY 2
+
+/*
+ Dump level for `bugsee_options_set_dump_level`: no dump of any kind.
+ */
+#define BUGSEE_DUMP_LEVEL_OFF 0
+
+/*
+ Dump level: frames, thread names, exception record and module list; no
+ memory leaves the machine. The default.
+ */
+#define BUGSEE_DUMP_LEVEL_MINIMAL 1
+
+/*
+ Dump level: a small dump with stack memory and all registers, which is
+ uploaded.
+ */
+#define BUGSEE_DUMP_LEVEL_STACKS 2
+
+/*
+ Result of `bugsee_crash_backend`: the in-process handler only.
+ */
+#define BUGSEE_CRASH_BACKEND_IN_PROCESS 1
+
+/*
+ Result of `bugsee_crash_backend`: the in-process handler and a monitor process.
+ */
+#define BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS 2
+
+/*
+ Result of `bugsee_crash_backend`: no native crash handler is installed (native
+ capture is off for this launch, or could not be installed).
+ */
+#define BUGSEE_CRASH_BACKEND_NONE 3
+
+/*
  Result of an FFI call. Callers must treat any value they do not know as an
  error: new codes may be added without an ABI version bump.
  */
@@ -520,6 +571,129 @@ BugseeStatus bugsee_options_set_flush_at_exit_ms(BugseeOptions *options, uint32_
 BugseeStatus bugsee_options_set_end_early_at_exit(BugseeOptions *options, int32_t enabled);
 
 /*
+ Choose the crash handler (default `BUGSEE_MONITOR_AUTO`): one of
+ `BUGSEE_MONITOR_AUTO`, `BUGSEE_MONITOR_IN_PROCESS` or
+ `BUGSEE_MONITOR_SEPARATE_BINARY`.
+
+ The out-of-process monitor is a small companion process that outlives the
+ host, so a crash that leaves the host unable to write anything can still be
+ recorded. It exists only in a library built with the cargo feature
+ `out-of-process` (off by default) and only runs on Linux, macOS and Windows.
+ The in-process handler is installed in every mode and stays the safety net: a
+ monitor adds to it and never replaces it. A host that is a C or interpreter
+ process cannot re-execute itself, so a monitor is always the separate
+ `bugsee-monitor` executable of the same version as the library. It is looked
+ for at the path from `bugsee_options_set_monitor_path`, else in the directory
+ of this library (not when the library was loaded by a relative path: the loader
+ then reports no absolute directory, and such a host sets the path or
+ `BUGSEE_MONITOR`), else next to the host's executable, else at the path in the
+ `BUGSEE_MONITOR` environment variable; never on `PATH`, and never in the current
+ directory unless a relative path you gave is read against it. Not found, or any failure to start it, means the in-process handler
+ alone (`SEPARATE_BINARY` logs that once; `AUTO` says nothing); `bugsee_launch*`
+ does not fail for it. The executable runs with the host's permissions and before
+ it can say which version it is: install it where only your installer can write,
+ as for the library itself. `bugsee_crash_backend` says which one a launch got. With a
+ monitor, `bugsee_launch*` waits for it to start: normally a few tens of
+ milliseconds, at worst about seven seconds (nine if a monitor that fails resists
+ being ended) before it gives up and runs in-process. The crash handler is
+ already installed during that wait. A relaunch first ends the previous launch's
+ monitor, up to about five seconds more.
+
+ `AUTO` starts the monitor only when the dump level is not `OFF` and the monitor
+ has an engine that writes real dumps, which this release does not: until one
+ ships, `AUTO` is the in-process handler and `SEPARATE_BINARY` runs the monitor.
+ A monitor is one extra process per launch, which a short-lived host (a command
+ line tool, a request-per-process script) pays every time.
+
+ Returns `UNSUPPORTED` for `SEPARATE_BINARY` in a library built without the
+ feature, and `INVALID_ARGUMENT` for any other value.
+
+ # Safety
+ `options` must be a live handle from `bugsee_options_new` that no other
+ thread is using (NULL is `INVALID_ARGUMENT`).
+ */
+BugseeStatus bugsee_options_set_monitor_mode(BugseeOptions *options,
+                                             int32_t mode);
+
+/*
+ The path of the `bugsee-monitor` executable. When set it is the only place
+ looked at (a wrong path means no monitor, never a search elsewhere). NULL =
+ look in the default places (see `bugsee_options_set_monitor_mode`). The path
+ is copied.
+
+ # Safety
+ `options` must be a live handle from `bugsee_options_new` that no other
+ thread is using (NULL is `INVALID_ARGUMENT`). `value` must be NULL or a valid
+ NUL-terminated UTF-8 string; invalid UTF-8 is `INVALID_ARGUMENT`.
+ */
+BugseeStatus bugsee_options_set_monitor_path(BugseeOptions *options, const char *value);
+
+/*
+ The crash dump level (default `BUGSEE_DUMP_LEVEL_MINIMAL`): `OFF`, `MINIMAL`
+ or `STACKS`. `OFF` is today's evidence only; `MINIMAL` is meant to add every
+ thread's frames, thread names, the exception record, the module list and the
+ crashed thread's registers, with nothing from memory uploaded; `STACKS` a small
+ dump with stack memory and all registers, capped at 2 MiB (see
+ `bugsee_options_set_dump_size_cap`), which is uploaded and cannot be redacted.
+ A full-memory dump is never offered. **Nothing writes either of those yet**:
+ the in-process handler writes a marker and the monitor has only a no-op dump
+ engine, so for now the level decides only what a dump that a crash-writer
+ process left is attached to the report (at `STACKS`), and is handed to the
+ monitor, which runs no engine at `OFF`. `INVALID_ARGUMENT` for any other value.
+
+ # Safety
+ `options` must be a live handle from `bugsee_options_new` that no other
+ thread is using (NULL is `INVALID_ARGUMENT`).
+ */
+BugseeStatus bugsee_options_set_dump_level(BugseeOptions *options, int32_t level);
+
+/*
+ The largest size of one crash dump the monitor writes, in bytes (default
+ 2 MiB). A dump over the cap is dropped and the rest of the crash evidence is
+ kept. Read only when a monitor runs.
+
+ # Safety
+ `options` must be a live handle from `bugsee_options_new` that no other
+ thread is using (NULL is `INVALID_ARGUMENT`).
+ */
+BugseeStatus bugsee_options_set_dump_size_cap(BugseeOptions *options, uint64_t bytes);
+
+/*
+ Which crash handler the launch runs, written to `*out_backend` as
+ `BUGSEE_CRASH_BACKEND_IN_PROCESS`, `BUGSEE_CRASH_BACKEND_OUT_OF_PROCESS` or
+ `BUGSEE_CRASH_BACKEND_NONE` (the in-process handler is installed in the first
+ two; the second also has a monitor process, which may have died since: crashes
+ are then recorded by the in-process handler alone; the third has no native
+ handler at all, and `bugsee_crash_backend_reason` says why). `NOT_LAUNCHED`
+ (and `*out_backend` = 0) before launch. Unknown values must be treated as "not
+ out-of-process".
+
+ # Safety
+ `out_backend` must be a valid pointer to a writable `int32_t` (NULL is
+ `INVALID_ARGUMENT`).
+ */
+BugseeStatus bugsee_crash_backend(int32_t *out_backend);
+
+/*
+ Why no monitor runs, as a UTF-8 string written to `buf` (at most `cap - 1` bytes
+ and a terminating NUL), for hosts that asked for one and want to know why they
+ did not get it (the monitor executable was not found, is of another version,
+ the target cannot run it, and so on). The text is for logs, not for display, and
+ its wording may change. Returns the length of the whole text in bytes, not
+ counting the NUL, so a result of `cap` or more means it was cut: call again with
+ a larger buffer, or with `buf` NULL and `cap` 0 to ask for the length alone.
+ Returns 0, and writes an empty string, when the SDK is not launched, when a
+ monitor runs, or when none was asked for (`BUGSEE_MONITOR_IN_PROCESS`); the
+ exceptions are a launch with no native crash handler at all, a forked child, and
+ a relaunch whose handler could not be installed: they say that they have the
+ in-process handler only (or none).
+
+ # Safety
+ `buf` must be NULL or valid for writes of `cap` bytes.
+ */
+size_t bugsee_crash_backend_reason(char *buf, size_t cap);
+
+/*
  Launch the SDK with the settings in `options`. The handle is only read, not
  consumed: free it with `bugsee_options_free` afterwards. Launching while
  already launched replaces the running SDK.
@@ -694,7 +868,8 @@ BugseeStatus bugsee_flush(uint32_t timeout_ms);
  `TIMEOUT` if not (undelivered reports stay in the durable queue for the next
  launch in disk mode; the SDK is stopped either way), or `NOT_LAUNCHED` (an
  early start (`bugsee_start_early`) that no launch took over is ended too).
- Worst-case blocking time is `timeout_ms` plus about 4 seconds.
+ Worst-case blocking time is `timeout_ms` plus about 4 seconds, and up to about
+ 5 seconds more while an out-of-process monitor is ended.
  */
 BugseeStatus bugsee_shutdown(uint32_t timeout_ms);
 
@@ -738,7 +913,8 @@ BugseeStatus bugsee_prepare_current_thread(void);
  (Windows), waiting up to `timeout_ms`. Never on by default and it never
  takes the signal from the host: the previous handler still runs. Idempotent
  (a second call only updates the timeout) and valid before launch. Choose a
- timeout below the orchestrator's grace period by at least 4 seconds.
+ timeout below the orchestrator's grace period by at least 4 seconds (about 9
+ with an out-of-process monitor).
  */
 BugseeStatus bugsee_install_termination_flush(uint32_t timeout_ms);
 

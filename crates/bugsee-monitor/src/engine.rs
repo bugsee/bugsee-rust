@@ -38,6 +38,29 @@ use bugsee_native_api::DumpLevel;
 /// The default per-dump size cap: 2 MiB.
 pub const DEFAULT_DUMP_SIZE_CAP: u64 = 2 * 1024 * 1024;
 
+/// Whether the monitor on this target has an engine that writes real dumps.
+///
+/// It does not on any target yet: the only engine is the no-op one, which answers
+/// every fatal record with "no dump". A monitor with that engine adds a process to
+/// the host and nothing to a crash report, so the facade's `Auto` choice stays
+/// in-process until this is `true` for the target; an explicit request for the
+/// monitor is still honoured. Each engine step flips its own target here (one
+/// `cfg` arm each), so one target's engine does not switch `Auto` on for another.
+pub const fn dump_engine_available() -> bool {
+    imp::AVAILABLE
+}
+
+mod imp {
+    #[cfg(target_os = "windows")]
+    pub(super) const AVAILABLE: bool = false;
+    #[cfg(target_os = "linux")]
+    pub(super) const AVAILABLE: bool = false;
+    #[cfg(target_os = "macos")]
+    pub(super) const AVAILABLE: bool = false;
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    pub(super) const AVAILABLE: bool = false;
+}
+
 /// The largest number of bytes one dump may occupy.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DumpSizeCap(u64);

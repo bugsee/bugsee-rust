@@ -69,7 +69,13 @@ pub enum LaunchModel {
 }
 
 /// What [`spawn_monitor`] needs.
+///
+/// `#[non_exhaustive]`: it grows as the monitor does. Build one with
+/// [`SpawnOptions::new`] or [`SpawnOptions::from_config`] and set the fields you
+/// need; a struct literal outside this crate does not compile, so a new field is
+/// never a breaking change.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct SpawnOptions {
     /// The crash directory that holds `monitor_start.bgsmeta`. It must exist.
     pub crash_dir: PathBuf,
@@ -82,6 +88,12 @@ pub struct SpawnOptions {
     pub dump_level: DumpLevel,
     /// The size cap of one dump.
     pub dump_cap: DumpSizeCap,
+    /// An absolute directory to look for the monitor executable in, after an
+    /// explicit helper path and before the host executable's own directory. A C
+    /// host passes the directory of the shared library, since its own executable
+    /// is somebody else's (an interpreter). Only for
+    /// [`LaunchModel::SeparateBinary`]; a relative path is ignored.
+    pub search_dir: Option<PathBuf>,
     /// Skip the preferred spawn mechanism and use `std::process::Command` (tests).
     #[doc(hidden)]
     pub force_fallback: bool,
@@ -100,9 +112,30 @@ impl SpawnOptions {
             handshake_deadline: DEFAULT_HANDSHAKE_DEADLINE,
             dump_level: DumpLevel::default(),
             dump_cap: DumpSizeCap::default(),
+            search_dir: None,
             force_fallback: false,
             skip_busy_probe: false,
         }
+    }
+}
+
+impl SpawnOptions {
+    /// Options for the session a backend configuration describes: its crash
+    /// directory (the parent of the crash marker path) and its dump level. The
+    /// size cap stays at its default; set [`dump_cap`](Self::dump_cap) to change it.
+    ///
+    /// `None` when the configuration's marker path has no parent directory.
+    pub fn from_config(
+        config: &bugsee_native_api::BackendConfig,
+        model: LaunchModel,
+    ) -> Option<SpawnOptions> {
+        let dir = config.crash_info_path.parent()?;
+        if dir.as_os_str().is_empty() {
+            return None;
+        }
+        let mut o = SpawnOptions::new(dir, model);
+        o.dump_level = config.dump_level;
+        Some(o)
     }
 }
 
@@ -283,7 +316,8 @@ pub fn spawn_monitor(opts: &SpawnOptions) -> Result<MonitorProcess, SpawnError> 
     }
     let exe = match &opts.model {
         LaunchModel::SeparateBinary { helper } => {
-            locate::locate_helper(helper.as_deref()).ok_or(SpawnError::HelperNotFound)?
+            locate::locate_helper(helper.as_deref(), opts.search_dir.as_deref())
+                .ok_or(SpawnError::HelperNotFound)?
         }
         LaunchModel::ReExec => std::env::current_exe().map_err(SpawnError::Spawn)?,
     };
