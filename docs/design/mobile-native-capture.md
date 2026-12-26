@@ -98,7 +98,7 @@ What mobile needs that the contract does not yet carry:
 | Records | Marker, crashing-thread PCs, module map | All threads, registers, images with UUIDs, `NSException`; Mach or BSD **[U]** | Minidump: all threads, registers, modules, stacks **[U]** |
 | Stack overflow | Header only, frames best effort | Mach mode only **[U]** | Yes, separate process |
 | Heap corruption | Frames may be lost | Same exposure as in-process | Yes |
-| Packaging | None | C/ObjC/asm plus protobuf-c, buildable with the `cc` crate per #4 **[U]** | C++ tree plus a handler and a launch path **[V]** |
+| Packaging | None | C/ObjC/asm plus protobuf-c, buildable with the `cc` crate per #4 **[U]** | C++ tree plus a handler and a launch path **[U]** |
 | Licence surface | Ours | MIT plus protobuf-c **[U]** | Apache-2.0 plus bundled third-party code **[U]** |
 | Maturity | New; `a1564ae` is its first coexistence pass | High **[U]** | High **[U]** |
 | Unwinding | Frame pointers (Apple), `_Unwind_Backtrace` (Android) | Compact unwind / DWARF plus frame pointers **[U]** | `libunwindstack` **[U]** |
