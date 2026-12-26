@@ -273,6 +273,7 @@ mod imp {
                 track::fork_child();
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 pivot::fork_child();
+                posix::fork_child();
                 crate::sinks::fork_child();
             }
             // SAFETY: registers a plain `extern "C"` fn that only does atomic
@@ -707,6 +708,40 @@ mod imp {
         pub(super) static HEADER_TAP: core::sync::atomic::AtomicUsize =
             core::sync::atomic::AtomicUsize::new(0);
 
+        /// Called by a thread that starts waiting at the first-wins gate (once).
+        #[cfg(unix)]
+        pub(super) static GATE_WAIT_TAP: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        /// Called where the handler has put itself back after a host left the default
+        /// in place, before the report is finished.
+        #[cfg(unix)]
+        pub(super) static REINSTALL_TAP: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        /// Overrides how long the gate holds a second thread, in ms (0 = the real one).
+        #[cfg(unix)]
+        pub(super) static GATE_WAIT_MS: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+
+        #[cfg(unix)]
+        #[inline(never)]
+        pub(super) fn gate_waiting() {
+            let tap = GATE_WAIT_TAP.load(core::sync::atomic::Ordering::SeqCst);
+            if tap != 0 {
+                // SAFETY: only ever stored from a `fn()` by `tap_gate_wait_for_test`.
+                unsafe { core::mem::transmute::<usize, fn()>(tap)() };
+            }
+        }
+
+        #[cfg(unix)]
+        #[inline(never)]
+        pub(super) fn reinstalled() {
+            let tap = REINSTALL_TAP.load(core::sync::atomic::Ordering::SeqCst);
+            if tap != 0 {
+                // SAFETY: only ever stored from a `fn()` by `tap_reinstalled_for_test`.
+                unsafe { core::mem::transmute::<usize, fn()>(tap)() };
+            }
+        }
+
         #[cfg(unix)]
         #[inline(never)]
         pub(super) fn header_written() {
@@ -776,6 +811,30 @@ mod imp {
     #[doc(hidden)]
     pub fn tap_header_written_for_test(f: fn()) {
         test_seams::HEADER_TAP.store(f as usize, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Call `f` on a thread that starts waiting at the first-wins gate (once per
+    /// wait). Tests only.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn tap_gate_wait_for_test(f: fn()) {
+        test_seams::GATE_WAIT_TAP.store(f as usize, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Call `f` where the handler has put itself back after a host left the default
+    /// in place (before the report is finished). Tests only.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn tap_reinstalled_for_test(f: fn()) {
+        test_seams::REINSTALL_TAP.store(f as usize, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How long the first-wins gate holds a second thread, in milliseconds (0 puts
+    /// the real bound back). Tests only.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn set_gate_wait_for_test(ms: u32) {
+        test_seams::GATE_WAIT_MS.store(ms, core::sync::atomic::Ordering::SeqCst);
     }
 
     /// Call `f` where the in-flight flush runs (just before it). Tests only.
@@ -5237,6 +5296,7 @@ mod imp {
                 return;
             }
             ARMED.store(0, Ordering::Release);
+            GATE.store(0, Ordering::Release);
             // Nothing can be handed to the sinks any more; they are released as
             // soon as no handler that is already running is using them.
             crate::sinks::unpublish();
@@ -5255,11 +5315,9 @@ mod imp {
             restore_alt_stack();
         }
 
-        /// End the process with `sig`: reset the disposition and deliver the signal
-        /// to ourselves. This does not rely on the faulting instruction being
-        /// retried, which is not dependable everywhere (macOS goes through a Mach
-        /// exception first, and a retry can land back in a still-installed handler).
-        unsafe fn die_of(sig: libc::c_int, _info: *const libc::siginfo_t) {
+        /// Put the default action back for `sig`, and for the fault signal that may
+        /// stand in for it, so that the retry of a fault finds no handler of ours.
+        unsafe fn reset_to_default(sig: libc::c_int) {
             // SAFETY: async-signal-safe calls only.
             unsafe {
                 let mut dfl: libc::sigaction = core::mem::zeroed();
@@ -5274,6 +5332,271 @@ mod imp {
                         libc::sigaction(other, &dfl, core::ptr::null_mut());
                     }
                 }
+            }
+        }
+
+        /// Put the default action back for `sig` alone.
+        unsafe fn reset_one(sig: libc::c_int) {
+            // SAFETY: async-signal-safe.
+            unsafe {
+                let mut dfl: libc::sigaction = core::mem::zeroed();
+                dfl.sa_sigaction = libc::SIG_DFL;
+                libc::sigemptyset(&mut dfl.sa_mask);
+                libc::sigaction(sig, &dfl, core::ptr::null_mut());
+            }
+        }
+
+        /// How long a thread that faults while another's fatal report is being written
+        /// is held, from the moment that report began: a second past the handler's own
+        /// budget ([`bugsee_native_api::HANDLER_BUDGET_SECS`] bounds each phase of the
+        /// first thread's, and its watchdog ends the process when one overruns), so a
+        /// first thread that hangs in a write is normally ended by that watchdog and
+        /// not by this wait (a slow acknowledgement from a secondary sink ahead of the
+        /// write is not under the watchdog, and may let the wait run out first), and
+        /// the same as the Windows handler's wait for a second thread.
+        const GATE_WAIT_MS: u32 = (bugsee_native_api::HANDLER_BUDGET_SECS + 1) * 1000;
+
+        /// The first-wins gate: `tid << 32 | start`, the monotonic clock in ms (low 32
+        /// bits) when the thread `tid` decided that the process dies of its fault and
+        /// began to report it; 0 = open. The holder lets it go by aging it
+        /// ([`gate_release`], a grace after its report), or it dies of the fault, or the
+        /// hold goes stale after [`GATE_WAIT_MS`]; a stale one is cleared where it is
+        /// seen, so that the 32-bit clock coming round cannot make it fresh again.
+        static GATE: AtomicU64 = AtomicU64::new(0);
+
+        fn gate_wait_ms() -> u32 {
+            match test_seams::GATE_WAIT_MS.load(Ordering::Relaxed) {
+                0 => GATE_WAIT_MS,
+                ms => ms,
+            }
+        }
+
+        /// Forget the gate: its holder is in another process (a fork child).
+        pub(super) fn fork_child() {
+            GATE.store(0, Ordering::Release);
+        }
+
+        /// Hold a thread that faults while another thread's fatal report is being
+        /// written, until the process dies of that one (it is the dying process's
+        /// first fault that is reported, whole). Bounded: it also ends when the
+        /// holder's hold is older than [`GATE_WAIT_MS`], and when the SDK is
+        /// stopped. Atomics, the clock and `nanosleep` only. A thread that itself
+        /// holds the gate (a nested fault in its own handler) does not wait.
+        #[inline(never)]
+        fn gate_wait(tid: i32) -> bool {
+            let mut told = false;
+            loop {
+                let g = GATE.load(Ordering::Acquire);
+                if g == 0 || (g >> 32) as i32 == tid || ARMED.load(Ordering::Acquire) == 0 {
+                    return told;
+                }
+                let Some(now) = writer::monotonic_ms() else {
+                    return told;
+                };
+                if now.wrapping_sub(g as u32) >= gate_wait_ms() {
+                    let _ = GATE.compare_exchange(g, 0, Ordering::AcqRel, Ordering::Acquire);
+                    return told;
+                }
+                if !told {
+                    told = true;
+                    test_seams::gate_waiting();
+                }
+                let ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 1_000_000,
+                };
+                // SAFETY: async-signal-safe.
+                unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
+            }
+        }
+
+        /// This thread has decided that the process dies of its fault and is about to
+        /// report it: take the gate, so that a fault on another thread waits for that
+        /// (see [`gate_wait`]). When another thread holds it already this one waits
+        /// for that one (it takes the gate itself if the hold lapses). Reports whether
+        /// this thread holds the gate.
+        #[inline(never)]
+        fn gate_close(tid: i32) -> bool {
+            loop {
+                let g = GATE.load(Ordering::Acquire);
+                // Read after the gate, so that a hold taken a moment ago is never
+                // newer than the clock (which would make it look stale).
+                let Some(now) = writer::monotonic_ms() else {
+                    return false;
+                };
+                let mine = ((tid as u32 as u64) << 32) | now as u64;
+                if g != 0 && (g >> 32) as i32 != tid && now.wrapping_sub(g as u32) < gate_wait_ms()
+                {
+                    // The holder dies of its fault, or its hold lapses and this thread
+                    // takes it, unless the SDK was stopped meanwhile.
+                    gate_wait(tid);
+                    if ARMED.load(Ordering::Acquire) == 0 {
+                        return false;
+                    }
+                    continue;
+                }
+                if GATE
+                    .compare_exchange(g, mine, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return true;
+                }
+            }
+        }
+
+        /// The report is whole and the thread is about to put the default action back
+        /// and return: the process normally dies within microseconds, and a fault on
+        /// another thread keeps waiting for that for a short grace only, so that a
+        /// thread that lives on (the page was fixed by someone else) does not hold
+        /// the others for the whole bound.
+        fn gate_release(tid: i32) {
+            const GRACE_MS: u32 = 100;
+            let g = GATE.load(Ordering::Acquire);
+            let wait = gate_wait_ms();
+            if g == 0 || (g >> 32) as i32 != tid || wait <= GRACE_MS {
+                return;
+            }
+            let Some(now) = writer::monotonic_ms() else {
+                return;
+            };
+            let _ = GATE.compare_exchange(
+                g,
+                gate_aged(g, now, wait - GRACE_MS),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+
+        /// The gate `g`, made to look as old as it is `grace` ms before it goes stale
+        /// at `now`: the grace runs from now, the end of the report, not from the
+        /// moment the gate was taken.
+        fn gate_aged(g: u64, now: u32, wait_less_grace: u32) -> u64 {
+            (g & !0xFFFF_FFFF) | now.wrapping_sub(wait_less_grace) as u64
+        }
+
+        #[cfg(test)]
+        mod gate_tests {
+            use super::*;
+
+            /// A hold released at the end of a long report still lasts the grace, and
+            /// then lapses; across the 32-bit wrap as well.
+            #[test]
+            fn a_released_hold_lapses_a_grace_after_the_release() {
+                let wait = 6_000;
+                for now in [1_000_000u32, 5, u32::MAX - 20] {
+                    // Taken `wait - 10` ms ago: nearly stale when the report ends.
+                    let g = (7u64 << 32) | now.wrapping_sub(wait - 10) as u64;
+                    let aged = gate_aged(g, now, wait - 100);
+                    assert_eq!(aged >> 32, 7);
+                    let fresh = |at: u32| at.wrapping_sub(aged as u32) < wait;
+                    assert!(fresh(now), "held at the release");
+                    assert!(fresh(now.wrapping_add(50)), "held within the grace");
+                    assert!(!fresh(now.wrapping_add(150)), "lapsed after it");
+                }
+            }
+        }
+
+        /// Does another thread hold a fresh gate?
+        fn gate_held_by_other(tid: i32) -> bool {
+            let g = GATE.load(Ordering::Acquire);
+            g != 0
+                && (g >> 32) as i32 != tid
+                && writer::monotonic_ms()
+                    .is_some_and(|now| now.wrapping_sub(g as u32) < gate_wait_ms())
+        }
+
+        /// A host's handler returned with the default action put back, for a fault it
+        /// did nothing about: the process dies of it as soon as the faulting
+        /// instruction runs again. Put OUR handler straight back, so that a fault on
+        /// another thread during the report reaches the gate and not the default
+        /// action. Reports whether it is back (not when another handler was put
+        /// there in the meantime: that one is left alone).
+        #[inline(never)]
+        unsafe fn reinstall(sig: libc::c_int) -> bool {
+            // SAFETY: sigaction with zeroed + filled structs.
+            unsafe {
+                let mut sa: libc::sigaction = core::mem::zeroed();
+                libc::sigemptyset(&mut sa.sa_mask);
+                sa.sa_sigaction = handler as *const () as usize;
+                sa.sa_flags = libc::SA_ONSTACK | libc::SA_SIGINFO;
+                let mut old: libc::sigaction = core::mem::zeroed();
+                if libc::sigaction(sig, &sa, &mut old) != 0 {
+                    return false;
+                }
+                if old.sa_sigaction != libc::SIG_DFL {
+                    libc::sigaction(sig, &old, core::ptr::null_mut());
+                    return false;
+                }
+                // Stopped meanwhile (the disposition was handed back to the host a
+                // moment ago, and this put ours over it): nothing of ours stays.
+                if ARMED.load(Ordering::Acquire) == 0 {
+                    reset_one(sig);
+                    return false;
+                }
+                true
+            }
+        }
+
+        /// [`reinstall`] for a host that has just returned, when the default action is
+        /// back: one query, and nothing is touched unless it is.
+        #[inline(never)]
+        unsafe fn reinstall_over_default(sig: libc::c_int) -> bool {
+            // SAFETY: sigaction with zeroed + filled structs.
+            unsafe {
+                let mut cur: libc::sigaction = core::mem::zeroed();
+                if libc::sigaction(sig, core::ptr::null(), &mut cur) != 0
+                    || cur.sa_sigaction != libc::SIG_DFL
+                {
+                    return false;
+                }
+                reinstall(sig)
+            }
+        }
+
+        /// Our handler is in place for `sig` (put there early, or now): asked again
+        /// after the gate was taken, since a holder that lived on may have put the
+        /// default action back while this thread waited for it.
+        #[inline(never)]
+        unsafe fn ensure_ours(sig: libc::c_int) -> bool {
+            // SAFETY: sigaction with zeroed structs.
+            unsafe {
+                let mut cur: libc::sigaction = core::mem::zeroed();
+                if libc::sigaction(sig, core::ptr::null(), &mut cur) != 0 {
+                    return false;
+                }
+                if cur.sa_sigaction == handler as *const () as usize {
+                    return ARMED.load(Ordering::Acquire) != 0;
+                }
+                reinstall(sig)
+            }
+        }
+
+        /// Take our handler off again, putting the default action back (what the
+        /// host left), unless something else has been put there since.
+        #[inline(never)]
+        unsafe fn undo_reinstall(sig: libc::c_int) {
+            // SAFETY: sigaction with zeroed + filled structs.
+            unsafe {
+                let mut dfl: libc::sigaction = core::mem::zeroed();
+                dfl.sa_sigaction = libc::SIG_DFL;
+                libc::sigemptyset(&mut dfl.sa_mask);
+                let mut old: libc::sigaction = core::mem::zeroed();
+                if libc::sigaction(sig, &dfl, &mut old) == 0
+                    && old.sa_sigaction != handler as *const () as usize
+                {
+                    libc::sigaction(sig, &old, core::ptr::null_mut());
+                }
+            }
+        }
+
+        /// End the process with `sig`: reset the disposition and deliver the signal
+        /// to ourselves. This does not rely on the faulting instruction being
+        /// retried, which is not dependable everywhere (macOS goes through a Mach
+        /// exception first, and a retry can land back in a still-installed handler).
+        unsafe fn die_of(sig: libc::c_int, _info: *const libc::siginfo_t) {
+            // SAFETY: async-signal-safe calls only.
+            unsafe {
+                reset_to_default(sig);
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 let failed = {
                     let tid = libc::syscall(libc::SYS_gettid) as i32;
@@ -5390,7 +5713,7 @@ mod imp {
 
             /// Milliseconds on the monotonic clock, wrapping at 32 bits; `None` when it
             /// cannot be read.
-            fn monotonic_ms() -> Option<u32> {
+            pub(super) fn monotonic_ms() -> Option<u32> {
                 let mut ts = libc::timespec {
                     tv_sec: 0,
                     tv_nsec: 0,
@@ -6194,6 +6517,7 @@ mod imp {
             regs: Regs,
             sinks: &'static SinkSet,
             t: &SetTicket,
+            back: &mut bool,
         ) -> HostOutcome {
             let here = 0u8;
             let slot = claim_chain(tid);
@@ -6243,6 +6567,25 @@ mod imp {
                     }
                     libc::pthread_sigmask(libc::SIG_SETMASK, &saved, core::ptr::null_mut());
                 });
+                // As soon as the host is back, and before anything else is judged: a
+                // host that left the default action in place with the registers as
+                // they were has given the fault up, and our handler goes back at
+                // once, so that the window in which a fault on another thread finds
+                // the default action is as short as it can be. (Undone by the caller
+                // when the fault turns out not to be one the process dies of.)
+                let after = snapshot(uc);
+                let sent = is_sent(info, uc);
+                let unchanged =
+                    before.len != 0 && before.words[..before.len] == after.words[..after.len];
+                if unchanged
+                    && !sent
+                    && matches!(
+                        sig,
+                        libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE
+                    )
+                {
+                    *back = reinstall_over_default(sig);
+                }
                 if let Some(slot) = slot {
                     // Cleared before the slot is given up: a stale set pointer must
                     // never be read by a later nested abort on this thread.
@@ -6253,14 +6596,10 @@ mod imp {
                 // A signal that was only sent is swallowed by doing nothing, and a
                 // breakpoint resumes after itself: neither refaults.
                 // A trapped system call is not retried either: the call just returns.
-                if is_sent(info, uc)
-                    || matches!(sig, libc::SIGTRAP | libc::SIGSYS)
-                    || before.len == 0
-                {
+                if sent || matches!(sig, libc::SIGTRAP | libc::SIGSYS) || before.len == 0 {
                     return HostOutcome::Unknown;
                 }
-                let after = snapshot(uc);
-                if before.words[..before.len] != after.words[..after.len] {
+                if !unchanged {
                     return HostOutcome::Changed;
                 }
                 match sig {
@@ -6659,12 +6998,21 @@ mod imp {
                 }
                 return;
             }
+            // Another thread has decided that the process dies of its fault and is
+            // writing the report of it: this fault waits for that (bounded), instead
+            // of ending the process by its own default action under it.
+            if !async_sig && gate_wait(tid) && ARMED.load(Ordering::Acquire) == 0 {
+                // Stopped while this thread waited.
+                unsafe { die_of(sig, info) };
+                return;
+            }
             // A SIGABRT inside the host handler we called is, nearly always, that
             // host's own `abort()`: the process is dying of the fault it was
             // recovering, whose report is still missing its frames. It ends of
             // SIGABRT right here, as `abort()` would a moment later, so nothing is
             // swallowed.
             if let Some(slot) = aborting_inside_host(tid, sig, ref_sp) {
+                gate_close(tid);
                 unsafe { report_nested(slot, tid, sig, info, uc) };
                 unsafe { die_of(sig, info) };
                 return;
@@ -6698,6 +7046,7 @@ mod imp {
             let h = prev.sa_sigaction;
             if h == libc::SIG_DFL || (h == libc::SIG_IGN && !unsafe { is_sent(info, uc) }) {
                 // Nobody else handles it: the process dies of this fault.
+                gate_close(tid);
                 if !path.is_null() || generation != 0 {
                     unsafe { finish_fatal(sinks, tid, sig, info, uc, regs, &t, early) };
                 }
@@ -6705,10 +7054,12 @@ mod imp {
                 unsafe { die_of(sig, info) };
                 return;
             }
+            // Our handler is back already: the host gave the fault up (see `call_host`).
+            let mut back_early = false;
             let outcome = if h != libc::SIG_IGN && async_sig {
                 on_host_stack(|| unsafe { call_async_host(prev, tid, sig, info, uc) })
             } else if h != libc::SIG_IGN {
-                unsafe { call_host(prev, tid, sig, info, uc, regs, sinks, &t) }
+                unsafe { call_host(prev, tid, sig, info, uc, regs, sinks, &t, &mut back_early) }
             } else {
                 HostOutcome::Unknown
             };
@@ -6727,21 +7078,56 @@ mod imp {
             let fatal = did_nothing
                 || match outcome {
                     HostOutcome::Changed | HostOutcome::Retry => false,
-                    HostOutcome::DidNothing | HostOutcome::RetryOneShot | HostOutcome::Unknown => unsafe {
-                        host_declined(sig, info, uc)
-                    },
+                    // (The default action put back, with our handler already over it
+                    // again: nothing to ask.)
+                    HostOutcome::DidNothing | HostOutcome::RetryOneShot | HostOutcome::Unknown => {
+                        back_early || unsafe { host_declined(sig, info, uc) }
+                    }
                 };
             if fatal {
                 // The process is about to die of this fault: finish the report.
+                //
+                // A host that returned with the default action back, having done
+                // nothing about a fault of this thread (the registers are as they
+                // were), has given it up: it dies of it when this handler returns,
+                // and until then our handler must be in place again, or a fault on
+                // another thread would end the process under the report (Rust's own
+                // handler does exactly this). The gate holds that thread.
+                // A fault the host may have fixed (`RetryOneShot`), a sent signal
+                // and `SIGABRT` (which `abort()` ends itself) are left as they were.
+                let eligible =
+                    !did_nothing && outcome == HostOutcome::DidNothing && sig != libc::SIGABRT;
+                let gated = eligible && gate_close(tid);
+                let back = gated && unsafe { ensure_ours(sig) };
+                if back_early && !back && !gate_held_by_other(tid) {
+                    // Judged fatal after all, but not by what the host did: the
+                    // host's state is put back as it was. (While another thread holds
+                    // the gate, ours stays: that thread takes it off.)
+                    unsafe { undo_reinstall(sig) };
+                }
+                if back {
+                    test_seams::reinstalled();
+                }
                 if !path.is_null() || generation != 0 {
                     unsafe { finish_fatal(sinks, tid, sig, info, uc, regs, &t, early) };
                 }
                 sinks.end();
+                if back {
+                    // Reported: the retry meets the default action, as the host left it
+                    // (this signal alone: the process lives if the page was fixed).
+                    unsafe { reset_one(sig) };
+                }
+                if gated {
+                    gate_release(tid);
+                }
                 if did_nothing {
                     // The retry would fault the same way forever: let it die.
                     unsafe { die_of(sig, info) };
                 }
             } else {
+                if back_early && !gate_held_by_other(tid) {
+                    unsafe { undo_reinstall(sig) };
+                }
                 // Every sink that has a ticket of its own gets its `retract`; the
                 // primary's is `NONE` for a fault that was not first in flight,
                 // which its `retract` ignores.
