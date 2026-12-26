@@ -492,9 +492,40 @@ fn crash_json_from(bundle: &[u8]) -> Value {
     panic!("no crash.json in the delivered bundle");
 }
 
+/// Notes on when each step of a case ran, printed with a failure: "the report was
+/// lost" and "the report was late" look the same from the assertion alone.
+struct Timeline {
+    start: std::time::Instant,
+    notes: Vec<String>,
+}
+
+impl Timeline {
+    fn new() -> Self {
+        Timeline {
+            start: std::time::Instant::now(),
+            notes: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, what: impl std::fmt::Display) {
+        let at = self.start.elapsed().as_millis();
+        self.notes.push(format!(
+            "+{at:>6} ms (epoch {}) {what}",
+            bugsee::core::util::epoch_ms()
+        ));
+    }
+}
+
 /// Launch the SDK over `dir` with a mock transport and return what it delivered.
-fn relaunch_and_collect(dir: &std::path::Path) -> Vec<Vec<u8>> {
+/// `tl` records how long each step took and, when nothing arrived, whether
+/// anything did later.
+fn relaunch_and_collect(
+    dir: &std::path::Path,
+    tl: &mut Timeline,
+    diagnose_late: bool,
+) -> Vec<Vec<u8>> {
     let mock = Arc::new(MockTransport::default());
+    tl.mark("relaunch: launch begins");
     let guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(dir)
@@ -502,12 +533,77 @@ fn relaunch_and_collect(dir: &std::path::Path) -> Vec<Vec<u8>> {
             .with_transport(mock.clone()),
     )
     .expect("relaunch");
+    tl.mark(
+        "relaunch: launch returned (the launch-path recovery pass is done, or its budget ran out)",
+    );
+    let delivered = || mock.uploaded_bundles.lock().unwrap().len();
     // Recovery runs on the worker thread; flush waits for the queue to drain.
     std::thread::sleep(Duration::from_millis(1500));
-    Bugsee::flush(Duration::from_secs(10));
+    tl.mark(format!(
+        "relaunch: after the 1.5 s sleep, {} delivered",
+        delivered()
+    ));
+    let drained = Bugsee::flush(Duration::from_secs(10));
+    tl.mark(format!(
+        "relaunch: flush returned {drained}, {} delivered",
+        delivered()
+    ));
+    // What the assertion is made on: fixed here, before any diagnostic waiting.
     let bundles = mock.uploaded_bundles.lock().unwrap().clone();
+    if diagnose_late && bundles.is_empty() {
+        // Diagnostics only (the bundles above are what is judged): does a report
+        // arrive if the test simply waits longer?
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(250));
+            if delivered() > 0 {
+                break;
+            }
+        }
+        tl.mark(format!(
+            "relaunch: after waiting up to 10 s more, {} delivered",
+            delivered()
+        ));
+    }
     drop(guard);
     bundles
+}
+
+/// What recovery makes of the session the child left, decided on a COPY of the
+/// directory with the modification times kept (recovery judges liveness and the
+/// age of a panic by them),
+/// so the real run is untouched. Diagnostics only.
+fn recovery_preview(dir: &std::path::Path) -> String {
+    use bugsee::core::recovery;
+    let copy = dir.with_extension("preview");
+    let _ = std::fs::remove_dir_all(&copy);
+    let copy_failures = copy_tree(dir, &copy);
+    let pending = recovery::find_pending(&copy, None);
+    let text = if pending.is_empty() {
+        "no dead session found in the copy (alive, or no marker; a lock held on the original cannot be seen from a copy)".to_string()
+    } else {
+        pending
+            .iter()
+            .map(|p| {
+                let report = recovery::build_report(p, bugsee::core::util::epoch_ms());
+                let json: Value = serde_json::from_slice(&report.crash_json).unwrap_or_default();
+                format!(
+                    "{:?}: native evidence {}, panic snapshot {}, would report {} / {}",
+                    p.generation,
+                    p.crash_info.is_some() || p.minidump.is_some(),
+                    p.panic_info.is_some(),
+                    json["exception"]["name"],
+                    json["exception"]["reason"]
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let _ = std::fs::remove_dir_all(&copy);
+    if copy_failures > 0 {
+        format!("{text} (UNRELIABLE: {copy_failures} entries could not be copied)")
+    } else {
+        text
+    }
 }
 
 fn check(expect: Expect, crash: &Value) -> Result<(), String> {
@@ -600,8 +696,9 @@ fn crash_info_files(dir: &std::path::Path) -> String {
     }
 }
 
-/// Every file under `dir` with its size, and the panic snapshot's text if there is
-/// one (diagnostics only: says what the dying child left for recovery to find).
+/// Every file under `dir` with its size and modification time (epoch ms), and the
+/// panic snapshot's text if there is one (diagnostics only: says what the dying
+/// child left for recovery to find, and how old each file was).
 fn evidence_listing(dir: &std::path::Path) -> String {
     fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
         let Ok(read) = std::fs::read_dir(dir) else {
@@ -618,13 +715,19 @@ fn evidence_listing(dir: &std::path::Path) -> String {
                 .unwrap_or(&path)
                 .display()
                 .to_string();
-            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let meta = entry.metadata().ok();
+            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis().to_string())
+                .unwrap_or_else(|| "?".into());
             if path.file_name().is_some_and(|n| n == "panic_info.bgsfile") {
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
                 let head: String = text.chars().take(160).collect();
-                out.push(format!("{rel} ({len} bytes): {head}"));
+                out.push(format!("{rel} ({len} bytes, mtime {mtime}): {head}"));
             } else {
-                out.push(format!("{rel} ({len} bytes)"));
+                out.push(format!("{rel} ({len} bytes, mtime {mtime})"));
             }
         }
     }
@@ -633,7 +736,64 @@ fn evidence_listing(dir: &std::path::Path) -> String {
     found.join("\n      ")
 }
 
+/// Set the modification time of the file or directory at `path`; whether it was set.
+fn set_mtime(path: &std::path::Path, modified: std::time::SystemTime) -> bool {
+    let mut options = std::fs::File::options();
+    options.write(true);
+    // A directory can be opened for this on Windows only with backup semantics.
+    #[cfg(windows)]
+    if path.is_dir() {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
+    }
+    #[cfg(unix)]
+    if path.is_dir() {
+        options.write(false).read(true);
+    }
+    options
+        .open(path)
+        .and_then(|f| f.set_modified(modified))
+        .is_ok()
+}
+
+/// Copy `from` to `to`, keeping modification times of files and directories
+/// (recovery judges liveness and the age of a panic by them). Returns how many
+/// entries could not be copied or could not have their time set. Diagnostics only.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> usize {
+    let mut failed = usize::from(std::fs::create_dir_all(to).is_err());
+    match std::fs::read_dir(from) {
+        Ok(rd) => {
+            for e in rd {
+                let Ok(e) = e else {
+                    failed += 1;
+                    continue;
+                };
+                let p = e.path();
+                let t = to.join(e.file_name());
+                if p.is_dir() {
+                    failed += copy_tree(&p, &t);
+                } else if std::fs::copy(&p, &t).is_ok() {
+                    match e.metadata().and_then(|m| m.modified()) {
+                        Ok(modified) if set_mtime(&t, modified) => {}
+                        _ => failed += 1,
+                    }
+                } else {
+                    failed += 1;
+                }
+            }
+        }
+        Err(_) => failed += 1,
+    }
+    // After the contents: copying into a directory moves its time.
+    match std::fs::metadata(from).and_then(|m| m.modified()) {
+        Ok(modified) if set_mtime(to, modified) => {}
+        _ => failed += 1,
+    }
+    failed
+}
+
 fn run_case(case: &Case) -> Result<(), String> {
+    let mut tl = Timeline::new();
     let dir = std::env::temp_dir().join(format!(
         "bugsee-crash-e2e-{}-{}",
         case.kind,
@@ -642,11 +802,13 @@ fn run_case(case: &Case) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let result = (|| {
         // --- die for real, in a child process ------------------------------
+        tl.mark("child spawned");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .env(KIND_ENV, case.kind)
             .env(DIR_ENV, &dir)
             .output()
             .map_err(|e| format!("spawn: {e}"))?;
+        tl.mark(format!("child exited, status {:?}", output.status));
         if output.status.success() {
             return Err(format!(
                 "child should have died; stdout={} stderr={}",
@@ -678,8 +840,19 @@ fn run_case(case: &Case) -> Result<(), String> {
             }
         }
 
+        // What recovery decides about the session as the child left it. (The
+        // preview itself takes time between the child's exit and the relaunch.)
+        tl.mark("recovery preview begins");
+        tl.mark(format!(
+            "recovery, run on a copy of what the child left: {}",
+            // Diagnostics should not end the run.
+            std::panic::catch_unwind(|| recovery_preview(&dir))
+                .unwrap_or_else(|_| "the preview itself panicked".into())
+        ));
+
         // --- relaunch: exactly one usable report ---------------------------
-        let mut bundles = relaunch_and_collect(&dir);
+        let mut bundles = relaunch_and_collect(&dir, &mut tl, true);
+        let delivered = bundles.len();
         // A worker-thread panic is also reported inline as a handled error, and
         // the crash-time flush (#13) now lets that report survive the abort. It
         // is a separate, non-fatal issue; the crash is the unhandled one.
@@ -694,9 +867,12 @@ fn run_case(case: &Case) -> Result<(), String> {
         }
         if bundles.len() != 1 {
             return Err(format!(
-                "expected exactly one report, got {} (child stderr: {})",
+                "expected exactly one report, got {} ({delivered} delivered before any \
+                 handled ones were set aside) (child stderr: {})\n    crash_info.bgsfile \
+                 left by the child: {left_behind}\n    left behind by the relaunch:\n      {}",
                 bundles.len(),
-                String::from_utf8_lossy(&output.stderr)
+                String::from_utf8_lossy(&output.stderr),
+                evidence_listing(&dir)
             ));
         }
         let crash = crash_json_from(&bundles[0]);
@@ -720,7 +896,7 @@ fn run_case(case: &Case) -> Result<(), String> {
         }
 
         // --- and it is reported ONCE, not on every launch ------------------
-        let again = relaunch_and_collect(&dir);
+        let again = relaunch_and_collect(&dir, &mut tl, false);
         if !again.is_empty() {
             return Err(format!(
                 "the crash was reported again on the next launch ({} bundles)",
@@ -730,7 +906,8 @@ fn run_case(case: &Case) -> Result<(), String> {
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&dir);
-    result
+    let _ = std::fs::remove_dir_all(dir.with_extension("preview"));
+    result.map_err(|e| format!("{e}\n    timeline:\n      {}", tl.notes.join("\n      ")))
 }
 
 fn main() {
