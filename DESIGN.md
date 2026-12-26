@@ -440,8 +440,7 @@ the SDK sends so that it can.
    `source_arch` uses the **symbol-pipeline spelling** (`arm64`, not Rust's
    `aarch64`), so a crash's arch matches the arch recorded on its own symbols. The
    crash document identifies its SDK itself, so it is self-describing without
-   `request.json`. `environment.sdk.type = "rust"` remains the **fallback**
-   for documents that predate `source_sdk`.
+   `request.json`. `environment.sdk.type = "rust"` is still sent as well.
 3. **Signatures.** The SDK sends its client signatures unprefixed in
    `signatures[]` (the native variant too: `[<client sig>]` is correct).
 4. Zstd **method-93** is accepted as is; no change was needed.
