@@ -265,7 +265,7 @@ const INSTALLATION_ID_FILE: &str = "installation_id";
 /// Deliberately not derived from anything the machine already has (machine-id,
 /// a MAC address, the SMBIOS UUID): those would make the id a cross-app
 /// tracking identifier, which iOS and Android forbid apps to read for the same
-/// reason. A random id is what the iOS SDK falls back to as well.
+/// reason.
 ///
 /// `None` when the id cannot be kept (no data directory, read-only disk): an id
 /// that changes every launch would count one machine as many.

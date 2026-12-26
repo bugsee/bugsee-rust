@@ -424,7 +424,7 @@ Roles: **FE** front-end, **SK** sink, **WR** evidence writer (a program that wri
 **Owner decisions recorded here (already taken, not reopened).** Both were taken after the out-of-process document merged and are recorded in the body of #117; that document's section 13 still lists D6 and D14 as open and its D6 row recommends an attach option that defaults to off, so those two rows are superseded by the text below.
 
 - **#17-D6, dump level:** three levels `Off`, `Minimal` (default), `Stacks` (3.2). The `Minimal` local unwind is a later step after the first dump engine.
-- **#17-D14, exit classes:** the nine names of 3.4. Grouping of abnormal-exit signatures by class needs the backend owners' agreement and is not part of the base.
+- **#17-D14, exit classes:** the nine names of 3.4. Grouping of abnormal-exit signatures by class needs an agreement on the names and is not part of the base.
 
 **Revised OOP order and scope.**
 

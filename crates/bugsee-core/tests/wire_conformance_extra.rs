@@ -206,7 +206,7 @@ fn native_crash_json_matches_contract_4_14() {
     assert_eq!(
         crash["signatures"],
         json!([]),
-        "signatures computed server-side"
+        "the native variant sends no client signature here"
     );
     assert!(
         crash.get("exception").is_none(),

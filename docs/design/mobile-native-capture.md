@@ -129,7 +129,7 @@ All **[V]** from `crates/bugsee-native`, `recovery.rs` and the symbol upload too
 |---|---|---|---|
 | A. Pure Rust app (Tauri mobile, Bevy, Slint, a game) | Nobody, unless the app adds a reporter | Everything | **On** |
 | B. Rust library inside a native Android/iOS app that has a crash reporter | The host's reporter, which also catches native faults in our code | Panics, handled errors, logs; native capture would duplicate | **Off**, opt-in |
-| C. Rust SDK as the shared native layer under Bugsee's other SDKs (the #4 vision) | The Rust SDK itself | Everything, replacing per-platform native layers | **On**; parity with the shipping SDKs is then a hard requirement |
+| C. Rust SDK as a shared native layer under other native SDKs (the #4 vision) | The Rust SDK itself | Everything, replacing their own native layers | **On**; parity with the SDKs it replaces is then a hard requirement |
 | D. Rust under Flutter/.NET/KMP/React Native | The wrapper SDK embeds a native Bugsee SDK for that platform | Panics, handled errors | **Off** |
 
 Only scenario C demands engine parity (all threads, registers, ANR/OOM, `NSException`). A and B are served by a good in-process handler. The plan therefore delivers A/B first and treats C as a gate.
@@ -226,8 +226,8 @@ Phases are ordered by dependency and risk, not by calendar. Each ends in somethi
   5. the Rust staticlib's frames symbolicate from the app's dSYM in an end-to-end round trip.
 
 ### Phase 4 — Crashpad go/no-go and, if go, backend (Android)
-- Decide from Phase 1 data and D1/D7. If go: vendor or share the source (D7), implement `CrashBackend`, carry host-supplied handler parameters through `BackendConfig` (D8), and write the dump to `minidump.bgsfile`. A dump alone selects the native variant in `recovery.rs` (section 2.3, item 8), so the backend must also write a `crash_info.bgsfile` in the recovery grammar (section 2.3, item 8: numeric `signal=6`, nonzero `time=<epoch ms>` within 10 s of `panic_info.bgsfile`), or recovery must change. Acceptance includes the same `build_report` aborting-panic test as Phase 3, run against a dump-bearing session (dump plus `crash_info.bgsfile` plus fresh `panic_info.bgsfile` yields one managed event).
-- **Acceptance:** all Phase 1 criteria still hold on the Crashpad backend; stack-overflow and heap-corruption scenarios produce a dump with all threads; the API 21-28 and API 29+ launch paths each have an emulator or device run; an early-startup crash reaches the upload path before host code can crash again (open decision 6, measured); the backend symbolicates the dump for a Rust-SDK report on Android.
+- Decide from Phase 1 data and D1/D7. If go: vendor the source (D7), implement `CrashBackend`, carry host-supplied handler parameters through `BackendConfig` (D8), and write the dump to `minidump.bgsfile`. A dump alone selects the native variant in `recovery.rs` (section 2.3, item 8), so the backend must also write a `crash_info.bgsfile` in the recovery grammar (section 2.3, item 8: numeric `signal=6`, nonzero `time=<epoch ms>` within 10 s of `panic_info.bgsfile`), or recovery must change. Acceptance includes the same `build_report` aborting-panic test as Phase 3, run against a dump-bearing session (dump plus `crash_info.bgsfile` plus fresh `panic_info.bgsfile` yields one managed event).
+- **Acceptance:** all Phase 1 criteria still hold on the Crashpad backend; stack-overflow and heap-corruption scenarios produce a dump with all threads; the API 21-28 and API 29+ launch paths each have an emulator or device run; an early-startup crash reaches the upload path before host code can crash again (open decision 6, measured); a Rust-SDK report with the dump on Android symbolicates end to end.
 
 ### Phase 5 — Optional
 `ApplicationExitInfo` safety net (AAR), hang/ANR, OOM inference, `NSException` and C++ hooks, Mach exceptions, tvOS/visionOS/watchOS, instruction windows. Each is gated by a measured customer need.
@@ -261,7 +261,7 @@ Phases are ordered by dependency and risk, not by calendar. Each ends in somethi
 | # | Decision | Options | Recommendation |
 |---|---|---|---|
 | **D1** | Who is the mobile consumer? (section 4) | A pure Rust apps; B libraries in native apps; C shared layer under native SDKs; D under cross-platform wrappers | Serve A and B now; treat C as a later gate. Without C there is little case for Crashpad, and PLCrashReporter is a nice-to-have. |
-| **D2** | Apple report shape | (a) thin variant extended additively with threads and registers; (b) emit the backend's existing Apple report variant | (a), with backend owners' sign-off on the additive fields; revisit (b) if they prefer one Apple path. |
+| **D2** | Apple report shape | (a) thin variant extended additively with threads and registers; (b) emit the existing Apple report variant of the shared format | (a), with sign-off on the additive fields; revisit (b) if one Apple path is preferred. |
 | **D3** | Symbol prefix of the vendored PLCrashReporter | Distinct from any other copy bundled in the host app | Distinct. |
 | **D4** | Native-capture mode and its default on mobile | Keep `native_crash_capture` default `true` everywhere; default off for the C ABI (a behaviour change, since it is armed today); auto | Reuse the existing `native_crash_capture` option and expose it in the C ABI. Keep `true` for a Rust-API launch. Whether the C ABI flips to off on mobile is the maintainers' call; I lean to off for iOS/Android FFI hosts until Phase 1, accepting the change. Do not rely on auto-detecting other reporters **[U]**. |
 | **D5** | Ownership of `NSUncaughtExceptionHandler` / the C++ hook | Install only if free; install and chain; never | Install and chain, in Phase 5, with the contract stated in the `CrashBackend` docs. |
