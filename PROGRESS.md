@@ -158,7 +158,7 @@ harness that builds a real binary and checks its real crash documents.
   now carries `source_sdk` (`"rust"`), `source_platform` and `source_arch`.
   The SDK was previously identified only by `request.json`'s `environment.sdk.type`,
   but the two documents **do not always travel together**, so the crash document
-  now identifies its own SDK. `environment.sdk.type` remains the fallback. All
+  now identifies its own SDK. `environment.sdk.type` is still sent. All
   three values come from one source of truth shared with the `environment` builder, so a document cannot
   contradict its own environment. `source_arch` deliberately reports the
   **symbol-pipeline** spelling (`aarch64` → `arm64`), the one the uploaded
@@ -178,8 +178,7 @@ sends so that it can: every `crash.json` carries **`source_sdk`** (`"rust"`), an
 `environment.sdk.type` is `"rust"` (`model/environment.rs::SDK_TYPE`; it used to
 be absent). Rust reports carry an OS-typed `platform.type` (`linux`, `macos`,
 `windows`), which says nothing about which SDK produced the report, so these two
-fields identify it. `environment.sdk.type` is the fallback for documents that
-predate `source_sdk`.
+fields identify it. Both are sent.
 
 ## Recent work — 4th adversarial pass (Opus-verified), fully resolved (`68823c8`, `82a1fed`)
 
@@ -282,10 +281,10 @@ from symbolication of the uploaded symbols.
 
 The SDK-side defects, in the order they blocked things:
 
-1. **A required field was missing.** The SDK left out the
+1. **A field the other SDKs send was missing.** The SDK left out the
    `platform.jailbreak` key, which the mobile SDKs always send. The SDK now
    emits `platform.jailbreak: false` (`984c14e`).
-2. **The SDK could not see the rejection** (`66f0135`). The API answers
+2. **The SDK could not see an application error** (`66f0135`). The API answers
    application errors with `ok:false` and **HTTP 200**, but the transport only
    inspected the envelope for 4xx/5xx. The error degraded to "no endpoint in
    response", the report was dropped, and the explanation was thrown away. The
