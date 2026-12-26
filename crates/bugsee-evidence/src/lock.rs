@@ -9,7 +9,7 @@
 //! Several processes can share one data directory — a prefork server's master
 //! and its workers, containers sharing a volume — and the work items in it (a
 //! crashed session to recover, a queued report to upload) must each be handled
-//! by exactly one of them, or the backend receives duplicates.
+//! by exactly one of them, or duplicates are delivered.
 //!
 //! A claim is an **OS byte-range lock** on a small `*.lock` file:
 //!
@@ -346,7 +346,7 @@ pub fn try_claim_cause(path: &Path) -> ClaimOutcome {
 /// lock file cannot be created but the work (recover a crash, deliver a queued
 /// report) is still worth doing: `Some(None)` means "no claim could be made,
 /// proceed unclaimed". The cost is that two processes sharing such a directory
-/// may both do the work, and the backend deduplicates. `None` means another
+/// may both do the work, and a duplicate may be sent. `None` means another
 /// process (or thread) holds the claim.
 pub fn try_claim_lenient(path: &Path) -> Option<Option<Claim>> {
     match acquire(path) {

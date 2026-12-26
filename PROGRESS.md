@@ -2,10 +2,10 @@
 
 _Snapshot: 2026-08-07 · `main` @ `0164a30` · 149 tests on macOS / 121 on Windows, 0 failed · clippy `-D warnings` + fmt clean **on Linux, macOS and Windows** · MSRV 1.88 (`Cargo.lock` committed, CI `--locked`). The Windows figure is lower only because the Apple-gated tests do not compile there; it was measured on a real Windows 11 x64 host, not in CI._
 
-> **Ingestion is verified end to end against a live deployment.** A real crash
-> from a real binary routes, symbolicates against uploaded symbols, and groups
-> across runs on a live Bugsee deployment. Getting there surfaced six defects across
-> several repos — see [Verified against a live deployment](#recent-work--verified-against-a-live-deployment-and-the-six-defects-it-found).
+> **End to end against a live deployment.** A real crash from a real binary was
+> delivered and symbolicated against uploaded symbols, and repeated runs grouped.
+> Getting there surfaced defects, several on the SDK side — see
+> [Verified against a live deployment](#recent-work--verified-against-a-live-deployment).
 
 A standalone, cross-platform crash + native-fatal + panic + handled-error reporter,
 built in **Bugsee mobile-SDK style**, producing **backend-compatible report bundles**
@@ -42,8 +42,7 @@ in [`DESIGN.md`](./DESIGN.md); the wire contract is the shared Bugsee report-bun
 
 ## Environment parity with the iOS and Android SDKs
 
-`environment` now carries every key the backend stores (its environment schema
-drops undeclared keys) that a Rust process can read. The platform probes run only with
+`environment` now carries every key of the shared environment schema that a Rust process can read. The platform probes run only with
 the `telemetry` feature (on by default); without it the environment has the portable
 baseline alone: `os_type`, `cpu_count`, `package_id` from the executable name, the
 host's `LaunchOptions` identity and `sdk.options`. What fills where with it:
@@ -116,11 +115,10 @@ changes what leaves the process:
 
 Closing the last gap between "a Rust crash arrives" and "a Rust crash is
 readable". Landed as three steps across several repos, each validated by a
-cross-repo harness that builds a real binary and feeds its real crash documents
-to the real backend code.
+harness that builds a real binary and checks its real crash documents.
 
-- **Native crashes are symbolicatable (was a hard blocker).** The backend symbol
-  store is keyed on a module's **code id** — Mach-O `LC_UUID` / GNU build-id, the
+- **Native crashes are symbolicatable (was a hard blocker).** Symbols are matched
+  on a module's **code id** — Mach-O `LC_UUID` / GNU build-id, the
   same identity `symbolic` extracts from an uploaded symbol file — but the SDK
   reported only base/size/name, so **no upload could ever match, whatever the user
   did**. `bugsee-native` now captures the code id inside the walks it already
@@ -128,7 +126,7 @@ to the real backend code.
   `PT_NOTE` during the `dl_iterate_phdr` pass, with bounds-checked note
   iteration), and recovery emits `modules[]`
   (`base_addr`/`end_addr`/`code_id`/`filename`) + `frames[]`
-  (`addr`/`module`/`reladdr`) in the backend's existing shape. Both older
+  (`addr`/`module`/`reladdr`) in the shared report shape. Both older
   module-map formats still parse, so a marker written by a previous build still
   recovers after an upgrade.
 - **Uncaught panics are reported.** The global hook only *captured*; reporting
@@ -165,15 +163,13 @@ to the real backend code.
   contradict its own environment. `source_arch` deliberately reports the
   **symbol-pipeline** spelling (`aarch64` → `arm64`), the one the uploaded
   symbols carry, so that a crash's arch matches the arch of its symbols.
-- **Supporting work in the other repos:** the backend gained Windows **PDB** support
-  and Rust native frame symbolication; `bugsee-cli` gained PDB discovery + upload;
+- **Supporting work in the other repos:** `bugsee-cli` gained PDB discovery + upload;
   the shared wire specification documents the triple.
-- **Cross-repo integration harness** (`tests/integration/rust_worker_e2e.py`):
+- **Integration harness** (`tests/integration/sdk_e2e.py`):
   generates a Cargo project, builds it **twice** (`panic = "abort"` and
   `"unwind"`) with `debug = 1` + `-Wl,--build-id`, crashes it three ways, recovers,
-  and feeds the real `crash.json` to the real backend code. Load-bearing
-  assertion: the runtime `code_id` matches the one read back off the built binary,
-  proving three-way identity agreement (SDK runtime ↔ CLI upload ↔ backend).
+  and checks the resulting `crash.json`. Load-bearing assertion: the runtime
+  `code_id` matches the one read back off the built binary.
 
 ## Recent work — the backend accepts Rust reports (merged)
 
@@ -274,61 +270,46 @@ and build/MSRV. Fixed (all validated):
   suppress a native crash-on-launch loop. Proven by a real macOS SIGSEGV subprocess test.
 - **Build:** MSRV → 1.86 (icu/idna floor), `Cargo.lock` committed, CI msrv `--locked`.
 
-## Recent work — verified against a live deployment, and the six defects it found
+## Recent work — verified against a live deployment
 
 The first end-to-end run against a live Bugsee deployment (build → upload symbols →
-crash → recover → deliver → read the issue back). It passed, but only after six
-defects came out — every one of them invisible to the existing tests, because
-each sat in a seam between two repos.
+crash → recover → deliver → read the issue back). It passed, but only after
+defects came out, every one of them invisible to the existing tests because
+each sat in a seam between two repos. The resolution was not circumstantial: the
+SDK emits addresses only (`{addr, module, reladdr}`, no name/file/line key
+exists in the payload), so the function and line in the issue could only come
+from symbolication of the uploaded symbols.
 
-**What the run proves.** Issue `6a747da3…`: a Rust native crash
-(SIGSEGV), frames resolved, and both runs grouped onto one issue
-(`events_count: 2`). The resolution is not circumstantial — the SDK emits
-addresses only (`{addr, module, reladdr}`, no name/file/line key exists in the
-payload), yet the summary reads `core::ptr::write_volatile (mod.rs:2171)`, so
-the symbol and line can only have come from server-side symbolication against
-the dSYM we uploaded. The canonicalization chain held on real artifacts:
-the symbol upload and the SDK report agreed on the same identity even though
-they spell it differently.
+The SDK-side defects, in the order they blocked things:
 
-The defects, in the order they blocked things:
-
-1. **Every Rust report was silently discarded** (backend, merged). The SDK left
-   out the `platform.jailbreak` key, which the mobile SDKs always send.
-   Fixed on both sides: the backend tolerates its absence, and the SDK now emits
-   `platform.jailbreak: false` (`984c14e`).
+1. **A report was rejected for a missing field.** The SDK left out the
+   `platform.jailbreak` key, which the mobile SDKs always send. The SDK now
+   emits `platform.jailbreak: false` (`984c14e`).
 2. **The SDK could not see the rejection** (`66f0135`). The API answers
    application errors with `ok:false` and **HTTP 200**, but the transport only
    inspected the envelope for 4xx/5xx. The error degraded to "no endpoint in
-   response", the report was dropped, and the server's explanation was thrown
-   away. The known duplicate and too-many-similar verdicts were reachable only on a 4xx too — so
-   the latter skipped the signature blacklist entirely.
+   response", the report was dropped, and the explanation was thrown away. The
+   known duplicate and too-many-similar verdicts were reachable only on a 4xx
+   too, so the latter skipped the signature blacklist entirely.
 3. **Nothing could observe a dropped report** (`1b2a456`). `flush()` returns
    "the queue is empty", and the queue drains on success *and* on permanent
-   failure alike — so it returned `true` while the server accepted nothing.
+   failure alike, so it returned `true` while nothing was accepted.
    `LaunchOptions::on_report_dropped` now reports `DropReason`, and the e2e
    harness fails on a drop instead of reporting a clean run.
-4. **A fully symbolicated stack rendered empty** (backend and viewer fix, merged).
-   The SDK sends the crashing thread as a bare top-level `frames[]`, addresses
-   only; the SDK payload is unchanged.
-5. **Frame data was an opaque string** (backend fix, merged).
-6. **The user's own code was missing from the stack** (backend fix, merged): a
-   frame inlined at the crash address was not shown.
 
 **The environment was also near-empty** and is now populated: OS version, kernel,
 memory, disk and locale (`f69a041`, `89e28fe`), plus app identity via
-`package_id`/`version`/`build` and `LaunchOptions::app_version` (`205aa72`). Three
-fields the SDK sent were being dropped on ingest — `app.name`/`app.path` were
-Rust-only inventions (the other SDKs use `package_id`), while `hardware.arch` was
-right and was added on the receiving side.
+`package_id`/`version`/`build` and `LaunchOptions::app_version` (`205aa72`).
+`app.name`/`app.path` were Rust-only inventions and are gone (the other SDKs use
+`package_id`).
 
 ## Recent work — Windows native capture, and the CI that made it verifiable
 
 Windows was nominally supported and, for fatal crashes, entirely a stub: the
 handler installed, the process died, and nothing was recorded. Panics and
 handled errors worked (pure Rust), but an access violation produced no report.
-Meanwhile the *backend* half had been finished months earlier — `bugsee-cli`
-discovers and uploads PDBs and the backend handles them. A whole symbol
+Meanwhile the symbol half had been finished months earlier — `bugsee-cli`
+discovers and uploads PDBs. A whole symbol
 pipeline sat idle waiting for crashes the client could not capture.
 
 **The CI matrix went in first, deliberately** (`ubuntu` / `macOS` / `windows`,
@@ -349,7 +330,7 @@ Three pieces, each verified where it could be:
   byte-swapped, last eight verbatim — and the age is appended as lowercase hex
   but **omitted when zero**. Get either wrong and you get a plausible id that
   matches no symbol file ever, invisible without an end-to-end upload. Verified
-  against the SHARED canonicalization vectors (a fixture shared with the backend), so the SDK emits the canonical form by
+  against shared canonicalization vectors, so the SDK emits the canonical form by
   construction rather than by coincidence.
 - **Marker writing.** `CreateFileW`/`WriteFile`, producing the same document the
   unix path writes byte for byte, so recovery needs no platform knowledge. The
@@ -386,7 +367,7 @@ is exact rather than inferred: `bugsee-cli` keyed the upload on
 `77d8e168-d091-40ed-aad3-1206b1809c77-1`, the crash reported
 `77d8e168d09140edaad31206b1809c771`, and those are the same string once
 canonicalized. That is the mixed-endian CodeView GUID+age formatting confirmed
-against the authority both the CLI and the backend use.
+against the authority the CLI uses.
 
 **What the run cost to get there** — the harness had never executed on Windows,
 and carried three defects that each stopped it dead (fixed in `0164a30`): a
@@ -424,8 +405,8 @@ can fix.
   the same source of truth, never an independent probe, and a producer omits any
   key it has no counterpart for. That is why only Rust emits `source_arch`.
   JavaScript is deferred (parallel work in flight).
-- **Symbol UUID canonicalization (backend)** — the backend now canonicalizes
-  symbol image UUIDs. **The Rust SDK needs no change** — `bugsee-native` already
+- **Symbol UUID canonicalization** — image UUIDs are canonicalized on the
+  receiving side. **The Rust SDK needs no change** — `bugsee-native` already
   emits `LC_UUID` as lowercase dashless hex (`hex_lower`), which *is* the
   canonical form.
 
@@ -434,7 +415,7 @@ can fix.
 1. **JavaScript `source_*` adoption** — deferred, not dropped: there is parallel
    work in flight on that SDK. Findings are held for whoever owns it. Note the
    browser SDK is also the remaining producer exposed to the
-   `platform.jailbreak` class of bug (the backend now tolerates the missing key), but its
+   `platform.jailbreak` class of bug, but its
    environment platform is still just `{type, os, locale}`.
 2. **Environment fields `utc_offset`, `hardware.model` and Windows `locale` are
    now populated** (#16), in `crates/bugsee/src/hostinfo.rs` — the one place in
@@ -460,7 +441,7 @@ can fix.
    namespaces make a portable version fragile.
 3. **Cross-instance queue/recovery exclusivity.** Multiple processes sharing a data dir can
    double-deliver a recovered/queued report. A lock-file fix risks a *permanent block* if
-   the holder dies, so it needs real design (the server already dedups).
+   the holder dies, so it needs real design (a duplicate may be sent).
 4. ~~**`crash-handler` crate resolves a private Apple libproc symbol** (App-Store sensitivity).~~
    **RESOLVED (#15).** The symbol is `proc_get_wakemon_params`, `dlsym`'d from libproc in
    `crash-handler` 0.8 `src/mac/state.rs` (no public header; used to lift the wakeups
@@ -515,7 +496,7 @@ Rust and are worth evaluating before building one.
 
 - Phase 2: subsystem quarantine (auto-disable a repeatedly-faulting integration).
 - Phase 3: full out-of-process minidump (desktop) — see the backend note below, which is the same machinery.
-- Phase 4: sessions / release-health: SDK half done, experimental and off by default (#12: eager session registration plus local session records; the backend has no session-health ingest, see DESIGN.md §10).
+- Phase 4: sessions / release-health: SDK half done, experimental and off by default (#12: eager session registration plus local session records, see DESIGN.md §10).
 - Phase 6: iOS/Android target builds; Swift/Kotlin language wrappers.
 - CI: ~~cross-platform matrix~~ **done**; loom/miri/fuzz jobs still open — fuzzing is
   newly justified now that `pe_debug_id` parses headers of arbitrary third-party

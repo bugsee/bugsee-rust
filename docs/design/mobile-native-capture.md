@@ -4,7 +4,7 @@
 **Base:** `main` @ `a1564ae`. The `CrashBackend` contract is read from `origin/refactor/crash-backend` (crate `bugsee-native-api`, commit `6189ed6`, not merged). The out-of-process design is read from `origin/docs/issue-17-oop-monitor-design` (`docs/design/out-of-process-monitor.md`, not merged).
 
 **Provenance legend.**
-- **[V]** verified in this repo, or against the behaviour of the existing wire format and the backend (described generically here, per #4's rule that private repositories are not named, linked or quoted).
+- **[V]** verified in this repo, or against the behaviour of the existing wire format (described generically here, per #4's rule that private repositories are not named, linked or quoted).
 - **[U]** from memory, from the issue text, or from general platform knowledge; not verified. Confirm before relying on it.
 - No third-party source (PLCrashReporter, Crashpad, ART, bionic, Apple headers) was available locally. Everything about them is **[U]**.
 
@@ -105,15 +105,15 @@ What mobile needs that the contract does not yet carry:
 
 Known weakness of our Apple walker: it starts from `(pc, fp)`, so a fault in a **frameless leaf** function skips the immediate caller (held in the link register). The test matrix should include a scenario for exactly this.
 
-### 3.4 Symbolication identity (what the backend expects)
+### 3.4 Symbolication identity
 
-All **[V]** from `crates/bugsee-native`, `recovery.rs` and the observed behaviour of the symbol upload and symbolication services, unless marked.
+All **[V]** from `crates/bugsee-native`, `recovery.rs` and the symbol upload tooling, unless marked.
 
 - **Android: GNU build-id.** Upload: symbols are matched by `code_id` per ELF object, so an object without a build-id cannot be matched; link the library with `-Wl,--build-id`. Crash: `bugsee-native` reads `NT_GNU_BUILD_ID` from `PT_NOTE` and writes lowercase hex. A `.so` without a build-id can never resolve. Whether packaging steps keep the note, and that the *unstripped* `.so` from `target/<triple>/release/` is what must be uploaded, are **[U]**.
 - **Apple: Mach-O `LC_UUID`.** Upload: dSYM `debug_id`, matched as lowercase hex without dashes. Crash: `bugsee-native::image_info` emits `LC_UUID` as lowercase hex; `tests/code_id_matches_symbolic.rs` cross-checks it against `symbolic`, the library the CLI uses. When Rust is a static library linked into the app, its frames are in the app's Mach-O, so the app's dSYM provides symbols. That is simpler than Android.
 - **`arch` and platform.** `aarch64` is reported as `arm64` to match `symbolic`; `source_platform()` is `std::env::consts::OS`, so `android` and `ios` pass through.
-- **Frame model.** The thin variant sends `reladdr` per frame and `code_id` per module; the backend resolves them against the uploaded symbols. Android NDK reports use a different path (minidump plus Breakpad symbols from ELF). Wiring the minidump route for Rust-SDK reports on Android is untested **[U]**.
-- **System modules.** Windows reports already carry system DLLs that nobody can upload symbols for, and mobile reports will carry `libc.so`, `libart.so` and system frameworks the same way. How the backend treats such modules is a backend matter, outside this crate.
+- **Frame model.** The thin variant sends `reladdr` per frame and `code_id` per module; they are resolved against the uploaded symbols. Android NDK reports use a different path (minidump plus Breakpad symbols from ELF). Wiring the minidump route for Rust-SDK reports on Android is untested **[U]**.
+- **System modules.** Windows reports already carry system DLLs that nobody can upload symbols for, and mobile reports will carry `libc.so`, `libart.so` and system frameworks the same way. How they are treated on receipt is outside this crate.
 
 ### 3.5 Host coexistence
 
@@ -149,7 +149,7 @@ Only scenario C demands engine parity (all threads, registers, ANR/OOM, `NSExcep
 
 Why not skip step 1: it is a `cfg` change plus a test job, it de-risks the simulator and CI plumbing PLCrashReporter needs anyway, and it is the fallback. Why not stop there: leaf-frame loss, no all-thread stacks, no `NSException`, and no parity with what Bugsee's other Apple SDKs send.
 
-**Report shape (D2).** A PLCrashReporter crash can become (a) our thin native variant plus additive threads and registers, or (b) the backend's existing Apple report variant, so the existing Apple path does everything. (b) gives parity immediately but needs a backend routing change and a large converter **[U]**. Recommend (a), because the Rust path already symbolicates `modules` plus `reladdr` and it keeps one report shape across desktop and mobile; revisit (b) if the backend owners prefer one Apple path.
+**Report shape (D2).** A PLCrashReporter crash can become (a) our thin native variant plus additive threads and registers, or (b) the existing Apple report variant of the shared report format. (b) gives parity immediately but needs a large converter and a receiving-side change **[U]**. Recommend (a), because the Rust path already carries `modules` plus `reladdr` and it keeps one report shape across desktop and mobile; revisit (b) if one Apple path is preferred.
 
 ### 5.2 Android
 
@@ -200,7 +200,7 @@ Phases are ordered by dependency and risk, not by calendar. Each ends in somethi
   2. a Java `NullPointerException`, a Java `StackOverflowError` and an ART-handled implicit null check yield **no** marker and the SDK stays armed;
   3. a library loaded after `launch` appears in `crash_modules.bgsfile`, or its frames are explicitly marked unresolved;
   4. all four ABIs build in CI and at least `x86_64` and `arm64-v8a` run;
-  5. an uploaded unstripped `.so` with a build-id symbolicates a native frame end to end against a staging backend (the same round trip PROGRESS.md records for Windows);
+  5. an uploaded unstripped `.so` with a build-id symbolicates a native frame end to end against a test deployment (the same round trip PROGRESS.md records for Windows);
   6. a test reads each thread's `sigaltstack` before and after install and finds ART's unchanged.
 
 ### Phase 2 — Apple in-process on simulator and device
@@ -223,7 +223,7 @@ Phases are ordered by dependency and risk, not by calendar. Each ends in somethi
   2. an app linking this crate and another Bugsee native SDK links, launches and does not duplicate the report under the chosen policy;
   3. binary size and build-time deltas are recorded;
   4. a licence and advisory check (`cargo deny`) passes with the vendored notices;
-  5. the Rust staticlib's frames symbolicate from the app's dSYM in a staging round trip.
+  5. the Rust staticlib's frames symbolicate from the app's dSYM in an end-to-end round trip.
 
 ### Phase 4 — Crashpad go/no-go and, if go, backend (Android)
 - Decide from Phase 1 data and D1/D7. If go: vendor or share the source (D7), implement `CrashBackend`, carry host-supplied handler parameters through `BackendConfig` (D8), and write the dump to `minidump.bgsfile`. A dump alone selects the native variant in `recovery.rs` (section 2.3, item 8), so the backend must also write a `crash_info.bgsfile` in the recovery grammar (section 2.3, item 8: numeric `signal=6`, nonzero `time=<epoch ms>` within 10 s of `panic_info.bgsfile`), or recovery must change. Acceptance includes the same `build_report` aborting-panic test as Phase 3, run against a dump-bearing session (dump plus `crash_info.bgsfile` plus fresh `panic_info.bgsfile` yields one managed event).
@@ -252,7 +252,7 @@ Phases are ordered by dependency and risk, not by calendar. Each ends in somethi
 | Vendored engine copies diverge from the SDKs' (bug fixes, notices). | Medium / medium | D7 single source of truth; re-vendor script with provenance. |
 | 32-bit ABIs untested (`u64` atomics, `cfg` branches). | Medium / medium | Phase 1 builds all four and runs two. |
 | Rust target tiers shift (tvOS/visionOS/watchOS). | Low / low | Re-check at the start of each phase; not in scope for Phase 2. |
-| The backend's Rust report path is untested for Android and iOS. | Medium / high | An end-to-end staging check per platform in Phases 1 and 2, before any engine work. |
+| The Rust report path is untested end to end for Android and iOS. | Medium / high | An end-to-end check per platform in Phases 1 and 2, before any engine work. |
 
 ---
 

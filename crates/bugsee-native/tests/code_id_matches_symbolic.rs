@@ -15,7 +15,7 @@
 //!
 //! So this checks our arithmetic against the AUTHORITY rather than against
 //! another copy of itself: `symbolic-debuginfo` is the crate `bugsee-cli` uses
-//! to key an upload and the backend uses to key the symbol store. If the two
+//! to key an upload. If the two
 //! agree here, an upload can match; if they disagree, nothing downstream ever
 //! will.
 //!
@@ -28,8 +28,7 @@
 
 use std::path::Path;
 
-/// The canonical storage form, mirroring the backend's `canonical()`:
-/// lowercase, no dashes. Both sides are reduced to it before comparing, because
+/// The canonical form: lowercase, no dashes. Both sides are reduced to it before comparing, because
 /// the pipeline compares them that way too.
 fn canonical(id: &str) -> String {
     id.replace('-', "").to_lowercase()
@@ -72,7 +71,7 @@ fn the_reported_code_id_is_what_an_upload_would_be_keyed_on() {
         "the main module carries no code_id, so its symbols can never be found"
     );
 
-    // --- the authority: the same crate the CLI and backend use --------------
+    // --- the authority: the same crate the CLI uses --------------
     let bytes = std::fs::read(&exe).expect("read own executable");
     let object = symbolic_debuginfo::Object::parse(&bytes).expect("symbolic parses the executable");
 
