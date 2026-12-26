@@ -201,9 +201,8 @@ impl Transport for HttpTransport {
             .body_mut()
             .read_json()
             .map_err(|e| TransportError::Transient(e.to_string()))?;
-        // The load-bearing one. A rejected issue (e.g. a validation failure on
-        // some environment field) comes back 200 + `ok:false`, and without this
-        // it degraded to "no endpoint in response" — the report was then dropped
+        // The load-bearing one. A rejected issue comes back 200 + `ok:false`, and
+        // without this it degraded to "no endpoint in response" — the report was then dropped
         // with the server's explanation discarded.
         check_envelope(&v)?;
         v.get("result")
