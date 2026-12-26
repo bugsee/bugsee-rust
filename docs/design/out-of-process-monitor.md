@@ -327,7 +327,7 @@ Three tiers, all part of the plan, shipping as separate PRs (OOP-3, OOP-4, OOP-5
 - **Options for the owner:**
   1. **Keep Android deferred with #4** (the status quo), and document that the Android in-process handler is the only native capture in the Rust SDK. Contradicts "any platform that can use it does".
   2. **Take Android into this plan as OOP-11**, using Crashpad, delivered after the in-process Android handler has run on an emulator (#4's own first step). Highest cost, lowest risk.
-  3. **At-crash fork plus `minidump-writer`** (our engine, no Crashpad): lowest vendoring cost, unproven on device, diverges from option 2.
+  3. **At-crash fork plus `minidump-writer`** (our engine, no Crashpad): lowest vendoring cost, unproven on device, and without the upstream track record of Crashpad's Android handler.
   - **Recommendation: option 2, scheduled last, gated on #4's emulator work**; and fold #4's "out-of-process capture on mobile" deferral into this plan's OOP-11 for Android only. Rationale: Crashpad's Android handler model is established upstream **[U]**.
 - **Falls back to in-process** (the existing Android handler plus the exit-reason report below).
 - **Exit reasons without a helper:** `ApplicationExitInfo` (API 30+ **[U]**) already gives the OS's own reason for ANR, native crash, low-memory and `SIGKILL` deaths next launch. The Rust SDK does not yet; that is JNI and belongs with OOP-11, not with the monitor.
