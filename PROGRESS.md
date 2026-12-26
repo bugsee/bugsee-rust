@@ -279,7 +279,7 @@ SDK emits addresses only (`{addr, module, reladdr}`, no name/file/line key
 exists in the payload), so the function and line in the issue could only come
 from symbolication of the uploaded symbols.
 
-The SDK-side defects, in the order they blocked things:
+The SDK-side defects that came out:
 
 1. **A field the other SDKs send was missing.** The SDK left out the
    `platform.jailbreak` key, which the mobile SDKs always send. The SDK now
