@@ -5578,8 +5578,7 @@ mod imp {
             // SAFETY: sigaction with zeroed + filled structs.
             unsafe {
                 // Asked first and written only if it is still ours, so that a handler
-                // another component put there meanwhile is never, even for a moment,
-                // replaced.
+                // another component put there beforehand is not replaced.
                 let mut cur: libc::sigaction = core::mem::zeroed();
                 if libc::sigaction(sig, core::ptr::null(), &mut cur) == 0
                     && cur.sa_sigaction == handler as *const () as usize

@@ -1217,7 +1217,7 @@ mod second_fault_support {
     /// What the first fault's report does at the point where its fault is decided
     /// fatal: 0 waits for another thread to reach the gate, 1 also waits for ever
     /// (bounded by the wait itself), 2 faults again, 3 fixes the page, 4 waits for a
-    /// forked child.
+    /// forked child, 5 has another component put a handler that fixes the page.
     pub(crate) static HOLD_MODE: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
