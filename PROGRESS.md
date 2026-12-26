@@ -403,17 +403,14 @@ can fix.
   **mirror rule** — each `source_*` key is a *copy* of an environment value from
   the same source of truth, never an independent probe, and a producer omits any
   key it has no counterpart for. That is why only Rust emits `source_arch`.
-  JavaScript is deferred.
+  Other producers adopt the keys on their own schedule.
 - **Symbol UUID form** — the canonical form of an image UUID is lowercase hex
   without dashes. **The Rust SDK needs no change** — `bugsee-native` already
   emits `LC_UUID` that way (`hex_lower`).
 
 ### Next up — actionable now
 
-1. **JavaScript `source_*` adoption** — deferred, not dropped. Note the
-   browser SDK is also the remaining producer exposed to the
-   `platform.jailbreak` class of bug, but its
-   environment platform is still just `{type, os, locale}`.
+1. **JavaScript `source_*` adoption** — not part of this repo's work.
 2. **Environment fields `utc_offset`, `hardware.model` and Windows `locale` are
    now populated** (#16), in `crates/bugsee/src/hostinfo.rs` — the one place in
    the host crate that calls the OS, so the `unsafe` stays out of core. No new
