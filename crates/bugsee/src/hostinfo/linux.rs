@@ -279,7 +279,7 @@ mod android {
         (!parts.is_empty()).then(|| parts.join(" "))
     }
 
-    /// The Android SDK's root probe, minus the package-manager checks that
+    /// A root probe, minus the package-manager checks that
     /// need Java: `su` on the usual paths, Magisk, a `test-keys` build, and
     /// the "dangerous" props (`ro.debuggable=1` with `ro.secure=0`).
     pub(crate) fn jailbreak() -> bool {

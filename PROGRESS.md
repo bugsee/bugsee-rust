@@ -52,7 +52,7 @@ host's `LaunchOptions` identity and `sdk.options`. What fills where with it:
 | `platform.version` / `release_name` / `build` | ✓ | ✓ | ✓ | ✓ (os-release) | ✓ (API level / `RELEASE` / `Build.DISPLAY`) |
 | `platform.locale` / `locale_extended_info` | ✓ | ✓ | ✓ | ✓ (`LANG`, `LANGUAGE`, `LC_*`) | locale only (`persist.sys.locale`) |
 | `platform.supported_abis` | – | – | – | – | ✓ |
-| `platform.jailbreak` (probe) | `false` | ✓ (iOS SDK's paths) | `false` | `false` | ✓ (`su`, Magisk, test-keys) |
+| `platform.jailbreak` (probe) | `false` | ✓ (file probe) | `false` | `false` | ✓ (`su`, Magisk, test-keys) |
 | `hardware.chipset` | ✓ | – | ✓ | ✓ (`/proc/cpuinfo`) | ✓ (API 31+) |
 | `hardware.boot_time` / `device_id` | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `hardware.battery` / `charging` | ✓ (IOKit) | – | ✓ | ✓ (sysfs) | when sysfs is readable |

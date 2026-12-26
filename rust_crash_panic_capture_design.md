@@ -410,7 +410,7 @@ rust_failure/
 
 native_crash/
 ├── provider.h
-├── existing_bugsee_backend
+├── existing_host_backend
 ├── optional_crashpad_backend
 └── no_handler_adapter
 ```
