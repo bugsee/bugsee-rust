@@ -13,7 +13,7 @@
 //! to report a session's end, status, duration or error count. These records are
 //! therefore kept locally and never sent; what release health does send is the session
 //! registration itself, made eagerly at launch (see `runtime`), because a
-//! session that is never registered cannot be counted. Off by default.
+//! run that never uploads would otherwise never register its session. Off by default.
 //! DESIGN.md (release health) lists what the wire contract still has to define. This
 //! module is `doc(hidden)` and may change without notice.
 //!
