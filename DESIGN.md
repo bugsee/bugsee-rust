@@ -450,9 +450,8 @@ the SDK sends so that it can.
 
 **Still open, release health (#12):** the wire contract has no session-health ingest yet; see §10, *Release health*, for the contract the Rust SDK would need and why crash-free users also needs a stable anonymous device identifier.
 
-**Still open (not required for ingestion):** the viewer has no Rust-specific
-rendering yet, and there is still no cross-repo E2E feeding a real
-`*.bundle.zip` to ingestion (DESIGN §13).
+**Still open:** no CI job delivers a real `*.bundle.zip` end to end;
+`tests/integration/deployment_e2e.py` does it only when run by hand (DESIGN §13).
 
 ## 16. References
 
