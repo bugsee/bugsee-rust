@@ -408,7 +408,7 @@ fn run_as_child_if_requested() {
         }
         // The host gives the fault up, and the page is then fixed by someone else.
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-        "gate_host_recovers_later" | "gate_host_reinstalls" => {
+        "gate_host_recovers_later" | "gate_host_reinstalls" | "gate_handler_put_meanwhile" => {
             // SAFETY: a mapped page that cannot be written until the fault is fixed.
             unsafe {
                 let size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
@@ -1290,6 +1290,20 @@ mod second_fault_support {
                             )
                         };
                     }
+                    5 => {
+                        // Another component puts a handler of its own over ours while
+                        // the report is written; it fixes the page.
+                        for sig in [libc::SIGSEGV, libc::SIGBUS] {
+                            // SAFETY: async-signal-safe.
+                            unsafe {
+                                let mut sa: libc::sigaction = std::mem::zeroed();
+                                sa.sa_sigaction = crate::other_host as *const () as usize;
+                                sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+                                libc::sigemptyset(&mut sa.sa_mask);
+                                libc::sigaction(sig, &sa, std::ptr::null_mut());
+                            }
+                        }
+                    }
                     _ => wait_for(&FORK_DONE),
                 }
             }
@@ -1309,6 +1323,7 @@ mod second_fault_support {
             "gate_stop_while_waiting" => (1, waiting, 20_000),
             "gate_not_for_itself" => (2, waited_for_itself, 20_000),
             "gate_host_recovers_later" | "gate_host_reinstalls" => (3, waiting, 0),
+            "gate_handler_put_meanwhile" => (5, waiting, 0),
             "gate_fork_child" => (4, waiting, 20_000),
             _ => (0, waiting, 0),
         };
@@ -2262,6 +2277,16 @@ mod second_fault {
     #[test]
     fn a_host_that_puts_its_own_handler_back_keeps_it() {
         let c = crash("gate_host_reinstalls");
+        assert!(c.stdout.contains("SURVIVED_FAULT"), "{:?}", c.stdout);
+        assert!(c.stdout.contains("OTHER_HANDLER=1"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
+    }
+
+    /// A handler another component puts in place while the report is written is not
+    /// replaced by the default action afterwards: it recovers the fault.
+    #[test]
+    fn a_handler_put_in_place_during_the_report_is_left_alone() {
+        let c = crash("gate_handler_put_meanwhile");
         assert!(c.stdout.contains("SURVIVED_FAULT"), "{:?}", c.stdout);
         assert!(c.stdout.contains("OTHER_HANDLER=1"), "{:?}", c.stdout);
         assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);

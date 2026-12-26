@@ -5577,14 +5577,14 @@ mod imp {
         unsafe fn undo_reinstall(sig: libc::c_int) {
             // SAFETY: sigaction with zeroed + filled structs.
             unsafe {
-                let mut dfl: libc::sigaction = core::mem::zeroed();
-                dfl.sa_sigaction = libc::SIG_DFL;
-                libc::sigemptyset(&mut dfl.sa_mask);
-                let mut old: libc::sigaction = core::mem::zeroed();
-                if libc::sigaction(sig, &dfl, &mut old) == 0
-                    && old.sa_sigaction != handler as *const () as usize
+                // Asked first and written only if it is still ours, so that a handler
+                // another component put there meanwhile is never, even for a moment,
+                // replaced.
+                let mut cur: libc::sigaction = core::mem::zeroed();
+                if libc::sigaction(sig, core::ptr::null(), &mut cur) == 0
+                    && cur.sa_sigaction == handler as *const () as usize
                 {
-                    libc::sigaction(sig, &old, core::ptr::null_mut());
+                    reset_one(sig);
                 }
             }
         }
@@ -7114,8 +7114,9 @@ mod imp {
                 sinks.end();
                 if back {
                     // Reported: the retry meets the default action, as the host left it
-                    // (this signal alone: the process lives if the page was fixed).
-                    unsafe { reset_one(sig) };
+                    // (this signal alone: the process lives if the page was fixed), or
+                    // a handler another component put there meanwhile.
+                    unsafe { undo_reinstall(sig) };
                 }
                 if gated {
                     gate_release(tid);
