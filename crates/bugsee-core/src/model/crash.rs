@@ -40,9 +40,8 @@ pub struct Frame {
 /// Whether a resolved symbol belongs to the SDK or the Rust panic/unwind
 /// runtime rather than to application code.
 ///
-/// Such frames are marked `hidden` so the backend's "first non-hidden frame"
-/// rule reports the **user's crash site** — both for the displayed location and
-/// for grouping. Getting this wrong is not cosmetic: an unhidden runtime frame
+/// Such frames are marked `hidden` so that the **user's crash site** is the
+/// first visible frame — both for the displayed location and for grouping. Getting this wrong is not cosmetic: an unhidden runtime frame
 /// makes every panic in a binary look like it crashed in the same place (the
 /// panic machinery), collapsing distinct bugs into one group.
 ///
