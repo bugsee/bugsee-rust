@@ -8,7 +8,7 @@
 //! keep it alive within a budget, and say goodbye.
 //!
 //! [`MonitorHost::start`] is spawn plus connect. Everything after that is driven by
-//! the host's own periodic thread (the facade's, in a later change): it calls
+//! the host's own periodic thread (the facade's `bugsee-monitor` thread in `bugsee/src/oop.rs`): it calls
 //! [`MonitorHost::heartbeat`] and [`MonitorHost::tick`]. `tick` notices a monitor
 //! that died and restarts it, once immediately and then within
 //! [`RespawnBudget`]; past the budget the sender simply fails and the in-process

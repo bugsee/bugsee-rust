@@ -82,7 +82,7 @@ to a crash report, never replace what the in-process handler writes.
   `bugsee_crash_backend`) says which one a launch got.
 - **The monitor has no dump engine yet** (only a no-op one), so it adds a process and
   no crash data: until one ships, `Auto` stays in-process and the monitor runs only
-  when asked for with `SeparateBinary`.
+  when asked for by name (`SeparateBinary`, or `ReExec` for Rust hosts).
 - **Packaging.** The monitor is a separate executable built from the `bugsee-monitor`
   crate, of the same version as the library. Cargo does not install a dependency's
   binaries, so ship it yourself: next to your executable, or (for a host that loads
