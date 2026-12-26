@@ -202,8 +202,7 @@ pub(crate) fn supported_abis() -> Option<Vec<String>> {
     None
 }
 
-/// `platform.jailbreak` from a real probe, where the mobile SDKs run one
-/// (the iOS family and Android). `None` elsewhere, reported as `false`.
+/// `platform.jailbreak` from a real probe on the iOS family and Android. `None` elsewhere, reported as `false`.
 pub(crate) fn jailbreak() -> Option<bool> {
     #[cfg(target_vendor = "apple")]
     return apple::jailbreak();

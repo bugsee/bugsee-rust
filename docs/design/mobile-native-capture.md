@@ -220,7 +220,7 @@ Phases are ordered by dependency and risk, not by calendar. Each ends in somethi
 - **Acceptance:**
   0. an aborting-panic test that goes through `recovery::build_report` with this backend's output: a fresh `panic_info.bgsfile` plus a backend-produced `crash_info.bgsfile` (`signal=6`, nonzero `time` within 10 s of the panic timestamp) yields **one managed event** (no `signal` object, `exception_type` not `native`); the same input with a `time` outside the window yields the native variant, so the test pins both sides;
   1. the Phase 2 matrix passes at least as well as the in-process handler on every scenario and strictly better on leaf-frame, all-thread and `NSException` cases;
-  2. an app linking this crate and another crash reporter that bundles PLCrashReporter links and launches, and with another Bugsee native SDK present the report is not duplicated under the chosen policy;
+  2. an app that links this crate together with another crash reporter bundling its own PLCrashReporter copy links and launches; and an app that also contains another Bugsee native SDK does not send the report twice under the chosen policy;
   3. binary size and build-time deltas are recorded;
   4. a licence and advisory check (`cargo deny`) passes with the vendored notices;
   5. the Rust staticlib's frames symbolicate from the app's dSYM in an end-to-end round trip.

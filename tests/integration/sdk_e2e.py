@@ -291,7 +291,7 @@ def check_native_crash(crash: dict) -> list:
 def check_code_id_matches_binary(modules: list, exe: Path, allow_skip: bool = False) -> None:
     """The key assertion: the runtime code_id == the binary's real identity.
 
-    A missing `symbolic` is an error unless `allow_skip` is set: a run that
+    A `symbolic` check that cannot run is an error unless `allow_skip` is set: a run that
     skipped this check must not read as a full pass."""
 
     try:
@@ -372,8 +372,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--keep", action="store_true", help="keep the generated project")
     ap.add_argument("--allow-skip-symbolic", action="store_true",
-                    help="do not fail when the `symbolic` package is missing (the "
-                         "code_id check is then skipped)")
+                    help="do not fail when the `symbolic` check cannot run (package "
+                         "missing, binary unreadable, no objects); the code_id check "
+                         "is then skipped")
     args = ap.parse_args()
 
     workdir = Path(tempfile.mkdtemp(prefix="bugsee-e2e-"))
