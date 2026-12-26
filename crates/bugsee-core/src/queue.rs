@@ -280,7 +280,7 @@ pub fn next_attempt(report: &QueuedReport) -> i64 {
 /// The cached presigned upload endpoint for a report, if a prior attempt created
 /// the issue but the PUT failed transiently. A retry resumes at the PUT (step 3)
 /// instead of re-POSTing `create_issue` (which would mint a duplicate issue, or
-/// trip server dedup and drop the bundle without ever uploading it).
+/// be refused as a duplicate and dropped without ever uploading it).
 pub fn endpoint(report: &QueuedReport) -> Option<String> {
     std::fs::read_to_string(report.endpoint_path())
         .ok()

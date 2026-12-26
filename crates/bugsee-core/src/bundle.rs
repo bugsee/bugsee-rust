@@ -8,7 +8,7 @@
 //! The report-bundle ZIP writer. A bundle is a single flat ZIP
 //! (`<random20>.bundle.zip`, no directories) with per-entry compression:
 //! `request.json` and already-compressed media are STORED; JSON/text use
-//! Zstandard (ZIP method 93), which the backend ingests natively.
+//! Zstandard (ZIP method 93).
 
 use std::io::{Seek, Write};
 

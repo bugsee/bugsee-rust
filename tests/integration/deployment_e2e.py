@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""End-to-end against a REAL Bugsee deployment (default: apidev.bugsee.com).
+"""End-to-end against a REAL Bugsee deployment, whose address comes from the environment.
 
-This is the half `rust_worker_e2e.py` cannot cover. That harness feeds crash
-documents to backend code running in this process, with the endpoint pinned at
-`http://127.0.0.1:1/v2` — a deliberately dead address — so it proves the
-documents parse and symbolicate but never exercises transport, auth, the
-symbol-upload API, the symbol-store lookup, or grouping.
+This is the half `sdk_e2e.py` cannot cover. That harness points delivery at
+`http://127.0.0.1:1/v2` — a deliberately dead address — so it proves the SDK
+produces its documents but never exercises transport, auth or symbol upload.
+It is opt-in: it does nothing without the environment variables below.
 
 This script drives the whole path a real user does:
 
@@ -13,21 +12,20 @@ This script drives the whole path a real user does:
       -> upload symbols with bugsee-cli
       -> crash the binary against the deployment
       -> relaunch so next-launch recovery delivers the bundle
-      -> repeat, so grouping has two events to merge
+      -> repeat, so there are two events to compare
 
 It deliberately does NOT assert on the result. Whether the frames resolved and
-whether the two runs grouped are facts that live in the deployment's database,
-so the script ends by printing exactly what to check and the `code_id` to match
-against. Read it back with the Bugsee MCP tools (`list_issues` / `get_issue`)
-or the dashboard.
+whether the two runs grouped are facts that live on the deployment, so the
+script ends by printing what to check and the `code_id` to match against. Read
+it back from the deployment.
 
 CONFIGURATION — all via environment, so no credential is ever passed on a
 command line (where it would land in shell history and `ps`):
 
-    BUGSEE_APP_TOKEN   required. The app token for a **Rust-type** application.
-    BUGSEE_ENDPOINT    optional. The BASE url. Default https://apidev.bugsee.com
-    BUGSEE_CLI         optional. Path to the bugsee-cli binary. Auto-discovered
-                       from PATH or a sibling bugsee-cli checkout otherwise.
+    BUGSEE_APP_TOKEN   required. The app token of a Rust application.
+    BUGSEE_ENDPOINT    required. The BASE url of the deployment (no /v2).
+    BUGSEE_CLI         optional. Path to the bugsee-cli binary. Looked up on
+                       PATH otherwise.
 
 Both names are deliberate: bugsee-cli declares `BUGSEE_APP_TOKEN` and
 `BUGSEE_ENDPOINT` as global `env =` args, so it picks them up on its own and
@@ -35,10 +33,6 @@ the token never appears in argv. Note the two consumers disagree about the
 shape of the endpoint — the CLI takes a base and appends `/v2/apps/<token>/…`
 itself, while the SDK wants the `/v2` url. This script therefore treats the
 variable as the BASE and appends `/v2` for the SDK only.
-
-A note on the app: the application must be of type `rust` (supported by the
-backend). Pointing this at an ios/android app will ingest through the wrong
-branch and the result will be misleading rather than obviously broken.
 """
 
 import argparse
@@ -52,7 +46,6 @@ import time
 from pathlib import Path
 
 SDK_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_ENDPOINT = "https://apidev.bugsee.com"
 
 # Cargo names the binary `<crate>.exe` on Windows. Every path this script builds
 # for an executable has to carry it, or the run dies at the "build produced no
@@ -86,7 +79,7 @@ strip = false
 {split_debuginfo}
 # Abort on panic so the native handler records a SIGABRT that next-launch
 # recovery correlates back to the panic snapshot. The unwinding path is
-# covered by rust_worker_e2e.py; this script is about the network, not the
+# covered by sdk_e2e.py; this script is about the network, not the
 # panic strategies.
 panic = "abort"
 """
@@ -162,7 +155,7 @@ def run(cmd, **kw):
 
 
 def discover_cli() -> Path:
-    """Locate bugsee-cli: explicit env, then PATH, then a sibling checkout."""
+    """Locate bugsee-cli: explicit env, then PATH."""
 
     explicit = os.environ.get("BUGSEE_CLI")
     if explicit:
@@ -175,33 +168,26 @@ def discover_cli() -> Path:
     if on_path:
         return Path(on_path)
 
-    sibling = SDK_ROOT.parent / "bugsee-cli"
-    for profile in ("release", "debug"):
-        candidate = sibling / "target" / profile / f"bugsee-cli{EXE}"
-        if candidate.exists():
-            return candidate
-
     raise Failure(
-        "bugsee-cli not found. Set BUGSEE_CLI, put it on PATH, or build it:\n"
-        f"    cargo build --release --manifest-path {sibling}/Cargo.toml"
+        "bugsee-cli not found. Set BUGSEE_CLI or put it on PATH."
     )
 
 
 def preflight() -> dict:
     token = os.environ.get("BUGSEE_APP_TOKEN")
-    if not token:
+    base = os.environ.get("BUGSEE_ENDPOINT", "").rstrip("/")
+    missing = [name for name, value in
+               (("BUGSEE_APP_TOKEN", token), ("BUGSEE_ENDPOINT", base)) if not value]
+    if missing:
         raise Failure(
-            "BUGSEE_APP_TOKEN is not set.\n\n"
-            "It must be the token of a Rust-type application. As of this "
-            "writing no Rust app exists on staging — the backend supports the "
-            "type, but one still has to be created.\n\n"
-            "    export BUGSEE_APP_TOKEN=...   # never pass it as an argument"
+            "required environment variable(s) not set: " + ", ".join(missing) + "\n\n"
+            "    export BUGSEE_APP_TOKEN=...   # never pass it as an argument\n"
+            "    export BUGSEE_ENDPOINT=<base url of the deployment, no /v2>"
         )
 
     if not shutil.which("cargo"):
         raise Failure("cargo not found on PATH")
 
-    base = os.environ.get("BUGSEE_ENDPOINT", DEFAULT_ENDPOINT).rstrip("/")
     if base.endswith("/v2"):
         raise Failure(
             f"BUGSEE_ENDPOINT should be the BASE url, not the /v2 one: {base}\n"
@@ -254,7 +240,7 @@ def build(root: Path, cfg: dict) -> Path:
     env["BUGSEE_ENDPOINT"] = cfg["sdk_endpoint"]
 
     if platform.system() == "Linux":
-        # GNU build-id is what the symbol store keys ELF records on. Some
+        # The GNU build-id is what symbol files are matched on. Some
         # toolchains default it off; being explicit costs nothing.
         flags = env.get("RUSTFLAGS", "")
         env["RUSTFLAGS"] = f"{flags} -C link-arg=-Wl,--build-id".strip()
@@ -276,7 +262,7 @@ def build(root: Path, cfg: dict) -> Path:
 
 
 def binary_code_ids(exe: Path) -> set:
-    """The identities the symbol store would key this binary on."""
+    """The identities symbol files are matched on for this binary."""
 
     try:
         from symbolic.debuginfo import Archive
@@ -486,22 +472,18 @@ Module identity of the build:
     print(f"""
 ─────────────────────────────────────────────────────────────────────
 Delivered. What to verify — none of it is assertable from here, since
-it all lives in the deployment's database:
+it all lives on the deployment:
 
   1. A new crash issue exists, carrying app version {version} —
      the same value the symbols were uploaded under.
-  2. It routed as a Rust crash (source_sdk == "rust"), not through a
-     platform-guessing branch.
+  2. The report says which SDK sent it (source_sdk == "rust").
   3. Frames RESOLVED to bugsee_deploy_e2e::main and friends rather
-     than bare addresses. This is the step the symbol-UUID
-     canonicalization gates.
+     than bare addresses.
 {grouping}
 Expected module identity:
 {identity}
 
-Read it back with the MCP tools:
-     list_issues(application_id_or_key="<APP>", type="crash")
-     get_issue(...)                # check the resolved frames
+Read the issue back from the deployment and check the resolved frames.
 ─────────────────────────────────────────────────────────────────────
 """)
     return 0

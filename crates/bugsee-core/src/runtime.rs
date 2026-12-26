@@ -216,7 +216,7 @@ pub struct RecorderConfig {
     /// read-only default) even though a later default was writable.
     pub extra_data_dirs: Vec<PathBuf>,
     /// Record how this session ends (issue #12, see [`crate::health`]). Off by
-    /// default: nothing consumes it server-side yet.
+    /// default: nothing consumes it yet.
     pub release_health: bool,
     /// This process's dump level, as far as recovery is concerned: a dump an
     /// out-of-process writer left is bundled with a recovered crash only if the
@@ -391,7 +391,7 @@ struct Shared {
     /// reporting path (a caller's thread, under the facade's lock) never does
     /// file I/O; the worker's tick persists it into `health`.
     health_errors: AtomicU64,
-    /// Register the backend session at launch instead of with the first report
+    /// Register the session at launch instead of with the first report
     /// (release health on): see [`register_eagerly`].
     eager_session: AtomicBool,
 }
@@ -2273,7 +2273,7 @@ fn recover_one(
         match queue::admit_recovered(data_dir, &built.meta.signatures) {
             queue::Admission::Admit => {}
             // A crash loop reports the same crash on every start: the first one
-            // is already queued, and another copy adds nothing the server keeps.
+            // is already queued, and another copy adds nothing.
             queue::Admission::Duplicate => {
                 recovery::settle(data_dir, pending);
                 return;
@@ -2315,7 +2315,7 @@ fn recover_one(
     // A full or read-only directory cannot take the queue entry; deliver from
     // memory instead of losing the crash for this launch. The evidence stays on
     // disk (nothing to discard it with), so a later launch with a healthy disk
-    // reports it again and the backend deduplicates.
+    // reports it again and a duplicate may be sent.
     let delivered = match assembled {
         Ok(assembled) => {
             if queue::enqueue(data_dir, &assembled).is_ok() {
@@ -3058,7 +3058,7 @@ fn assemble_from_disk(
 /// Minimum spacing between eager session-registration attempts while offline.
 const EAGER_RETRY: Duration = Duration::from_secs(30);
 
-/// Register the backend session now, once: a no-op when a token is already held
+/// Register the session now, once: a no-op when a token is already held
 /// (an earlier attempt, or a delivery, got one), so there is exactly one
 /// session registration per launch that is online. Never fails the caller: errors
 /// are dropped and the lazy path in [`transport::deliver`] registers later. The
@@ -3088,9 +3088,8 @@ fn uploader_loop(
 ) {
     let poll = Duration::from_secs(5);
     let mut legacy = legacy_data_dirs;
-    // Release health: the backend counts a session when it is registered, and
-    // registration is otherwise lazy (only a delivery registers), so a run that
-    // never uploads would never be counted. Best effort, on this thread, before
+    // Release health: registration is otherwise lazy (only a delivery
+    // registers), so a run that never uploads would never register its session. Best effort, on this thread, before
     // anything else; failure (offline) is silent and retried at most every
     // `EAGER_RETRY` from the poll below, falling back to the lazy path.
     let eager = fresh_launch && shared.eager_session.load(Ordering::SeqCst);
@@ -3280,7 +3279,7 @@ fn deliver_queued(
         request_json,
     };
     // Resume at the PUT if a prior attempt created the issue but the PUT failed
-    // (F14): re-POSTing create_issue mints a duplicate issue, or trips the server's dedup and
+    // (F14): re-POSTing create_issue mints a duplicate issue, or is refused as a duplicate and
     // deletes the bundle unuploaded.
     let cached_endpoint = queue::endpoint(report);
     let mut endpoint_out: Option<String> = None;

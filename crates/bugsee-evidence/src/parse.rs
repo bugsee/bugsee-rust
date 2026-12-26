@@ -12,7 +12,7 @@ pub struct ModuleEntry {
     /// Loaded address extent; `usize::MAX` when unknown (legacy map).
     pub size: usize,
     /// Mach-O `LC_UUID` / GNU build-id, lowercase hex. Empty when the module
-    /// carries none — the backend symbol store is keyed on this, so such a
+    /// carries none — symbols are matched on this, so such a
     /// module can never be symbolicated.
     pub code_id: String,
     pub name: String,

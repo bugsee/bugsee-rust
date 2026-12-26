@@ -309,7 +309,7 @@ pub const EXIT_ATTR_PREFIX: &str = "bugsee.exit.";
 
 /// Whether the four desktop exit classes (`FastFail`, `Signaled`, `Terminated`,
 /// `ExitCode`) are reported under their own domain. **The one switch OOP-3 flips**
-/// once the backend has agreed to the names; until then they are reported as
+/// once the names are agreed; until then they are reported as
 /// `AppExit::Unknown`. The classification itself (`ExitRecord::class`, and the
 /// record kept on `ResolvedEvidence::exit`) is not affected.
 pub const REPORT_DESKTOP_EXIT_CLASSES: bool = false;
@@ -347,9 +347,9 @@ fn saved_app(
 fn build_abnormal_exit(evidence: &ResolvedEvidence, timestamp: i64) -> RecoveredReport {
     // What an exit observer recorded enriches the report: its class is the
     // domain, through the one gate [`reported_exit_domain`] (no attribute is added:
-    // names wait for the backend). The signature stays
+    // names are not agreed yet). The signature stays
     // the same for every abnormal exit (they group together); grouping by class
-    // needs the backend's agreement and is not part of this.
+    // needs an agreement on the names and is not part of this.
     let exit = evidence.exit.as_deref().and_then(read_exit);
     let domain = exit
         .as_ref()
@@ -437,9 +437,9 @@ fn build_native(
     options: &BuildOptions,
     timestamp: i64,
 ) -> RecoveredReport {
-    // Thin native variant: frames/threads are reconstructed server-side from the
-    // minidump. When the crash handler captured the crashing thread's frames, we
-    // ALSO compute a stable client-side dedup signature from module-relative
+    // Thin native variant: the report carries module-relative addresses;
+    // full thread data would come from a minidump. When the crash handler
+    // captured the crashing thread's frames, we ALSO compute a stable client-side dedup signature from module-relative
     // offsets (mirroring the other native feeds) — this is what lets the
     // local blacklist suppress a native crash-on-launch loop.
     let signal = read_signal_info(evidence);
@@ -464,9 +464,9 @@ fn build_native(
     });
 
     // The loaded-module map + the crashing thread's module-relative frames. This
-    // is what lets the backend symbolicate: it looks each module up in the
-    // symbol store by `code_id` (Mach-O LC_UUID / GNU build-id) and resolves
-    // `reladdr` within it. Modules without a code id are still reported (they
+    // is what makes symbolication possible: each module is looked up by
+    // `code_id` (Mach-O LC_UUID / GNU build-id) and `reladdr` resolved
+    // within it. Modules without a code id are still reported (they
     // give the crash address context) but can never resolve — an ELF needs
     // `-Wl,--build-id` to be symbolicatable.
     if !modules.is_empty() {
@@ -555,7 +555,7 @@ fn cxx_exception_text(signal: &SignalInfo) -> Option<String> {
 /// Compute a native crash dedup signature from the crashing thread's frame PCs
 /// resolved to `(module, offset)` via the install-time module map. Returns `None`
 /// when no frames or module map are available (recovery then sends no client
-/// signature, leaving dedup to the server, rather than a too-coarse one).
+/// signature rather than a too-coarse one).
 fn native_frame_signature(modules: &[ModuleEntry], signal: Option<&SignalInfo>) -> Option<String> {
     let signal = signal?;
     if signal.frames.is_empty() {

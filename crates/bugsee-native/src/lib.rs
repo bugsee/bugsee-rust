@@ -915,9 +915,8 @@ mod imp {
     /// The loaded-module map, exposed for tests only.
     ///
     /// Lets a test cross-check the identity this crate reports at crash time
-    /// against `symbolic` — the crate the CLI keys an upload on and the backend keys
-    /// the symbol store on. A mismatch there is silent: symbolication simply
-    /// resolves nothing.
+    /// against `symbolic` — the crate the CLI keys an upload on. A mismatch
+    /// there is silent: symbolication simply resolves nothing.
     #[doc(hidden)]
     pub fn snapshot_modules_for_test() -> Vec<(usize, usize, String, String)> {
         snapshot_modules()
@@ -2867,8 +2866,8 @@ mod imp {
     /// - report each module's **code id** — the Mach-O `LC_UUID` on Apple, the GNU
     ///   build-id (`.note.gnu.build-id`) on Linux/Android.
     ///
-    /// The code id is what the backend's symbol store is keyed on (the backend
-    /// extracts the same value from uploaded symbols via `symbolic`), so without it
+    /// The code id is what symbols are matched on (`symbolic` extracts the same
+    /// value from uploaded symbols), so without it
     /// a native crash can never be symbolicated no matter what the user uploads.
     /// `code_id` is empty when the module carries none (e.g. an ELF linked without
     /// `-Wl,--build-id`); recovery then simply omits it.
@@ -2887,7 +2886,7 @@ mod imp {
         }
     }
 
-    /// Lowercase hex of raw id bytes (the form the symbol service stores).
+    /// Lowercase hex of raw id bytes (the form symbols are matched on).
     #[cfg(any(
         windows,
         test,
@@ -2990,7 +2989,7 @@ mod imp {
     ///   address. `base + extent` bounds the module, so recovery can tell whether a
     ///   crash PC actually belongs to it.
     /// - **code_id** — the `LC_UUID` as lowercase hex (empty when the image has no
-    ///   `LC_UUID`). This is the identity the symbol store is keyed on; `symbolic`
+    ///   `LC_UUID`). This is the identity symbols are matched on; `symbolic`
     ///   reads the same value out of an uploaded dSYM/Mach-O.
     #[cfg(target_vendor = "apple")]
     fn image_info(header: usize) -> (usize, String) {
@@ -3144,8 +3143,8 @@ mod imp {
                 let base = info.dlpi_addr as usize;
                 // One phdr walk yields both the module extent (highest
                 // `p_vaddr + p_memsz` over PT_LOAD, so recovery can bound offsets)
-                // and the GNU build-id from PT_NOTE — the identity the symbol store
-                // is keyed on.
+                // and the GNU build-id from PT_NOTE — the identity symbols are
+                // matched on.
                 let mut extent: u64 = 0;
                 let mut id_len = 0usize;
                 let mut id = [0u8; BUILD_ID_BYTES];
@@ -3314,7 +3313,7 @@ mod imp {
     // ---------------------------------------------------------------------------
     // Windows: loaded-module map with PE debug ids.
     //
-    // The backend keys its symbol store on the identity `symbolic` reads from an
+    // Symbols are matched on the identity `symbolic` reads from an
     // uploaded PDB, so the SDK has to report the SAME string or an upload resolves
     // nothing — the exact failure that made Mach-O crashes unsymbolicatable before
     // `code_id` existed. For PE that identity is the CodeView record's GUID + age,
@@ -3412,7 +3411,7 @@ mod imp {
         None
     }
 
-    /// Render a CodeView GUID + age the way the symbol store stores it.
+    /// Render a CodeView GUID + age in the canonical form symbols are matched on.
     ///
     /// **The byte order is the whole point.** A CodeView GUID is stored
     /// mixed-endian — the first three fields little-endian, the last eight bytes
@@ -3618,7 +3617,7 @@ mod imp {
 
     /// Last path component. Windows separates with `\`, and accepts `/` too, so
     /// both are honoured — a module reported by its full path would never match the
-    /// frame's module name, which the backend joins on.
+    /// frame's module name, which is a bare file name.
     #[cfg(windows)]
     fn basename(path: &str) -> String {
         path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
