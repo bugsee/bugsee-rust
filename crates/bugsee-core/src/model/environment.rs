@@ -62,8 +62,8 @@ pub struct Platform {
     ///
     /// `false` on the desktop OSes, which have no such notion: a statement of
     /// fact rather than the result of a probe. On iOS-family and Android
-    /// targets the host layer runs the same file-system probes the mobile
-    /// SDKs run and supplies the answer through [`HostFacts::jailbreak`].
+    /// targets the host layer runs file-system probes and
+    /// supplies the answer through [`HostFacts::jailbreak`].
     ///
     /// It is emitted rather than skipped (`detect` always sets it), because the
     /// mobile SDKs always send it and consumers of the report expect it — see
