@@ -288,12 +288,20 @@ def check_native_crash(crash: dict) -> list:
     return modules
 
 
-def check_code_id_matches_binary(modules: list, exe: Path) -> None:
-    """The key assertion: the runtime code_id == the binary's real identity."""
+def check_code_id_matches_binary(modules: list, exe: Path, allow_skip: bool = False) -> None:
+    """The key assertion: the runtime code_id == the binary's real identity.
+
+    A missing `symbolic` is an error unless `allow_skip` is set: a run that
+    skipped this check must not read as a full pass."""
 
     try:
         from symbolic.debuginfo import Archive
     except Exception:
+        if not allow_skip:
+            raise Failure(
+                "the `symbolic` Python package is required for the code_id check "
+                "(pip install symbolic), or pass --allow-skip-symbolic to skip it"
+            )
         print("  ~ skipping symbolic cross-check (symbolic not importable here)")
         return
 
@@ -359,6 +367,9 @@ def assert_eq(actual, expected, what):
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--keep", action="store_true", help="keep the generated project")
+    ap.add_argument("--allow-skip-symbolic", action="store_true",
+                    help="do not fail when the `symbolic` package is missing (the "
+                         "code_id check is then skipped)")
     args = ap.parse_args()
 
     workdir = Path(tempfile.mkdtemp(prefix="bugsee-e2e-"))
@@ -378,7 +389,7 @@ def main() -> int:
         check_panic_crash(panic_crash)
         check_unwinding_panic_crash(unwind_crash)
         modules = check_native_crash(native_crash)
-        check_code_id_matches_binary(modules, exe_abort)
+        check_code_id_matches_binary(modules, exe_abort, args.allow_skip_symbolic)
 
         print()
         if _failures:

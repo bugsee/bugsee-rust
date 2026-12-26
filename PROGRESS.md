@@ -405,9 +405,9 @@ can fix.
   the same source of truth, never an independent probe, and a producer omits any
   key it has no counterpart for. That is why only Rust emits `source_arch`.
   JavaScript is deferred (parallel work in flight).
-- **Symbol UUID canonicalization** — image UUIDs are canonicalized when symbols are matched. **The Rust SDK needs no change** — `bugsee-native` already
-  emits `LC_UUID` as lowercase dashless hex (`hex_lower`), which *is* the
-  canonical form.
+- **Symbol UUID form** — the canonical form of an image UUID is lowercase hex
+  without dashes. **The Rust SDK needs no change** — `bugsee-native` already
+  emits `LC_UUID` that way (`hex_lower`).
 
 ### Next up — actionable now
 

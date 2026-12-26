@@ -35,14 +35,16 @@ python3 tests/integration/sdk_e2e.py
 
 Options:
 - `--keep` — keep the generated project + data dir for inspection
+- `--allow-skip-symbolic` — do not fail when `symbolic` is missing (see Requirements)
 
 ## Requirements
 
 - a Rust toolchain (`cargo`)
 - Python 3 for the harness itself
-- optionally the `symbolic` Python package for the `code_id` cross-check; without
-  it that check is skipped with a message (worth noticing, since it is the
-  load-bearing one)
+- the `symbolic` Python package (`pip install symbolic`) for the `code_id`
+  cross-check, which is the load-bearing check; without it the run fails unless
+  `--allow-skip-symbolic` is passed, in which case that check is skipped with a
+  message and the run cannot be trusted as a full pass
 
 Exit code is non-zero on any assertion failure, so it can gate CI.
 
