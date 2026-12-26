@@ -57,7 +57,7 @@ credentials, fully deterministic.
 
 `deployment_e2e.py` covers the real round trip, and only when you ask for it.
 The address and the token come **only** from the environment, and the script
-stops with a message naming the missing variable if either is absent. It drives
+stops with a message naming every missing variable. It drives
 the path an actual user walks:
 
 ```

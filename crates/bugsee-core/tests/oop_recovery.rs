@@ -578,7 +578,7 @@ fn an_exit_record_classifies_the_abnormal_exit_report() {
     let crash_doc: Value = serde_json::from_slice(&built.crash_json).unwrap();
     assert_eq!(crash_doc["exception"]["name"], "AppExit");
     // The class is FastFail internally, but the four desktop names are not reported
-    // until the backend has agreed to them (OOP-3): the domain is the gated one.
+    // until the names are agreed (OOP-3): the domain is the gated one.
     assert_eq!(crash_doc["exception"]["domain"], "AppExit::Unknown");
     let resolved = recovery::resolve(&pending(&dir.0, 1));
     let record = bugsee_evidence::parse::read_exit(resolved.exit.as_deref().unwrap()).unwrap();
@@ -640,7 +640,7 @@ fn every_exit_class_has_a_pinned_report_domain_and_the_signature_does_not_change
         };
         assert_eq!(doc["exception"]["domain"], expected);
         assert_eq!(recovery::reported_exit_domain(class), expected);
-        // Grouping by class awaits the backend's agreement: signatures are as before.
+        // Grouping by class awaits an agreement on the names: signatures are as before.
         assert_eq!(built.meta.signatures, plain.meta.signatures);
     }
     // An exit record never changes which branch is built: with a native crash it
