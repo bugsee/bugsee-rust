@@ -28,8 +28,8 @@
 
 use std::path::Path;
 
-/// The canonical form: lowercase, no dashes. Both sides are reduced to it before comparing, because
-/// the pipeline compares them that way too.
+/// The canonical form: lowercase, no dashes. Both sides are reduced to it
+/// before comparing, because both spellings reduce to it.
 fn canonical(id: &str) -> String {
     id.replace('-', "").to_lowercase()
 }

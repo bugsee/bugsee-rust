@@ -594,7 +594,7 @@ mod tests {
 
     #[test]
     fn jailbreak_is_always_emitted() {
-        // Not a nicety: a report without this field was rejected
+        // Not a nicety: a report was rejected without this field
         // and accepted with it.
         let env = Environment::detect("1.0.0");
         let v = serde_json::to_value(&env).unwrap();

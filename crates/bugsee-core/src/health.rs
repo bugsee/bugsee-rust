@@ -8,12 +8,10 @@
 //! Session health: a durable record of how each run of the application ended
 //! (issue #12), the SDK half of release health / crash-free sessions.
 //!
-//! **Experimental and unstable; there is no backend contract for it.** The
-//! backend derives crash-free sessions itself: it counts a session once, when
-//! it is registered, and a crash when a crash report is received (the rate is
-//! sessions minus crashes, over sessions), and it has no way for an SDK to
-//! report a session's end, status, duration or error count. These records are therefore
-//! kept locally and never sent; what release health does send is the session
+//! **Experimental and unstable; there is no wire contract for it.** A session
+//! is registered once and a crash is a crash report; there is no way for an SDK
+//! to report a session's end, status, duration or error count. These records are
+//! therefore kept locally and never sent; what release health does send is the session
 //! registration itself, made eagerly at launch (see `runtime`), because a
 //! session that is never registered cannot be counted. Off by default.
 //! DESIGN.md (release health) lists what the wire contract still has to define. This
