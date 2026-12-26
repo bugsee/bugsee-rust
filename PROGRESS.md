@@ -4,7 +4,7 @@ _Snapshot: 2026-08-07 · `main` @ `0164a30` · 149 tests on macOS / 121 on Windo
 
 > **End to end against a live deployment.** A real crash from a real binary was
 > delivered and symbolicated against uploaded symbols, and repeated runs grouped.
-> Getting there surfaced defects, several on the SDK side — see
+> Getting there surfaced defects — see
 > [Verified against a live deployment](#recent-work--verified-against-a-live-deployment).
 
 A standalone, cross-platform crash + native-fatal + panic + handled-error reporter,
