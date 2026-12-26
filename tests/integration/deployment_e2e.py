@@ -22,7 +22,7 @@ it back from the deployment.
 CONFIGURATION — all via environment, so no credential is ever passed on a
 command line (where it would land in shell history and `ps`):
 
-    BUGSEE_APP_TOKEN   required. The app token of the application to report to.
+    BUGSEE_APP_TOKEN   required. The app token of a Rust application.
     BUGSEE_ENDPOINT    required. The BASE url of the deployment (no /v2).
     BUGSEE_CLI         optional. Path to the bugsee-cli binary. Looked up on
                        PATH otherwise.
