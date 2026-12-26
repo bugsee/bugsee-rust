@@ -112,7 +112,7 @@ All **[V]** from `crates/bugsee-native`, `recovery.rs` and the symbol upload too
 - **Android: GNU build-id.** Upload: symbols are matched by `code_id` per ELF object, so an object without a build-id cannot be matched; link the library with `-Wl,--build-id`. Crash: `bugsee-native` reads `NT_GNU_BUILD_ID` from `PT_NOTE` and writes lowercase hex. A `.so` without a build-id can never resolve. Whether packaging steps keep the note, and that the *unstripped* `.so` from `target/<triple>/release/` is what must be uploaded, are **[U]**.
 - **Apple: Mach-O `LC_UUID`.** Upload: dSYM `debug_id`, matched as lowercase hex without dashes. Crash: `bugsee-native::image_info` emits `LC_UUID` as lowercase hex; `tests/code_id_matches_symbolic.rs` cross-checks it against `symbolic`, the library the CLI uses. When Rust is a static library linked into the app, its frames are in the app's Mach-O, so the app's dSYM provides symbols. That is simpler than Android.
 - **`arch` and platform.** `aarch64` is reported as `arm64` to match `symbolic`; `source_platform()` is `std::env::consts::OS`, so `android` and `ios` pass through.
-- **Frame model.** The thin variant sends `reladdr` per frame and `code_id` per module; they are resolved against the uploaded symbols. Android NDK reports use a different path (minidump plus Breakpad symbols from ELF). Wiring the minidump route for Rust-SDK reports on Android is untested **[U]**.
+- **Frame model.** The thin variant sends `reladdr` per frame and `code_id` per module; they are resolved against the uploaded symbols. A minidump-based report path for Rust on Android is untested **[U]**.
 - **System modules.** Windows reports already carry system DLLs that nobody can upload symbols for, and mobile reports will carry `libc.so`, `libart.so` and system frameworks the same way. How they are treated on receipt is outside this crate.
 
 ### 3.5 Host coexistence
@@ -247,7 +247,7 @@ Phases are ordered by dependency and risk, not by calendar. Each ends in somethi
 | App Store flags a private or prohibited symbol. | Low-medium / high | Phase 2 audit; public APIs only; Mach off. |
 | Symbol collision between this crate's vendored PLCrashReporter and another PLCrashReporter copy in the same app. | High if prefixes match / high | D3; a link test in Phase 3. |
 | Missing build-id (Android) or dSYM mismatch makes every mobile issue unsymbolicatable. | Medium / high | Build-id acceptance check in Phase 1; document uploading the unstripped artifact; reuse the existing `bugsee-cli` flow. |
-| System modules, for which no one can upload symbols, may keep mobile issues from being fully symbolicated. | High / medium | A backend matter; track it as a Phase 1 dependency. |
+| System modules, for which no one can upload symbols, may keep mobile issues from being fully symbolicated. | High / medium | Outside this crate; track it as a Phase 1 dependency. |
 | Crashpad on Android pushes packaging (handler library, linker launch, APK extraction) onto every host. | High if chosen / medium | Phase 4 is conditional; ship as an optional feature. |
 | Vendored engine copies diverge from upstream (bug fixes, notices). | Medium / medium | D7 single source of truth; re-vendor script with provenance. |
 | 32-bit ABIs untested (`u64` atomics, `cfg` branches). | Medium / medium | Phase 1 builds all four and runs two. |
@@ -262,7 +262,7 @@ Phases are ordered by dependency and risk, not by calendar. Each ends in somethi
 |---|---|---|---|
 | **D1** | Who is the mobile consumer? (section 4) | A pure Rust apps; B libraries in native apps; C shared layer under native SDKs; D under cross-platform wrappers | Serve A and B now; treat C as a later gate. Without C there is little case for Crashpad, and PLCrashReporter is a nice-to-have. |
 | **D2** | Apple report shape | (a) thin variant extended additively with threads and registers; (b) emit the existing Apple report variant of the shared format | (a), with sign-off on the additive fields; revisit (b) if one Apple path is preferred. |
-| **D3** | Symbol prefix of the vendored PLCrashReporter | Distinct from any other copy bundled in the host app | Distinct. |
+| **D3** | Symbol prefix of the vendored PLCrashReporter | Distinct prefix; the upstream default prefix | Distinct, so it cannot collide with a copy in the host app. |
 | **D4** | Native-capture mode and its default on mobile | Keep `native_crash_capture` default `true` everywhere; default off for the C ABI (a behaviour change, since it is armed today); auto | Reuse the existing `native_crash_capture` option and expose it in the C ABI. Keep `true` for a Rust-API launch. Whether the C ABI flips to off on mobile is the maintainers' call; I lean to off for iOS/Android FFI hosts until Phase 1, accepting the change. Do not rely on auto-detecting other reporters **[U]**. |
 | **D5** | Ownership of `NSUncaughtExceptionHandler` / the C++ hook | Install only if free; install and chain; never | Install and chain, in Phase 5, with the contract stated in the `CrashBackend` docs. |
 | **D6** | Is the iOS Simulator a supported crash-capture target? | Test our handler and record the result; follow common practice (disabled) | Test it in Phase 2. If it works, enable it for development and CI; if not, record why. |

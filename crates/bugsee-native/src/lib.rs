@@ -3617,7 +3617,7 @@ mod imp {
 
     /// Last path component. Windows separates with `\`, and accepts `/` too, so
     /// both are honoured — a module reported by its full path would never match the
-    /// frame's module name, which is what a frame's module is compared by.
+    /// frame's module name, which is a bare file name.
     #[cfg(windows)]
     fn basename(path: &str) -> String {
         path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()

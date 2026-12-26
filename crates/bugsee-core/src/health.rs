@@ -9,7 +9,7 @@
 //! (issue #12), the SDK half of release health / crash-free sessions.
 //!
 //! **Experimental and unstable; there is no wire contract for it.** A session
-//! is registered once and a crash is a crash report; there is no way for an SDK
+//! is registered once, and a crash is sent as a crash report; there is no way for an SDK
 //! to report a session's end, status, duration or error count. These records are
 //! therefore kept locally and never sent; what release health does send is the session
 //! registration itself, made eagerly at launch (see `runtime`), because a
