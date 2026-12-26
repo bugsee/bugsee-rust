@@ -3088,9 +3088,8 @@ fn uploader_loop(
 ) {
     let poll = Duration::from_secs(5);
     let mut legacy = legacy_data_dirs;
-    // Release health: a session counts when it is registered, and
-    // registration is otherwise lazy (only a delivery registers), so a run that
-    // never uploads would never be counted. Best effort, on this thread, before
+    // Release health: registration is otherwise lazy (only a delivery
+    // registers), so a run that never uploads would never register its session. Best effort, on this thread, before
     // anything else; failure (offline) is silent and retried at most every
     // `EAGER_RETRY` from the poll below, falling back to the lazy path.
     let eager = fresh_launch && shared.eager_session.load(Ordering::SeqCst);
