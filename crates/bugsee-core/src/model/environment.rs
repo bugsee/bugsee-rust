@@ -230,7 +230,7 @@ pub fn source_platform() -> &'static str {
 
 /// The CPU architecture, normalized to the naming the rest of Bugsee uses.
 ///
-/// Rust spells 64-bit ARM `aarch64`, but every symbol file in the pipeline is
+/// Rust spells 64-bit ARM `aarch64`, but symbol files are
 /// parsed by `symbolic`, which (like Apple and the Android NDK) spells it
 /// `arm64`. Reporting the Rust spelling would mean a crash's arch never
 /// string-matched the arch recorded on its own symbols. Everything else

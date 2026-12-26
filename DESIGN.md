@@ -302,7 +302,7 @@ That last case previously produced **no report whatsoever** — the SDK shut dow
 
 ## 10. Export & transport
 
-**Export** (on the SDK's capture worker): read linked parts, timestamp-filter to `[start,end]`, parse-free concat into per-type JSON files (`{"version":2,"events":[…]}`). Build `crash.json`, `manifest.json` (files[] + time + attrs), `request.json`, `.apptoken`. Each manifest `files[]` entry's `type` is the **shared base** per the cross-SDK contract (`events.user`/`events.system` → `events`, `traces.user`/`traces.system` → `traces`); the user/system split stays encoded in the filename only, so type-keyed consumers (backend ingest and resource lookup) resolve the file.
+**Export** (on the SDK's capture worker): read linked parts, timestamp-filter to `[start,end]`, parse-free concat into per-type JSON files (`{"version":2,"events":[…]}`). Build `crash.json`, `manifest.json` (files[] + time + attrs), `request.json`, `.apptoken`. Each manifest `files[]` entry's `type` is the **shared base** per the cross-SDK contract (`events.user`/`events.system` → `events`, `traces.user`/`traces.system` → `traces`); the user/system split stays encoded in the filename only, so type-keyed consumers resolve the file.
 
 **Bundle:** flat ZIP (`<random20>.bundle.zip`) — STORE `request.json` + media, **Zstd method-93** for JSON/text (mixed method-8/93 entries round-trip). Streamed entry writes.
 
