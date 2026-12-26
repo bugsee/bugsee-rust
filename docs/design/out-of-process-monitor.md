@@ -84,7 +84,7 @@ Current handler facts **[V]** (`crates/bugsee-native/src/lib.rs`): Unix uses the
 
 ## 4. Precedent and engine options
 
-(Subsections 4.1 and 4.2 were removed; the numbering of 4.3 and 4.4 is kept so that citations stay valid.)
+(Subsections are numbered 4.3 and 4.4; the numbers are kept so that citations stay valid.)
 
 **What the Bugsee mobile SDKs do today.** Owner rule: for every behavioural decision, check the Bugsee mobile SDKs first and recommend matching them unless there is a desktop or server reason not to. Their sources are not public, so only the shape is given here, marked **[V: Bugsee mobile SDK]**.
 
@@ -96,7 +96,7 @@ Current handler facts **[V]** (`crates/bugsee-native/src/lib.rs`): Unix uses the
 - **Next-launch delivery is the house pattern** on both mobile SDKs: matches #17-D5 (the monitor writes evidence, the next launch runs `before_send` and uploads; section 7). The mobile report-handler contract is mapped in 7.6.
 - **Crash-time capture with a sidecar marker as safety net** is the shape of our design (in-process header marker first, dump artifacts only when `crash_done.bgsmeta` exists, `crash_exit.bgsfile` when present).
 - **Exit-reason recovery** (`ApplicationExitInfo` on Android) is the platform analogue of our `crash_exit.bgsfile`; on desktop the monitor is the source of the reason, since there is no OS-provided exit reason comparable to `ApplicationExitInfo` on Linux, macOS or Windows (Windows has the WER report store and event log, macOS has DiagnosticReports, neither gives a uniform last-exit reason) **[U]**.
-- **Where desktop differs on purpose:** an Android helper has to be started at crash time, because Android constrains background child processes and executables in app data **[U]**; desktop can pre-start a monitor (cheaper at crash time, and the only way to read a stack-overflowed process without allocating in it).
+- **Desktop and Android constraints differ:** on Android a helper is typically started at crash time, because Android constrains background child processes and executables in app data **[U]**; desktop can pre-start a monitor (cheaper at crash time, and the only way to read a stack-overflowed process without allocating in it).
 
 
 ### 4.4 Engine options
@@ -290,7 +290,7 @@ Each subsection states what out-of-process capture can do, with which mechanism,
   - **Dump timing.** `request_dump` has fixed 2 s / 5 s Mach timeouts **[V]**; the 5 s handler budget must be re-derived for macOS (OOP-7).
   - **Crash Report Extension (macOS 27+).** Whether macOS offers a system-launched crash extension point is **[U]**. If it does, it needs the host app to embed an extension target, so it stays an optional companion, OOP-12, not part of the SDK-only path.
 - **Falls back to in-process** when: sandboxed, the Mach service cannot be registered, spawn is refused, ack timeout.
-- **Mobile parity:** the iOS SDK's crash handling is in-process **[V: Bugsee mobile SDK]** (section 4). Our macOS in-process handler remains the Mach-free BSD one, so the monitor mode adds the first Mach-port dependency on macOS; keep it behind the feature.
+- **Mobile parity:** the iOS SDK's crash handling is in-process **[V: Bugsee mobile SDK]** (section 4). Our macOS in-process handler is BSD-signal only, so the monitor mode adds the first Mach-port dependency on macOS; keep it behind the feature.
 
 ### 6.3 Windows
 
@@ -416,7 +416,7 @@ The recovery side already bounds this (**[V]** DESIGN §8 "Early-crash recovery 
 
 ### 7.6 What the mobile SDKs do **[V: Bugsee mobile SDK]**
 
-Both mobile SDKs report crashes on the next launch, and both tell the application's report handler whether the process is in a terminal phase. Recovered crashes and abnormal exits are reported with the flag off, from a healthy fresh process.
+Both mobile SDKs report crashes on the next launch, and both tell the application's report handler whether the process is in a terminal phase. Reports recovered on the next launch are passed with the flag off, from a healthy fresh process.
 
 **Mapping to the Rust SDK.** `before_send` has no such flag and needs none for the monitor: everything the monitor produces is reported by a healthy process, which is the flag-off case on both mobile SDKs. The monitor adds **no** callback in a dying process. (The existing option to report panics immediately from the panic hook is the only "terminal phase" path in the Rust SDK; it is unchanged.) The Rust SDK bounds the whole launch pass with `launch_recovery_budget` and runs `before_send` on an SDK thread. The monitor must not lengthen that bound.
 
@@ -602,7 +602,7 @@ Revision 1 listed D1 to D14. Status under the owner decision of 2026-12-16: **an
 | # | Decision | Status | Mobile SDKs | Options | Recommendation |
 |---|---|---|---|---|---|
 | **D1** | Proceed with an out-of-process backend | **Answered: yes**, complete cross-platform | Android: yes. iOS: no helper (in process) **[V: Bugsee mobile SDK]** | n/a | Done; see section 11 |
-| **D2** | Engine | **Open: owner** (narrowed) | Android: out of process; iOS: in process **[V: Bugsee mobile SDK]** | A) minidump-writer family on desktop, Crashpad on Android; B) Crashpad everywhere; C) decide per PR | **A for Linux/macOS/Windows, Crashpad for Android.** Desktop reasons against Crashpad: it needs a C++ toolchain, a mandatory executable and its own database, and re-exec is unavailable with it; Android's reasons (exec restrictions) do not apply to desktop |
+| **D2** | Engine | **Open: owner** (narrowed) | Android: out of process; iOS: in process **[V: Bugsee mobile SDK]** | A) minidump-writer family on desktop, Crashpad on Android; B) Crashpad everywhere; C) decide per PR | **A for Linux/macOS/Windows, Crashpad for Android.** Crashpad is not chosen for desktop: it needs a C++ toolchain, a mandatory executable and its own database, and re-exec is unavailable with it; Android's exec restrictions, which make a packaged helper necessary there, do not apply to desktop |
 | **D3** | Launch model | **Open: owner** | Android: out of process (no re-exec possible) **[V: Bugsee mobile SDK]** | re-exec / separate binary / both | **Both.** Re-exec for Rust hosts that opt in explicitly (never chosen by `Auto`), separate binary for FFI hosts and as the `Auto` choice; confirm whether FFI hosts (PHP/Ruby/.NET/Dart) are day-one targets |
 | **D4** | Opt-in surface and runtime default | **Open: owner** | Both: crash capture on without a runtime switch **[V: Bugsee mobile SDK]** | A) cargo feature + explicit runtime switch, default off; B) cargo feature compiles it in, runtime default **`Auto`** (use it where the platform supports it, fall back silently); C) always on | **B**: matches mobile's on-by-default, honours "any platform that can use it does", and `InProcess` remains an explicit opt-out. Desktop reason for care: a second process is visible to ops (process lists, containers) |
 | **D5** | Who uploads, and hosts that never relaunch (section 7) | **Open: owner** (partly answered: the monitor never uploads on its own; option C is the open part) | Both mobile SDKs: next launch only **[V: Bugsee mobile SDK]** | A) next launch only, monitor writes evidence (section 7); B) A plus guidance for hosts that never relaunch; C) A plus an explicit, default-off, opt-in monitor delivery after a grace period, without `before_send` | **A and B now (matches mobile); C only if the owner accepts that it skips `before_send`**, strictly opt-in. The old "monitor uploads immediately" is withdrawn: it cannot run the host's callbacks (7.1) |
