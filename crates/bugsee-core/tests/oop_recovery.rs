@@ -1137,7 +1137,7 @@ fn the_exit_code_and_signal_ride_as_numbers_only_when_known() {
     let dir = TempDir::new();
     seed_crashed(&dir.0, 1);
     let crash = common::crash_dir(&dir.0, 1);
-    let cases: [(ExitRecord, Option<u64>, Option<i64>); 5] = [
+    let cases: [(ExitRecord, Option<u64>, Option<i64>); 6] = [
         // Windows: a status with the high bit set is not negative.
         (
             ExitRecord {
@@ -1173,6 +1173,15 @@ fn the_exit_code_and_signal_ride_as_numbers_only_when_known() {
             },
             None,
             Some(11),
+        ),
+        // Not a signal number (the class ignores it too): no attribute.
+        (
+            ExitRecord {
+                signal: Some(0),
+                ..Default::default()
+            },
+            None,
+            None,
         ),
         // Nothing known: no attribute.
         (ExitRecord::default(), None, None),

@@ -379,8 +379,6 @@ fn build_abnormal_exit(evidence: &ResolvedEvidence, timestamp: i64) -> Recovered
     let mut put = |key: String, value: serde_json::Value| {
         meta.attrs.insert(format!("{EXIT_ATTR_PREFIX}{key}"), value);
     };
-    // The newest thing the session captured is the last sign of life. Without a
-    // single record `timestamp` is just when recovery ran, so say nothing.
     // How the process ended, as numbers and only when known. `code` is the OS exit
     // code as an UNSIGNED decimal (a Windows status such as 0xC0000409 is
     // 3221226505, never a negative number), `signal` the Unix signal number.
@@ -388,10 +386,13 @@ fn build_abnormal_exit(evidence: &ResolvedEvidence, timestamp: i64) -> Recovered
         if let Some(code) = e.exit_code {
             put("code".into(), serde_json::Value::from(code));
         }
-        if let Some(signal) = e.signal {
+        // The class only counts a positive number as a signal; so does this.
+        if let Some(signal) = e.signal.filter(|s| *s > 0) {
             put("signal".into(), serde_json::Value::from(signal));
         }
     }
+    // The newest thing the session captured is the last sign of life. Without a
+    // single record `timestamp` is just when recovery ran, so say nothing.
     let captured = !counts.is_empty();
     if captured {
         put("last_activity".into(), serde_json::Value::from(timestamp));
