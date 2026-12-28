@@ -853,6 +853,24 @@ fn a_launch_costs_one_attempt_at_most() {
 }
 
 #[test]
+fn a_new_link_that_is_refused_in_the_same_pass_waits_for_the_backoff() {
+    let (dir, system) = (TempDir::new(), Arc::new(System::default()));
+    drop(report(&dir, &system));
+    queue::set_uploading(&dir.queued(), false, true);
+    let name = queue::bundle_name(&dir.queued());
+    uploads::finished(&name, Err(TransportError::LinkExpired));
+    let host = Odd::new(Way::Refused, true);
+    let recorder = Recorder::launch(RecorderConfig::new(&dir.0, "TOKEN"), host.clone()).unwrap();
+    for _ in 0..3 {
+        recorder.handle().wake_uploader();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(host.count("renew"), 1);
+    assert_eq!(host.count("put"), 1);
+    assert_eq!(queue::retry_count(&dir.queued()), 1);
+}
+
+#[test]
 fn an_old_link_that_does_not_exist_any_more_is_renewed_too() {
     let (dir, system) = (TempDir::new(), Arc::new(System::default()));
     let recorder = report(&dir, &system);

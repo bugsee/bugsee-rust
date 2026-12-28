@@ -311,7 +311,8 @@ pub fn link(report: &QueuedReport) -> IssueLink {
 /// Replace the sidecar at `path` in one step, so that neither a crash nor a full disk
 /// loses what it had, with a file that only the owner can read.
 fn replace_private(report: &QueuedReport, path: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = sibling(&report.bundle, "tmp");
+    // Its own name for each process: claims do not exclude others on every file system.
+    let tmp = sibling(&report.bundle, &format!("{}.tmp", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]

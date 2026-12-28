@@ -528,6 +528,19 @@ fn a_redirect_that_was_not_followed_does_not_store_the_bundle() {
 }
 
 #[test]
+fn a_redirect_from_the_api_says_so() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handle = serve(listener, 1, |_| http_response("302 Found", b""));
+    let result = HttpTransport::new(Some(base)).register_session("APP_TOKEN", b"{}");
+    handle.join().unwrap();
+    assert!(
+        matches!(&result, Err(TransportError::Transient(e)) if e == "http 302"),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn the_built_in_client_does_not_take_a_redirect_for_an_upload() {
     let file = std::env::temp_dir().join(format!("{}.zip", bugsee::core::util::random_hex(8)));
     std::fs::write(&file, b"bundle").unwrap();

@@ -3301,11 +3301,13 @@ fn drain_disk(
             // Scheduled/startup attempts are backoff-paced, so they count toward the
             // durable retry cap.
             count_failure: true,
+            counted: false,
         };
+        let failures = queue::retry_count(&report);
         let mut turn = delivery.claim(uploads, &mut in_progress);
         if matches!(turn, Turn::Failed | Turn::Refused) {
             // It may be due again already. One pass costs one attempt.
-            delivery.count_failure = false;
+            delivery.counted = queue::retry_count(&report) > failures;
             turn = delivery.claim(uploads, &mut in_progress);
         }
         let Turn::Send(claim) = turn else {
@@ -3363,6 +3365,9 @@ struct Delivery<'a> {
     /// untouched — the scheduled path still abandons a genuinely dead report over its
     /// normal backoff schedule.
     count_failure: bool,
+    /// This pass has cost the report an attempt already: another failure only sets the
+    /// backoff.
+    counted: bool,
 }
 
 impl Delivery<'_> {
@@ -3486,7 +3491,7 @@ impl Delivery<'_> {
             ) => {
                 queue::set_link(report, &link);
                 if self.count_failure {
-                    let n = retry + 1;
+                    let n = if self.counted { retry } else { retry + 1 };
                     if n >= UPLOAD_RETRY_CAP {
                         retire_queued(shared, report);
                         notify_dropped(shared, DropReason::RetriesExhausted);
@@ -3763,6 +3768,7 @@ fn drain_until_empty(
                     now,
                     force: true,
                     count_failure: false,
+                    counted: false,
                 };
                 // One that a peer delivers is waited out by the loop.
                 let claim = match delivery.claim(uploads, &mut in_progress) {

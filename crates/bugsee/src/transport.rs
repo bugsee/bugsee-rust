@@ -212,11 +212,14 @@ fn check_envelope(v: &Value, renewing: bool) -> Result<(), TransportError> {
     Ok(())
 }
 
-/// `Ok` for 2xx/3xx or the matching [`TransportError`] for 4xx/5xx.
+/// `Ok` for 2xx or the matching [`TransportError`].
 fn check_status(response: &HttpResponse, renewing: bool) -> Result<(), TransportError> {
     let code = response.status;
-    if code < 400 {
+    if code < 300 {
         return Ok(());
+    }
+    if code < 400 {
+        return Err(TransportError::Transient(format!("http {code}")));
     }
     // Inspect the response envelope for Bugsee app error codes.
     let body: Option<Value> = serde_json::from_slice(&response.body).ok();
