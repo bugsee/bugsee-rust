@@ -149,7 +149,10 @@ pub fn is_internal_frame(name: &str) -> bool {
                 // the application's (`<Result<(), app::E> as bugsee::ResultExt<..>>`)
                 // is in the SDK.
                 || (OUR_CRATES.contains(&first_segment(tr))
-                    && !is_application_path(look_through_box(self_ty)))
+                    && !is_application_path(look_through_box(self_ty))
+                    // `<u8 as bugsee::Trait<app::A>>`: a local type argument lets
+                    // the application implement the trait for a foreign type.
+                    && !(mentions_application(tr) && !mentions_application(self_ty)))
         }
         // `<Type>::method`, an inherent impl.
         Some((self_ty, None)) => is_internal_path(path_root(self_ty)),
@@ -175,6 +178,13 @@ fn is_application_path(path: &str) -> bool {
             .is_some_and(|(_, item)| is_application_path(item.trim_end_matches('}')));
     }
     path.contains("::") && !is_toolchain_or_sdk_path(path)
+}
+
+/// Whether a type or trait with its generic arguments names an application
+/// path anywhere (`Result<(), app::E>`, `Trait<app::A>`).
+fn mentions_application(ty: &str) -> bool {
+    ty.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':' || c == '$' || c == '{'))
+        .any(|tok| tok.contains("::") && !tok.starts_with("::") && is_application_path(tok))
 }
 
 /// `Box<T>` and `Pin<T>` are fundamental: an application may implement an SDK
@@ -272,7 +282,9 @@ pub(crate) fn is_toolchain_frame(name: &str) -> bool {
             let (self_ty, tr) = (path_root(self_ty), path_root(tr));
             (is_call_trampoline(self_ty, tr)
                 && !OUR_CRATES.contains(&first_segment(look_through_box(self_ty))))
-                || (is_root(self_ty) && is_std_family(tr))
+                || (is_root(self_ty)
+                    && !is_application_path(look_through_box(self_ty))
+                    && is_std_family(tr))
         }
         Some((self_ty, None)) => is_root(path_root(self_ty)),
         None => is_root(path_root(&name)) && !trampoline_wraps_application(path_root(&name)),
@@ -627,6 +639,7 @@ pub(crate) mod tests {
             "core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >",
             "core::ops::function::impls::impl$2::call_mut<tuple$<>,app::main::closure$0>",
             "<alloc::boxed::Box<app::Foo> as bugsee::Trait>::run",
+            "<u8 as bugsee::api::ResultExt<app::Value,app::Error>>::capture",
             "<alloc::boxed::Box<app::main::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
             "<core::panic::unwind_safe::AssertUnwindSafe<app::main::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
             "core::ops::function::FnOnce::call_once<core::panic::unwind_safe::AssertUnwindSafe<app::main::closure_env$0>,tuple$<> >",

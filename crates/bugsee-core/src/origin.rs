@@ -409,6 +409,7 @@ mod tests {
             "<std::backtrace::Backtrace as app::Describe>::describe",
             "<app::Wrapper<<F as core::ops::function::FnOnce<()>>::Output> as app::Run>::run",
             "<app::main::{closure#0} as core::ops::function::FnOnce<()>>::call_once",
+            "<alloc::boxed::Box<app::main::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
         ] {
             assert!(!is_std_runtime(n), "{n}");
         }
