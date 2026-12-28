@@ -719,9 +719,9 @@ fn crash_with_a_monitor(base: &Latencies) -> Result<(), String> {
             )
         },
     )?;
-    expect_one_native_segv(&run.dir)?;
-    // The observer is on top of the handler, never instead of it: the report above
-    // has its frames, and on Windows the monitor also recorded how the host ended.
+    // On Windows the monitor also recorded how the host ended (read before recovery,
+    // which collects the session). The observer is on top of the handler, never
+    // instead of it: the report below still has its frames.
     #[cfg(windows)]
     {
         let files = find_files(&run.dir, "crash_exit.bgsfile");
@@ -739,6 +739,7 @@ fn crash_with_a_monitor(base: &Latencies) -> Result<(), String> {
             },
         )?;
     }
+    expect_one_native_segv(&run.dir)?;
     Ok(())
 }
 
