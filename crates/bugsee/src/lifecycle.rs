@@ -142,9 +142,9 @@ struct Life {
     session: u64,
     /// A stop arrived while the launch in progress was `LAUNCHING`.
     stop_noted: bool,
-    /// The guard of the current session was dropped while a launch from `Ended`
-    /// was in progress: the stop is owed only if that launch fails and the session
-    /// stays current (a launch that succeeds replaced it).
+    /// The guard of the current session was dropped while a launch was in progress:
+    /// the stop is owed only if that launch fails and leaves the session current
+    /// (only a launch from `Ended` does; one that succeeds replaced the session).
     guard_stop: bool,
     /// What a `STOPPING` is going to: `Ended` or `Stopped`.
     stopping_to: LifecycleState,
@@ -298,11 +298,12 @@ impl Ticket {
     }
 
     /// The state a failed launch leaves: what it found, except that an early start
-    /// that is no longer armed is `STOPPED`.
-    pub(crate) fn restored(&self, early_armed: bool) -> LifecycleState {
+    /// that is no longer armed is `STOPPED`, and so is an ended session whose
+    /// handler the launch replaced (`swapped`): nothing is left that names it.
+    pub(crate) fn restored(&self, early_armed: bool, swapped: bool) -> LifecycleState {
         match self.from {
             LifecycleState::Early if early_armed => LifecycleState::Early,
-            LifecycleState::Ended => LifecycleState::Ended,
+            LifecycleState::Ended if !swapped => LifecycleState::Ended,
             _ => LifecycleState::Stopped,
         }
     }

@@ -378,6 +378,14 @@ fn shutdown_reports_invalid_state_when_a_launch_does_not_finish_in_time() {
         BugseeStatus::Ok
     );
     let hold = hooks::hold(hooks::Where::Launching);
+    // Undone even if an assertion below fails, so later tests are not affected.
+    struct Bound;
+    impl Drop for Bound {
+        fn drop(&mut self) {
+            hooks::set_wait_bound(None);
+        }
+    }
+    let _bound = Bound;
     let raw = options as usize;
     let launch = std::thread::spawn(move || unsafe {
         bugsee_launch_with_options(raw as *const BugseeOptions)

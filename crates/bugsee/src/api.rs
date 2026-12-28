@@ -502,6 +502,7 @@ impl Bugsee {
                     #[cfg(windows)]
                     {
                         let old = NATIVE.lock().take();
+                        HANDLER_SWAPPED.store(old.is_some(), Ordering::SeqCst);
                         // The handler goes now; its monitor is handed back.
                         old.and_then(
                             |NativeArmed {
@@ -1858,6 +1859,12 @@ fn settle_launch(mut ticket: lifecycle::Ticket, result: io::Result<()>) -> io::R
 /// acted on instead (everything is taken down, the state is `STOPPED`): a stop that
 /// returned is never undone, whatever else the call was doing.
 pub(crate) fn finish_failed(ticket: &mut lifecycle::Ticket) -> bool {
+    // Whether the launch replaced the installed handler with one for its own
+    // session (read once, and cleared, whatever happens below).
+    #[cfg(feature = "native")]
+    let swapped = HANDLER_SWAPPED.swap(false, Ordering::SeqCst);
+    #[cfg(not(feature = "native"))]
+    let swapped = false;
     // A recorder already published (a panic after that point) is this launch's: it
     // is taken down, not left behind a restored state.
     let published = RECORDER.lock().is_some();
@@ -1882,8 +1889,7 @@ pub(crate) fn finish_failed(ticket: &mut lifecycle::Ticket) -> bool {
         // The launch replaced the early start's handler with one for its own session
         // and did not get to the end: the early session no longer has one that
         // names it, so it ends with the launch instead of going back.
-        #[cfg(feature = "native")]
-        if HANDLER_SWAPPED.swap(false, Ordering::SeqCst) {
+        if swapped {
             if let EarlySlot::Armed(early) = std::mem::replace(&mut *slot, EarlySlot::Idle) {
                 disarm_early_handlers();
                 clear_prepare_hook_if_unhandled();
@@ -1891,7 +1897,7 @@ pub(crate) fn finish_failed(ticket: &mut lifecycle::Ticket) -> bool {
             }
         }
         let armed = matches!(*slot, EarlySlot::Armed(_));
-        let state = ticket.restored(armed);
+        let state = ticket.restored(armed, swapped);
         if state == LifecycleState::Stopped {
             // Nothing is left armed behind a `Stopped` (a panic mid-launch can leave
             // the handler it had set up): `stop` would not look any more.

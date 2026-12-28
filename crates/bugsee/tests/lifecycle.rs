@@ -1206,16 +1206,36 @@ fn a_failed_launch_from_early_leaves_no_live_health_record() {
     let r = failing_launch(options(&fx.dir).release_health(true));
     assert!(r.is_err());
     assert_eq!(Bugsee::state(), S::Early);
+    // The tracker did start (its directory exists), and nothing of it is left.
     let live = std::fs::read_dir(fx.dir.join("health"))
-        .map(|d| {
-            d.flatten()
-                .filter(|e| e.file_name().to_string_lossy().contains(".live"))
-                .count()
-        })
-        .unwrap_or(0);
+        .expect("the health tracker started")
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".live"))
+        .count();
     assert_eq!(
         live, 0,
         "nothing of the failed launch is left to be counted"
     );
     drop(early);
+}
+
+#[test]
+fn a_panic_after_the_handler_swap_in_a_launch_from_ended_leaves_nothing_armed() {
+    let fx = Fixture::new("swap-panic-ended");
+    let guard = Bugsee::launch_with(options(&fx.sub("a"))).unwrap();
+    assert!(Bugsee::shutdown(Duration::from_secs(5)));
+    assert_eq!(Bugsee::state(), S::Ended);
+    hooks::panic_after_handler_swap_on_this_thread();
+    let b = options(&fx.sub("b"));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Bugsee::launch_with(b).map(std::mem::forget)
+    }));
+    assert!(r.is_err(), "the launch panicked");
+    assert_eq!(Bugsee::state(), S::Stopped);
+    assert!(
+        !armed(),
+        "no handler names the ended session or the dead launch"
+    );
+    drop(guard);
+    assert_eq!(Bugsee::state(), S::Stopped);
 }
