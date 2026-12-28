@@ -52,7 +52,7 @@ pub(crate) fn remove_if_free(path: &Path) {
 /// lock file cannot be created but the work (recover a crash, deliver a queued
 /// report) is still worth doing: `Some(None)` means "no claim could be made,
 /// proceed unclaimed". The cost is that two processes sharing such a directory
-/// may both do the work, and the backend deduplicates. The same goes for a lock
+/// may both do the work, and a duplicate may be sent. The same goes for a lock
 /// file that keeps being unlinked under the claim (a peer retiring the item): the
 /// retry may re-create the file, which a later collection removes. `None` means another
 /// process (or thread) holds the claim.

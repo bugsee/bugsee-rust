@@ -7,7 +7,7 @@
 
 //! Wire enums. Integer-valued enums serialize as their numeric discriminant
 //! (via `serde_repr`); string enums serialize as the exact lowercase/snake_case
-//! tokens the backend expects. Casing matters — see report-bundle spec §5.
+//! tokens the wire format specifies. Casing matters — see report-bundle spec §5.
 
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};

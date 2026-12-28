@@ -66,7 +66,7 @@ Any fatal native failure
 └─────────────────────────────────────────────────────────────┘
 ```
 
-For Bugsee specifically, the preferred implementation is to **reuse the existing Bugsee native crash layer on iOS/Android rather than install a second independent native crash handler from Rust**. Rust adds a language-aware panic layer and shared metadata to the already-existing crash pipeline.
+When the Rust core is embedded under an SDK that already owns native crash capture on iOS/Android, the preferred implementation is to **reuse that SDK's crash layer rather than install a second independent native crash handler from Rust**. Rust adds a language-aware panic layer and shared metadata to an already-existing crash pipeline.
 
 ---
 
@@ -410,7 +410,7 @@ rust_failure/
 
 native_crash/
 ├── provider.h
-├── existing_bugsee_backend
+├── existing_host_backend
 ├── optional_crashpad_backend
 └── no_handler_adapter
 ```
@@ -809,14 +809,14 @@ The fatal handler exists only to preserve diagnostic state and then allow normal
 
 ---
 
-## 16. Reuse the existing native crash recorder when embedding into Bugsee
+## 16. Reuse the existing native crash recorder when embedding into a host SDK
 
-For Bugsee, installing an independent “Rust crash handler” would be the wrong architecture.
+For an embedded SDK, installing an independent “Rust crash handler” would be the wrong architecture.
 
 Instead:
 
 ```text
-Existing Bugsee native crash recorder
+Existing host native crash recorder
       ▲
       │ reads
 SharedCrashContext
@@ -829,7 +829,7 @@ Benefits:
 
 - only one owner of POSIX/Mach/SEH crash interception;
 - no new conflict with Firebase/Sentry/Bugsnag;
-- same session/breadcrumb/video correlation as existing Bugsee crashes;
+- same session/breadcrumb/video correlation as existing host crashes;
 - no duplicate crash payload format;
 - existing dSYM/ELF symbol workflow remains usable;
 - Rust panic metadata becomes an enrichment channel.
@@ -848,7 +848,7 @@ Ideally the actual storage is shared/preallocated so the panic hook does not nee
 
 ## 17. Standalone native backend option
 
-For a generic Rust SDK distributed outside Bugsee’s existing mobile crash stack, expose a provider abstraction:
+For a generic Rust SDK distributed outside a host's existing mobile crash stack, expose a provider abstraction:
 
 ```rust
 trait NativeCrashProvider {
@@ -862,7 +862,7 @@ Providers:
 
 ```text
 ExistingHostProvider     no handlers; host integrates shared metadata
-BugseeNativeProvider     existing Bugsee crash implementation
+EmbeddingSdkProvider     the crash implementation of the SDK this core is embedded in
 CrashpadProvider         desktop/server where deployable
 InProcessMobileProvider  iOS/Android specialized recorder
 NoopProvider             panic-only deployments
@@ -911,7 +911,7 @@ If in-process crash event construction is unavoidable, adopt a crash-only arena/
 
 Recommended:
 
-- reuse existing Bugsee NDK signal crash handling;
+- reuse an existing host native signal crash handler, if any;
 - record Rust panic metadata in shared fixed memory;
 - native symbols identified by GNU build ID;
 - persist crash record to app-private storage;
@@ -924,7 +924,7 @@ If adopting Crashpad directly in a new implementation, account for the 2026 Cras
 
 Recommended:
 
-- reuse current Bugsee Mach/signal crash pipeline;
+- reuse an existing host native crash handler, if any;
 - do not depend on an external helper process;
 - persist minimal crash artifact in-process;
 - upload on next launch;
@@ -1150,7 +1150,7 @@ This is one of the most important sections for an embeddable SDK.
 
 ### 25.2 POSIX signals
 
-If Bugsee already owns the native handler, Rust installs none.
+If the host already owns the native handler, Rust installs none.
 
 For standalone mode:
 
@@ -1162,7 +1162,7 @@ For standalone mode:
 
 ### 25.3 Apple Mach exceptions
 
-Mach exception ports are global/process-level resources with more complex chaining semantics. Do not add a second independent handler when an existing Bugsee crash pipeline is already present.
+Mach exception ports are global/process-level resources with more complex chaining semantics. Do not add a second independent handler when a host crash pipeline is already present.
 
 ### 25.4 Android JVM
 
@@ -1408,7 +1408,7 @@ Start conservatively:
 
 ### Phase 4 — Native crash correlation
 
-Expose Rust panic snapshot to existing native Bugsee crash recorder.
+Expose Rust panic snapshot to existing host native crash recorder.
 
 Deduplicate panic + `SIGABRT`.
 
@@ -1418,7 +1418,7 @@ Optional sampled “dump without crash” for QA/internal builds or first panic 
 
 ### Phase 6 — Standalone crash-provider abstraction
 
-Only if the Rust core will be distributed independently of Bugsee’s existing native crash stack.
+Only if the Rust core will be distributed independently of a host's existing native crash stack.
 
 ---
 
@@ -1516,9 +1516,9 @@ Add:
 
 ---
 
-## 35. Final recommendation for Bugsee
+## 35. Final recommendation
 
-The most robust approach is **not** to introduce “a Rust crash reporter.” Instead, add a Rust-aware failure layer above Bugsee’s existing platform crash machinery.
+The most robust approach is **not** to introduce “a Rust crash reporter.” Instead, add a Rust-aware failure layer above the host's existing platform crash machinery.
 
 ### Final architecture
 
@@ -1551,7 +1551,7 @@ The most robust approach is **not** to introduce “a Rust crash reporter.” In
                 │     catch_unwind                      fatal abort
                 │          │                                │
                 │          ▼                                ▼
-                │  quarantine/recover         Existing Bugsee native crash
+                │  quarantine/recover         Existing host native crash
                 │  nonfatal panic event        recorder reads snapshot
                 │                                           │
                 └───────────────────────────────┬───────────┘
@@ -1569,7 +1569,7 @@ The most robust approach is **not** to introduce “a Rust crash reporter.” In
 4. **Capture original panic context before unwind into fixed/preallocated storage.** *(Dropped: the hook allocates and writes a JSON snapshot file.)*
 5. **Never allow host callbacks to be misattributed as SDK panics.**
 6. **Do not continue blindly after a caught panic; quarantine or rebuild the affected subsystem.**
-7. **Do not install a second native crash handler when Bugsee already owns native crash capture.**
+7. **Do not install a second native crash handler when the host already owns native crash capture.**
 8. **Merge Rust panic metadata into the existing native crash artifact.**
 9. **Correlate panic + native abort into one event.**
 10. **Treat process-global handler coexistence as part of the public compatibility contract.**

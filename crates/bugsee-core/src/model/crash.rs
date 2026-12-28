@@ -40,9 +40,9 @@ pub struct Frame {
 /// Whether a resolved symbol belongs to the SDK or the Rust panic/unwind
 /// runtime rather than to application code.
 ///
-/// Such frames are marked `hidden` so the backend's "first non-hidden frame"
-/// rule reports the **user's crash site** — both for the displayed location and
-/// for grouping. Getting this wrong is not cosmetic: an unhidden runtime frame
+/// Such frames are marked `hidden` so that SDK and runtime frames do not stand
+/// in for the **user's crash site**, both for the displayed location and for
+/// grouping. Getting this wrong is not cosmetic: an unhidden runtime frame
 /// makes every panic in a binary look like it crashed in the same place (the
 /// panic machinery), collapsing distinct bugs into one group.
 ///
@@ -207,9 +207,9 @@ mod tests {
 
     #[test]
     fn hides_the_panic_runtime_and_hook_trampolines() {
-        // The exact frame the SDK↔backend E2E harness caught being reported as the
-        // crash site instead of the user's code: the panic hook is invoked
-        // through a boxed-closure call, which sits directly above app code.
+        // The exact frame that was once reported as the crash site instead of
+        // the user's code: the panic hook is invoked through a boxed-closure
+        // call, which sits directly above app code.
         assert!(is_internal_frame(
             "<alloc::boxed::Box<F,A> as core::ops::function::Fn<Args>>::call::h21e5ac2990050c81"
         ));

@@ -294,7 +294,7 @@ pub fn next_attempt(report: &QueuedReport) -> i64 {
 
 /// What earlier attempts have learned about the report's issue. A retry resumes at the
 /// PUT (step 3) instead of re-POSTing `create_issue` (which would mint a duplicate
-/// issue, or trip server dedup and drop the bundle without ever uploading it).
+/// issue, or be refused as a duplicate and dropped without ever uploading it).
 pub fn link(report: &QueuedReport) -> IssueLink {
     let read = |path| std::fs::read_to_string(path).unwrap_or_default();
     let text = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());

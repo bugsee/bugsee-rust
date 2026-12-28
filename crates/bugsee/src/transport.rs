@@ -118,8 +118,8 @@ impl HttpTransport {
         check_status(&response, renewing)?;
         let mut answer: Value = serde_json::from_slice(&response.body)
             .map_err(|e| TransportError::Transient(e.to_string()))?;
-        // The load-bearing one: an application error (e.g. a validation failure on some
-        // environment field) arrives as HTTP 200 + `ok:false`. Without this the report
+        // The load-bearing one: an application error
+        // arrives as HTTP 200 + `ok:false`. Without this the report
         // is dropped with the server's explanation discarded.
         check_envelope(&answer, renewing)?;
         Ok(answer
