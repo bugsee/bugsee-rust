@@ -142,11 +142,14 @@ pub fn is_internal_frame(name: &str) -> bool {
         Some((self_ty, Some(tr))) => {
             let (self_ty, tr) = (path_root(self_ty), path_root(tr));
             is_call_trampoline(self_ty, tr)
-                || (is_internal_path(self_ty) && is_trait_of_sdk_or_toolchain(tr))
+                || (is_internal_path(self_ty)
+                    && !is_application_path(look_through_box(self_ty))
+                    && is_trait_of_sdk_or_toolchain(tr))
                 // By the orphan rule an impl of our trait for a type that is not
                 // the application's (`<Result<(), app::E> as bugsee::ResultExt<..>>`)
                 // is in the SDK.
-                || (OUR_CRATES.contains(&first_segment(tr)) && !is_application_path(self_ty))
+                || (OUR_CRATES.contains(&first_segment(tr))
+                    && !is_application_path(look_through_box(self_ty)))
         }
         // `<Type>::method`, an inherent impl.
         Some((self_ty, None)) => is_internal_path(path_root(self_ty)),
@@ -174,18 +177,73 @@ fn is_application_path(path: &str) -> bool {
     path.contains("::") && !is_toolchain_or_sdk_path(path)
 }
 
+/// `Box<T>` and `Pin<T>` are fundamental: an application may implement an SDK
+/// trait for `Box<AppType>`, so judge the inner type.
+fn look_through_box(mut ty: &str) -> &str {
+    while let Some(rest) = ty
+        .strip_prefix("alloc::boxed::Box<")
+        .or_else(|| ty.strip_prefix("core::pin::Pin<"))
+    {
+        ty = path_root(rest);
+    }
+    ty
+}
+
 fn first_segment(path: &str) -> &str {
     path.split("::").next().unwrap_or("")
 }
 
 /// Windows-style trampoline name that wraps an application type:
 /// `core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >`.
+/// Any of the generic arguments may be the application's (the order differs
+/// between impls). Legacy `...::<impl .. for &F>::call` names carry no such
+/// arguments.
 fn trampoline_wraps_application(root: &str) -> bool {
-    root.starts_with("core::ops::function::")
-        && root.split_once('<').is_some_and(|(_, args)| {
-            let first = args.split(',').next().unwrap_or("");
-            is_application_path(path_root(first))
-        })
+    if !root.starts_with("core::ops::function::") || root.contains("::<impl ") {
+        return false;
+    }
+    let Some((_, args)) = root.split_once('<') else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut start = 0;
+    let arg_is_app = |arg: &str| is_application_path(path_root(strip_debuginfo_wrappers(arg)));
+    for (i, b) in args.bytes().enumerate() {
+        match b {
+            b'<' | b'(' => depth += 1,
+            b'>' | b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                if arg_is_app(&args[start..i]) {
+                    return true;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    arg_is_app(&args[start..])
+}
+
+/// Windows debuginfo wraps types as `ref$<T>`, `tuple$<..>`, `dyn$<..>` and so
+/// on; look through to the type. A function pointer (`void (*)(..)`) names no
+/// crate.
+fn strip_debuginfo_wrappers(mut arg: &str) -> &str {
+    const WRAPPERS: [&str; 7] = [
+        "ref$<",
+        "ref_mut$<",
+        "ptr_const$<",
+        "ptr_mut$<",
+        "dyn$<",
+        "enum2$<",
+        "tuple$<",
+    ];
+    if arg.contains("(*)") {
+        return "";
+    }
+    while let Some(rest) = WRAPPERS.iter().find_map(|w| arg.strip_prefix(w)) {
+        arg = rest;
+    }
+    arg
 }
 
 /// Whether a frame is the toolchain's own (std, core, alloc and compiler shims,
@@ -259,6 +317,7 @@ fn path_root(mut p: &str) -> &str {
 
 /// A path in the SDK's crates or the toolchain's (`std`, `core`, `alloc`,
 /// `backtrace`), as opposed to an application's.
+/// A path in the toolchain's crates (`std`, `core`, `alloc`, `backtrace`).
 fn is_std_family(root: &str) -> bool {
     matches!(first_segment(root), "std" | "core" | "alloc" | "backtrace")
 }
@@ -496,6 +555,11 @@ pub(crate) mod tests {
             "<fn() as core::ops::function::FnOnce<()>>::call_once",
             "<&dyn core::ops::function::Fn<(), Output = i32> as core::ops::function::FnOnce<()>>::call_once",
             "<&mut bugsee_core::Writer as std::io::Write>::write",
+            "core::ops::function::impls::<impl core::ops::function::FnMut<A> for &mut F>::call_mut",
+            "core::ops::function::impls::<impl core::ops::function::FnOnce<A> for &F>::call_once::h0e5d8f83949ffa8a",
+            "core::ops::function::Fn::call<void (*)(ref$<std::panic::PanicHookInfo>),tuple$<ref$<std::panic::PanicHookInfo> > >",
+            "core::ops::function::FnOnce::call_once<enum2$<core::result::Result<tuple$<>,alloc::boxed::Box<dyn$<core::error::Error> > > > (*)(),tuple$<> >",
+            "core::ops::function::FnOnce::call_once<ref$<dyn$<core::ops::function::Fn<tuple$<>,assoc$<Output,i32> > > >,tuple$<> >",
             "<core::result::Result<(), app::E> as bugsee::api::ResultExt<(), app::E>>::capture",
             "<fn() -> core::result::Result<(), alloc::boxed::Box<dyn core::error::Error>> as core::ops::function::FnOnce<()>>::call_once",
             "<fn(&std::panic::PanicHookInfo) as core::ops::function::Fn<(&std::panic::PanicHookInfo,)>>::call",
@@ -545,6 +609,9 @@ pub(crate) mod tests {
             "<bugsee::Options as app::Configure>::apply",
             "core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >",
             "<fn() {app::worker} as core::ops::function::FnOnce<()>>::call_once",
+            "core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >",
+            "core::ops::function::impls::impl$2::call_mut<tuple$<>,app::main::closure$0>",
+            "<alloc::boxed::Box<app::Foo> as bugsee::Trait>::run",
             "<&mut bugsee_core::Writer as app::Sink>::put",
             // An application closure's call shim can be the only frame left
             // naming the application when its body is inlined.
