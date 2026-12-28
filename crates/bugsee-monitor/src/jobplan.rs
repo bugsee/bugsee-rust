@@ -22,11 +22,14 @@
 //!   outside it already.
 //! * The job's limits are unknown (they could not be read): ask to break away and,
 //!   if the system refuses, go on inside the job.
-//! * The job forbids breakaway and kills on close: a monitor started inside it
-//!   would die together with the host, so none is started and the host keeps its
-//!   in-process handler. The monitor never breaks out of a job that forbids it.
-//! * The job forbids breakaway and does not kill on close (limits on memory or
-//!   CPU, accounting): the monitor stays inside, which is harmless.
+//! * The job forbids breakaway: the monitor stays inside and never breaks out of a
+//!   job that forbids it. If that job kills on close, the monitor dies with the
+//!   job, which is when the job's owner closes it: usually after the host's
+//!   death (a build tool, a remote shell and a test harness keep a job over the
+//!   processes they run, and cargo and OpenSSH do) but possibly with it, and then
+//!   the host's in-process evidence is all there is, exactly as without a
+//!   monitor. Refusing to start a monitor there would switch it off for all of
+//!   those hosts to protect a case that costs nothing worse than a process.
 
 #![forbid(unsafe_code)]
 
@@ -35,6 +38,7 @@ pub(crate) const LIMIT_BREAKAWAY_OK: u32 = 0x0800;
 /// `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`.
 pub(crate) const LIMIT_SILENT_BREAKAWAY_OK: u32 = 0x1000;
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) const LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 
 /// How the monitor is to be created relative to the host's job.
@@ -47,10 +51,8 @@ pub(crate) enum JobPlan {
     Breakaway,
     /// Ask to break away, and stay in the job if the system refuses.
     TryBreakaway,
-    /// Stay in the host's job: it does not end its processes on close.
+    /// Stay in the host's job (it forbids breakaway).
     StayInJob,
-    /// Do not start a monitor: it would die with the host.
-    Refuse,
 }
 
 /// The plan for a host that is (`in_job`) or is not in a job whose limit flags are
@@ -67,8 +69,6 @@ pub(crate) fn plan(in_job: bool, limit_flags: Option<u32>) -> JobPlan {
         JobPlan::Breakaway
     } else if flags & LIMIT_SILENT_BREAKAWAY_OK != 0 {
         JobPlan::Outside
-    } else if flags & LIMIT_KILL_ON_JOB_CLOSE != 0 {
-        JobPlan::Refuse
     } else {
         JobPlan::StayInJob
     }
@@ -94,7 +94,11 @@ mod tests {
             ),
             JobPlan::Outside
         );
-        assert_eq!(plan(true, Some(LIMIT_KILL_ON_JOB_CLOSE)), JobPlan::Refuse);
+        // Forbidden: the monitor stays inside, killing on close or not.
+        assert_eq!(
+            plan(true, Some(LIMIT_KILL_ON_JOB_CLOSE)),
+            JobPlan::StayInJob
+        );
         assert_eq!(plan(true, Some(0)), JobPlan::StayInJob);
     }
 }

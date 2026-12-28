@@ -36,8 +36,7 @@
 //!
 //! A host that already runs in a job hands it to the monitor. What to do about
 //! that is decided in `jobplan`: ask to break away when the host's job allows it,
-//! stay inside when it kills nothing on close, and start no monitor when it would
-//! die with the host.
+//! and otherwise stay inside it.
 //!
 //! The host also keeps the write end of the token pipe: when it closes it (or dies)
 //! the monitor sees the pipe break, which is how a monitor is told "finish" without
@@ -76,7 +75,9 @@ use windows_sys::Win32::System::Threading::{
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
-use crate::jobplan::{self, JobPlan, LIMIT_KILL_ON_JOB_CLOSE};
+use crate::jobplan::{self, JobPlan};
+
+const LIMIT_KILL_ON_JOB_CLOSE: u32 = jobplan::LIMIT_KILL_ON_JOB_CLOSE;
 use crate::role::{RoleEnv, ROLE_ENV};
 use crate::spawn::{ExitStatus, Ready, SpawnPath, MAX_WAIT};
 
@@ -346,14 +347,6 @@ pub(crate) fn spawn(plan: &SpawnPlan) -> io::Result<Child> {
 
     let (in_job, flags) = host_job();
     let job_plan = jobplan::plan(in_job, flags);
-    if job_plan == JobPlan::Refuse {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "the host runs in a job object that ends its processes when it closes and \
-             does not allow breakaway: a monitor would die with the host",
-        ));
-    }
-
     let mut env = plan.env_template.clone();
     env.token = token_r.raw() as usize as u64;
     env.ready = ready_w.raw() as usize as u64;

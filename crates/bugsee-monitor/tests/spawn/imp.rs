@@ -1146,18 +1146,24 @@ mod jobs {
         wait_until("the monitor to end", PATIENT, || !process_alive(monitor));
     }
 
-    /// Breakaway forbidden and the job kills on close: a monitor would die with the
-    /// host, so none is started and the host is told why.
+    /// Breakaway forbidden and the job kills on close: the monitor stays inside, and
+    /// ends with the job. The documented limit: a host whose job is closed as it
+    /// dies leaves its in-process evidence alone (no done marker, no record).
     pub fn forbidden_and_killing() {
-        let (job, mut host, line, _dir) =
+        let (job, mut host, line, dir) =
             host_in_job("job-forbidden", JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
-        assert!(
-            line.starts_with("ERR ") && line.contains("job"),
-            "host said {line:?}"
-        );
-        // SAFETY: as above.
+        let monitor = pid_of(&line);
+        assert!(process_alive(monitor), "the monitor runs inside the job");
+        // SAFETY: closes the only handle on the job: everything in it ends.
         unsafe { CloseHandle(job) };
         let _ = host.wait();
+        wait_until("the monitor to end with the job", PATIENT, || {
+            !process_alive(monitor)
+        });
+        assert!(
+            !find(&dir, "monitor_done.bgsmeta"),
+            "it was killed, not done"
+        );
     }
 
     /// A job that ends nothing on close: the monitor stays in it and works.
@@ -1296,7 +1302,7 @@ pub fn main() {
             jobs::breakaway_allowed,
         ));
         tests.push((
-            "a_host_in_a_job_that_forbids_breakaway_and_kills_gets_no_monitor",
+            "a_host_in_a_job_that_forbids_breakaway_keeps_its_monitor_inside_it",
             jobs::forbidden_and_killing,
         ));
         tests.push((
