@@ -755,8 +755,11 @@ BugseeStatus bugsee_launch_with_options(const BugseeOptions *options);
  `bugsee_options_set_end_early_at_exit` to have a clean process exit end it.
  Calling it again, or after the launch, is a no-op that returns `OK`. It
  returns `INTERNAL_ERROR` when there is no writable data directory or the
- session or the handlers cannot be set up, and `INVALID_STATE` when a stop
- is in progress, or a stop arrived during the call (nothing is armed then).
+ session or the handlers cannot be set up. It waits up to about 10 seconds for a
+ launch or early start in progress on another thread, and returns
+ `INVALID_STATE` when a stop is in progress, the launch it waited for was
+ stopped, the wait ran out, or a stop arrived during the call (nothing is armed
+ then).
  A forked child does not inherit the early start.
 
  # Safety

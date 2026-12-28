@@ -636,6 +636,8 @@ impl Bugsee {
         if !ticket.reach() {
             return Err(LifecycleError::InvalidState.into_io());
         }
+        #[cfg(feature = "native")]
+        HANDLER_SWAPPED.store(false, Ordering::SeqCst);
         // Last, once the native handler and the panic hook are in place: a fault
         // inside the recovery pass is then recorded, with a stack, against THIS
         // session (the previous crash's evidence stays on disk and is retried,
@@ -689,8 +691,9 @@ impl Bugsee {
     /// ([`EarlyGuard::owns_early_start`] tells them apart). A call that finds a
     /// launch or another early start under way on another thread waits for it (up to
     /// about 10 seconds) and goes by what it left; one that finds a stop in
-    /// progress, or a stop that arrived during the call itself, returns an error
-    /// that holds [`LifecycleError::InvalidState`], having armed nothing.
+    /// progress, a launch it waited for that was stopped, a wait that ran out, or a
+    /// stop that arrived during the call itself, returns an error that holds
+    /// [`LifecycleError::InvalidState`], having armed nothing.
     ///
     /// If `launch` never comes, drop the guard (or call [`Bugsee::stop_early`] or
     /// [`Bugsee::stop`]) on every clean exit path, including an early return or
