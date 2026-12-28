@@ -743,6 +743,9 @@ impl Recorder {
     /// [`Recorder::launch`] for a caller that wants to keep what it handed in: a
     /// launch that fails gives the session back (see [`LaunchFailure`]) instead
     /// of ending it, so the caller can leave an early start as it was.
+    // The failure carries the session back (large on some targets); it is a cold path
+    // that runs once per failed launch.
+    #[allow(clippy::result_large_err)]
     pub fn launch_adopting(
         config: RecorderConfig,
         transport: Arc<dyn Transport>,
@@ -750,6 +753,7 @@ impl Recorder {
         Self::launch_inner(config, transport)
     }
 
+    #[allow(clippy::result_large_err)]
     fn launch_inner(
         mut config: RecorderConfig,
         transport: Arc<dyn Transport>,
