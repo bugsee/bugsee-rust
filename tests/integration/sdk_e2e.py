@@ -226,6 +226,19 @@ def read_bundle_entry(bundle: Path, name: str) -> bytes:
 # Assertions on the SDK side.
 # ---------------------------------------------------------------------------
 
+def check_first_visible_frame_is_app(frames: list, what: str) -> None:
+    """The first frame that is not `hidden` is the one a report is attributed to:
+    it must be the application's own code, not the backtrace machinery or the
+    panic runtime, whatever the compiler's symbol naming."""
+    visible = [f for f in frames if not f.get("hidden")]
+    assert_true(bool(visible), f"{what}: some frame is visible")
+    if not visible:
+        return
+    first = (visible[0].get("trace") or "").lstrip("<")
+    assert_true(first.startswith("bugsee_e2e_app"),
+                f"{what}: the first visible frame is the app's own, got {first!r}")
+
+
 def check_panic_crash(crash: dict) -> None:
     print("• checking the panic crash.json")
     assert_eq(crash.get("exception_type"), "exception", "panic is a managed exception")
@@ -241,6 +254,7 @@ def check_panic_crash(crash: dict) -> None:
     assert_true(any("bugsee_e2e_app" in (f.get("trace") or "")
                     and "main.rs" in (f.get("trace") or "") for f in frames),
                 "the app's own frame (crate and source file) is reported")
+    check_first_visible_frame_is_app(frames, "abort panic")
     assert_true(bool(crash.get("signatures")), "panic carries a client signature")
 
 
@@ -263,6 +277,7 @@ def check_unwinding_panic_crash(crash: dict) -> None:
     assert_true("e2e induced panic" in (exc.get("reason") or ""),
                 f"the panic message survives, got {exc.get('reason')!r}")
     assert_true(bool(exc.get("frames")), "carries the panic frames")
+    check_first_visible_frame_is_app(exc.get("frames") or [], "unwinding panic")
     assert_true(bool(crash.get("signatures")), "carries a dedup signature")
     # It must NOT degrade to the generic abnormal-exit report.
     assert_true(exc.get("name") != "AppExit",
