@@ -26,6 +26,18 @@
 //! inheritable handles and the call is only building strings and the attribute
 //! list.
 //!
+//! **Job object.** The child is created suspended and put in a job object created
+//! with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so that the handshake deadline's
+//! `kill_tree` ends it and everything it started (a re-exec host whose `main` did
+//! not divert runs the application again, which can start workers) with one call
+//! of `TerminateJobObject`. Once the monitor confirms its role the kill-on-close
+//! limit is cleared and the host's job handle closed: a monitor must outlive its
+//! host, and a kill-on-close job would end it the moment the host died.
+//!
+//! A host that already runs in a job hands it to the monitor. What to do about
+//! that is decided in `jobplan`: ask to break away when the host's job allows it,
+//! and otherwise stay inside it.
+//!
 //! The host also keeps the write end of the token pipe: when it closes it (or dies)
 //! the monitor sees the pipe break, which is how a monitor is told "finish" without
 //! a host exit.
@@ -38,26 +50,36 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE, TRUE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, ERROR_ACCESS_DENIED, HANDLE,
+    INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileType, ReadFile, WriteFile, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FILE_TYPE_PIPE, OPEN_EXISTING,
 };
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+};
 use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
-    GetProcessId, InitializeProcThreadAttributeList, SetPriorityClass, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
-    NORMAL_PRIORITY_CLASS, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    GetProcessId, InitializeProcThreadAttributeList, ResumeThread, SetPriorityClass,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_BREAKAWAY_FROM_JOB,
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, NORMAL_PRIORITY_CLASS,
+    PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
+use crate::jobplan::{self, JobPlan};
 use crate::role::{RoleEnv, ROLE_ENV};
 use crate::spawn::{ExitStatus, Ready, SpawnPath, MAX_WAIT};
+
+const LIMIT_KILL_ON_JOB_CLOSE: u32 = jobplan::LIMIT_KILL_ON_JOB_CLOSE;
 
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -218,15 +240,84 @@ fn environment_block(role_value: &str) -> Vec<u16> {
     block
 }
 
+/// The limit flags of the job this process is in, and whether it is in one.
+fn host_job() -> (bool, Option<u32>) {
+    let mut in_job = 0;
+    // SAFETY: the current process pseudo handle, no job handle, a valid out-pointer.
+    let ok = unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut in_job) };
+    if ok == 0 {
+        // Unknown: treated as "in a job we cannot read" (ask to break away).
+        return (true, None);
+    }
+    if in_job == 0 {
+        return (false, None);
+    }
+    // SAFETY: zeroed is a valid out-buffer for this plain struct.
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a null job handle names the caller's own job; the buffer is the size
+    // passed.
+    let ok = unsafe {
+        QueryInformationJobObject(
+            null_mut(),
+            JobObjectExtendedLimitInformation,
+            &mut info as *mut _ as *mut c_void,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            null_mut(),
+        )
+    };
+    (
+        true,
+        (ok != 0).then_some(info.BasicLimitInformation.LimitFlags),
+    )
+}
+
+/// A new job object that ends its processes when its last handle closes.
+fn kill_on_close_job() -> io::Result<Handle> {
+    // SAFETY: no attributes and no name.
+    let job = unsafe { CreateJobObjectW(null(), null()) };
+    if job.is_null() {
+        return Err(last_error());
+    }
+    let job = Handle(job);
+    set_job_limits(&job, LIMIT_KILL_ON_JOB_CLOSE)?;
+    Ok(job)
+}
+
+fn set_job_limits(job: &Handle, flags: u32) -> io::Result<()> {
+    // SAFETY: zeroed is a valid all-clear limit structure.
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    info.BasicLimitInformation.LimitFlags = flags;
+    // SAFETY: a job handle we own and a buffer of the size passed.
+    let ok = unsafe {
+        SetInformationJobObject(
+            job.raw(),
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const c_void,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
 pub(crate) struct Child {
     process: Handle,
     pid: u32,
     ready: Option<Handle>,
     lifeline: Option<Handle>,
     status: Option<ExitStatus>,
+    /// The job that ends the child and its descendants, until the handshake is
+    /// over. `None` when it could not be made or joined (the deadline kill then
+    /// reaches the child only).
+    job: Option<Handle>,
 }
 
 pub(crate) fn spawn(plan: &SpawnPlan) -> io::Result<Child> {
+    // Asked first: the window in which the handles below are inheritable stays short.
+    let (in_job, flags) = host_job();
+    let job_plan = jobplan::plan(in_job, flags);
     let (token_r0, token_w) = pipe()?;
     let (ready_r, ready_w0) = pipe()?;
     write_all(token_w.raw(), &plan.frame)?;
@@ -326,44 +417,86 @@ pub(crate) fn spawn(plan: &SpawnPlan) -> io::Result<Child> {
         w.push(0);
         w
     };
-    let mut cmdline = command_line(&plan.exe, &plan.args);
     let block = environment_block(&role_value);
-    // SAFETY: zeroed `PROCESS_INFORMATION` is a valid out-parameter.
-    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: every pointer is valid and NUL-terminated where the API needs it, and
-    // `si.StartupInfo` is the first member of the `STARTUPINFOEXW` it was cast from.
-    let ok = unsafe {
-        CreateProcessW(
-            exe.as_ptr(),
-            cmdline.as_mut_ptr(),
-            null(),
-            null(),
-            TRUE,
-            EXTENDED_STARTUPINFO_PRESENT
-                | CREATE_UNICODE_ENVIRONMENT
-                | CREATE_NO_WINDOW
-                | CREATE_NEW_PROCESS_GROUP
-                // Named, never left out: a child inherits an idle or below-normal
-                // class from its creator unless the flags say otherwise.
-                | NORMAL_PRIORITY_CLASS,
-            block.as_ptr() as *const c_void,
-            null(),
-            &si.StartupInfo as *const STARTUPINFOW,
-            &mut pi,
-        )
+    let breakaway = matches!(job_plan, JobPlan::Breakaway | JobPlan::TryBreakaway);
+    let create = |extra: u32| -> io::Result<PROCESS_INFORMATION> {
+        // The command line is writable memory the API may modify: fresh each time.
+        let mut cmdline = command_line(&plan.exe, &plan.args);
+        // SAFETY: zeroed `PROCESS_INFORMATION` is a valid out-parameter.
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: every pointer is valid and NUL-terminated where the API needs it,
+        // and `si.StartupInfo` is the first member of the `STARTUPINFOEXW` it was
+        // cast from.
+        let ok = unsafe {
+            CreateProcessW(
+                exe.as_ptr(),
+                cmdline.as_mut_ptr(),
+                null(),
+                null(),
+                TRUE,
+                EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | CREATE_NO_WINDOW
+                    | CREATE_NEW_PROCESS_GROUP
+                    // Suspended until it is in its job: nothing it does can start a
+                    // process outside the job.
+                    | CREATE_SUSPENDED
+                    // Named, never left out: a child inherits an idle or below-normal
+                    // class from its creator unless the flags say otherwise.
+                    | NORMAL_PRIORITY_CLASS
+                    | extra,
+                block.as_ptr() as *const c_void,
+                null(),
+                &si.StartupInfo as *const STARTUPINFOW,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error());
+        }
+        Ok(pi)
     };
-    if ok == 0 {
-        return Err(last_error());
+    // Both breakaway plans fall back the same way: the limits may have been
+    // unreadable (`TryBreakaway`) or may have changed since they were read. A parent
+    // job that forbids breakaway does not refuse; the monitor just stays in it (see
+    // `jobplan`).
+    let pi = if breakaway {
+        match create(CREATE_BREAKAWAY_FROM_JOB) {
+            Ok(pi) => Ok(pi),
+            // The job does not allow it after all (or its limits could not be
+            // read, so it was only a try): stay inside it.
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => create(0),
+            Err(e) => Err(e),
+        }
+    } else {
+        create(0)
+    }?;
+    let (process, thread) = (Handle(pi.hProcess), Handle(pi.hThread));
+    // The child has its own copies: ours close now, before the job work, so the
+    // handles are inheritable for as short a time as possible.
+    drop((token_r, ready_w, host, nul_in, nul_out, nul_err));
+    // Into its own job, then let it run. A job that cannot be made or joined (a
+    // system without nested jobs, a host job that forbids it) leaves the deadline
+    // kill to reach the child alone: that is the weaker guarantee, not a failure.
+    let job = kill_on_close_job().ok().filter(|job| {
+        // SAFETY: both handles are ours and valid.
+        unsafe { AssignProcessToJobObject(job.raw(), process.raw()) != 0 }
+    });
+    // SAFETY: the suspended primary thread of the process just created.
+    if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
+        let e = last_error();
+        // SAFETY: a process handle we own.
+        unsafe { TerminateProcess(process.raw(), 1) };
+        return Err(e);
     }
-    drop(Handle(pi.hThread));
-    // The child has its own copies of everything it was given; ours close here
-    // (the guard and the `Handle`s drop at the end of the function).
+    drop(thread);
     Ok(Child {
-        process: Handle(pi.hProcess),
+        process,
         pid: pi.dwProcessId,
         ready: Some(ready_r),
         lifeline: Some(token_w),
         status: None,
+        job,
     })
 }
 
@@ -458,12 +591,33 @@ impl Child {
         }
     }
 
-    /// Windows has no process-group kill here: only the child is ended. The job
-    /// object that ends a non-diverting child's descendants at the handshake
-    /// deadline, and `CREATE_BREAKAWAY_FROM_JOB`, arrive with the Windows exit
-    /// observer (OOP-3 of `docs/design/out-of-process-monitor.md`, section 11).
+    /// End the child and everything it started: its job (every process in it, and
+    /// any that they start) in one call. For a child that turned out not to be a
+    /// monitor (a re-exec host that never diverted) and may already have started
+    /// workers of its own. Without a job, the child alone.
     pub(crate) fn kill_tree(&mut self) {
+        if let Some(job) = &self.job {
+            // SAFETY: a job handle we own.
+            unsafe { TerminateJobObject(job.raw(), 1) };
+        }
         self.kill();
+    }
+
+    /// The monitor confirmed its role: it is meant to outlive the host, which a job
+    /// that ends its processes when the host's handle closes would prevent. The
+    /// limit is cleared and the handle closed; the monitor stays a member of a job
+    /// with no limits, which costs it nothing.
+    pub(crate) fn end_handshake(&mut self) {
+        if let Some(job) = self.job.take() {
+            if set_job_limits(&job, 0).is_err() {
+                // Closing the handle would end the monitor now. Keeping it open ends
+                // the monitor when the host's handle table is torn down, which is
+                // the host's death: the in-process evidence stands but the exit
+                // record and the done marker are lost. The lesser harm of the two
+                // (clearing a limit on a job we own is not expected to fail).
+                std::mem::forget(job);
+            }
+        }
     }
 
     pub(crate) fn close_lifeline(&mut self) {
@@ -540,4 +694,40 @@ pub(crate) fn terminate_now(code: i32) -> ! {
 pub(crate) fn set_priority() {
     // SAFETY: this process's own pseudo handle; a failure is ignored.
     unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) };
+}
+
+/// The host's exit status, once the host process has ended: waits up to `settle` for
+/// the process object to be signalled (the kernel closes a dying process's handles
+/// a moment before it signals it), then reads the status. `None` when the host is
+/// still running, which is how a host that merely dropped its monitor looks.
+pub(crate) fn host_exit_code(env: &RoleEnv, settle: Duration) -> Option<u32> {
+    let h = handle_of(env.host)?;
+    let ms = settle.min(MAX_WAIT).as_millis() as u32;
+    // SAFETY: the host handle the monitor was given, validated by `parent_is`.
+    let signalled = unsafe { WaitForSingleObject(h, ms) } == WAIT_OBJECT_0;
+    let mut code = 0u32;
+    // SAFETY: valid out-pointer.
+    let read = unsafe { GetExitCodeProcess(h, &mut code) } != 0;
+    // The status is set when termination begins, before the process object is
+    // signalled (which waits for the address space to be torn down: seconds for a
+    // host with gigabytes committed). A host that is still running reads as
+    // `STILL_ACTIVE`; one that already has a status is dying, and that is its end.
+    // (A host that really exits with 259 is recorded only if it is signalled within
+    // the settle time; otherwise it gets no record, which is the safe side.)
+    const STILL_ACTIVE: u32 = 259;
+    (read && (signalled || code != STILL_ACTIVE)).then_some(code)
+}
+
+/// The host's working set in KiB, while it runs.
+// The `K32` form lives in kernel32 itself: no extra library is loaded into a host
+// that links this crate (the in-process handler does the same).
+pub(crate) fn host_rss_kb(env: &RoleEnv) -> Option<u64> {
+    let h = handle_of(env.host)?;
+    // SAFETY: zeroed is a valid out-buffer for this plain struct.
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: the host handle (it has `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`)
+    // and a buffer of the size passed.
+    let ok = unsafe { K32GetProcessMemoryInfo(h, &mut counters, counters.cb) };
+    (ok != 0).then_some(counters.WorkingSetSize as u64 / 1024)
 }

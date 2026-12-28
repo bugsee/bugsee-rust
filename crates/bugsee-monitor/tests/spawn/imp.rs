@@ -42,6 +42,7 @@ const PATIENT: Duration = Duration::from_secs(120);
 /// How long a helper process that is meant to be ended by the code under test
 /// stays alive on its own. It is well over [`PATIENT`], so that a wait for it to
 /// end can only be satisfied by it being ended, never by it giving up first.
+#[cfg(unix)]
 const HELPER_LIFETIME_SECS: &str = "300";
 const HELPER_LIFETIME: Duration = Duration::from_secs(300);
 
@@ -132,6 +133,33 @@ fn write_marker_text(text: &str) {
     }
 }
 
+/// Start a long-lived worker of this process and return its pid. On Unix a `sleep`;
+/// on Windows this binary again, as a helper that only sleeps.
+#[allow(clippy::zombie_processes)]
+fn start_worker() -> u32 {
+    #[cfg(unix)]
+    {
+        Command::new("sleep")
+            .arg(HELPER_LIFETIME_SECS)
+            .spawn()
+            .expect("sleep")
+            .id()
+    }
+    #[cfg(windows)]
+    {
+        // The role argument sends it to `helper_main`; the mode says what to do.
+        let role = std::env::args()
+            .find(|a| a.starts_with(ROLE_ARG))
+            .expect("the role argument");
+        Command::new(std::env::current_exe().unwrap())
+            .arg(role)
+            .env("BGS_TEST_MODE", "sleeper")
+            .spawn()
+            .expect("worker")
+            .id()
+    }
+}
+
 fn helper_main() {
     let mode = std::env::var("BGS_TEST_MODE").unwrap_or_default();
     let write_marker = || {
@@ -167,24 +195,18 @@ fn helper_main() {
         // A non-diverting application whose main process leaves at once, with a
         // worker of its own still running (and holding the inherited descriptors).
         "leader_exits" => {
-            #[allow(clippy::zombie_processes)]
-            let worker = Command::new("sleep")
-                .arg(HELPER_LIFETIME_SECS)
-                .spawn()
-                .expect("sleep");
-            write_marker_text(&worker.id().to_string());
+            let worker = start_worker();
+            write_marker_text(&worker.to_string());
             std::process::exit(0);
         }
         // A non-diverting application that has started a worker of its own.
         "workers" => {
-            #[allow(clippy::zombie_processes)]
-            let worker = Command::new("sleep")
-                .arg(HELPER_LIFETIME_SECS)
-                .spawn()
-                .expect("sleep");
-            write_marker_text(&format!("{} {}", std::process::id(), worker.id()));
+            let worker = start_worker();
+            write_marker_text(&format!("{} {}", std::process::id(), worker));
             std::thread::sleep(HELPER_LIFETIME);
         }
+        // The worker of the case above, on Windows (which has no `sleep`).
+        "sleeper" => std::thread::sleep(HELPER_LIFETIME),
         // A re-exec child that did not divert and runs the host's start-up again,
         // which reaches `spawn_monitor`: it must refuse, never start a grandchild.
         "nested" => {
@@ -206,6 +228,13 @@ fn helper_main() {
 fn host_main() {
     let dir = PathBuf::from(std::env::var("BGS_HOST_DIR").unwrap());
     let drop_it = std::env::var("BGS_HOST_DROP").is_ok();
+    // A host that is first put into a job by its parent waits to be told so.
+    if let Ok(gate) = std::env::var("BGS_HOST_GATE") {
+        let end = Instant::now() + PATIENT;
+        while !Path::new(&gate).exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     let mut opts = SpawnOptions::new(
         &dir,
         LaunchModel::SeparateBinary {
@@ -475,7 +504,6 @@ fn a_non_diverting_child_cannot_start_a_grandchild() {
 }
 
 /// The deadline ends the whole second instance, workers included.
-#[cfg(unix)]
 fn the_deadline_also_ends_what_the_second_instance_started() {
     let dir = tmp("workers");
     let marker = dir.join("pids");
@@ -493,7 +521,6 @@ fn the_deadline_also_ends_what_the_second_instance_started() {
 
 /// Even when the second instance's main process is already gone, a worker it left
 /// behind in the same group is ended.
-#[cfg(unix)]
 fn a_worker_left_by_an_exited_second_instance_is_ended() {
     let dir = tmp("leader-exits");
     let marker = dir.join("pid");
@@ -798,6 +825,17 @@ fn host_scenario_with(drop_it: bool, fork: bool) {
         let _ = host.wait();
     }
     wait_until("the monitor to finish", PATIENT, || !process_alive(pid));
+    #[cfg(windows)]
+    if !drop_it {
+        assert!(dir.join("crash_exit.bgsfile").exists(), "no exit record");
+    }
+    if drop_it {
+        // The host never died: the monitor saw its lifeline break, found the host
+        // still running, and finished cleanly (done marker, no exit record: the
+        // host was not the one that died).
+        assert!(dir.join("monitor_done.bgsmeta").exists(), "no done marker");
+        assert!(!dir.join("crash_exit.bgsfile").exists(), "an exit record");
+    }
     let _ = host.kill();
     let _ = host.wait();
     #[cfg(unix)]
@@ -1026,6 +1064,137 @@ mod hostile {
     }
 }
 
+/// Hosts that already run inside a job object (a service manager, a harness).
+#[cfg(windows)]
+mod jobs {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    fn make_job(flags: u32) -> HANDLE {
+        // SAFETY: a new anonymous job, configured with a zeroed structure.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            assert!(!job.is_null(), "CreateJobObjectW");
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = flags;
+            assert_ne!(
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const _,
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ),
+                0
+            );
+            job
+        }
+    }
+
+    /// Run a host inside a job with `flags`; returns what the host said first and
+    /// the pieces to end it with.
+    fn host_in_job(tag: &str, flags: u32) -> (HANDLE, std::process::Child, String, PathBuf) {
+        let dir = tmp(tag);
+        let gate = dir.join("gate");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--bgs-host")
+            .env("BGS_HOST_DIR", &dir)
+            .env("BGS_HOST_GATE", &gate)
+            .stdout(Stdio::piped())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let job = make_job(flags);
+        // SAFETY: the job and the child's process handle are valid.
+        assert_ne!(
+            unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) },
+            0,
+            "assign the host to its job"
+        );
+        fs::write(&gate, b"go").unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        (job, child, line, dir)
+    }
+
+    fn pid_of(line: &str) -> u32 {
+        line.strip_prefix("PID ")
+            .unwrap_or_else(|| panic!("host said {line:?}"))
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// The job's owner allows breakaway, so the monitor leaves the job: when the
+    /// job is closed and ends the host, the monitor lives to record the end.
+    pub fn breakaway_allowed() {
+        let (job, mut host, line, dir) = host_in_job(
+            "job-breakaway",
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        );
+        let monitor = pid_of(&line);
+        assert!(process_alive(monitor));
+        // SAFETY: closes the only handle on the job: everything in it ends.
+        unsafe { CloseHandle(job) };
+        let _ = host.wait();
+        wait_until("the monitor to finish by itself", PATIENT, || {
+            find(&dir, "monitor_done.bgsmeta")
+        });
+        assert!(find(&dir, "monitor_done.bgsmeta"), "no done marker");
+        assert!(find(&dir, "crash_exit.bgsfile"), "no exit record");
+        wait_until("the monitor to end", PATIENT, || !process_alive(monitor));
+    }
+
+    /// Breakaway forbidden and the job kills on close: the monitor stays inside, and
+    /// ends with the job. The documented limit: a host whose job is closed as it
+    /// dies leaves its in-process evidence alone (no done marker, no record).
+    pub fn forbidden_and_killing() {
+        let (job, mut host, line, dir) =
+            host_in_job("job-forbidden", JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
+        let monitor = pid_of(&line);
+        assert!(process_alive(monitor), "the monitor runs inside the job");
+        // SAFETY: closes the only handle on the job: everything in it ends.
+        unsafe { CloseHandle(job) };
+        let _ = host.wait();
+        wait_until("the monitor to end with the job", PATIENT, || {
+            !process_alive(monitor)
+        });
+        assert!(
+            !find(&dir, "monitor_done.bgsmeta"),
+            "it was killed, not done"
+        );
+    }
+
+    /// A job that ends nothing on close: the monitor stays in it and works.
+    pub fn kills_nothing() {
+        let (job, mut host, line, dir) = host_in_job("job-quiet", 0);
+        let monitor = pid_of(&line);
+        assert!(process_alive(monitor));
+        host.kill().unwrap();
+        let _ = host.wait();
+        wait_until("the monitor to finish by itself", PATIENT, || {
+            find(&dir, "monitor_done.bgsmeta")
+        });
+        wait_until("the monitor to end", PATIENT, || !process_alive(monitor));
+        // It worked inside the job: the end of the host is on record.
+        assert!(find(&dir, "crash_exit.bgsfile"), "no exit record");
+        // SAFETY: as above.
+        unsafe { CloseHandle(job) };
+    }
+
+    fn find(dir: &Path, name: &str) -> bool {
+        dir.join(name).exists()
+    }
+}
+
 pub fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a.starts_with(ROLE_ARG)) {
@@ -1091,6 +1260,14 @@ pub fn main() {
             "a_killed_monitor_is_reaped_and_reported",
             a_killed_monitor_is_reaped_and_reported,
         ),
+        (
+            "the_deadline_also_ends_what_the_second_instance_started",
+            the_deadline_also_ends_what_the_second_instance_started,
+        ),
+        (
+            "a_worker_left_by_an_exited_second_instance_is_ended",
+            a_worker_left_by_an_exited_second_instance_is_ended,
+        ),
         ("a_spoofed_role_never_diverts", a_spoofed_role_never_diverts),
         (
             "the_binary_run_by_hand_explains_and_exits",
@@ -1112,14 +1289,6 @@ pub fn main() {
     #[cfg(unix)]
     {
         tests.push((
-            "the_deadline_also_ends_what_the_second_instance_started",
-            the_deadline_also_ends_what_the_second_instance_started,
-        ));
-        tests.push((
-            "a_worker_left_by_an_exited_second_instance_is_ended",
-            a_worker_left_by_an_exited_second_instance_is_ended,
-        ));
-        tests.push((
             "a_monitor_reaped_by_the_kernel_is_reported_gone",
             hostile::reaped_by_the_kernel,
         ));
@@ -1133,6 +1302,22 @@ pub fn main() {
         tests.push(("clean_child_state_on_the_command_fallback", || {
             hostile::clean_start(true)
         }));
+    }
+
+    #[cfg(windows)]
+    {
+        tests.push((
+            "a_host_in_a_job_that_allows_breakaway_keeps_its_monitor",
+            jobs::breakaway_allowed,
+        ));
+        tests.push((
+            "a_host_in_a_job_that_forbids_breakaway_keeps_its_monitor_inside_it",
+            jobs::forbidden_and_killing,
+        ));
+        tests.push((
+            "a_host_in_a_job_that_kills_nothing_keeps_its_monitor",
+            jobs::kills_nothing,
+        ));
     }
 
     let filter = args.get(1).cloned().unwrap_or_default();

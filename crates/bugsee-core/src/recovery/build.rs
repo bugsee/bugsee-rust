@@ -308,8 +308,8 @@ fn read_minidump(evidence: &ResolvedEvidence, options: &BuildOptions) -> Vec<Ext
 pub const EXIT_ATTR_PREFIX: &str = "bugsee.exit.";
 
 /// Whether the four desktop exit classes (`FastFail`, `Signaled`, `Terminated`,
-/// `ExitCode`) are reported under their own domain. **The one switch OOP-3 flips**
-/// once the names are agreed; until then they are reported as
+/// `ExitCode`) are reported under their own domain. **The one switch to flip**
+/// once the names are agreed (OOP-3 left it off); until then they are reported as
 /// `AppExit::Unknown`. The classification itself (`ExitRecord::class`, and the
 /// record kept on `ResolvedEvidence::exit`) is not affected.
 pub const REPORT_DESKTOP_EXIT_CLASSES: bool = false;

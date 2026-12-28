@@ -278,8 +278,13 @@ pub enum MemHint {
     Limit,
 }
 
-/// Windows `STATUS_STACK_BUFFER_OVERRUN` (a fast fail).
+/// `0xC0000409`, which Windows calls `STATUS_STACK_BUFFER_OVERRUN` (the status of
+/// every fast fail: `__fastfail`, `abort()`, a `/GS` overrun). The constant's name
+/// is historical.
 pub const STATUS_FAIL_FAST_EXCEPTION: u32 = 0xC000_0409;
+/// Windows `STATUS_FAIL_FAST_EXCEPTION`, raised by `RaiseFailFastException`: also
+/// a fast fail.
+pub const STATUS_RAISE_FAIL_FAST: u32 = 0xC000_0602;
 /// Windows `STATUS_HEAP_CORRUPTION`.
 pub const STATUS_HEAP_CORRUPTION: u32 = 0xC000_0374;
 /// Windows `STATUS_CONTROL_C_EXIT`: an unserved console Ctrl+C or close.
@@ -289,18 +294,31 @@ const SIGINT: i32 = 2;
 const SIGKILL: i32 = 9;
 const SIGTERM: i32 = 15;
 
+/// Whether `code` is what a process ends with when an exception reaches the top:
+/// an NTSTATUS error (`0xC...`, such as an access violation), a customer-defined
+/// error (`0xE...`, such as an uncaught C++ exception `0xE06D7363` or an unhandled
+/// .NET exception `0xE0434352`) or the breakpoint and single-step exceptions
+/// (`0x80000003`, `0x80000004`). A small negative `exit()` code starts with `0xF`
+/// and is not one.
+fn is_error_status(code: u32) -> bool {
+    matches!(code >> 28, 0xC | 0xE) || matches!(code, 0x8000_0003 | 0x8000_0004)
+}
+
 impl ExitRecord {
     /// The class of this exit. `class=` wins when present; otherwise it is derived
-    /// from the other keys, in this order (the table is OOP-3's to refine):
+    /// from the other keys, in this order (OOP-3 added the Windows exception rows):
     ///
     /// 1. a `mem_hint` together with `signal=9` on Unix, or with no signal on
     ///    Windows (a job-object kill has an exit code and no signal; on Unix a
     ///    record with no signal is a normal exit, so there the hint is ignored):
     ///    `low` is `LowMemory`, `limit` is `MemoryLimit`; a hint beside any other
     ///    signal is ignored;
-    /// 2. a fast-fail or heap-corruption status: `FastFail`;
+    /// 2. a fast-fail, `RaiseFailFastException` or heap-corruption status: `FastFail`;
     /// 3. `signal=15` or `signal=2`: `Terminated`; any other signal: `Signaled`;
-    ///    the status of an unserved console Ctrl+C: `Terminated`;
+    ///    the status of an unserved console Ctrl+C: `Terminated`; on Windows any
+    ///    other exception status (an exception no handler took: a stack overflow
+    ///    `0xC00000FD`, an access violation `0xC0000005`, an uncaught C++
+    ///    exception `0xE06D7363`) is the analogue of a fatal signal: `Signaled`;
     /// 4. a non-zero exit code: `ExitCode`; else `Unknown`.
     pub fn class(&self) -> ExitClass {
         self.class_for(cfg!(windows))
@@ -326,7 +344,7 @@ impl ExitRecord {
         }
         if matches!(
             self.exit_code,
-            Some(STATUS_FAIL_FAST_EXCEPTION | STATUS_HEAP_CORRUPTION)
+            Some(STATUS_FAIL_FAST_EXCEPTION | STATUS_HEAP_CORRUPTION | STATUS_RAISE_FAIL_FAST)
         ) {
             return ExitClass::FastFail;
         }
@@ -337,6 +355,7 @@ impl ExitRecord {
         }
         match self.exit_code {
             Some(STATUS_CONTROL_C_EXIT) => ExitClass::Terminated,
+            Some(code) if windows && is_error_status(code) => ExitClass::Signaled,
             Some(code) if code != 0 => ExitClass::ExitCode,
             _ => ExitClass::Unknown,
         }
@@ -815,6 +834,49 @@ mod tests {
         assert_eq!(exit(""), ExitClass::Unknown);
         // A wait status is never folded into exit_code: signal alone classifies.
         assert_eq!(exit("signal=6\ncore=1\n"), ExitClass::Signaled);
+    }
+
+    #[test]
+    fn a_windows_exception_status_is_signaled_and_only_there() {
+        let stack_overflow = parse_exit("exit_code=3221225725\n"); // 0xC00000FD
+        let access_violation = parse_exit("exit_code=3221225477\n"); // 0xC0000005
+        for r in [&stack_overflow, &access_violation] {
+            assert_eq!(r.class_for(true), ExitClass::Signaled);
+            assert_eq!(r.class_for(false), ExitClass::ExitCode);
+        }
+        // Customer-defined errors (an uncaught C++ or .NET exception) and the
+        // breakpoint exception are exceptions too; a small negative exit code is not.
+        for code in ["3765269347", "3762504530", "2147483651"] {
+            // 0xE06D7363, 0xE0434352, 0x80000003
+            assert_eq!(
+                parse_exit(&format!("exit_code={code}\n")).class_for(true),
+                ExitClass::Signaled,
+                "{code}"
+            );
+        }
+        assert_eq!(
+            parse_exit("exit_code=4294967295\n").class_for(true),
+            ExitClass::ExitCode
+        );
+        // A status that is not an error severity stays a plain code, and the
+        // fast-fail and Ctrl+C statuses keep their own classes.
+        assert_eq!(
+            parse_exit("exit_code=1073807364\n").class_for(true),
+            ExitClass::ExitCode
+        );
+        assert_eq!(
+            parse_exit("exit_code=3221226505\n").class_for(true),
+            ExitClass::FastFail
+        );
+        // RaiseFailFastException, 0xC0000602.
+        assert_eq!(
+            parse_exit("exit_code=3221227010\n").class_for(true),
+            ExitClass::FastFail
+        );
+        assert_eq!(
+            parse_exit("exit_code=3221225786\n").class_for(true),
+            ExitClass::Terminated
+        );
     }
 
     #[test]

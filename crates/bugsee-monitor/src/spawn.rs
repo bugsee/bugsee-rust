@@ -94,6 +94,10 @@ pub struct SpawnOptions {
     /// is somebody else's (an interpreter). Only for
     /// [`LaunchModel::SeparateBinary`]; a relative path is ignored.
     pub search_dir: Option<PathBuf>,
+    /// The host ends its session cleanly at process exit (`flush_at_exit`): a
+    /// console Ctrl+C that reaches `ExitProcess` is then a deliberate exit, and the
+    /// Windows exit observer records it as `UserRequested` instead of `Terminated`.
+    pub deliberate_ctrl_c: bool,
     /// Skip the preferred spawn mechanism and use `std::process::Command` (tests).
     #[doc(hidden)]
     pub force_fallback: bool,
@@ -113,6 +117,7 @@ impl SpawnOptions {
             dump_level: DumpLevel::default(),
             dump_cap: DumpSizeCap::default(),
             search_dir: None,
+            deliberate_ctrl_c: false,
             force_fallback: false,
             skip_busy_probe: false,
         }
@@ -353,6 +358,7 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
         crash_dir: crash_dir.clone(),
         level: opts.dump_level,
         cap: opts.dump_cap.bytes(),
+        deliberate_ctrl_c: opts.deliberate_ctrl_c,
     };
     if role::encode_frame(&trial).is_none() {
         return Err(SpawnError::Spawn(io::Error::new(
@@ -390,6 +396,7 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
         crash_dir,
         level: opts.dump_level,
         cap: opts.dump_cap.bytes(),
+        deliberate_ctrl_c: opts.deliberate_ctrl_c,
     };
     let Some(frame) = role::encode_frame(&frame) else {
         store::remove_monitor_start(&opts.crash_dir);
@@ -438,6 +445,8 @@ fn spawn_exe(opts: &SpawnOptions, exe: PathBuf) -> Result<MonitorProcess, SpawnE
             // The grace period recovery allows a starting monitor runs from the
             // confirmation, not from before the spawn.
             let _ = store::write_monitor_start(&opts.crash_dir);
+            // The deadline kill is over: give up what only that needed.
+            child.end_handshake();
             return Ok(MonitorProcess {
                 child,
                 session,

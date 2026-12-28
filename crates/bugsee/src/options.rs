@@ -320,7 +320,10 @@ impl LaunchOptions {
     /// pins the module that contains the SDK (the C API library, for C hosts)
     /// so it is never unloaded. Anything else that ends in `ExitProcess`
     /// counts as a deliberate exit too, including the default Ctrl+C and
-    /// close-window handling of a console process. Caveat: a panic that unwinds out of `main` while the launch
+    /// close-window handling of a console process. With the out-of-process
+    /// monitor on Windows the same rule applies to the monitor's exit record: an
+    /// unserved console Ctrl+C is recorded as a deliberate exit (without the
+    /// option it is recorded as terminated). Caveat: a panic that unwinds out of `main` while the launch
     /// guard has been leaked (`mem::forget`, a `static`) would be treated as a
     /// deliberate exit; keep the guard as a local in `main`.
     ///

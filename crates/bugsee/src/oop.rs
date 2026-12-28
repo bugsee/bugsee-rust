@@ -77,6 +77,8 @@ pub(crate) struct MonitorRequest {
     dump_level: DumpLevel,
     dump_cap: Option<u64>,
     auto_without_engine: bool,
+    /// The launch ends its session cleanly at process exit (`flush_at_exit`).
+    flush_at_exit: bool,
 }
 
 impl MonitorRequest {
@@ -88,6 +90,7 @@ impl MonitorRequest {
             dump_level: o.dump_level,
             dump_cap: o.dump_size_cap,
             auto_without_engine: o.monitor_auto_without_engine,
+            flush_at_exit: o.flush_at_exit.is_some(),
         }
     }
 }
@@ -398,6 +401,9 @@ pub(super) mod on {
             spawn.dump_cap = bugsee_monitor::DumpSizeCap::new(cap);
         }
         spawn.search_dir = req.dir.clone();
+        // With the exit hook on, an unserved console Ctrl+C is a deliberate exit
+        // (the Windows exit observer records it so).
+        spawn.deliberate_ctrl_c = req.flush_at_exit;
         Some(spawn)
     }
 
@@ -448,6 +454,19 @@ mod tests {
 
     fn model() -> LaunchModel {
         LaunchModel::SeparateBinary { helper: None }
+    }
+
+    #[test]
+    fn the_exit_hook_makes_ctrl_c_deliberate_for_the_monitor() {
+        let config = BackendConfig::new("/data/capture/generations/1-2/crash/crash_info.bgsfile");
+        let off = spawn_options(&request(|_| {}), &config, model()).unwrap();
+        assert!(!off.deliberate_ctrl_c);
+        let on = spawn_options(&request(|r| r.flush_at_exit = true), &config, model()).unwrap();
+        assert!(on.deliberate_ctrl_c);
+        let launched = MonitorRequest::from_options(
+            &LaunchOptions::new("t").flush_at_exit(std::time::Duration::from_secs(1)),
+        );
+        assert!(launched.flush_at_exit);
     }
 
     #[test]

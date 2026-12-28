@@ -42,7 +42,7 @@ pub const ROLE_ENV: &str = "BUGSEE_MONITOR_ROLE";
 /// The hidden command-line argument, `--bugsee-monitor-child=<session>`.
 pub const ROLE_ARG: &str = "--bugsee-monitor-child";
 
-const FRAME_MAGIC: &str = "BGSMON3";
+const FRAME_MAGIC: &str = "BGSMON4";
 /// The most a frame may hold. The spawner writes it into an empty pipe before the
 /// monitor exists, so it must fit the smallest pipe buffer, and the monitor reads
 /// it in one call.
@@ -153,6 +153,10 @@ pub(crate) struct Frame {
     pub level: DumpLevel,
     /// The per-dump size cap in bytes.
     pub cap: u64,
+    /// The host ends its session cleanly at process exit (`flush_at_exit`), so a
+    /// console Ctrl+C that reaches `ExitProcess` is a deliberate exit, not a kill
+    /// (the exit observer records it as such).
+    pub deliberate_ctrl_c: bool,
 }
 
 /// A path that survives the line-based frame: UTF-8, absolute, one line.
@@ -165,14 +169,15 @@ fn frame_path(p: &std::path::Path) -> Option<&str> {
 /// fit (a path that is not UTF-8, is not absolute, or is too long).
 pub(crate) fn encode_frame(frame: &Frame) -> Option<Vec<u8>> {
     let bytes = format!(
-        "{FRAME_MAGIC}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        "{FRAME_MAGIC}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         frame.session,
         frame.token.as_str(),
         frame.host_pid,
         frame_path(&frame.endpoint)?,
         frame_path(&frame.crash_dir)?,
         crate::handshake::evidence_level(frame.level).as_str(),
-        frame.cap
+        frame.cap,
+        u8::from(frame.deliberate_ctrl_c)
     )
     .into_bytes();
     (bytes.len() <= FRAME_MAX).then_some(bytes)
@@ -194,6 +199,7 @@ pub(crate) fn decode_frame(bytes: &[u8]) -> Option<Frame> {
     let crash_dir = lines.next()?;
     let level = lines.next()?;
     let cap = lines.next()?;
+    let deliberate = lines.next()?;
     if !lines.next()?.is_empty() || lines.next().is_some() {
         return None;
     }
@@ -216,6 +222,11 @@ pub(crate) fn decode_frame(bytes: &[u8]) -> Option<Frame> {
         host_pid: pid.parse().ok().filter(|p| *p != 0)?,
         level: crate::handshake::sdk_level(bugsee_evidence::format::DumpLevel::from_name(level)?),
         cap: cap.parse().ok()?,
+        deliberate_ctrl_c: match deliberate {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        },
     })
 }
 
@@ -236,6 +247,8 @@ pub struct Role {
     pub(crate) level: DumpLevel,
     /// The per-dump size cap.
     pub(crate) cap: DumpSizeCap,
+    /// See [`Frame::deliberate_ctrl_c`].
+    pub(crate) deliberate_ctrl_c: bool,
     pub(crate) env: RoleEnv,
 }
 
@@ -292,6 +305,7 @@ pub(crate) fn claim_with(args: &[OsString], env_value: Option<&str>) -> Claim {
             crash_dir: frame.crash_dir,
             level: frame.level,
             cap: DumpSizeCap::new(frame.cap),
+            deliberate_ctrl_c: frame.deliberate_ctrl_c,
             env,
         }))
     }
@@ -390,9 +404,26 @@ fn serve(role: Role, engine: Box<dyn OopEngine>) -> i32 {
     // that as a monitor that died), when the progress counter has not moved for
     // `WIND_DOWN_STALL`, or when `WIND_DOWN_CEILING` has passed whatever the
     // counter does. A dump that is slow but advancing is left to finish.
-    server.run_then(
-        || sys::host_gone(&role.env, role.host_pid),
+    let mut sampler = crate::observer::HostSampler::new();
+    let observed = server.run_then(
+        || {
+            let gone = sys::host_gone(&role.env, role.host_pid);
+            // Sampled only while the host is there to be read.
+            if !gone {
+                sampler.sample(&role.env);
+            }
+            gone
+        },
         || crate::server::spawn_wind_down_watchdog(session.clone()),
+    );
+    // The exit observer: how did the host end? Evidence only, written under the
+    // lock, before the done marker. Windows only; elsewhere it records nothing.
+    crate::observer::observe(
+        &session,
+        &role.env,
+        &observed,
+        sampler.last_rss_kb(),
+        role.deliberate_ctrl_c,
     );
     // Every connection thread is joined, so no write of this monitor is in flight:
     // the done marker is the last of them, and the lock goes after it.
@@ -525,6 +556,7 @@ mod tests {
             crash_dir: crash_dir.into(),
             level: DumpLevel::Stacks,
             cap: 2_097_152,
+            deliberate_ctrl_c: true,
         }
     }
 
@@ -540,11 +572,11 @@ mod tests {
         assert!(decode_frame(text.replace(CRASH, "crash").as_bytes()).is_none());
 
         assert!(decode_frame(b"").is_none());
-        assert!(decode_frame(b"BGSMON3\n").is_none());
+        assert!(decode_frame(b"BGSMON4\n").is_none());
         // The previous frame layout is not this one.
         let old = String::from_utf8(bytes.clone())
             .unwrap()
-            .replace("BGSMON3", "BGSMON2");
+            .replace("BGSMON4", "BGSMON2");
         assert!(decode_frame(old.as_bytes()).is_none());
         let mut long = bytes.clone();
         long.extend(std::iter::repeat_n(b'a', FRAME_MAX));
@@ -559,6 +591,29 @@ mod tests {
         // A level that is not one, and a cap that is not a number.
         assert!(decode_frame(text.replace("stacks", "all").as_bytes()).is_none());
         assert!(decode_frame(text.replace("2097152", "lots").as_bytes()).is_none());
+        // The deliberate-Ctrl+C flag is "0" or "1" and nothing else, and present.
+        let flag = text
+            .trim_end_matches('\n')
+            .rsplit('\n')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(flag, "1");
+        for bad in ["2", "", "true", "11"] {
+            let mut t = text.trim_end_matches('\n').to_string();
+            t.truncate(t.len() - 1);
+            t.push_str(bad);
+            t.push('\n');
+            assert!(decode_frame(t.as_bytes()).is_none(), "{bad:?}");
+        }
+        let missing = text
+            .trim_end_matches('\n')
+            .rsplit_once('\n')
+            .unwrap()
+            .0
+            .to_string()
+            + "\n";
+        assert!(decode_frame(missing.as_bytes()).is_none());
     }
 
     #[test]
