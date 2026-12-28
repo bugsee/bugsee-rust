@@ -12,6 +12,15 @@ Every function of the header is defined here with the type the header declares.
 Those that are not built yet answer `BUGSEE_STATUS_UNSUPPORTED`, and
 `bugsee_has_capability` says so. No panic crosses the boundary.
 
+## Relation to `bugsee-ffi`
+
+`libbugseesdk` is the library that will replace `bugsee-ffi`, which is removed once this
+one is complete. Many names are the same (`bugsee_launch`, `bugsee_options_new`,
+`bugsee_flush` and others), but not all signatures are, so a program must never link or
+load both. Until this library is complete, use `bugsee-ffi`: here most functions answer
+`BUGSEE_STATUS_UNSUPPORTED`. `scripts/capi-check.sh` lists the shared names and fails if a
+workspace crate depends on both.
+
 ## Building the library
 
 Cargo builds an rlib for the Rust tests. The files that ship are made by one script,

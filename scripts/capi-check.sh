@@ -46,9 +46,10 @@ fails=0
 pass() { printf 'PASS  %s\n' "$1"; }
 fail() { printf 'FAIL  %s\n' "$1"; fails=$((fails + 1)); }
 skip() { printf 'SKIP  %s\n' "$1"; }
-# A check that needs a compiler for another target: skipped, unless the environment says that
-# it must run (CI sets CAPI_REQUIRE_CROSS=1: a gcc-only machine would otherwise skip the
-# 32-bit checks, which are the ones that tell int64_t from intptr_t).
+# A check that needs a tool this machine may lack (a compiler for another target, python3):
+# skipped, unless the environment says that it must run (CI sets CAPI_REQUIRE_CROSS=1: a
+# gcc-only machine would otherwise skip the 32-bit checks, which are the ones that tell
+# int64_t from intptr_t).
 skip_cross() { if [ -n "${CAPI_REQUIRE_CROSS:-}" ]; then fail "$1 (required)"; else skip "$1"; fi; }
 # run_prog NAME PATTERN COMMAND...: the program must exit with 0 and print PATTERN.
 run_prog() {
@@ -100,6 +101,26 @@ USE
   # The export list is exactly the header's functions.
   functions_of "$inc/bugsee.cdef.h" >"$scratch/functions.txt"
   run "export list: bugsee.exports names exactly the functions of the header" cmp "$scratch/functions.txt" "$crate/bugsee.exports"
+  # The older C library (bugsee-ffi) exports names of its own, many of them the same names
+  # with other signatures. The two are never meant to be in one program, so no workspace
+  # crate may depend on both; the shared names are printed so that a change shows up.
+  # (To be deleted together with bugsee-ffi when that crate is removed.)
+  if [ -d "$root/crates/bugsee-ffi/src" ]; then
+    shared="$( { grep -rhoE 'extern "C" fn bugsee_[a-z0-9_]+' "$root/crates/bugsee-ffi/src" || true; } | sed 's/.*fn //' | sort -u | comm -12 - "$crate/bugsee.exports")"
+    echo "info: $(printf '%s\n' "$shared" | grep -c . || true) names are also exported by bugsee-ffi: $(printf '%s' "$shared" | tr '\n' ' ')"
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    meta="$(cd "$root" && cargo metadata --no-deps --format-version 1)" || meta=""
+    both="$(printf '%s' "$meta" | python3 -c '
+import json, sys
+for p in json.load(sys.stdin)["packages"]:
+    names = {d["name"] for d in p["dependencies"]}
+    if {"bugsee-ffi", "bugsee-capi"} <= names:
+        print(p["name"])' 2>&1)" || both="cargo metadata or its parsing failed"
+    if [ -z "$both" ]; then pass "no workspace crate depends on both bugsee-ffi and bugsee-capi"; else fail "no workspace crate depends on both bugsee-ffi and bugsee-capi (found: $both)"; fi
+  else
+    skip_cross "dependency check on bugsee-ffi and bugsee-capi (needs python3)"
+  fi
   if [ "$(sort -u "$crate/bugsee.exports" | wc -l)" = "$(wc -l <"$crate/bugsee.exports")" ]; then pass "export list: no name twice"; else fail "export list: no name twice"; fi
 
   # The Rust definitions have the header's names and types. cbindgen writes the
