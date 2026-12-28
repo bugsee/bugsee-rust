@@ -153,10 +153,11 @@ pub fn is_internal_frame(name: &str) -> bool {
                     // A std self type takes the exception for any trait
                     // (`<std::backtrace::Backtrace as tracing_subscriber::Layer<app::S>>`):
                     // the SDK writes no impls over the library's types.
-                    && !((is_std_family(tr)
-                        || OUR_CRATES.contains(&first_segment(tr))
-                        || is_std_family(self_ty))
+                    && !((is_std_family(tr) || OUR_CRATES.contains(&first_segment(tr)))
                         && mentions_application(tr)
+                        && !mentions_application(self_ty))
+                    && !(is_std_family(look_through_box(self_ty))
+                        && mentions_application(trait_arguments(tr))
                         && !mentions_application(self_ty)))
                 // By the orphan rule an impl of our trait for a type that is not
                 // the application's (`<Result<(), app::E> as bugsee::ResultExt<..>>`)
@@ -175,6 +176,12 @@ pub fn is_internal_frame(name: &str) -> bool {
         Some((self_ty, None)) => is_internal_path(path_root(self_ty)),
         None => is_internal_path(path_root(&name)),
     }
+}
+
+/// The generic arguments of a trait path (`Layer<app::S>` gives `app::S>`), so
+/// that the trait's own crate is not taken for an application's.
+fn trait_arguments(tr: &str) -> &str {
+    tr.split_once('<').map_or("", |(_, args)| args)
 }
 
 /// `core::result::Result<..>`, as `symbol_display` renders it (and `enum2$<..>` on
@@ -1362,8 +1369,12 @@ pub(crate) mod tests {
             assert!(!is_internal_frame(own), "{own}");
             assert!(!is_toolchain_frame(own), "{own}");
         }
-        // The SDK's own impls stay hidden.
+        // The SDK's own impls stay hidden, boxed or not.
         for ours in [
+            "<alloc::boxed::Box<bugsee_tracing::BugseeLayer> as tracing_subscriber::layer::Layer<tracing_subscriber::registry::sharded::Registry>>::on_event",
+            "<alloc::boxed::Box<bugsee_log::BugseeLogger> as log::Log>::log",
+            "<alloc::boxed::Box<bugsee_reqwest::BugseeMiddleware> as reqwest_middleware::Middleware>::handle",
+            "<alloc::boxed::Box<bugsee_core::Foo> as serde::ser::Serialize>::serialize",
             "<core::result::Result<app::Value,app::Error> as bugsee::api::ResultExt<app::Value,app::Error>>::capture",
             "<bugsee_tracing::BugseeLayer as tracing_subscriber::layer::Layer<app::Subscriber>>::on_event",
         ] {
