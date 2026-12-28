@@ -157,6 +157,7 @@ pub fn is_internal_frame(name: &str) -> bool {
                         && mentions_application(tr)
                         && !mentions_application(self_ty))
                     && !(is_std_family(look_through_box(self_ty))
+                        && !names_sdk_crate(self_ty)
                         && mentions_application(trait_arguments(tr))
                         && !mentions_application(self_ty)))
                 // By the orphan rule an impl of our trait for a type that is not
@@ -176,6 +177,13 @@ pub fn is_internal_frame(name: &str) -> bool {
         Some((self_ty, None)) => is_internal_path(path_root(self_ty)),
         None => is_internal_path(path_root(&name)),
     }
+}
+
+/// Whether a type names one of the SDK's crates anywhere in it
+/// (`Box<Option<bugsee_tracing::Layer>>`).
+fn names_sdk_crate(ty: &str) -> bool {
+    ty.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+        .any(|tok| OUR_CRATES.contains(&first_segment(tok)))
 }
 
 /// The generic arguments of a trait path (`Layer<app::S>` gives `app::S>`), so
@@ -368,7 +376,12 @@ pub fn hide_panic_origin_frames(frames: &mut [Frame]) {
             return;
         }
         if is_std_owned_frame(name)
-            || in_toolchain_source(frame.data.source.as_deref())
+            || (in_toolchain_source(frame.data.source.as_deref())
+                // A plain application path (`app::checkout::pay`) is the
+                // application's whatever the line table says: an inlined
+                // library call can leave the library's file on it.
+                && (split_impl(&strip_crate_hashes(name)).is_some()
+                    || !is_application_path(path_root(name))))
             || (hashbrown_is_std && is_hashbrown_frame(name))
         {
             run.push(i);
@@ -1391,6 +1404,36 @@ pub(crate) mod tests {
         assert!(!is_internal_frame(
             "core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >"
         ));
+    }
+
+    #[test]
+    fn boxed_sdk_layers_over_std_wrappers_stay_hidden() {
+        for ours in [
+            "<alloc::boxed::Box<core::option::Option<bugsee_tracing::BugseeLayer>> as tracing_subscriber::layer::Layer<tracing_subscriber::registry::sharded::Registry>>::on_event",
+            "<alloc::boxed::Box<alloc::vec::Vec<bugsee_tracing::BugseeLayer>> as tracing_subscriber::layer::Layer<app::Subscriber>>::on_event",
+            "<alloc::boxed::Box<alloc::sync::Arc<bugsee_log::BugseeLogger>> as log::Log>::log",
+        ] {
+            assert!(is_internal_frame(ours), "{ours}");
+        }
+    }
+
+    #[test]
+    fn a_plain_application_path_is_not_hidden_by_its_source_file() {
+        let lib = "/rustc/0123abcdef0123abcdef0123abcdef0123abcdef/library/core/src/option.rs";
+        let mut frames = vec![
+            frame("core::option::unwrap_failed", false, Some(lib)),
+            frame("app::checkout::pay", false, Some(lib)),
+            frame("app::main", false, Some("/work/app/src/main.rs")),
+        ];
+        hide_panic_origin_frames(&mut frames);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| !f.hidden)
+                .map(|f| f.trace.as_str())
+                .collect::<Vec<_>>(),
+            ["app::checkout::pay", "app::main"]
+        );
     }
 
     #[test]
