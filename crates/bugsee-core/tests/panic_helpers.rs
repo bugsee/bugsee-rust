@@ -113,7 +113,8 @@ macro_rules! cases {
                     let frames = STACK.lock().unwrap_or_else(|e| e.into_inner());
                     let first = frames.iter().find(|f| !f.hidden);
                     let name = first.and_then(|f| f.data.member.as_deref()).unwrap_or("");
-                    if !(name.contains("panic_helpers") && name.contains(stringify!($name))) {
+                    // (Line tables alone name the function without its module.)
+                    if !name.contains(stringify!($name)) {
                         let shown: Vec<String> = frames
                             .iter()
                             .take_while(|f| f.data.member.as_deref().is_none_or(|n| !n.contains(stringify!($name))))
