@@ -101,7 +101,7 @@ fn first_visible_frame_of_a_real_panic_is_the_applications() {
     // The SDK's own rendering carries neither kind of compiler hash.
     for s in seen.iter() {
         assert!(
-            !s.shown.contains("::h") || !has_legacy_hash(&s.shown),
+            !has_legacy_hash(&s.shown),
             "legacy hash left in {:?}",
             s.shown
         );

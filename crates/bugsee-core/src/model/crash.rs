@@ -143,6 +143,10 @@ pub fn is_internal_frame(name: &str) -> bool {
             let (self_ty, tr) = (path_root(self_ty), path_root(tr));
             is_call_trampoline(self_ty, tr)
                 || (is_internal_path(self_ty) && is_trait_of_sdk_or_toolchain(tr))
+                // By the orphan rule an impl of our trait for a type that is not
+                // the application's (`<Result<(), app::E> as bugsee::ResultExt<..>>`)
+                // is in the SDK.
+                || (OUR_CRATES.contains(&first_segment(tr)) && !is_application_path(self_ty))
         }
         // `<Type>::method`, an inherent impl.
         Some((self_ty, None)) => is_internal_path(path_root(self_ty)),
@@ -159,8 +163,29 @@ fn is_call_trampoline(self_ty: &str, tr: &str) -> bool {
 }
 
 /// A path that starts in a crate which is neither the SDK's nor the toolchain's.
+/// A function-pointer type names no crate: only a function item
+/// (`fn() {app::worker}`) belongs to the application.
 fn is_application_path(path: &str) -> bool {
+    if path.starts_with("fn(") || path.starts_with("unsafe ") || path.starts_with("extern ") {
+        return path
+            .split_once(" {")
+            .is_some_and(|(_, item)| is_application_path(item.trim_end_matches('}')));
+    }
     path.contains("::") && !is_toolchain_or_sdk_path(path)
+}
+
+fn first_segment(path: &str) -> &str {
+    path.split("::").next().unwrap_or("")
+}
+
+/// Windows-style trampoline name that wraps an application type:
+/// `core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >`.
+fn trampoline_wraps_application(root: &str) -> bool {
+    root.starts_with("core::ops::function::")
+        && root.split_once('<').is_some_and(|(_, args)| {
+            let first = args.split(',').next().unwrap_or("");
+            is_application_path(path_root(first))
+        })
 }
 
 /// Whether a frame is the toolchain's own (std, core, alloc and compiler shims,
@@ -180,10 +205,10 @@ pub(crate) fn is_toolchain_frame(name: &str) -> bool {
     match split_impl(&name) {
         Some((self_ty, Some(tr))) => {
             let (self_ty, tr) = (path_root(self_ty), path_root(tr));
-            is_call_trampoline(self_ty, tr) || (is_root(self_ty) && is_toolchain_or_sdk_path(tr))
+            is_call_trampoline(self_ty, tr) || (is_root(self_ty) && is_std_family(tr))
         }
         Some((self_ty, None)) => is_root(path_root(self_ty)),
-        None => is_root(path_root(&name)),
+        None => is_root(path_root(&name)) && !trampoline_wraps_application(path_root(&name)),
     }
 }
 
@@ -234,6 +259,10 @@ fn path_root(mut p: &str) -> &str {
 
 /// A path in the SDK's crates or the toolchain's (`std`, `core`, `alloc`,
 /// `backtrace`), as opposed to an application's.
+fn is_std_family(root: &str) -> bool {
+    matches!(first_segment(root), "std" | "core" | "alloc" | "backtrace")
+}
+
 fn is_toolchain_or_sdk_path(root: &str) -> bool {
     let first = root.split("::").next().unwrap_or("");
     OUR_CRATES.contains(&first)
@@ -254,6 +283,7 @@ fn is_trait_of_sdk_or_toolchain(root: &str) -> bool {
                 | "tracing_subscriber"
                 | "reqwest_middleware"
                 | "reqwest"
+                | "serde"
         )
 }
 
@@ -299,7 +329,7 @@ fn is_internal_path(root: &str) -> bool {
         || root.starts_with("alloc::boxed::impl$")
         || root.starts_with("core::ops::function::")
     {
-        return true;
+        return !trampoline_wraps_application(root);
     }
 
     false
@@ -466,6 +496,10 @@ pub(crate) mod tests {
             "<fn() as core::ops::function::FnOnce<()>>::call_once",
             "<&dyn core::ops::function::Fn<(), Output = i32> as core::ops::function::FnOnce<()>>::call_once",
             "<&mut bugsee_core::Writer as std::io::Write>::write",
+            "<core::result::Result<(), app::E> as bugsee::api::ResultExt<(), app::E>>::capture",
+            "<fn() -> core::result::Result<(), alloc::boxed::Box<dyn core::error::Error>> as core::ops::function::FnOnce<()>>::call_once",
+            "<fn(&std::panic::PanicHookInfo) as core::ops::function::Fn<(&std::panic::PanicHookInfo,)>>::call",
+            "<bugsee_core::model::crash::Frame as serde::ser::Serialize>::serialize",
             "<bugsee_log::BugseeLogger as log::Log>::log",
             "<bugsee_tracing::BugseeLayer as tracing_subscriber::layer::Layer<S>>::on_event",
             // Truncated or unbalanced: still the SDK's.
@@ -509,6 +543,8 @@ pub(crate) mod tests {
             "<backtrace::Backtrace as app::Show>::show",
             "<alloc::boxed::Box<app::Foo> as app::Run>::run",
             "<bugsee::Options as app::Configure>::apply",
+            "core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >",
+            "<fn() {app::worker} as core::ops::function::FnOnce<()>>::call_once",
             "<&mut bugsee_core::Writer as app::Sink>::put",
             // An application closure's call shim can be the only frame left
             // naming the application when its body is inlined.
