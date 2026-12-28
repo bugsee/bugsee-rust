@@ -765,6 +765,9 @@ fn capture_frames() -> Vec<Frame> {
             });
         }
     }
+    // `unwrap`, an out-of-range index and the like report from inside the
+    // standard library: show the application's line that called it.
+    bugsee_core::model::crash::hide_panic_origin_frames(&mut frames);
     frames
 }
 
