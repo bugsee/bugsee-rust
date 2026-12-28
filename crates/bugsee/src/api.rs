@@ -2070,7 +2070,9 @@ fn disarm_early_handlers() {
 }
 
 /// Set by a launch that replaced the installed native handler with its own; the
-/// launch in progress is the only one (the state is `Launching`).
+/// launch in progress is the only one (the state is `Launching`). Meaningful only
+/// while a launch is in progress: reset at the start of each launch and read once by
+/// `finish_failed`.
 #[cfg(feature = "native")]
 static HANDLER_SWAPPED: AtomicBool = AtomicBool::new(false);
 

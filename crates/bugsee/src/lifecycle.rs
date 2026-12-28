@@ -228,7 +228,7 @@ fn wait_until<T>(limit: Duration, mut check: impl FnMut(&mut Life) -> Option<T>)
 /// A launch or an early start that has claimed the transition out of
 /// `STOPPED`, `EARLY` or `ENDED`. The state is `LAUNCHING` until the ticket
 /// reaches its target or is finished; a ticket dropped otherwise (a panic) puts the
-/// state back as it was.
+/// state back as it was (see `finish_failed` for the exceptions).
 pub(crate) struct Ticket {
     seq: u64,
     from: LifecycleState,
