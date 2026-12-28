@@ -794,6 +794,106 @@ fn only_the_owner_can_read_the_upload_url() {
     let _recorder = report(&dir, &system);
     let mut path = dir.queued().bundle.into_os_string();
     path.push(".endpoint");
-    let mode = std::fs::metadata(path).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(), 0o600);
+    // One that an older version has left.
+    std::fs::set_permissions(&path, PermissionsExt::from_mode(0o644)).unwrap();
+    queue::set_link(&dir.queued(), &queue::link(&dir.queued()));
+    assert_eq!(mode(), 0o600);
+    assert_eq!(
+        queue::link(&dir.queued()).endpoint.as_deref(),
+        Some("first")
+    );
+}
+
+#[test]
+fn a_stop_right_after_a_report_still_sends_it() {
+    let (dir, transport) = (TempDir::new(), Arc::new(Waits::default()));
+    *transport.outcomes.lock().unwrap() = vec![Ok(()), Ok(()), Ok(())];
+    let config = RecorderConfig::new(&dir.0, "TOKEN");
+    let recorder = Recorder::launch(config, transport.clone()).unwrap();
+    for _ in 0..3 {
+        recorder.report(manual_upload_meta(), None);
+    }
+    drop(recorder);
+    assert!(dir.is_empty());
+}
+
+#[test]
+fn deaths_in_the_middle_of_a_put_do_not_use_up_the_attempts() {
+    let (dir, system) = (TempDir::new(), Arc::new(System::default()));
+    *system.in_progress.lock().unwrap() = Some(Vec::new());
+    drop(report(&dir, &system));
+    for launches in 1..=70 {
+        // What a process leaves that is killed while it sends the bundle itself.
+        queue::set_uploading(&dir.queued(), false, false);
+        let config = RecorderConfig::new(&dir.0, "TOKEN");
+        let recorder = Recorder::launch(config, system.clone()).unwrap();
+        assert!(recorder.flush(Duration::from_secs(5)));
+        let puts = system.calls().iter().filter(|c| *c == "put first").count();
+        assert_eq!(puts, 1 + launches);
+    }
+    assert_eq!(queue::retry_count(&dir.queued()), 0);
+}
+
+#[test]
+fn a_launch_costs_one_attempt_at_most() {
+    let (dir, system) = (TempDir::new(), Arc::new(System::default()));
+    drop(report(&dir, &system));
+    // It got lost, and sending it again fails, too.
+    let host = Odd::new(Way::Busy, true);
+    let _recorder = Recorder::launch(RecorderConfig::new(&dir.0, "TOKEN"), host.clone()).unwrap();
+    wait(|| host.count("put") == 1, || "no attempt".into());
+    wait(
+        || !queue::is_uploading(&dir.queued()),
+        || "not settled".into(),
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(queue::retry_count(&dir.queued()), 1);
+}
+
+#[test]
+fn an_old_link_that_does_not_exist_any_more_is_renewed_too() {
+    let (dir, system) = (TempDir::new(), Arc::new(System::default()));
+    let recorder = report(&dir, &system);
+    let name = queue::bundle_name(&dir.queued());
+    let reset = Err(TransportError::Transient("reset".into()));
+    finish(&recorder, &name, reset);
+    let gone = || Err(TransportError::Permanent("http 404".into()));
+    finish(&recorder, &name, gone());
+    system.wait_for(&[
+        "create",
+        "put first",
+        "put first",
+        "renew issue recording",
+        "put second",
+    ]);
+    // A new one that is refused like that ends the report.
+    finish(&recorder, &name, gone());
+    assert!(recorder.flush(Duration::from_secs(5)));
+    assert!(dir.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mark_that_cannot_be_removed_does_not_hold_the_report_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, system) = (TempDir::new(), Arc::new(System::default()));
+    drop(report(&dir, &system));
+    let queue_dir = queue::queue_dir(&dir.0);
+    let mode =
+        |mode| std::fs::set_permissions(&queue_dir, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o555);
+    if std::fs::write(queue_dir.join("probe"), "").is_ok() {
+        mode(0o755);
+        return; // root: the mode does not count
+    }
+    let transport = Arc::new(Waits::default());
+    *transport.outcomes.lock().unwrap() = vec![Ok(())];
+    let config = RecorderConfig::new(&dir.0, "TOKEN");
+    let recorder = Recorder::launch(config, transport.clone()).unwrap();
+    recorder.flush(Duration::from_secs(5));
+    drop(recorder);
+    mode(0o755);
+    assert_eq!(*transport.calls.lock().unwrap(), ["put first"]);
 }

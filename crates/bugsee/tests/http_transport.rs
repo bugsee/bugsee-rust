@@ -509,10 +509,7 @@ impl bugsee::transport::HttpClient for Answers {
     ) -> Result<bugsee::transport::FileUpload, String> {
         let status = self.0;
         Ok(bugsee::transport::FileUpload::Done(
-            bugsee::transport::HttpResponse {
-                status,
-                body: Vec::new(),
-            },
+            bugsee::transport::HttpResponse::new(status, Vec::new()),
         ))
     }
 }
@@ -528,6 +525,28 @@ fn a_redirect_that_was_not_followed_does_not_store_the_bundle() {
             "{status}: {result:?}"
         );
     }
+}
+
+#[test]
+fn the_built_in_client_does_not_take_a_redirect_for_an_upload() {
+    let file = std::env::temp_dir().join(format!("{}.zip", bugsee::core::util::random_hex(8)));
+    std::fs::write(&file, b"bundle").unwrap();
+    for status in ["301 Moved", "302 Found", "303 See Other", "307 Temporary"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let answer = format!(
+            "HTTP/1.1 {status}\r\nLocation: {base}/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let handle = serve(listener, 1, move |_| answer.clone().into_bytes());
+        let transport = HttpTransport::new(None);
+        let result = transport.upload_file(&format!("{base}/put"), &file);
+        assert!(
+            matches!(&result, Err(TransportError::Transient(e)) if e.starts_with("http 30")),
+            "{status}: {result:?}"
+        );
+        handle.join().unwrap();
+    }
+    std::fs::remove_file(&file).unwrap();
 }
 
 #[test]

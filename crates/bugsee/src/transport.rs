@@ -21,6 +21,7 @@ pub const DEFAULT_BASE_URL: &str = "https://api.bugsee.com/v2";
 
 /// A request of the report API.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct HttpRequest<'a> {
     pub method: &'a str,
     pub url: &'a str,
@@ -31,9 +32,16 @@ pub struct HttpRequest<'a> {
 
 /// The server's answer, whatever its status.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct HttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn new(status: u16, body: Vec<u8>) -> Self {
+        HttpResponse { status, body }
+    }
 }
 
 /// What became of a file given to [`HttpClient::upload_file`].
@@ -347,6 +355,9 @@ impl UreqClient {
             .timeout_per_write(limit)
             .timeout_recv_response(limit)
             .timeout_recv_body(limit)
+            // Following one would turn the PUT into a GET, whose 200 says nothing about
+            // the bundle; ureq does not send a body twice.
+            .max_redirects(0)
             // The API maps status codes itself, and the body of an error matters.
             .http_status_as_error(false)
             // `ring`, chosen here because ureq's own default is not stable across

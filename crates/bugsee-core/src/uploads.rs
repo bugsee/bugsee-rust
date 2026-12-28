@@ -18,7 +18,7 @@
 //! [`Transport`]: crate::transport::Transport
 //! [`Upload::Started`]: crate::transport::Upload::Started
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -102,6 +102,9 @@ type LenientClaim = Option<Claim>;
 #[derive(Default)]
 pub(crate) struct Uploads {
     waiting: HashMap<PathBuf, Waiting>,
+    /// Reports whose mark is not true any more but cannot be removed (a directory that
+    /// is read-only).
+    stale_marks: HashSet<PathBuf>,
 }
 
 struct Waiting {
@@ -129,7 +132,16 @@ pub(crate) struct InProgress(Option<Option<Vec<String>>>);
 impl Uploads {
     /// The transport has taken `report` over.
     pub(crate) fn started(&mut self, report: &QueuedReport, claim: LenientClaim) {
+        self.stale_marks.remove(&report.bundle);
         self.wait(report, claim, ASK_AGAIN);
+    }
+
+    /// `report` is not being uploaded any more.
+    pub(crate) fn clear_mark(&mut self, report: &QueuedReport) {
+        queue::clear_uploading(report);
+        if queue::is_uploading(report) {
+            self.stale_marks.insert(report.bundle.clone());
+        }
     }
 
     fn wait(&mut self, report: &QueuedReport, claim: LenientClaim, time: Duration) {
@@ -156,7 +168,10 @@ impl Uploads {
                 (waiting.and_then(|w| w.claim), true)
             }
             None => match queue::try_claim_lenient(report) {
-                Some(claim) => (claim, queue::is_uploading(report)),
+                Some(claim) => {
+                    let stale = self.stale_marks.contains(&report.bundle);
+                    (claim, queue::is_uploading(report) && !stale)
+                }
                 None => return Next::Taken,
             },
         };
@@ -183,6 +198,11 @@ impl Uploads {
         match in_progress.0.as_ref().and_then(Option::as_ref) {
             None => self.wait(report, claim, ASK_AGAIN_UNKNOWN),
             Some(names) if names.contains(&name) => self.wait(report, claim, ASK_AGAIN),
+            // The process that sent it itself died in the middle.
+            Some(_) if !queue::is_upload_started(report) => {
+                self.clear_mark(report);
+                return Next::Send(claim);
+            }
             // An attempt like any other, or a host that loses every upload would be
             // given the bundle for ever.
             Some(_) => {
@@ -201,5 +221,6 @@ impl Uploads {
     /// Forget the reports whose files are gone.
     pub(crate) fn forget_lost(&mut self) {
         self.waiting.retain(|bundle, _| Path::exists(bundle));
+        self.stale_marks.retain(|bundle| Path::exists(bundle));
     }
 }

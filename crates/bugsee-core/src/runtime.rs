@@ -349,6 +349,9 @@ struct Shared {
     /// once, so the stop is acknowledged inside its bound (and the session can
     /// end cleanly) instead of waiting out the flush's whole deadline.
     stopping: AtomicBool,
+    /// Set when the stop has given up waiting for the uploader: it takes on no more
+    /// reports from the disk, where they are safe.
+    abandoned: AtomicBool,
     /// Reports that could not be queued on disk, delivered from memory. An entry
     /// stays here until its delivery is settled, so the length is the real backlog.
     mem_queue: ForkLock<Vec<MemReport>>,
@@ -805,6 +808,7 @@ impl Recorder {
             reports_in_flight: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
             mem_queue: ForkLock::new(Vec::new()),
             next_mem_id: AtomicU64::new(0),
             mem_blacklist: ForkLock::new(BTreeSet::new()),
@@ -1358,6 +1362,9 @@ impl Drop for Recorder {
         let (utx, urx) = channel();
         let uploader_acked = self.upload_tx.send(UploadMsg::Stop(utx)).is_ok()
             && urx.recv_timeout(Duration::from_secs(2)).is_ok();
+        self.shared
+            .abandoned
+            .store(!uploader_acked, Ordering::SeqCst);
         if let Some(handle) = self.uploader.take() {
             if uploader_acked {
                 let _ = handle.join();
@@ -3280,11 +3287,11 @@ fn drain_disk(
     let mut attempted = false;
     let mut in_progress = InProgress::default();
     for report in pending_reports(shared, data_dir) {
-        // A stop does not wait for a slow pass: what is queued stays queued.
-        if shared.stopping.load(Ordering::SeqCst) {
+        // A stop lets the pass go on for as long as it waits, and no longer.
+        if shared.abandoned.load(Ordering::SeqCst) {
             break;
         }
-        let delivery = Delivery {
+        let mut delivery = Delivery {
             shared,
             data_dir,
             backoff_base,
@@ -3297,7 +3304,8 @@ fn drain_disk(
         };
         let mut turn = delivery.claim(uploads, &mut in_progress);
         if matches!(turn, Turn::Failed | Turn::Refused) {
-            // It may be due again already.
+            // It may be due again already. One pass costs one attempt.
+            delivery.count_failure = false;
             turn = delivery.claim(uploads, &mut in_progress);
         }
         let Turn::Send(claim) = turn else {
@@ -3370,9 +3378,16 @@ impl Delivery<'_> {
                 // One that arrived keeps the mark until its files go: without the mark, the
                 // next launch would send it again and not even ask.
                 if outcome.is_err() {
-                    queue::clear_uploading(self.report);
+                    uploads.clear_mark(self.report);
                 }
                 let mut link = queue::link(self.report);
+                // A kept URL that is refused in any way gets a new one, as in `deliver`.
+                let outcome = match outcome {
+                    Err(TransportError::Permanent(_)) if !new_link => {
+                        Err(TransportError::LinkExpired)
+                    }
+                    outcome => outcome,
+                };
                 let outcome = link.judge(outcome);
                 let refused = matches!(outcome, Err(TransportError::LinkExpired));
                 let request_json = queue::load(self.report).map(|(request_json, ..)| request_json);
@@ -3445,7 +3460,7 @@ impl Delivery<'_> {
         // The answer counts, not what the transport may have posted besides.
         crate::uploads::forget(&name);
         if result.is_err() {
-            queue::clear_uploading(report);
+            uploads.clear_mark(report);
         }
         self.settle(result.map(|_| ()), link, &request_json, retry);
         sent

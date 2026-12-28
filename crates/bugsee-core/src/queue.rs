@@ -12,7 +12,7 @@
 //! collapsed into it, a `.repeats` sidecar (one byte per collapsed copy). The uploader drains this directory
 //! with retry caps; a fresh launch resumes it (DESIGN.md §10). Once the server has an issue for
 //! the report there are an `.endpoint` and an `.issue` sidecar ([`IssueLink`]), and while somebody else
-//! uploads the bundle an empty `.uploading` one ([`crate::uploads`]).
+//! uploads the bundle an `.uploading` one ([`crate::uploads`]).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -308,12 +308,22 @@ pub fn link(report: &QueuedReport) -> IssueLink {
     }
 }
 
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+/// Replace the sidecar at `path` in one step, so that neither a crash nor a full disk
+/// loses what it had, with a file that only the owner can read.
+fn replace_private(report: &QueuedReport, path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = sibling(&report.bundle, "tmp");
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    std::io::Write::write_all(&mut options.open(path)?, text.as_bytes())
+    let written = options
+        .open(&tmp)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Keep `link` for the next attempt. `.endpoint` is the bare URL, or absent, as SDK
@@ -328,7 +338,7 @@ pub fn set_link(report: &QueuedReport, link: &IssueLink) {
     let keep = |path: PathBuf, text: &str| {
         let _ = match text.trim() {
             "" => std::fs::remove_file(path),
-            _ => write_private(&path, text),
+            _ => replace_private(report, &path, text),
         };
     };
     keep(report.issue_path(), &ids);
