@@ -1,0 +1,592 @@
+//
+//  lifecycle.rs
+//  bugsee
+//
+//  Copyright © 2026 Bugsee. All rights reserved.
+//
+
+//! The lifecycle state of the facade: one word that says where the SDK is, and
+//! the rules for moving it.
+//!
+//! The slots that hold the resources (the recorder, the early session, the native
+//! handler) stay where they are, in `api.rs`; this module decides who may change
+//! them and when. Every transition is claimed here first, under one small lock
+//! that is never held while another lock is taken or while any work is done, and
+//! the thread that claimed it does the work and then publishes the end state:
+//!
+//! ```text
+//!   STOPPED --start_early--> LAUNCHING --> EARLY --launch--> LAUNCHING --> LAUNCHED
+//!   STOPPED ------------launch-----------^                       ENDED --launch--^
+//!   LAUNCHED, EARLY --shutdown--> STOPPING --> ENDED      (capture stays armed)
+//!   LAUNCHED, EARLY, ENDED --stop--> STOPPING --> STOPPED (the call that disarms)
+//! ```
+//!
+//! A launch or an early start that overlaps another is told so: it waits for the one
+//! in progress (bounded), then goes by what that one left. A stop that arrives while
+//! a launch is in progress is noted and acted on by the launch itself, at its
+//! `LAUNCHING` to `LAUNCHED` transition.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use bugsee_core::fork::ForkMutex;
+
+/// Where the SDK is, as [`Bugsee::state`](crate::Bugsee::state) reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LifecycleState {
+    /// Nothing is armed or running.
+    Stopped,
+    /// A launch or an early start is in progress on some thread.
+    Launching,
+    /// The SDK is running.
+    Launched,
+    /// A stop or a shutdown is in progress on some thread.
+    Stopping,
+    /// [`Bugsee::start_early`](crate::Bugsee::start_early) armed crash capture and no
+    /// launch has followed.
+    Early,
+    /// [`Bugsee::shutdown`](crate::Bugsee::shutdown) (or one of the SDK's own exit
+    /// hooks) ended the session cleanly. Nothing runs, but the crash handlers stay
+    /// armed until the process is gone or [`Bugsee::stop`](crate::Bugsee::stop)
+    /// disarms them.
+    Ended,
+}
+
+/// Why a launch or an early start was refused. Carried inside the [`io::Error`]
+/// those calls return: see [`LifecycleError::of`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LifecycleError {
+    /// The SDK is launched already. Nothing was changed and the options of this
+    /// call were not applied: whoever launched it owns its end.
+    AlreadyLaunched,
+    /// The call cannot be honoured in the state the SDK is in or went through
+    /// meanwhile: a stop is in progress, a launch it waited for failed or was
+    /// stopped, or the wait for it ran out. Nothing was changed; the caller may try
+    /// again.
+    InvalidState,
+}
+
+impl LifecycleError {
+    /// The refusal an error from [`Bugsee::launch_with`](crate::Bugsee::launch_with)
+    /// or [`Bugsee::start_early`](crate::Bugsee::start_early) carries, if it is one.
+    pub fn of(error: &io::Error) -> Option<LifecycleError> {
+        error.get_ref()?.downcast_ref::<LifecycleError>().copied()
+    }
+
+    pub(crate) fn into_io(self) -> io::Error {
+        let kind = match self {
+            LifecycleError::AlreadyLaunched => io::ErrorKind::AlreadyExists,
+            LifecycleError::InvalidState => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, self)
+    }
+}
+
+impl fmt::Display for LifecycleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            LifecycleError::AlreadyLaunched => {
+                "the SDK is already launched; the options of this call were not applied"
+            }
+            LifecycleError::InvalidState => {
+                "the SDK is changing state (a stop or another launch); nothing was changed"
+            }
+        })
+    }
+}
+
+impl std::error::Error for LifecycleError {}
+
+/// How a launch or an early start ended, for the others waiting behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// It reached `LAUNCHED`.
+    Launched,
+    /// It reached `EARLY`.
+    Early,
+    /// It failed (the state was put back as it was).
+    Failed,
+    /// A stop was noted and acted on: the SDK is `STOPPED`.
+    Stopped,
+}
+
+/// How long a call waits for a launch or an early start on another thread, or for
+/// a stop in progress, before it gives up: the SDK's own time on a stalled disk.
+const LAUNCH_WAIT: Duration = Duration::from_secs(10);
+const STOP_WAIT: Duration = Duration::from_secs(30);
+/// Replaces both bounds when nonzero (milliseconds), for tests.
+static WAIT_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn bound(default: Duration) -> Duration {
+    match WAIT_OVERRIDE_MS.load(Ordering::Relaxed) {
+        0 => default,
+        ms => Duration::from_millis(ms),
+    }
+}
+
+/// How many finished launches are remembered for those waiting on one.
+const OUTCOMES_KEPT: usize = 64;
+
+struct Life {
+    state: LifecycleState,
+    /// The number of the latest launch or early start begun.
+    seq: u64,
+    /// The number of the launch (or early start) whose session is current.
+    session: u64,
+    /// A stop arrived while the launch in progress was `LAUNCHING`.
+    stop_noted: bool,
+    /// What a `STOPPING` is going to: `Ended` or `Stopped`.
+    stopping_to: LifecycleState,
+    outcomes: VecDeque<(u64, Outcome)>,
+}
+
+impl Life {
+    fn new() -> Life {
+        Life {
+            state: LifecycleState::Stopped,
+            seq: 0,
+            session: 0,
+            stop_noted: false,
+            stopping_to: LifecycleState::Stopped,
+            outcomes: VecDeque::new(),
+        }
+    }
+
+    fn record(&mut self, seq: u64, outcome: Outcome) {
+        if self.outcomes.len() >= OUTCOMES_KEPT {
+            self.outcomes.pop_front();
+        }
+        self.outcomes.push_back((seq, outcome));
+    }
+
+    fn outcome_of(&self, seq: u64) -> Option<Outcome> {
+        self.outcomes
+            .iter()
+            .rev()
+            .find(|(s, _)| *s == seq)
+            .map(|(_, o)| *o)
+    }
+}
+
+// A leaf in the fork lock order: held for a few assignments, never while another
+// lock is taken or work is done (the lock of the early slot may be held when this one
+// is taken, never the other way round).
+static LIFE: ForkMutex<Life> = ForkMutex::new(Life::new);
+
+pub(crate) fn register() {
+    LIFE.ensure_registered();
+}
+
+pub(crate) fn state() -> LifecycleState {
+    LIFE.lock().state
+}
+
+/// The wait for another thread's work: sleeps a millisecond at a time and gives up
+/// at the bound. The lock has no condition variable (fork protocol), and waits here
+/// are for rare overlaps and last as long as the SDK's own bounded work.
+fn wait_until<T>(limit: Duration, mut check: impl FnMut(&mut Life) -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(found) = check(&mut LIFE.lock()) {
+            return Some(found);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A launch or an early start that has claimed the transition out of
+/// `STOPPED`, `EARLY` or `ENDED`. The state is `LAUNCHING` until the ticket
+/// reaches its target or is finished; a ticket dropped otherwise (a panic) puts the
+/// state back as it was.
+pub(crate) struct Ticket {
+    seq: u64,
+    from: LifecycleState,
+    /// `Early` for an early start, `Launched` for a launch.
+    target: LifecycleState,
+    done: bool,
+}
+
+impl Ticket {
+    /// Whether a stop was noted since the ticket began.
+    pub(crate) fn stop_noted(&self) -> bool {
+        LIFE.lock().stop_noted
+    }
+
+    /// The `LAUNCHING` to `LAUNCHED` (or `EARLY`) transition. Returns `false`, and
+    /// changes nothing, when a stop was noted: the caller undoes what it did and
+    /// finishes with [`Ticket::finish`].
+    pub(crate) fn reach(&mut self) -> bool {
+        let mut life = LIFE.lock();
+        if life.stop_noted {
+            return false;
+        }
+        life.state = self.target;
+        life.session = self.seq;
+        let outcome = if self.target == LifecycleState::Early {
+            Outcome::Early
+        } else {
+            Outcome::Launched
+        };
+        life.record(self.seq, outcome);
+        self.done = true;
+        true
+    }
+
+    /// Whether the session this ticket began is still the current one (no stop
+    /// ended it since).
+    pub(crate) fn still_current(&self) -> bool {
+        let life = LIFE.lock();
+        life.state == self.target && life.session == self.seq
+    }
+
+    /// Leave `LAUNCHING` for `state`: the end of a launch that failed or was stopped.
+    pub(crate) fn finish(&mut self, state: LifecycleState, stopped: bool) {
+        let mut life = LIFE.lock();
+        life.state = state;
+        life.stop_noted = false;
+        life.record(
+            self.seq,
+            if stopped {
+                Outcome::Stopped
+            } else {
+                Outcome::Failed
+            },
+        );
+        self.done = true;
+    }
+
+    /// The state a failed launch leaves: what it found, except that an early start
+    /// that is no longer armed is `STOPPED`.
+    pub(crate) fn restored(&self, early_armed: bool) -> LifecycleState {
+        match self.from {
+            LifecycleState::Early if early_armed => LifecycleState::Early,
+            LifecycleState::Ended => LifecycleState::Ended,
+            _ => LifecycleState::Stopped,
+        }
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if !self.done {
+            let state = self.restored(crate::api::early_is_armed());
+            self.finish(state, false);
+        }
+    }
+}
+
+enum Claim {
+    Go(Ticket),
+    Refused(LifecycleError),
+    /// An early start that finds the SDK running or armed already.
+    Noop,
+    /// Another thread's launch was in progress: its number, to wait on.
+    Wait(u64),
+}
+
+fn claim(early_start: bool) -> Claim {
+    let mut life = LIFE.lock();
+    match life.state {
+        LifecycleState::Launched | LifecycleState::Early | LifecycleState::Ended if early_start => {
+            Claim::Noop
+        }
+        LifecycleState::Launched => Claim::Refused(LifecycleError::AlreadyLaunched),
+        LifecycleState::Stopping => Claim::Refused(LifecycleError::InvalidState),
+        LifecycleState::Launching => Claim::Wait(life.seq),
+        from @ (LifecycleState::Stopped | LifecycleState::Early | LifecycleState::Ended) => {
+            life.seq += 1;
+            life.stop_noted = false;
+            life.state = LifecycleState::Launching;
+            Claim::Go(Ticket {
+                seq: life.seq,
+                from,
+                target: if early_start {
+                    LifecycleState::Early
+                } else {
+                    LifecycleState::Launched
+                },
+                done: false,
+            })
+        }
+    }
+}
+
+/// Claim the transition for a launch. `Err` is the refusal to return to the caller.
+pub(crate) fn begin_launch() -> Result<Ticket, LifecycleError> {
+    begin(false).map(|t| t.expect("a launch is never a no-op"))
+}
+
+/// Claim the transition for an early start; `Ok(None)` is its `NOOP`.
+pub(crate) fn begin_early() -> Result<Option<Ticket>, LifecycleError> {
+    begin(true)
+}
+
+fn begin(early_start: bool) -> Result<Option<Ticket>, LifecycleError> {
+    loop {
+        match claim(early_start) {
+            Claim::Go(ticket) => {
+                testing::pause(testing::Where::Launching);
+                return Ok(Some(ticket));
+            }
+            Claim::Refused(e) => return Err(e),
+            Claim::Noop => return Ok(None),
+            Claim::Wait(seq) => {
+                // Read the outcome of the launch waited on, never the state value:
+                // a third thread may have begun another since.
+                let outcome = wait_until(bound(LAUNCH_WAIT), |life| life.outcome_of(seq));
+                match (outcome, early_start) {
+                    // Whoever waits goes by what the launch left.
+                    (Some(Outcome::Launched), false) => {
+                        return Err(LifecycleError::AlreadyLaunched)
+                    }
+                    (Some(Outcome::Launched | Outcome::Early), true) => return Ok(None),
+                    (Some(Outcome::Early), false) => continue,
+                    (Some(Outcome::Failed), true) => continue,
+                    (Some(Outcome::Failed | Outcome::Stopped), false)
+                    | (Some(Outcome::Stopped), true)
+                    | (None, _) => return Err(LifecycleError::InvalidState),
+                }
+            }
+        }
+    }
+}
+
+/// What a stop found.
+pub(crate) enum StopStart {
+    /// Nothing for this call to do (or it was left to another thread).
+    Done,
+    /// The state is now `STOPPING`: the caller disarms and ends with
+    /// [`finish_stop`].
+    Teardown,
+}
+
+/// The first half of a stop.
+pub(crate) fn begin_stop() -> StopStart {
+    let mut life = LIFE.lock();
+    match life.state {
+        LifecycleState::Stopped => StopStart::Done,
+        LifecycleState::Launching => {
+            // The launch acts on it at its transition, before its first callback.
+            life.stop_noted = true;
+            StopStart::Done
+        }
+        LifecycleState::Stopping => {
+            // A shutdown in progress becomes a stop: the call that disarms always
+            // disarms.
+            life.stopping_to = LifecycleState::Stopped;
+            drop(life);
+            wait_until(bound(STOP_WAIT), |life| {
+                (life.state != LifecycleState::Stopping).then_some(())
+            });
+            StopStart::Done
+        }
+        LifecycleState::Launched | LifecycleState::Early | LifecycleState::Ended => {
+            life.state = LifecycleState::Stopping;
+            life.stopping_to = LifecycleState::Stopped;
+            drop(life);
+            testing::pause(testing::Where::Stopping);
+            StopStart::Teardown
+        }
+    }
+}
+
+/// Claim a stop of an early start that no launch has taken over: `STOPPING`
+/// towards `STOPPED`, only from `EARLY`. Called with the early slot locked.
+pub(crate) fn begin_stop_early() -> bool {
+    let mut life = LIFE.lock();
+    if life.state != LifecycleState::Early {
+        return false;
+    }
+    life.state = LifecycleState::Stopping;
+    life.stopping_to = LifecycleState::Stopped;
+    true
+}
+
+/// The end of a stop (or the disarming half of a shutdown that became one).
+pub(crate) fn finish_stop() {
+    LIFE.lock().state = LifecycleState::Stopped;
+}
+
+/// The state a shutdown has to deal with once the transitions around it are over:
+/// waits for a launch or a stop in progress.
+pub(crate) fn settle_for_end() -> LifecycleState {
+    let seen = wait_until(bound(LAUNCH_WAIT), |life| match life.state {
+        LifecycleState::Launching | LifecycleState::Stopping => None,
+        state => Some(state),
+    });
+    // Not over by the bound: nothing is changed.
+    seen.unwrap_or_else(state)
+}
+
+/// Claim the end of a launched or early session: `STOPPING` towards `ENDED`.
+/// `None` if the state is no longer one that can end.
+pub(crate) fn begin_end() -> Option<LifecycleState> {
+    let mut life = LIFE.lock();
+    match life.state {
+        from @ (LifecycleState::Launched | LifecycleState::Early) => {
+            life.state = LifecycleState::Stopping;
+            life.stopping_to = LifecycleState::Ended;
+            drop(life);
+            testing::pause(testing::Where::Stopping);
+            Some(from)
+        }
+        _ => None,
+    }
+}
+
+/// The end of a shutdown: `ENDED`, unless a stop changed its target meanwhile, in
+/// which case the handlers it left armed are taken out by `disarm` first and the
+/// state is `STOPPED`.
+pub(crate) fn finish_end(disarm: impl FnOnce()) {
+    let become_stop = LIFE.lock().stopping_to == LifecycleState::Stopped;
+    if become_stop {
+        disarm();
+    }
+    let mut life = LIFE.lock();
+    life.state = if become_stop {
+        LifecycleState::Stopped
+    } else {
+        LifecycleState::Ended
+    };
+}
+
+/// An exit hook ended the session: record it where the lock is free (the process is
+/// ending; a held lock is left, as the hooks leave an exit abnormal then).
+pub(crate) fn try_mark_ended() {
+    if let Some(mut life) = LIFE.try_lock() {
+        if matches!(life.state, LifecycleState::Launched | LifecycleState::Early) {
+            life.state = LifecycleState::Ended;
+        }
+    }
+}
+
+/// A `fork` child has settled what it inherited: it is `LAUNCHED` if it revived a
+/// recorder and `STOPPED` otherwise (what the parent was doing on other threads
+/// does not exist here).
+pub(crate) fn settle_after_fork(launched: bool) {
+    let mut life = LIFE.lock();
+    life.seq += 1;
+    life.session = life.seq;
+    life.stop_noted = false;
+    life.stopping_to = LifecycleState::Stopped;
+    life.outcomes.clear();
+    life.state = if launched {
+        LifecycleState::Launched
+    } else {
+        LifecycleState::Stopped
+    };
+}
+
+/// Hooks for tests of the state machine: not part of the API.
+#[doc(hidden)]
+pub mod testing {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    /// Where a transition can be held.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Where {
+        /// A launch or an early start, claimed and in `LAUNCHING`, before any work.
+        Launching,
+        /// A stop or shutdown, claimed and in `STOPPING`, before any work.
+        Stopping,
+    }
+
+    struct Gate {
+        at: Where,
+        // (open, number of threads held)
+        state: Mutex<(bool, usize)>,
+        changed: Condvar,
+    }
+
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    static GATE: Mutex<Option<Arc<Gate>>> = Mutex::new(None);
+
+    pub(super) fn pause(at: Where) {
+        if !ARMED.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(gate) = GATE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return;
+        };
+        if gate.at != at {
+            return;
+        }
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.1 += 1;
+        gate.changed.notify_all();
+        while !state.0 {
+            state = gate.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// While it lives, every transition that reaches `at` stops there until it is
+    /// released or dropped. One at a time: tests that use it are serialised.
+    pub struct Hold(Arc<Gate>);
+
+    /// Hold transitions at `at`.
+    pub fn hold(at: Where) -> Hold {
+        let gate = Arc::new(Gate {
+            at,
+            state: Mutex::new((false, 0)),
+            changed: Condvar::new(),
+        });
+        *GATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+        ARMED.store(true, Ordering::SeqCst);
+        Hold(gate)
+    }
+
+    impl Hold {
+        /// Wait until `n` threads are held; `false` if they are not in time.
+        pub fn wait_held(&self, n: usize, limit: Duration) -> bool {
+            let deadline = Instant::now() + limit;
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            while state.1 < n {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                state = self
+                    .0
+                    .changed
+                    .wait_timeout(state, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            true
+        }
+
+        /// Let the held threads go.
+        pub fn release(&self) {
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.0 = true;
+            self.0.changed.notify_all();
+        }
+    }
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            self.release();
+            ARMED.store(false, Ordering::SeqCst);
+            *GATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Make the waits of a launch and of a stop for another thread end after `limit`
+    /// (`None` restores the defaults).
+    pub fn set_wait_bound(limit: Option<Duration>) {
+        WAIT_OVERRIDE_MS.store(
+            limit.map_or(0, |d| d.as_millis().max(1) as u64),
+            Ordering::SeqCst,
+        );
+    }
+}

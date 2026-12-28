@@ -69,8 +69,14 @@ fn launch_with_options_then_shutdown() {
             BugseeStatus::Ok
         );
         assert_eq!(bugsee_launch_with_options(options), BugseeStatus::Ok);
-        // The handle is not consumed: launching again from it works (replacing
-        // the running SDK), and it is freed afterwards.
+        // The handle is not consumed: launching again from it is refused while the
+        // SDK is launched (it used to replace it), works after a stop, and the
+        // handle is freed afterwards.
+        assert_eq!(
+            bugsee_launch_with_options(options),
+            BugseeStatus::AlreadyLaunched
+        );
+        assert_eq!(bugsee_stop(), BugseeStatus::Ok);
         assert_eq!(bugsee_launch_with_options(options), BugseeStatus::Ok);
         bugsee_options_free(options);
     }

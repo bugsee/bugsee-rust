@@ -14,6 +14,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bugsee::core::MockTransport;
 use bugsee::{Bugsee, CrashSignals, LaunchOptions};
@@ -73,17 +74,22 @@ fn the_option_selects_what_the_handler_takes_over() {
     let guard = launch(&dir, CrashSignals::default());
     assert_eq!(taken(&before).len(), 6);
 
-    // A relaunch with a smaller set gives the rest back.
+    // A shutdown ends the session and leaves the handlers armed; the next launch
+    // (from the ended state) replaces the set, and a smaller one gives the rest back.
+    Bugsee::shutdown(Duration::from_secs(1));
+    assert_eq!(taken(&before).len(), 6, "shutdown leaves capture armed");
     let guard2 = launch(&dir, CrashSignals::ILL | CrashSignals::FPE);
     assert_eq!(taken(&before), vec![libc::SIGILL, libc::SIGFPE]);
 
-    // A relaunch to NONE leaves nothing installed.
+    // A launch to NONE leaves nothing installed.
+    Bugsee::shutdown(Duration::from_secs(1));
     let guard3 = launch(&dir, CrashSignals::NONE);
     assert!(taken(&before).is_empty());
 
-    // The older guards go first (any guard's drop shuts the SDK down).
+    // The guards are for sessions that ended; `stop` is what disarms.
+    Bugsee::stop();
     drop((guard, guard2, guard3));
-    assert!(taken(&before).is_empty(), "shutdown restores everything");
+    assert!(taken(&before).is_empty(), "stop restores everything");
 
     // A non-zero value with no supported bit (here 128, the mobile SDKs' numeric
     // default) is every supported kind, never NONE.

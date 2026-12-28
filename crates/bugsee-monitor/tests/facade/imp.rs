@@ -357,9 +357,11 @@ fn run_child(kind: &str) -> ! {
         "relaunch" | "early_then_launch" => {
             let first = monitor_pid;
             let _second_guard = if kind == "relaunch" {
-                // A second launch while the first runs: the first one's handler
-                // and monitor are replaced (on Windows the handler is taken out
-                // just before the install).
+                // A shutdown ends the first session and its monitor and leaves the
+                // handler armed; the launch that follows replaces that handler (on
+                // Windows it is taken out just before the install) and starts a
+                // monitor of its own.
+                Bugsee::shutdown(Duration::from_secs(5));
                 Some(Bugsee::launch_with(child_options(&dir)).expect("relaunch"))
             } else {
                 None

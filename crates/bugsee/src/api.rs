@@ -19,6 +19,7 @@ use std::time::Duration;
 use bugsee_core::errors::{self, Cause};
 use bugsee_core::fork::ForkMutex;
 
+use crate::lifecycle::{self, LifecycleError, LifecycleState};
 use crate::oop::{CrashBackend, CrashBackendStatus};
 use bugsee_core::model::entry::{CaptureEntry, EventEntry, LogEntry, TraceEntry};
 use bugsee_core::model::enums::{LogLevel, LogSource, Severity};
@@ -233,15 +234,35 @@ impl Bugsee {
 
     /// Launch with explicit [`LaunchOptions`].
     ///
+    /// Launching while the SDK is launched is refused: the call returns an error
+    /// that holds [`LifecycleError::AlreadyLaunched`] (see [`LifecycleError::of`]),
+    /// changes nothing and does not apply its options. Whoever's launch succeeded
+    /// owns the end of the session. A stopped SDK, an early start
+    /// ([`Bugsee::start_early`]) and an ended one (after [`Bugsee::shutdown`]) can
+    /// be launched; a launch that overlaps a stop or another launch waits for it
+    /// (a few seconds at most) and then goes by what it left, or fails with
+    /// [`LifecycleError::InvalidState`], having changed nothing. A [`Bugsee::stop`]
+    /// that arrives while the launch is under way is acted on by the launch: the SDK
+    /// is stopped and the launch fails with `InvalidState`.
+    ///
     /// No crash handler is installed before this runs (unless
     /// [`Bugsee::start_early`] armed them), so a crash earlier in the process is
     /// not reported: call it as early as the host allows, ideally the
     /// first statement of `main`. Anything that runs before `main` is not
     /// covered.
-    pub fn launch_with(mut options: LaunchOptions) -> io::Result<LaunchGuard> {
+    pub fn launch_with(options: LaunchOptions) -> io::Result<LaunchGuard> {
         bugsee_core::fork::install_fork_hook();
         register_locks();
         check_fork();
+        let mut ticket = lifecycle::begin_launch().map_err(LifecycleError::into_io)?;
+        let result = Self::launch_run(options, &mut ticket);
+        settle_launch(ticket, result).map(|()| LaunchGuard { _private: () })
+    }
+
+    /// The launch itself, once it holds the transition out of `STOPPED`, `EARLY` or
+    /// `ENDED`. Reaches `LAUNCHED` through the ticket as soon as the recorder is
+    /// published, before it runs any callback.
+    fn launch_run(mut options: LaunchOptions, ticket: &mut lifecycle::Ticket) -> io::Result<()> {
         // Threads the SDK starts below (and later, and in a fork child) prepare
         // themselves for stack-overflow capture; see `Bugsee::prepare_current_thread`.
         // (Settled below, once the launch knows whether a handler is installed; a
@@ -385,13 +406,22 @@ impl Bugsee {
         // it ends; a failed launch also disarms what was armed early, since its
         // session is gone.
         let mut launching = LaunchingGuard::take(&mut config);
-        let recorder = match Recorder::launch(config, transport) {
+        let recorder = match Recorder::launch_adopting(config, transport) {
             Ok(recorder) => recorder,
-            Err(e) => {
-                launching.disarm_early();
+            Err(failure) => {
+                // An early start this launch took over is given back, so a failed
+                // launch leaves it as it was; otherwise its session is gone and the
+                // handlers that wrote into it go too.
+                if let Some(session) = failure.session {
+                    if !launching.give_back(session) {
+                        launching.disarm_early();
+                    }
+                } else {
+                    launching.disarm_early();
+                }
                 // The hook set on entry means nothing without a handler.
                 clear_prepare_hook_if_unhandled();
-                return Err(e);
+                return Err(failure.error);
             }
         };
         // Nothing can be recovered without a disk, so crash markers and panic
@@ -474,6 +504,9 @@ impl Bugsee {
                         ));
                     }
                     Err(e) => {
+                        // What stays installed (Unix) names the session of the
+                        // early start this launch is about to retire.
+                        launching.handlers_stale = true;
                         // An earlier launch's monitor must end before the session
                         // this launch replaces does. Its handler stays where the
                         // install keeps the running one on failure (Unix): it still
@@ -552,7 +585,16 @@ impl Bugsee {
             old
         };
         drop(old);
+        // The new recorder and handlers are in: an early session this launch did
+        // not adopt (another directory) is retired only now, so that nothing had to
+        // go before the launch could no longer fail.
+        launching.retire_old_early();
         PAUSED.store(false, Ordering::SeqCst);
+        // `LAUNCHING` to `LAUNCHED`, before the first callback of the launch. A stop
+        // noted meanwhile is acted on by the caller (`settle_launch`).
+        if !ticket.reach() {
+            return Err(LifecycleError::InvalidState.into_io());
+        }
 
         #[cfg(feature = "panic")]
         {
@@ -577,7 +619,7 @@ impl Bugsee {
             finish_monitor(p);
         }
 
-        Ok(LaunchGuard { _private: () })
+        Ok(())
     }
 
     /// Arm crash capture before [`Bugsee::launch`]: an opt-in early start.
@@ -609,8 +651,13 @@ impl Bugsee {
     ///
     /// Needs a writable data directory (without one there is nowhere to record
     /// the evidence, and this returns an error). Calling it again, after
-    /// `launch`, or while a launch is under way, is a no-op that returns `Ok`;
-    /// only the first call's guard ends the early start.
+    /// `launch`, or after [`Bugsee::shutdown`] (which leaves capture armed), is a
+    /// no-op that returns `Ok`; only the first call's guard ends the early start
+    /// ([`EarlyGuard::owns_early_start`] tells them apart). A call that finds a
+    /// launch or another early start under way on another thread waits for it (a
+    /// few seconds at most) and goes by what it left; one that finds a stop in
+    /// progress, or a stop that arrived during the call itself, returns an error
+    /// that holds [`LifecycleError::InvalidState`], having armed nothing.
     ///
     /// If `launch` never comes, drop the guard (or call [`Bugsee::stop_early`] or
     /// [`Bugsee::stop`]) on every clean exit path, including an early return or
@@ -621,6 +668,21 @@ impl Bugsee {
     /// as it does for a launched SDK that was not stopped. A forked child does
     /// not inherit the early start: it runs uncovered until it starts one itself.
     pub fn start_early(options: &LaunchOptions) -> io::Result<EarlyGuard> {
+        bugsee_core::fork::install_fork_hook();
+        register_locks();
+        check_fork();
+        let Some(mut ticket) = lifecycle::begin_early().map_err(LifecycleError::into_io)? else {
+            return Ok(EarlyGuard { session: None });
+        };
+        let result = Self::start_early_run(options, &mut ticket);
+        settle_early(ticket, result)
+    }
+
+    /// The early start itself, once it holds the transition out of `STOPPED`.
+    fn start_early_run(
+        options: &LaunchOptions,
+        ticket: &mut lifecycle::Ticket,
+    ) -> io::Result<EarlyGuard> {
         bugsee_core::fork::install_fork_hook();
         register_locks();
         // The native install registers a `pthread_atfork` hook on its first use,
@@ -733,6 +795,14 @@ impl Bugsee {
         // Decided for this session (a stale value from an earlier one never
         // applies), under the early lock the exit hook reads the slot under.
         EARLY_EXIT_HOOK.store(options.end_early_at_exit, Ordering::SeqCst);
+        // `LAUNCHING` to `EARLY`, unless a stop was noted meanwhile: then what this
+        // call armed is taken out again and the call is refused.
+        if !ticket.reach() {
+            disarm_early_handlers();
+            clear_prepare_hook_if_unhandled();
+            early.end();
+            return Err(LifecycleError::InvalidState.into_io());
+        }
         *slot = EarlySlot::Armed(early);
         Ok(EarlyGuard {
             session: Some(session),
@@ -771,7 +841,8 @@ impl Bugsee {
         })
     }
 
-    /// Which crash handler the current launch runs, or `None` before `launch`.
+    /// Which crash handler the current launch runs, or `None` while none is armed and
+    /// the SDK is not launched (before `launch`, after [`Bugsee::stop`]).
     ///
     /// Where native capture is on, the in-process handler is installed in every
     /// mode; this says whether a monitor process runs beside it and, when none does,
@@ -782,7 +853,10 @@ impl Bugsee {
     /// child runs in memory.
     pub fn crash_backend() -> Option<CrashBackendStatus> {
         check_fork();
-        RECORDER.lock().as_ref()?;
+        // The handler outlives the session it was installed for after
+        // [`Bugsee::shutdown`] (and an early start has one before any session is
+        // running), so a handler in place is described whatever the state.
+        let launched = RECORDER.lock().is_some();
         #[cfg(feature = "native")]
         {
             let native = NATIVE.lock();
@@ -805,6 +879,9 @@ impl Bugsee {
                     },
                 });
             }
+        }
+        if !launched {
+            return None;
         }
         Some(CrashBackendStatus {
             backend: CrashBackend::NotInstalled,
@@ -837,9 +914,18 @@ impl Bugsee {
     }
 
     /// Stop the SDK: persist everything captured so far, then end the session
-    /// cleanly. Idempotent, and a no-op when nothing is running. Also ends an
-    /// early start ([`Bugsee::start_early`]) that no launch took over. Never
-    /// uploads.
+    /// cleanly **and disarm crash capture**: this is the call that takes the native
+    /// handlers and the panic observer out (the state is [`LifecycleState::Stopped`]
+    /// afterwards). [`Bugsee::shutdown`] ends the session too but leaves them armed.
+    /// Idempotent, and a no-op when nothing is running. Also ends an early start
+    /// ([`Bugsee::start_early`]) that no launch took over, and disarms an ended
+    /// session's handlers. Never uploads.
+    ///
+    /// A stop that arrives while a launch is under way on another thread is noted and
+    /// acted on by that launch, which then fails with
+    /// [`LifecycleError::InvalidState`]; a stop that finds another stop or a
+    /// shutdown in progress waits for it (a shutdown is turned into a stop), then
+    /// returns.
     ///
     /// # The shutdown contract
     ///
@@ -847,7 +933,7 @@ impl Bugsee {
     /// |---|---|---|
     /// | `stop`/`shutdown`, or the launch guard dropped (return from `main`) | Everything captured is persisted; a report not yet uploaded stays in the durable queue | No abnormal-exit report; queued reports are delivered once |
     /// | `exit()` / `process::exit` | As above only with [`LaunchOptions::flush_at_exit`] (on Windows `process::exit` writes the unwritten entries and ends the session without a flush; a report still in flight leaves an abnormal exit: see the option); otherwise whatever the worker had already written | With the option: as above. Without: one abnormal-exit report |
-    /// | `SIGTERM`/`SIGINT` with [`Bugsee::install_termination_flush`] | Flushed (bounded), then a clean stop if the signal would have terminated the process | As the first row. The host's own handler is still called |
+    /// | `SIGTERM`/`SIGINT` with [`Bugsee::install_termination_flush`] | Flushed (bounded), then the session ends cleanly (crash capture stays armed until the process is gone) if the signal would have terminated the process | As the first row. The host's own handler is still called |
     /// | `SIGTERM`/`SIGINT` without the hook, `SIGKILL`, OOM kill, power loss | Records are appended as the worker drains them, so completed records and queued reports survive; the last few in flight may not | One abnormal-exit report, carrying the recovered window |
     /// | Fatal signal, aborting panic, unwinding panic out of `main` | See the crash capture docs | One crash report |
     ///
@@ -873,12 +959,25 @@ impl Bugsee {
     pub fn stop() {
         register_locks();
         check_fork();
+        if let lifecycle::StopStart::Done = lifecycle::begin_stop() {
+            return;
+        }
+        // However the teardown ends, the state leaves `STOPPING`.
+        struct Settle;
+        impl Drop for Settle {
+            fn drop(&mut self) {
+                lifecycle::finish_stop();
+            }
+        }
+        let _settle = Settle;
+        Self::teardown();
+    }
+
+    /// Everything a stop takes down: an early start, the handlers, the recorder.
+    fn teardown() {
         // Everything is decided and taken under the early lock, which a launch
         // also holds while it publishes its recorder, and which a concurrent
-        // `start_early` holds while it arms: a stop sees an early start either
-        // armed or not, and a launch either not yet published (the handlers are
-        // left to it, or the rest of that launch would run uncovered) or
-        // finished.
+        // `start_early` holds while it arms.
         // The recorder is taken out and the locks RELEASED before it is dropped:
         // its Drop joins the worker/uploader threads and must never run while a
         // global lock is held (that would deadlock every concurrent capture call
@@ -921,20 +1020,61 @@ impl Bugsee {
         drop(recorder);
     }
 
-    /// Flush, then stop: the one call to make before a deliberate exit.
+    /// Flush, then end the session: the one call to make before a deliberate exit.
     ///
     /// Waits up to `timeout` for captured work to be persisted and the upload
-    /// queue to drain ([`Bugsee::flush`]), then [`Bugsee::stop`]s, which ends
-    /// the session cleanly whatever the flush returned. Returns the flush
-    /// result: `true` if every report was delivered. `false` is not a loss —
-    /// undelivered reports stay in the durable queue for the next launch (in
-    /// disk mode) — and also covers "not launched". Idempotent. Worst-case time is
+    /// queue to drain ([`Bugsee::flush`]), then ends the session cleanly whatever
+    /// the flush returned: the state is [`LifecycleState::Ended`]. **Crash capture
+    /// stays armed**: the native handlers and the panic observer remain installed
+    /// until the process is gone or [`Bugsee::stop`] disarms them, because the
+    /// process is not over when this returns (exit handlers and destructors still
+    /// run, and a fault in one of them is still the host's crash). The SDK's own exit
+    /// hooks ([`LaunchOptions::flush_at_exit`], [`LaunchOptions::end_early_at_exit`],
+    /// [`Bugsee::install_termination_flush`]) end the session the same way. A host
+    /// that wants its signal handlers back (before it unloads the library, say)
+    /// calls [`Bugsee::stop`] after this, which is the call that disarms; the launch
+    /// guard's `Drop` does so.
+    ///
+    /// For an early start ([`Bugsee::start_early`]) that no launch took over this ends
+    /// its session cleanly and returns `true`. Returns the flush result: `true` if
+    /// every report was delivered. `false` is not a loss — undelivered reports
+    /// stay in the durable queue for the next launch (in disk mode) — and also covers
+    /// "not launched" (stopped, or already ended: nothing changes then). Idempotent.
+    /// A launch or a stop on another thread is waited for first. Worst-case time is
     /// `timeout` plus about 4 s (the two 2 s acknowledgement bounds on `stop`), and
     /// up to about 5 s more while an out-of-process monitor is ended.
     pub fn shutdown(timeout: Duration) -> bool {
-        let flushed = Self::flush(timeout);
-        Self::stop();
+        register_locks();
+        check_fork();
+        // A launch or a stop on another thread is waited for (bounded), then the
+        // call goes by the state it left.
+        let flushed = match lifecycle::settle_for_end() {
+            LifecycleState::Launched => Self::flush(timeout),
+            LifecycleState::Early => true,
+            _ => return false,
+        };
+        if let Some(from) = lifecycle::begin_end() {
+            // However it ends, the state leaves `STOPPING`.
+            struct Settle;
+            impl Drop for Settle {
+                fn drop(&mut self) {
+                    lifecycle::finish_end(disarm_native);
+                }
+            }
+            let _settle = Settle;
+            end_session(from);
+        }
         flushed
+    }
+
+    /// The state of the SDK: see [`LifecycleState`].
+    ///
+    /// Another thread may change it the moment this returns, so it describes the past
+    /// unless the caller is the only one that uses the SDK.
+    pub fn state() -> LifecycleState {
+        register_locks();
+        check_fork();
+        lifecycle::state()
     }
 
     /// Opt in to flushing on `SIGTERM`/`SIGINT` (unix) or console control
@@ -959,7 +1099,7 @@ impl Bugsee {
     ///   handler but not its thread; it terminates by default as usual, and
     ///   calling this again in the child re-arms it there.
     /// - **Windows.** A console control handler that runs [`Bugsee::shutdown`]
-    ///   (flush, then a clean stop) for Ctrl+C, Ctrl+Break, close, logoff and
+    ///   (flush, then end the session cleanly) for Ctrl+C, Ctrl+Break, close, logoff and
     ///   shutdown, then returns `FALSE` so the next handler still runs. Windows
     ///   cannot tell it whether that next handler will end the process, so a
     ///   host that handles Ctrl+C itself and keeps running must register its
@@ -1362,6 +1502,7 @@ fn run_early_exit_hook() {
     };
     if let Some(session) = session {
         session.end_at_exit();
+        lifecycle::try_mark_ended();
     }
 }
 
@@ -1536,6 +1677,7 @@ mod windows_exit {
             if !recorder.has_crash_evidence() {
                 recorder.end_after_threads_terminated();
             }
+            lifecycle::try_mark_ended();
         }
     }
 
@@ -1619,6 +1761,109 @@ mod windows_exit {
     }
 }
 
+/// Whether an early start is armed and no launch has taken it over.
+pub(crate) fn early_is_armed() -> bool {
+    matches!(*EARLY.lock(), EarlySlot::Armed(_))
+}
+
+/// The end of a launch, whatever way it went: leaves `LAUNCHING` for the state the
+/// outcome calls for and tells the caller what to return.
+///
+/// A stop noted while the launch ran is acted on here whether the launch succeeded or
+/// not: everything is taken down, the SDK is `STOPPED` and the answer is `InvalidState`
+/// (a stop that returned is never undone by a launch that overlapped it).
+fn settle_launch(mut ticket: lifecycle::Ticket, result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Ok(()) => {
+            // Stopped meanwhile (by a callback the launch ran, or another thread):
+            // the SDK is not launched, and the caller does not own a session.
+            if ticket.still_current() {
+                Ok(())
+            } else {
+                Err(LifecycleError::InvalidState.into_io())
+            }
+        }
+        Err(e) => {
+            if ticket.stop_noted() {
+                Bugsee::teardown();
+                ticket.finish(LifecycleState::Stopped, true);
+                return Err(LifecycleError::InvalidState.into_io());
+            }
+            let state = ticket.restored(early_is_armed());
+            ticket.finish(state, false);
+            Err(e)
+        }
+    }
+}
+
+/// [`settle_launch`] for an early start.
+fn settle_early(
+    mut ticket: lifecycle::Ticket,
+    result: io::Result<EarlyGuard>,
+) -> io::Result<EarlyGuard> {
+    match result {
+        // Reached `EARLY` (or found the early start in place already).
+        Ok(guard) => Ok(guard),
+        Err(e) => {
+            // Refused already by the transition, or failed with a stop noted: a stop
+            // that returned `OK` is followed by `STOPPED`.
+            if LifecycleError::of(&e).is_some() {
+                ticket.finish(LifecycleState::Stopped, true);
+                Err(e)
+            } else if ticket.stop_noted() {
+                ticket.finish(LifecycleState::Stopped, true);
+                Err(LifecycleError::InvalidState.into_io())
+            } else {
+                ticket.finish(LifecycleState::Stopped, false);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// What a shutdown takes down: the session (an early one or the recorder), and the
+/// monitor, which says goodbye with it. The crash handlers stay.
+fn end_session(_from: LifecycleState) {
+    let (early_session, recorder) = {
+        let mut early = EARLY.lock();
+        let session = match std::mem::replace(&mut *early, EarlySlot::Idle) {
+            EarlySlot::Armed(session) => Some(session),
+            other => {
+                *early = other;
+                None
+            }
+        };
+        let recorder = RECORDER.lock().take();
+        (session, recorder)
+    };
+    // The monitor of the session that ended goes with it, before the recorder: it is
+    // told the session is over. A monitor still starting is not wanted any more.
+    #[cfg(feature = "native")]
+    {
+        let monitor = NATIVE.lock().as_mut().and_then(|armed| {
+            armed.token = 0;
+            armed.reason = Some("the session has ended".to_string());
+            armed.monitor.take()
+        });
+        #[allow(clippy::drop_non_drop)]
+        drop(monitor);
+    }
+    if let Some(session) = early_session {
+        session.end();
+    }
+    drop(recorder);
+}
+
+/// Take the native handler out and the hook that prepares SDK threads for it.
+fn disarm_native() {
+    #[cfg(feature = "native")]
+    {
+        bugsee_core::thread::set_prepare_hook(None);
+        let handler = NATIVE.lock().take();
+        drop(handler);
+    }
+}
+
 /// [`Bugsee::stop_early`], limited to the early session `only` when given: a
 /// guard ends the start it was returned for, not a later one.
 fn stop_early_matching(only: Option<(&std::path::Path, bugsee_core::layout::GenerationId)>) {
@@ -1631,7 +1876,13 @@ fn stop_early_matching(only: Option<(&std::path::Path, bugsee_core::layout::Gene
     if only.is_some_and(|(dir, g)| g != current.generation() || dir != current.data_dir()) {
         return;
     }
+    // `EARLY` is still `EARLY`: a stop that came first has taken the session, and a
+    // launch that came first has changed the state.
+    if !lifecycle::begin_stop_early() {
+        return;
+    }
     let EarlySlot::Armed(early) = std::mem::replace(&mut *slot, EarlySlot::Idle) else {
+        lifecycle::finish_stop();
         return;
     };
     // Still under the early lock: a launch that wants the session waits for it,
@@ -1639,6 +1890,7 @@ fn stop_early_matching(only: Option<(&std::path::Path, bugsee_core::layout::Gene
     disarm_early_handlers();
     clear_prepare_hook_if_unhandled();
     early.end();
+    lifecycle::finish_stop();
 }
 
 /// Register every global lock of the facade with the fork protocol now, not on
@@ -1651,6 +1903,7 @@ fn register_locks() {
     // Locked under RECORDER at publication and under REVIVING at revival.
     REVIVE_INFO.ensure_registered();
     EARLY.ensure_registered();
+    lifecycle::register();
     // Locked by `revive_after_fork` under REVIVING, and under `EARLY`.
     #[cfg(feature = "panic")]
     bugsee_panic::ensure_registered();
@@ -1683,6 +1936,19 @@ fn disarm_early_handlers() {
 struct LaunchingGuard {
     /// Whether this launch has already left the slot's `Launching` count.
     finished: bool,
+    /// The early session this launch took over (same directory): its generation and
+    /// the spelling of its directory, to give it back if the launch fails.
+    adopted: Option<(bugsee_core::layout::GenerationId, std::path::PathBuf)>,
+    /// An early session this launch cannot adopt (another directory, or no
+    /// directory). It stays armed, with its handlers, until the launch can no longer
+    /// fail ([`LaunchingGuard::retire_old_early`]); a launch that fails puts it back.
+    old_early: Option<bugsee_core::early::EarlySession>,
+    /// The new handlers could not be installed, so the ones still in place name the
+    /// session that is being retired.
+    handlers_stale: bool,
+    /// An early start was armed when the launch began: its handlers are the
+    /// launch's to take out if the launch fails without giving the session back.
+    had_early: bool,
 }
 
 impl LaunchingGuard {
@@ -1690,8 +1956,12 @@ impl LaunchingGuard {
     /// mark the launch as running.
     fn take(config: &mut RecorderConfig) -> LaunchingGuard {
         let mut slot = EARLY.lock();
+        let mut adopted = None;
+        let mut old_early = None;
+        let mut had_early = false;
         let next = match std::mem::replace(&mut *slot, EarlySlot::Idle) {
             EarlySlot::Armed(early) => {
+                had_early = true;
                 let key =
                     |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
                 // The same directory: by the spelling given (surviving a `chdir`)
@@ -1702,21 +1972,69 @@ impl LaunchingGuard {
                 if same {
                     // The session lives at the absolute path.
                     config.data_dir = early.data_dir().to_path_buf();
+                    adopted = Some((early.generation(), early.requested_dir().to_path_buf()));
                     config.adopt_session = Some(early.into_session());
-                    1
                 } else {
-                    // Not adoptable (another directory, or memory only): stop
-                    // the handlers writing into it BEFORE it goes, then remove it.
-                    disarm_early_handlers();
-                    early.end_and_remove();
-                    1
+                    // Not adoptable (another directory, or memory only): it and its
+                    // handlers stay until the new session and handlers are in.
+                    old_early = Some(early);
                 }
+                1
             }
             EarlySlot::Launching(n) => n.saturating_add(1),
             EarlySlot::Idle => 1,
         };
         *slot = EarlySlot::Launching(next);
-        LaunchingGuard { finished: false }
+        LaunchingGuard {
+            finished: false,
+            adopted,
+            old_early,
+            handlers_stale: false,
+            had_early,
+        }
+    }
+
+    /// The launch failed after taking the early session it adopted, and the recorder
+    /// handed it back: the early start is as it was, handlers and all. `false` if
+    /// the session is not the one adopted, or its slot was taken meanwhile: it is
+    /// ended then.
+    fn give_back(&mut self, session: bugsee_core::session::Session) -> bool {
+        let Some((generation, requested)) = self.adopted.take() else {
+            session.end();
+            return false;
+        };
+        if session.generation() != generation {
+            session.end();
+            return false;
+        }
+        let mut slot = EARLY.lock();
+        self.finished = true;
+        Self::leave(&mut slot);
+        if matches!(*slot, EarlySlot::Idle) {
+            *slot = EarlySlot::Armed(bugsee_core::early::EarlySession::from_session(
+                session, requested,
+            ));
+            true
+        } else {
+            session.end();
+            false
+        }
+    }
+
+    /// The launch published its recorder and its handlers: end the early session it
+    /// did not adopt. Every handler that names it is gone by now, except where the
+    /// new ones could not be installed.
+    fn retire_old_early(&mut self) {
+        let Some(old) = self.old_early.take() else {
+            return;
+        };
+        #[cfg(feature = "native")]
+        if self.handlers_stale {
+            let handler = NATIVE.lock().take();
+            drop(handler);
+            clear_prepare_hook_if_unhandled();
+        }
+        old.end_and_remove();
     }
 
     /// Leave the `Launching` count, with the slot's lock already held by the
@@ -1740,6 +2058,12 @@ impl LaunchingGuard {
     /// The launch failed after taking the early session: it is gone, so the
     /// handlers that wrote into it must go too.
     fn disarm_early(&self) {
+        // An early session left alone keeps its handlers (it is put back), and
+        // handlers that were not an early start's are not this launch's to take out
+        // (an ended session's stay armed).
+        if self.old_early.is_some() || !self.had_early {
+            return;
+        }
         // Only when this is the one launch in progress, decided and done under
         // the early lock (a launch starting meanwhile waits for it): another
         // launch may already have installed handlers of its own. Handlers are
@@ -1757,7 +2081,17 @@ impl LaunchingGuard {
 impl Drop for LaunchingGuard {
     fn drop(&mut self) {
         if !self.finished {
-            LaunchingGuard::leave(&mut EARLY.lock());
+            let mut slot = EARLY.lock();
+            LaunchingGuard::leave(&mut slot);
+            // A launch that ended before it could retire the early session it left
+            // alone puts it back: the early start is as it was.
+            if let Some(old) = self.old_early.take() {
+                if matches!(*slot, EarlySlot::Idle) {
+                    *slot = EarlySlot::Armed(old);
+                } else {
+                    old.end();
+                }
+            }
         }
     }
 }
@@ -1769,6 +2103,14 @@ pub struct EarlyGuard {
     /// The early session this guard was returned for (its data directory and
     /// generation); `None` for a no-op call.
     session: Option<(std::path::PathBuf, bugsee_core::layout::GenerationId)>,
+}
+
+impl EarlyGuard {
+    /// Whether this call made the early start (and so owns its end), as opposed to
+    /// finding the SDK armed or launched already.
+    pub fn owns_early_start(&self) -> bool {
+        self.session.is_some()
+    }
 }
 
 impl Drop for EarlyGuard {
@@ -1793,6 +2135,13 @@ fn check_fork() {
         return;
     }
     revive_after_fork(epoch);
+}
+
+/// The child has settled what it inherited: its lifecycle state is `LAUNCHED` if it
+/// holds a recorder and `STOPPED` otherwise, and the fork is handled.
+fn mark_fork_handled(epoch: u64, launched: bool) {
+    lifecycle::settle_after_fork(launched);
+    SEEN_FORK_EPOCH.store(epoch, Ordering::SeqCst);
 }
 
 /// Failed revival attempts allowed before the child gives up and runs without the
@@ -1837,13 +2186,15 @@ fn revive_after_fork(epoch: u64) {
                 // `Launching` is the same case: the launch that took the session
                 // does not exist in this child, and the handlers are still wired
                 // to the parent's session.
+                // An ended session is the same case: what it left armed is the
+                // parent's, wired to a session the child does not own.
                 let had_early = match std::mem::replace(&mut *early, EarlySlot::Idle) {
                     EarlySlot::Armed(session) => {
                         session.forget();
                         true
                     }
                     EarlySlot::Launching(_) => true,
-                    EarlySlot::Idle => false,
+                    EarlySlot::Idle => lifecycle::state() == LifecycleState::Ended,
                 };
                 if had_early {
                     // SAFETY: a fork child's first SDK call, every lock free, as in
@@ -1857,7 +2208,7 @@ fn revive_after_fork(epoch: u64) {
                     }
                     #[cfg(feature = "panic")]
                     bugsee_panic::clear_snapshot_path();
-                    SEEN_FORK_EPOCH.store(epoch, Ordering::SeqCst);
+                    mark_fork_handled(epoch, false);
                     return;
                 }
             }
@@ -1866,7 +2217,7 @@ fn revive_after_fork(epoch: u64) {
                 *NATIVE.lock() = old_native;
                 clear_prepare_hook_if_unhandled();
             }
-            SEEN_FORK_EPOCH.store(epoch, Ordering::SeqCst);
+            mark_fork_handled(epoch, false);
             return;
         }
     };
@@ -1893,7 +2244,7 @@ fn revive_after_fork(epoch: u64) {
         // try again; after a few failures stop trying for this child.
         *failures += 1;
         if *failures >= MAX_REVIVE_ATTEMPTS {
-            SEEN_FORK_EPOCH.store(epoch, Ordering::SeqCst);
+            mark_fork_handled(epoch, true);
             *failures = 0;
             // The parent's early-start state is not this child's: leave the slot
             // idle, so an early start here arms instead of reading `Launching`.
@@ -1979,7 +2330,7 @@ fn revive_after_fork(epoch: u64) {
         *slot = Some(recorder);
     }
     *failures = 0;
-    SEEN_FORK_EPOCH.store(epoch, Ordering::SeqCst);
+    mark_fork_handled(epoch, true);
 }
 
 /// Submit a populated deferred report (called by `Report::upload`).
