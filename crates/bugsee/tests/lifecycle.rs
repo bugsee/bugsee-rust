@@ -1038,6 +1038,33 @@ fn a_fork_child_is_launched_if_its_parent_was_and_stopped_otherwise() {
     drop((guard, early));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_launch_guard_in_a_fork_child_still_stops_the_revived_recorder() {
+    let fx = Fixture::new("fork-guard");
+    let guard = Bugsee::launch_with(options(&fx.dir)).unwrap();
+    // SAFETY: the child only calls the SDK and leaves with `_exit`.
+    unsafe {
+        let pid = libc::fork();
+        assert!(pid >= 0);
+        if pid == 0 {
+            let revived = Bugsee::is_launched() && Bugsee::state() == S::Launched;
+            drop(guard);
+            let code = if revived && Bugsee::state() == S::Stopped {
+                0
+            } else {
+                1
+            };
+            libc::_exit(code);
+        }
+        let mut status = 0;
+        assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+    }
+    drop(guard);
+}
+
 #[test]
 fn a_guard_of_an_earlier_session_does_not_end_a_later_one() {
     let fx = Fixture::new("guards");

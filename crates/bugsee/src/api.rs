@@ -212,6 +212,7 @@ impl Drop for LaunchGuard {
     /// does not end a later one.
     fn drop(&mut self) {
         register_locks();
+        check_fork();
         if lifecycle::owns(self.seq) {
             Bugsee::stop();
         }
@@ -247,8 +248,8 @@ impl Bugsee {
     /// changes nothing and does not apply its options. Whoever's launch succeeded
     /// owns the end of the session. A stopped SDK, an early start
     /// ([`Bugsee::start_early`]) and an ended one (after [`Bugsee::shutdown`]) can
-    /// be launched. A launch that finds another launch in progress waits for it (a few
-    /// seconds at most) and then goes by what it left; one that finds a stop in
+    /// be launched. A launch that finds another launch in progress waits for it (up to
+    /// about 10 seconds) and then goes by what it left; one that finds a stop in
     /// progress, or that waited and found the other launch failed or stopped, fails
     /// with [`LifecycleError::InvalidState`], having changed nothing. A [`Bugsee::stop`]
     /// that arrives while the launch is under way is acted on by the launch: the SDK
@@ -661,11 +662,12 @@ impl Bugsee {
     ///
     /// Needs a writable data directory (without one there is nowhere to record
     /// the evidence, and this returns an error). Calling it again, after
-    /// `launch`, or after [`Bugsee::shutdown`] (which leaves capture armed), is a
+    /// `launch`, or after [`Bugsee::shutdown`] (which leaves the handlers installed but
+    /// records nothing; [`Bugsee::stop`] takes them out first), is a
     /// no-op that returns `Ok`; only the first call's guard ends the early start
     /// ([`EarlyGuard::owns_early_start`] tells them apart). A call that finds a
-    /// launch or another early start under way on another thread waits for it (a
-    /// few seconds at most) and goes by what it left; one that finds a stop in
+    /// launch or another early start under way on another thread waits for it (up to
+    /// about 10 seconds) and goes by what it left; one that finds a stop in
     /// progress, or a stop that arrived during the call itself, returns an error
     /// that holds [`LifecycleError::InvalidState`], having armed nothing.
     ///
@@ -937,7 +939,8 @@ impl Bugsee {
     /// [`LifecycleError::InvalidState`] (the stop itself returns at once, before the
     /// launch has taken anything down: a host that is about to unload the library
     /// waits for its launch call to return first); a stop that finds another stop or
-    /// a shutdown in progress waits for it (a shutdown is turned into a stop), then
+    /// a shutdown in progress waits for it (up to about 30 seconds, then gives up
+    /// without stopping; a shutdown is turned into a stop), then
     /// returns.
     ///
     /// # The shutdown contract
@@ -1793,7 +1796,7 @@ fn settle_launch(mut ticket: lifecycle::Ticket, result: io::Result<()>) -> io::R
         Ok(()) => {
             // Stopped meanwhile (by a callback the launch ran, or another thread):
             // the SDK is not launched, and the caller does not own a session.
-            if ticket.still_current() {
+            if lifecycle::owns(ticket.seq()) {
                 Ok(())
             } else {
                 Err(LifecycleError::InvalidState.into_io())
@@ -1814,7 +1817,10 @@ fn settle_launch(mut ticket: lifecycle::Ticket, result: io::Result<()>) -> io::R
 /// acted on instead (everything is taken down, the state is `STOPPED`): a stop that
 /// returned is never undone, whatever else the call was doing.
 pub(crate) fn finish_failed(ticket: &mut lifecycle::Ticket) -> bool {
-    {
+    // A recorder already published (a panic after that point) is this launch's: it
+    // is taken down, not left behind a restored state.
+    let published = RECORDER.lock().is_some();
+    if !published {
         // Under the early lock, which `stop_early_matching` also holds: an owner that
         // lets go of the early start puts it back to `Early` first (and then stops
         // it in the ordinary way), or is seen here.
@@ -1940,8 +1946,15 @@ fn stop_early_matching(only: Option<(&std::path::Path, bugsee_core::layout::Gene
         *EARLY_RELEASED.lock() = Some((current.data_dir().to_path_buf(), current.generation()));
         return;
     }
+    // However this ends (a panic included), the state leaves `STOPPING`.
+    struct Settle;
+    impl Drop for Settle {
+        fn drop(&mut self) {
+            lifecycle::finish_stop();
+        }
+    }
+    let _settle = Settle;
     let EarlySlot::Armed(early) = std::mem::replace(&mut *slot, EarlySlot::Idle) else {
-        lifecycle::finish_stop();
         return;
     };
     // Still under the early lock: a launch that wants the session waits for it,
@@ -1949,7 +1962,6 @@ fn stop_early_matching(only: Option<(&std::path::Path, bugsee_core::layout::Gene
     disarm_early_handlers();
     clear_prepare_hook_if_unhandled();
     early.end();
-    lifecycle::finish_stop();
 }
 
 /// Register every global lock of the facade with the fork protocol now, not on

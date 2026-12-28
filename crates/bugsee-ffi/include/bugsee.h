@@ -718,8 +718,8 @@ size_t bugsee_crash_backend_reason(char *buf, size_t cap);
  replace the running SDK). Whoever's launch returned `OK` owns the end of the
  session; a caller that got `ALREADY_LAUNCHED` stops nothing. A stopped SDK, an
  early start (`bugsee_start_early`) and an ended one (after `bugsee_shutdown`)
- can be launched. A launch that finds another launch in progress waits for it (a
- few seconds at most) and goes by what it left; one that finds a stop in
+ can be launched. A launch that finds another launch in progress waits for it (up
+ to about 10 seconds) and goes by what it left; one that finds a stop in
  progress, or that waited and found the other launch failed or stopped, returns
  `INVALID_STATE` having changed nothing; a `bugsee_stop` that arrives while
  the launch is under way stops the SDK and the launch returns `INVALID_STATE`.

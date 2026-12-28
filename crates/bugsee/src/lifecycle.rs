@@ -95,7 +95,7 @@ impl fmt::Display for LifecycleError {
                 "the SDK is already launched; the options of this call were not applied"
             }
             LifecycleError::InvalidState => {
-                "the SDK is changing state (a stop or another launch); nothing else was changed"
+                "the SDK is changing state (a stop or another launch), or a stop took this launch down"
             }
         })
     }
@@ -188,7 +188,11 @@ pub(crate) fn register() {
 /// Whether the session numbered `seq` is the current one and not stopped.
 pub(crate) fn owns(seq: u64) -> bool {
     let life = LIFE.lock();
-    life.session == seq && matches!(life.state, LifecycleState::Launched | LifecycleState::Ended)
+    life.session == seq
+        && matches!(
+            life.state,
+            LifecycleState::Launched | LifecycleState::Ended | LifecycleState::Stopping
+        )
 }
 
 pub(crate) fn state() -> LifecycleState {
@@ -244,15 +248,8 @@ impl Ticket {
         true
     }
 
-    /// Whether the session this ticket began is still the current one (no stop
-    /// ended it since).
     pub(crate) fn seq(&self) -> u64 {
         self.seq
-    }
-
-    pub(crate) fn still_current(&self) -> bool {
-        let life = LIFE.lock();
-        life.state == self.target && life.session == self.seq
     }
 
     /// Leave `LAUNCHING` for `state`: the end of a launch that failed or was stopped.
@@ -501,7 +498,10 @@ pub(crate) fn try_mark_ended() {
 pub(crate) fn settle_after_fork(launched: bool) {
     let mut life = LIFE.lock();
     life.seq += 1;
-    life.session = life.seq;
+    if !launched {
+        life.session = life.seq;
+    }
+    // (A revived child keeps the session number: the guard it inherited still owns it.)
     life.stop_noted = false;
     life.stopping_to = LifecycleState::Stopped;
     life.outcomes.clear();
