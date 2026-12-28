@@ -132,20 +132,58 @@ pub(crate) const OUR_CRATES: &[&str] = &[
 pub fn is_internal_frame(name: &str) -> bool {
     let name = strip_crate_hashes(name);
     match split_impl(&name) {
-        // `<Self as Trait>::method`. The call trampolines are runtime whoever
-        // the callee is (`<fn() as core::ops::function::FnOnce<()>>::call_once`).
-        // Any other trait impl is hidden only when the SDK or the runtime owns
-        // the type and the trait is not an application's; an application's trait implemented for a
-        // std type (`<std::backtrace::Backtrace as app::Describe>::describe`) is
-        // the application's own code.
+        // `<Self as Trait>::method`. The call trampolines are runtime, unless
+        // they wrap an application type (see `is_call_trampoline`). Any other
+        // trait impl lives in the crate of the type or of the trait, so it is
+        // hidden when the SDK or the runtime owns the type and the trait is not
+        // an application's. An application's trait implemented for a std type
+        // (`<std::backtrace::Backtrace as app::Describe>::describe`) is the
+        // application's own code.
         Some((self_ty, Some(tr))) => {
-            let tr = path_root(tr);
-            tr.starts_with("core::ops::function::")
-                || (is_internal_path(path_root(self_ty)) && is_toolchain_or_sdk_path(tr))
+            let (self_ty, tr) = (path_root(self_ty), path_root(tr));
+            is_call_trampoline(self_ty, tr)
+                || (is_internal_path(self_ty) && is_trait_of_sdk_or_toolchain(tr))
         }
         // `<Type>::method`, an inherent impl.
         Some((self_ty, None)) => is_internal_path(path_root(self_ty)),
-        None => is_internal_path(&name),
+        None => is_internal_path(path_root(&name)),
+    }
+}
+
+/// `<Type as core::ops::function::FnOnce<..>>::call_once` and its siblings,
+/// including `<fn() as ..>`, `<&dyn Fn() as ..>` and `<Box<F> as ..>`. Not when
+/// `Type` is an application path (a closure `app::main::{closure#0}`): with
+/// inlining that shim can be the only frame left that names the application.
+fn is_call_trampoline(self_ty: &str, tr: &str) -> bool {
+    tr.starts_with("core::ops::function::") && !is_application_path(self_ty)
+}
+
+/// A path that starts in a crate which is neither the SDK's nor the toolchain's.
+fn is_application_path(path: &str) -> bool {
+    path.contains("::") && !is_toolchain_or_sdk_path(path)
+}
+
+/// Whether a frame is the toolchain's own (std, core, alloc and compiler shims,
+/// not the SDK's), by the same ownership rules as [`is_internal_frame`]. Used to
+/// tell the SDK's frames from the runtime's.
+pub(crate) fn is_toolchain_frame(name: &str) -> bool {
+    const ROOTS: [&str; 6] = [
+        "std::",
+        "core::",
+        "alloc::",
+        "__rust",
+        "_Unwind_",
+        "rust_begin_",
+    ];
+    let is_root = |p: &str| ROOTS.iter().any(|r| p.starts_with(r));
+    let name = strip_crate_hashes(name);
+    match split_impl(&name) {
+        Some((self_ty, Some(tr))) => {
+            let (self_ty, tr) = (path_root(self_ty), path_root(tr));
+            is_call_trampoline(self_ty, tr) || (is_root(self_ty) && is_toolchain_or_sdk_path(tr))
+        }
+        Some((self_ty, None)) => is_root(path_root(self_ty)),
+        None => is_root(path_root(&name)),
     }
 }
 
@@ -201,6 +239,22 @@ fn is_toolchain_or_sdk_path(root: &str) -> bool {
     OUR_CRATES.contains(&first)
         || first.starts_with("__rustc")
         || matches!(first, "std" | "core" | "alloc" | "backtrace")
+}
+
+/// Traits the SDK's adapters implement for its own types: the toolchain's and
+/// the SDK's, and those of the logging, tracing and HTTP crates it plugs into.
+fn is_trait_of_sdk_or_toolchain(root: &str) -> bool {
+    let first = root.split("::").next().unwrap_or("");
+    is_toolchain_or_sdk_path(root)
+        || matches!(
+            first,
+            "log"
+                | "tracing"
+                | "tracing_core"
+                | "tracing_subscriber"
+                | "reqwest_middleware"
+                | "reqwest"
+        )
 }
 
 /// Whether a path (as `crate::module::item`) is the SDK's or the runtime's.
@@ -412,6 +466,10 @@ pub(crate) mod tests {
             "<fn() as core::ops::function::FnOnce<()>>::call_once",
             "<&dyn core::ops::function::Fn<(), Output = i32> as core::ops::function::FnOnce<()>>::call_once",
             "<&mut bugsee_core::Writer as std::io::Write>::write",
+            "<bugsee_log::BugseeLogger as log::Log>::log",
+            "<bugsee_tracing::BugseeLayer as tracing_subscriber::layer::Layer<S>>::on_event",
+            // Truncated or unbalanced: still the SDK's.
+            "<bugsee_core::Writer",
             "<&bugsee::Foo as bugsee::Trait>::run",
             "<core::panic::unwind_safe::AssertUnwindSafe<F> as core::ops::function::FnOnce<()>>::call_once",
             "<fn() -> i32 as core::ops::function::FnOnce<()>>::call_once",
@@ -452,6 +510,10 @@ pub(crate) mod tests {
             "<alloc::boxed::Box<app::Foo> as app::Run>::run",
             "<bugsee::Options as app::Configure>::apply",
             "<&mut bugsee_core::Writer as app::Sink>::put",
+            // An application closure's call shim can be the only frame left
+            // naming the application when its body is inlined.
+            "<app[1df05a9441ef429]::main::{closure#0} as core[7c9a2465c9c3076e]::ops::function::FnOnce<()>>::call_once",
+            "<app::main::{closure#0} as core::ops::function::FnOnce<()>>::call_once{shim:vtable#0}",
         ] {
             assert!(!is_internal_frame(name), "{name} must stay visible");
         }

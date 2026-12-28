@@ -81,8 +81,7 @@ mod tests {
         let leading = frames.iter().take_while(|f| f.hidden).count();
         assert!(leading >= 3, "leading hidden frames: {leading}: {frames:?}");
         for f in &frames {
-            let member = f.data.member.as_deref().unwrap_or("");
-            assert!(!member.contains("]::"), "crate hash in {member:?}");
+            assert!(!f.trace.contains("]::"), "crate hash in {:?}", f.trace);
         }
     }
 }

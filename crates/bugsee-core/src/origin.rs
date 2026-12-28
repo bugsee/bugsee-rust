@@ -15,7 +15,7 @@
 
 use backtrace::SymbolName;
 
-use crate::model::crash::{is_internal_frame, symbol_display};
+use crate::model::crash::{is_internal_frame, is_toolchain_frame, symbol_display};
 
 /// Longest origin kept; a deeply nested generic can render very long.
 const MAX_ORIGIN_LEN: usize = 256;
@@ -145,20 +145,7 @@ fn is_sdk_frame(sym: &Sym) -> bool {
 
 /// std/core/alloc and compiler shims: internal to the toolchain, not the SDK.
 fn is_std_runtime(name: &str) -> bool {
-    if name.starts_with('<') && name.contains(" as core::ops::function::") {
-        return true;
-    }
-    let root = name.trim_start_matches('<');
-    [
-        "std::",
-        "core::",
-        "alloc::",
-        "__rust",
-        "_Unwind_",
-        "rust_begin_",
-    ]
-    .iter()
-    .any(|p| root.starts_with(p))
+    is_toolchain_frame(name)
 }
 
 /// Whether a source path lies inside one of the SDK crates (`<dir>/src/...`,
@@ -400,6 +387,24 @@ mod tests {
             sym(&long, Some("/a/b.rs"), Some(1)),
         ];
         assert_eq!(origin(&syms).unwrap().len(), MAX_ORIGIN_LEN);
+    }
+
+    #[test]
+    fn std_runtime_follows_who_owns_the_impl() {
+        for n in [
+            "std::rt::lang_start",
+            "<fn() as core::ops::function::FnOnce<()>>::call_once",
+            "<std::thread::Thread as core::fmt::Debug>::fmt",
+        ] {
+            assert!(is_std_runtime(n), "{n}");
+        }
+        for n in [
+            "<std::backtrace::Backtrace as app::Describe>::describe",
+            "<app::Wrapper<<F as core::ops::function::FnOnce<()>>::Output> as app::Run>::run",
+            "<app::main::{closure#0} as core::ops::function::FnOnce<()>>::call_once",
+        ] {
+            assert!(!is_std_runtime(n), "{n}");
+        }
     }
 
     #[test]
