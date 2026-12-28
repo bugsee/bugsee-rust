@@ -144,7 +144,13 @@ pub fn is_internal_frame(name: &str) -> bool {
             is_call_trampoline(self_ty, tr)
                 || (is_internal_path(self_ty)
                     && !is_application_path(look_through_box(self_ty))
-                    && is_trait_of_sdk_or_toolchain(tr))
+                    && is_trait_of_sdk_or_toolchain(tr)
+                    // `<bugsee::Severity as From<app::Level>>`: an application
+                    // may implement a std or SDK trait over its own type
+                    // argument for an SDK type.
+                    && !((is_std_family(tr) || OUR_CRATES.contains(&first_segment(tr)))
+                        && mentions_application(tr)
+                        && !mentions_application(self_ty)))
                 // By the orphan rule an impl of our trait for a type that is not
                 // the application's (`<Result<(), app::E> as bugsee::ResultExt<..>>`)
                 // is in the SDK.
@@ -640,6 +646,8 @@ pub(crate) mod tests {
             "core::ops::function::impls::impl$2::call_mut<tuple$<>,app::main::closure$0>",
             "<alloc::boxed::Box<app::Foo> as bugsee::Trait>::run",
             "<u8 as bugsee::api::ResultExt<app::Value,app::Error>>::capture",
+            "<bugsee::Severity as core::convert::From<app::Level>>::from",
+            "<bugsee::Client as bugsee::Capture<app::Ev>>::capture",
             "<alloc::boxed::Box<app::main::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
             "<core::panic::unwind_safe::AssertUnwindSafe<app::main::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
             "core::ops::function::FnOnce::call_once<core::panic::unwind_safe::AssertUnwindSafe<app::main::closure_env$0>,tuple$<> >",

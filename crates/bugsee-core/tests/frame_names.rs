@@ -117,7 +117,7 @@ fn first_visible_frame_of_a_real_panic_is_the_applications() {
 fn has_legacy_hash(s: &str) -> bool {
     s.match_indices("::h").any(|(i, _)| {
         let rest = &s[i + 3..];
-        rest.len() >= 16 && rest[..16].bytes().all(|b| b.is_ascii_hexdigit())
+        rest.len() >= 16 && rest.bytes().take(16).all(|b| b.is_ascii_hexdigit())
     })
 }
 
