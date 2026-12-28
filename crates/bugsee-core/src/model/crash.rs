@@ -380,8 +380,7 @@ pub fn hide_panic_origin_frames(frames: &mut [Frame]) {
                 // A plain application path (`app::checkout::pay`) is the
                 // application's whatever the line table says: an inlined
                 // library call can leave the library's file on it.
-                && (split_impl(&strip_crate_hashes(name)).is_some()
-                    || !is_application_path(path_root(name))))
+                && !is_application_owned_name(name))
             || (hashbrown_is_std && is_hashbrown_frame(name))
         {
             run.push(i);
@@ -427,6 +426,23 @@ fn hashbrown_sits_under_std_map(frames: &[Frame]) -> bool {
         }
     }
     false
+}
+
+/// A name only the application can have written: a path in its crate, an
+/// inherent method of its type, or an impl of a trait that is not the library's
+/// for its type. An impl of a library trait over an application type
+/// (`Into`, `Index`, a provided method) is not: the library's code can carry
+/// that name, so there the source file decides.
+fn is_application_owned_name(name: &str) -> bool {
+    let name = strip_crate_hashes(name);
+    match split_impl(&name) {
+        None => is_application_path(path_root(&name)),
+        Some((self_ty, None)) => is_application_path(look_through_box(path_root(self_ty))),
+        Some((self_ty, Some(tr))) => {
+            !is_std_family(path_root(tr))
+                && is_application_path(look_through_box(path_root(self_ty)))
+        }
+    }
 }
 
 /// Whether a frame's source file is the standard library's own. Whatever its
@@ -1434,6 +1450,38 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             ["app::checkout::pay", "app::main"]
         );
+    }
+
+    #[test]
+    fn application_names_in_impl_form_are_not_hidden_by_their_source_file() {
+        let lib = "/rustc/0123abcdef0123abcdef0123abcdef0123abcdef/library/core/src/option.rs";
+        for own in [
+            "<app::Grid>::cell",
+            "<app::Grid<u32>>::cell",
+            "<&app::Grid>::cell",
+            "<app::Grid as app::Lookup>::find",
+            "app::Grid::cell",
+        ] {
+            let mut frames = vec![
+                frame("core::option::unwrap_failed", false, Some(lib)),
+                frame(own, false, Some(lib)),
+                frame("app::main", false, Some("/work/app/src/main.rs")),
+            ];
+            hide_panic_origin_frames(&mut frames);
+            assert_eq!(frames.iter().filter(|f| !f.hidden).count(), 2, "{own}");
+        }
+        // A library trait over an application type: the source decides.
+        let mut frames = vec![
+            frame("core::option::unwrap_failed", false, Some(lib)),
+            frame(
+                "<app::Grid as core::ops::index::Index<usize>>::index",
+                false,
+                Some(lib),
+            ),
+            frame("app::main", false, Some("/work/app/src/main.rs")),
+        ];
+        hide_panic_origin_frames(&mut frames);
+        assert_eq!(frames.iter().filter(|f| !f.hidden).count(), 1);
     }
 
     #[test]
