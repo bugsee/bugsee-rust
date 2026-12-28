@@ -42,6 +42,7 @@ const PATIENT: Duration = Duration::from_secs(120);
 /// How long a helper process that is meant to be ended by the code under test
 /// stays alive on its own. It is well over [`PATIENT`], so that a wait for it to
 /// end can only be satisfied by it being ended, never by it giving up first.
+#[cfg(unix)]
 const HELPER_LIFETIME_SECS: &str = "300";
 const HELPER_LIFETIME: Duration = Duration::from_secs(300);
 
