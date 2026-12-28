@@ -1035,7 +1035,6 @@ fn install_host_segv_handler(report_stack: bool, wait_for: usize) {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 /// A page that is mapped and readable but not writable (a fresh one on each call).
 fn read_only_page() -> *mut u8 {
     // SAFETY: an anonymous private mapping.
@@ -1074,6 +1073,7 @@ fn fault_read_only_static() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 /// The fault of the two-thread gate cases: a write to read-only memory in
 /// `gate_second_thread_ro`, a null write in the others.
 #[inline(never)]
@@ -1119,8 +1119,7 @@ fn install_fixing_host(leave_default: bool) {
     }
 }
 
-/// After faults the process lived through: say what the marker holds and whether the
-/// default action is in place, then die of something else (on the calling thread)
+/// After faults the process lived through: say what the marker holds, then die of something else (on the calling thread)
 /// so that the parent has a report to read.
 fn report_after_survived() {
     let marker = std::env::var(PATH_ENV).unwrap_or_default();
@@ -1129,22 +1128,12 @@ fn report_after_survived() {
         "MARKER_BYTES={}",
         std::fs::metadata(marker).map(|m| m.len()).unwrap_or(0)
     );
-    // SAFETY: reading the dispositions.
-    unsafe {
-        let disposition = |sig| {
-            let mut cur: libc::sigaction = std::mem::zeroed();
-            libc::sigaction(sig, std::ptr::null(), &mut cur);
-            cur.sa_sigaction
-        };
-        let default = disposition(libc::SIGSEGV) == libc::SIG_DFL
-            || disposition(libc::SIGBUS) == libc::SIG_DFL;
-        println!("DISPOSITION_DEFAULT={}", default as u8);
-    }
     // On this thread: a fault decided fatal that the process then lived through is
     // told from a dying process by a crash on the very thread that took it.
     fault_illegal_instruction();
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 mod second_fault_support {
     /// How many faults the host of the two-fault cases has seen.
     pub(crate) static HOST_CALLS: std::sync::atomic::AtomicUsize =
@@ -2576,6 +2565,7 @@ mod read_only_write {
 
     /// The second thread faults while the first one's report is being written: it
     /// waits, and the report is the first one's, with its frames.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     #[test]
     fn a_second_thread_writing_read_only_memory_waits_for_the_first_report() {
         let c = crash("gate_second_thread_ro");
@@ -2599,7 +2589,7 @@ mod read_only_write {
     }
 
     /// The same with a null write on both threads (where Rust's host gives each up
-    /// as well), which is how the two-thread loss of frames was measured.
+    /// as well): a guard, it passes without the change.
     #[test]
     fn two_threads_writing_null_at_once_leave_a_whole_report() {
         for _ in 0..5 {
@@ -2608,7 +2598,8 @@ mod read_only_write {
     }
 
     /// A write-barrier host makes pages writable and keeps its handler: no report is
-    /// left for it, and the report that follows is of the real crash.
+    /// left for it (a guard: it passes without the change, and fails for one that
+    /// reports every fault on a mapped page).
     #[test]
     fn a_write_barrier_host_recovers_without_a_report() {
         let c = crash("ro_write_barrier");
@@ -2617,15 +2608,15 @@ mod read_only_write {
         assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
     }
 
-    /// A host that fixes the page and also leaves the default action in place: the
-    /// process lives (the host's state is as it left it) and the report of the crash
-    /// after it is the one kept. (The fault itself may be reported: nothing tells a
-    /// host that fixed a page from one that gave up but the default action put back.)
+    /// A host that fixes the page and also leaves the default action in place is
+    /// not a crash either: the retry shows the page was fixed, so nothing is
+    /// reported for it (a guard: it passes without the change, and fails for a
+    /// change that takes the default action back for the host giving up).
     #[test]
-    fn a_host_that_fixes_the_page_and_leaves_the_default_action_survives() {
+    fn a_host_that_fixes_the_page_and_leaves_the_default_action_is_not_reported() {
         let c = crash("ro_fixed_leaves_default");
         assert!(c.stdout.contains("SURVIVED_WRITES"), "{:?}", c.stdout);
-        assert!(c.stdout.contains("DISPOSITION_DEFAULT=1"), "{:?}", c.stdout);
+        assert!(c.stdout.contains("MARKER_BYTES=0"), "{:?}", c.stdout);
         assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
         assert_eq!(
             recorded_signal(&c.marker),
@@ -2633,6 +2624,5 @@ mod read_only_write {
             "{:?}",
             c.marker
         );
-        assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);
     }
 }

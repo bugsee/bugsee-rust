@@ -4838,6 +4838,10 @@ mod imp {
         /// readable), which a write-barrier GC does at one PC across many pages —
         /// but never at one address, dozens of times in a row.
         const RETRY_LIMIT: usize = 16;
+        /// ...and when the host put the default action back over a fault that may be
+        /// fixed (see `HostOutcome::RetryGivenUp`): a second identical fault in a row
+        /// is the answer, so there is no reason to wait for more.
+        const GIVEN_UP_LIMIT: usize = 2;
 
         /// The alternate stack we installed (if any), to put the old one back.
         struct AltSave {
@@ -5647,6 +5651,7 @@ mod imp {
             let limit = match outcome {
                 HostOutcome::DidNothing => NOOP_LIMIT,
                 HostOutcome::Retry | HostOutcome::RetryOneShot => RETRY_LIMIT,
+                HostOutcome::RetryGivenUp => GIVEN_UP_LIMIT,
                 _ => {
                     // The host did something: whatever came before is not a loop.
                     let slot = &NOOP[(tid as usize) % NOOP_SLOTS];
@@ -6302,6 +6307,14 @@ mod imp {
             /// As `Retry`, but this call reset a one-shot (`SA_RESETHAND`) host, so
             /// the default really is back for the retry.
             RetryOneShot,
+            /// As `Retry`, but the default action was found back right after the host
+            /// returned (and our handler has gone over it): the host gave the fault up
+            /// (Rust's own handler does, for a write to read-only memory), or it fixed
+            /// the page and left the default, or another thread's host put the default
+            /// back meanwhile. Nothing here tells which, but the retry does: it faults
+            /// the very same way again when the page was not fixed. Judged by that
+            /// (see `GIVEN_UP_LIMIT`), not at once.
+            RetryGivenUp,
             /// Cannot tell (a sent signal, a breakpoint, an unsupported arch).
             Unknown,
         }
@@ -7067,31 +7080,38 @@ mod imp {
             } else {
                 HostOutcome::Unknown
             };
+            // A readable page, the registers as they were, and the default action
+            // found back at once (our handler is over it again): see `RetryGivenUp`.
+            // (`back_early` says as much only for a fault the registers of which are
+            // unchanged and which was not sent: what `Retry` is.)
+            let outcome = if outcome == HostOutcome::Retry && back_early {
+                HostOutcome::RetryGivenUp
+            } else {
+                outcome
+            };
             let did_nothing =
                 is_noop_loop(tid, regs.pc, unsafe { fault_address(info, sig) }, outcome);
             // Judge THIS fault by what its own host did. The disposition is shared
             // by every thread: another thread's host (or `die_of`) may have put the
             // default back while this one's host was fixing its page.
             //
-            // `Retry` (a mapped page, readable before and after, which the host may
-            // have made writable: a write barrier) is judged like the others, by
-            // whether the host gave the fault up: it did when the default action is
-            // back. A write barrier keeps its handler in place, so nothing is back
-            // and the fault is its own; Rust's own handler puts the default back
-            // and returns, and the retry ends the process (issue #255). Only a run
-            // of the very same fault (`did_nothing`) is fatal without that. A
-            // `RetryOneShot` host had the default put back by this call itself,
-            // which says nothing about what it meant, so it is judged the same way
-            // but is not given the early reinstall and the gate below.
+            //
+            // `Retry` (a mapped page the host may have just made writable, a write
+            // barrier) says nothing by itself: the shared default may have been put
+            // back by another thread's host. It is fatal only once the same fault
+            // has repeated (`did_nothing`), or when THIS call reset a one-shot host
+            // (`RetryOneShot`) and the default is indeed back.
             let fatal = did_nothing
                 || match outcome {
-                    HostOutcome::Changed => false,
+                    // (`RetryGivenUp` is fatal only as a repeat: the first time the page
+                    // may have been fixed, and our handler stays over the default
+                    // action for the retry to find if it was not.)
+                    HostOutcome::Changed | HostOutcome::Retry | HostOutcome::RetryGivenUp => false,
                     // (The default action put back, with our handler already over it
                     // again: nothing to ask.)
-                    HostOutcome::DidNothing
-                    | HostOutcome::Retry
-                    | HostOutcome::RetryOneShot
-                    | HostOutcome::Unknown => back_early || unsafe { host_declined(sig, info, uc) },
+                    HostOutcome::DidNothing | HostOutcome::RetryOneShot | HostOutcome::Unknown => {
+                        back_early || unsafe { host_declined(sig, info, uc) }
+                    }
                 };
             if fatal {
                 // The process is about to die of this fault: finish the report.
@@ -7102,12 +7122,13 @@ mod imp {
                 // and until then our handler must be in place again, or a fault on
                 // another thread would end the process under the report (Rust's own
                 // handler does exactly this). The gate holds that thread.
-                // A fault the host may have fixed by a one-shot handler
-                // (`RetryOneShot`), a sent signal and `SIGABRT` (which `abort()` ends
-                // itself) are left as they were.
-                let eligible = !did_nothing
-                    && matches!(outcome, HostOutcome::DidNothing | HostOutcome::Retry)
-                    && sig != libc::SIGABRT;
+                // A fault the host may have fixed (`RetryOneShot`), a sent signal
+                // and `SIGABRT` (which `abort()` ends itself) are left as they were.
+                // A repeated fault the host gave up (`RetryGivenUp`) is the one that
+                // does die of it: the retry meets the default action.
+                let eligible = sig != libc::SIGABRT
+                    && ((!did_nothing && outcome == HostOutcome::DidNothing)
+                        || outcome == HostOutcome::RetryGivenUp);
                 let gated = eligible && gate_close(tid);
                 let back = gated && unsafe { ensure_ours(sig) };
                 if back_early && !back && !gate_held_by_other(tid) {
@@ -7137,7 +7158,9 @@ mod imp {
                     unsafe { die_of(sig, info) };
                 }
             } else {
-                if back_early && !gate_held_by_other(tid) {
+                // (Not for a fault the host gave up but may have fixed: the retry is
+                // what tells, and it must find our handler there.)
+                if back_early && outcome != HostOutcome::RetryGivenUp && !gate_held_by_other(tid) {
                     unsafe { undo_reinstall(sig) };
                 }
                 // Every sink that has a ticket of its own gets its `retract`; the
