@@ -1,0 +1,14 @@
+[package]
+name = "bugsee-capi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "The C interface of the Bugsee SDK (libbugseesdk): header, export list and library."
+# Not published yet. What cargo builds here is an rlib for the Rust tests; the files
+# that ship (the shared library, the static object) are made by scripts/capi-build.sh,
+# which asks cargo for a static archive and links it itself (rustc passes the linker a
+# version script of its own, which a named version node cannot be combined with).
+publish = false

@@ -109,6 +109,7 @@ pub(crate) const OUR_CRATES: &[&str] = &[
     "bugsee_native",
     "bugsee_monitor",
     "bugsee_ffi",
+    "bugsee_capi",
     "bugsee_reqwest",
     "bugsee_tracing",
     "bugsee_log",

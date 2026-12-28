@@ -43,6 +43,10 @@ cargo clippy -p bugsee --all-targets -- -D warnings
 echo "=== clippy: bugsee-ffi (default) and with out-of-process"
 cargo clippy -p bugsee-ffi --all-targets -- -D warnings
 cargo clippy -p bugsee-ffi --features out-of-process --all-targets -- -D warnings
+# The C interface library has no features yet; it is linted and tested on its own so that
+# a feature it gains later is covered from the start.
+echo "=== clippy: bugsee-capi"
+cargo clippy -p bugsee-capi --all-targets -- -D warnings
 
 # Their dev-dependency on `bugsee` has the defaults on and cargo merges it into the
 # normal one under --all-targets, so only the library can be linted without them,
@@ -70,3 +74,5 @@ cargo test -p bugsee
 echo "=== test: bugsee-ffi (default features) and with out-of-process"
 cargo test -p bugsee-ffi --lib
 cargo test -p bugsee-ffi --features out-of-process --lib
+echo "=== test: bugsee-capi"
+cargo test -p bugsee-capi

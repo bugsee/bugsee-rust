@@ -131,6 +131,28 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: scripts/ffi-header.sh check
 
+      # The new C interface (libbugseesdk): the header, the declaration file and the
+      # export list agree with each other and with the Rust definitions, and the
+      # shared library and static object that scripts/capi-build.sh makes export
+      # exactly the list. Linux x86_64 here; the other Linux flavours run in the
+      # `capi` job, macOS through scripts/ci-macos.sh.
+      - name: C interface gate (source, shared library, static object)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          # The checks that compile the header for 32-bit and Windows targets need clang,
+          # which the runner has; they must not be skipped quietly.
+          CAPI_REQUIRE_CROSS: "1"
+        run: scripts/capi-check.sh all
+
+      # The DLL and its import library, with a C program built against them by the
+      # compiler of the runner's Visual Studio.
+      - name: C interface gate (DLL and import library)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          scripts/capi-build.sh
+          scripts/capi-check.sh artifacts
+
   # Feature-gated code is only compiled by the default build above, so a lint or a
   # test that needs a feature (or its absence) would go unnoticed. One Linux job
   # covers the combinations; scripts/check-features.sh holds the list.
@@ -223,6 +245,77 @@ jobs:
             echo "::error::$LIB references proc_get_wakemon_params"; exit 1
           fi
 
+  # The C interface on the other Linux flavours: aarch64, 32-bit x86 (which also runs
+  # the calling-convention probe), musl (in a container, since the runner has no musl
+  # loader) and Android (built and inspected, there is no device to run it on). Each
+  # builds the files with scripts/capi-build.sh and checks them with
+  # scripts/capi-check.sh; the crate has no dependencies, so nothing is cached.
+  capi:
+    name: C interface (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - name: linux i686
+            runner: ubuntu-latest
+            target: i686-unknown-linux-gnu
+          - name: linux musl
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - name: android aarch64
+            runner: ubuntu-latest
+            target: aarch64-linux-android
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install stable toolchain
+        if: matrix.name != 'linux musl'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build and check
+        if: matrix.name == 'linux aarch64'
+        run: |
+          scripts/capi-build.sh --target "${{ matrix.target }}"
+          scripts/capi-check.sh artifacts --target "${{ matrix.target }}"
+
+      # 32-bit: the library, the host program and its calling-convention probe are all
+      # built with -m32; the probe adds -mregparm=3.
+      - name: Build and check (32-bit)
+        if: matrix.name == 'linux i686'
+        env:
+          CC: cc -m32
+          LDFLAGS: -m32
+          CAPI_CFLAGS: -m32
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-multilib
+          scripts/capi-build.sh --target "${{ matrix.target }}"
+          scripts/capi-check.sh artifacts --target "${{ matrix.target }}"
+
+      - name: Build and check (musl, in a container)
+        if: matrix.name == 'linux musl'
+        run: |
+          docker run --rm -v "$PWD":/w -w /w -e CARGO_TARGET_DIR=/tmp/target rust:alpine sh -c '
+            apk add -q bash build-base binutils &&
+            bash scripts/capi-build.sh &&
+            bash scripts/capi-check.sh artifacts'
+
+      # The runner image ships an NDK; its clang links the library and its llvm tools
+      # inspect it.
+      - name: Build and check (Android)
+        if: matrix.name == 'android aarch64'
+        run: |
+          BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC="$BIN/aarch64-linux-android24-clang" NM="$BIN/llvm-nm" OBJCOPY="$BIN/llvm-objcopy" READELF="$BIN/llvm-readelf"
+          scripts/capi-build.sh --target "${{ matrix.target }}"
+          scripts/capi-check.sh artifacts --target "${{ matrix.target }}"
+
   msrv:
     name: build (MSRV 1.89)
     runs-on: ubuntu-latest
@@ -286,8 +379,8 @@ jobs:
           echo "AR_aarch64_linux_android=$BIN/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
 
-      - name: Clippy (core, native, monitor, ffi)
-        run: cargo clippy --target "$TARGET" -p bugsee-evidence -p bugsee-core -p bugsee-native -p bugsee-monitor -p bugsee-ffi --all-targets -- -D warnings
+      - name: Clippy (core, native, monitor, ffi, capi)
+        run: cargo clippy --target "$TARGET" -p bugsee-evidence -p bugsee-core -p bugsee-native -p bugsee-monitor -p bugsee-ffi -p bugsee-capi --all-targets -- -D warnings
 
       # The monitor does not run on Android: with the feature on it must still
       # compile, as the unsupported stub.
@@ -324,8 +417,8 @@ jobs:
         with:
           key: ios-${{ matrix.target }}
 
-      - name: Clippy (core, native, monitor, ffi)
-        run: cargo clippy --target ${{ matrix.target }} -p bugsee-evidence -p bugsee-core -p bugsee-native -p bugsee-monitor -p bugsee-ffi --all-targets -- -D warnings
+      - name: Clippy (core, native, monitor, ffi, capi)
+        run: cargo clippy --target ${{ matrix.target }} -p bugsee-evidence -p bugsee-core -p bugsee-native -p bugsee-monitor -p bugsee-ffi -p bugsee-capi --all-targets -- -D warnings
 
       - name: Check with the out-of-process feature
         run: |

@@ -1,0 +1,17 @@
+# cbindgen is the checker here, not the author: the header is written by hand. The
+# declarations it writes from the Rust definitions are read by a C compiler next to
+# the header (scripts/capi-check.sh), which rejects a function that has two types.
+language = "C"
+usize_is_size_t = true
+documentation = false
+# No includes of its own: the check includes the header first, and the header brings
+# stddef.h and stdint.h (hosted headers such as stdlib.h are not there on every target).
+no_includes = true
+include_guard = "BUGSEE_RUST_CHECK_H"
+
+[export]
+# Functions and the callback types; the handle structs are the header's own.
+item_types = ["functions", "typedefs"]
+
+[parse]
+parse_deps = false

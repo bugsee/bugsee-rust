@@ -3,13 +3,16 @@
 #
 #   scripts/ci-macos.sh                     all sections
 #   scripts/ci-macos.sh --quick             skip release builds, the desktop sample and the feature tests
-#   scripts/ci-macos.sh --section <name>    one section: workspace | private-api | ios | sample
+#   scripts/ci-macos.sh --section <name>    one section: workspace | capi | private-api | ios | sample
 #                                           (repeatable)
 #   scripts/ci-macos.sh --help
 #
 # Mapping (job / step -> section / step below):
 #   ci.yml  test (macos-latest)           -> workspace: fmt, build, test, native-release, clippy, features
 #                                            (the features step mirrors the ubuntu-only `features` job)
+#   (no hosted job)                       -> capi: header, declaration file and export list against the
+#                                            Rust definitions, the dylib and the static object that
+#                                            scripts/capi-build.sh makes, a C smoke test against both
 #   ci.yml  macos-no-private-api          -> private-api: build, imports
 #   ci.yml  ios (both targets)            -> ios: clippy + staticlib build per target
 #   desktop-sample.yml (macos-latest)     -> sample: build, test, clippy
@@ -49,9 +52,9 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-[ ${#sections[@]} -gt 0 ] || sections=(workspace private-api ios sample)
+[ ${#sections[@]} -gt 0 ] || sections=(workspace capi private-api ios sample)
 for s in "${sections[@]}"; do
-  case "$s" in workspace|private-api|ios|sample) ;; *) echo "unknown section: $s" >&2; exit 2 ;; esac
+  case "$s" in workspace|capi|private-api|ios|sample) ;; *) echo "unknown section: $s" >&2; exit 2 ;; esac
 done
 
 if [ "$(uname -s)" != "Darwin" ]; then
@@ -139,6 +142,10 @@ if want sample && [ "$quick" = 0 ]; then
     missing=1
   fi
 fi
+if want capi && ! command -v cbindgen >/dev/null 2>&1; then
+  echo "missing cbindgen; add it with: cargo install cbindgen --version 0.29.4 --locked" >&2
+  missing=1
+fi
 [ "$missing" = 0 ] || { echo "preflight failed: install the items above and re-run" >&2; exit 2; }
 
 # --- workspace: ci.yml `test` job, macOS leg ---------------------------------
@@ -158,6 +165,15 @@ if want workspace; then
   else
     step workspace/features scripts/check-features.sh --lint
   fi
+fi
+
+# --- capi: the gate of the C interface, on macOS (no hosted job runs it) -----------
+# The same two scripts CI runs on Linux and Windows. The files are built into their own
+# directory under the target dir, so nothing else's build output is looked at.
+if want capi; then
+  step capi/source scripts/capi-check.sh source
+  step capi/build scripts/capi-build.sh --out "$CARGO_TARGET_DIR/capi/macos"
+  step capi/artifacts scripts/capi-check.sh artifacts --out "$CARGO_TARGET_DIR/capi/macos"
 fi
 
 # --- private-api: ci.yml `macos-no-private-api` job --------------------------
@@ -193,7 +209,7 @@ fi
 # --- ios: ci.yml `ios` job, both matrix targets ------------------------------
 if want ios; then
   for t in "${ios_targets[@]}"; do
-    step "ios/clippy[$t]" cargo clippy --target "$t" -p bugsee-evidence -p bugsee-core -p bugsee-native -p bugsee-ffi --all-targets -- -D warnings
+    step "ios/clippy[$t]" cargo clippy --target "$t" -p bugsee-evidence -p bugsee-core -p bugsee-native -p bugsee-ffi -p bugsee-capi --all-targets -- -D warnings
     if [ "$quick" = 0 ]; then
       step "ios/staticlib[$t]" cargo build --release --target "$t" -p bugsee-ffi
     else
