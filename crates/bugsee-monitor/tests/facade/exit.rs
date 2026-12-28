@@ -89,7 +89,7 @@ pub fn child_death(kind: &str) -> bool {
             let _ = std::thread::spawn(|| panic!("exit observer test panic")).join();
             std::process::abort()
         }
-        _ => return false,
+        _ => false,
     }
 }
 
