@@ -657,6 +657,7 @@ pub mod testing {
         PANIC_AFTER_SWAP.with(|f| f.set(true));
     }
 
+    #[cfg(feature = "native")]
     pub(crate) fn maybe_panic_after_swap() {
         if PANIC_AFTER_SWAP.with(|f| f.replace(false)) {
             panic!("injected panic after the handler swap");
