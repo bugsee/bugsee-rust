@@ -325,12 +325,18 @@ pub fn hide_panic_origin_frames(frames: &mut [Frame]) {
     };
     let mut run = Vec::new();
     for (i, frame) in frames.iter().enumerate().skip(start) {
-        if frame.hidden {
-            continue;
-        }
         let Some(name) = frame.data.member.as_deref() else {
             return;
         };
+        if frame.hidden {
+            // The runtime's own shims between the helpers (a call trampoline)
+            // are skipped. The SDK's frame means the failing call was the SDK's,
+            // not the application's: leave the stack as it is.
+            if is_toolchain_frame(name) {
+                continue;
+            }
+            return;
+        }
         if is_std_owned_frame(name) {
             run.push(i);
         } else if is_application_frame(name, frame.data.source.as_deref()) {
@@ -347,7 +353,16 @@ pub fn hide_panic_origin_frames(frames: &mut [Frame]) {
 
 /// A Rust frame that belongs to neither the toolchain nor the SDK.
 fn is_application_frame(name: &str, source: Option<&str>) -> bool {
-    let rust_file = source.is_some_and(|f| f.ends_with(".rs"));
+    // A name with no module path still counts when it comes from a Rust file
+    // that is not the toolchain's own (an inlined `unwrap` names its function
+    // only, and its file is under the toolchain's `library` directory).
+    let rust_file = source.is_some_and(|f| {
+        let f = f.replace('\\', "/");
+        f.ends_with(".rs")
+            && !["/library/core/", "/library/alloc/", "/library/std/"]
+                .iter()
+                .any(|d| f.contains(d))
+    });
     (name.contains("::") || rust_file) && !is_std_owned_frame(name) && !is_internal_frame(name)
 }
 
@@ -364,6 +379,7 @@ fn is_std_owned_frame(name: &str) -> bool {
             let (self_ty, tr) = (path_root(self_ty), path_root(tr));
             is_std_family(tr)
                 && !mentions_application(tr)
+                && !is_application_path(look_through_box(self_ty))
                 && (is_primitive_type(self_ty)
                     || (is_std_family(look_through_box(self_ty))
                         && !is_application_path(look_through_box(self_ty))))
@@ -372,16 +388,16 @@ fn is_std_owned_frame(name: &str) -> bool {
             let self_ty = path_root(self_ty);
             is_primitive_type(self_ty) || is_std_family(self_ty)
         }
-        None => is_std_family(path_root(&name)),
+        None => is_std_family(path_root(&name)) && !trampoline_wraps_application(&name),
     }
 }
 
 /// `usize`, `str`, `[T]`, `[T; N]`, `(A, B)`, `fn(..)` and the like: types an
 /// application cannot add inherent methods to.
 fn is_primitive_type(ty: &str) -> bool {
-    const PRIMITIVES: [&str; 17] = [
+    const PRIMITIVES: [&str; 19] = [
         "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
-        "f32", "f64", "bool", "char", "str",
+        "f16", "f32", "f64", "f128", "bool", "char", "str",
     ];
     if ty.starts_with(['[', '(']) || ty.starts_with("fn(") {
         return true;
@@ -982,6 +998,56 @@ pub(crate) mod tests {
             "app::parse",
         ]);
         assert_eq!(visible_after(&stack).len(), 3);
+    }
+
+    #[test]
+    fn call_shims_of_application_code_are_kept() {
+        let top = ["__rustc::rust_begin_unwind", "core::panicking::panic_fmt"];
+        for shim in [
+            "<fn() {app::worker} as core::ops::function::FnOnce<()>>::call_once",
+            "<fn(&str) -> u32 {app::parse_one} as core::ops::function::FnMut<(&str,)>>::call_mut",
+            "<app::main::{closure#0} as core::ops::function::FnOnce<()>>::call_once",
+            "core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >",
+            "core::ops::function::FnMut::call_mut<ref_mut$<app::parse::closure$0>,tuple$<ref$<str$> > >",
+        ] {
+            let mut stack = top.to_vec();
+            stack.extend(["core::option::unwrap_failed", "<core::option::Option<u32>>::unwrap", shim, "app::run"]);
+            assert_eq!(visible_after(&stack), [shim, "app::run"], "{shim}");
+        }
+    }
+
+    #[test]
+    fn a_failing_call_made_by_the_sdk_is_left_as_it_is() {
+        let stack = [
+            "core::panicking::panic_fmt",
+            "core::option::unwrap_failed",
+            "<core::option::Option<u32>>::unwrap",
+            "bugsee_core::capture::emit",
+            "app::main",
+        ];
+        assert_eq!(
+            visible_after(&stack),
+            [
+                "core::option::unwrap_failed",
+                "<core::option::Option<u32>>::unwrap",
+                "app::main"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_toolchain_source_does_not_make_an_unqualified_name_the_applications() {
+        for src in [
+            "/rustc/abc/library/core/src/option.rs",
+            "C:\\rustc\\abc\\library\\alloc\\src\\vec\\mod.rs",
+        ] {
+            let mut frames = vec![
+                frame("unwrap", false, Some(src)),
+                frame("remove", false, Some(src)),
+            ];
+            hide_panic_origin_frames(&mut frames);
+            assert_eq!(frames.iter().filter(|f| !f.hidden).count(), 2, "{src}");
+        }
     }
 
     #[test]
