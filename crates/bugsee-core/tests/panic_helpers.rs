@@ -34,6 +34,7 @@ struct Order(u32);
 /// An application key type and an application iterator.
 #[derive(PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Key(u32);
+#[allow(dead_code)]
 struct Count(u32);
 impl Iterator for Count {
     type Item = u32;
