@@ -354,6 +354,7 @@ fn begin(early_start: bool) -> Result<Option<Ticket>, LifecycleError> {
             Claim::Refused(e) => return Err(e),
             Claim::Noop => return Ok(None),
             Claim::Wait(seq) => {
+                testing::WAITERS.fetch_add(1, Ordering::SeqCst);
                 // Read the outcome of the launch waited on, never the state value:
                 // a third thread may have begun another since.
                 let outcome = wait_until(bound(LAUNCH_WAIT), |life| life.outcome_of(seq));
@@ -387,9 +388,14 @@ pub(crate) enum StopStart {
 }
 
 /// The first half of a stop.
-pub(crate) fn begin_stop() -> StopStart {
+/// [`begin_stop`] for the guard of the session numbered `seq`: decided under the
+/// same lock as the claim, so a session that is not that one is left alone.
+pub(crate) fn begin_stop_of(only: Option<u64>) -> StopStart {
     loop {
         let mut life = LIFE.lock();
+        if only.is_some_and(|seq| life.session != seq) {
+            return StopStart::Done;
+        }
         match life.state {
             LifecycleState::Stopped => return StopStart::Done,
             LifecycleState::Launching => {
@@ -606,6 +612,14 @@ pub mod testing {
             ARMED.store(false, Ordering::SeqCst);
             *GATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
+    }
+
+    /// How many launches have begun to wait for another one, ever.
+    pub static WAITERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// [`WAITERS`], read.
+    pub fn waiters() -> u64 {
+        WAITERS.load(Ordering::SeqCst)
     }
 
     /// Make the waits of a launch and of a stop for another thread end after `limit`

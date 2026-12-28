@@ -1294,8 +1294,9 @@ pub unsafe extern "C" fn bugsee_launch_with_options(options: *const BugseeOption
 /// `bugsee_options_set_end_early_at_exit` to have a clean process exit end it.
 /// Calling it again, or after the launch, is a no-op that returns `OK`. It
 /// returns `INTERNAL_ERROR` when there is no writable data directory or the
-/// session or the handlers cannot be set up. A forked
-/// child does not inherit the early start.
+/// session or the handlers cannot be set up, and `INVALID_STATE` when a stop
+/// is in progress, or a stop arrived during the call (nothing is armed then).
+/// A forked child does not inherit the early start.
 ///
 /// # Safety
 /// `options` must be a live handle from `bugsee_options_new` that no other
@@ -1664,8 +1665,9 @@ pub extern "C" fn bugsee_flush(timeout_ms: u32) -> BugseeStatus {
 /// the session is ended either way), or `NOT_LAUNCHED` (the SDK is stopped or ended
 /// already, and nothing changes; an early start (`bugsee_start_early`) that no launch
 /// took over is stopped here, as before).
-/// Worst-case blocking time is `timeout_ms` plus about 4 seconds, and up to about
-/// 5 seconds more while an out-of-process monitor is ended.
+/// Worst-case blocking time is `timeout_ms` plus about 4 seconds, up to about
+/// 5 seconds more while an out-of-process monitor is ended, and up to about 10
+/// seconds more while a launch or stop on another thread is waited for.
 #[no_mangle]
 pub extern "C" fn bugsee_shutdown(timeout_ms: u32) -> BugseeStatus {
     guarded(|| {

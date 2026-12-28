@@ -397,8 +397,15 @@ fn a_launch_behind_one_that_fails_is_refused_and_may_try_again() {
     let (a, b) = (options(&fx.dir), options(&fx.dir));
     let first = spawn(move || failing_launch(a).map(std::mem::forget));
     assert!(hold.wait_held(1, HELD));
+    let seen = hooks::waiters();
     let second = spawn(move || Bugsee::launch_with(b).map(std::mem::forget));
-    assert!(still_waiting(&second, Duration::from_millis(100)));
+    // Released only once the second launch is waiting for the first.
+    let until = std::time::Instant::now() + HELD;
+    while hooks::waiters() == seen && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(hooks::waiters() > seen, "the second launch is waiting");
+    assert!(still_waiting(&second, Duration::from_millis(50)));
     hold.release();
     let failed = join(first);
     assert!(failed.is_err() && refusal(&failed).is_none());

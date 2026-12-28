@@ -213,9 +213,9 @@ impl Drop for LaunchGuard {
     fn drop(&mut self) {
         register_locks();
         check_fork();
-        if lifecycle::owns(self.seq) {
-            Bugsee::stop();
-        }
+        // Decided with the claim, under one lock: a stop and relaunch by another
+        // thread in between leave the new session alone.
+        Bugsee::stop_of(Some(self.seq));
     }
 }
 
@@ -973,9 +973,14 @@ impl Bugsee {
     /// handler (use [`Bugsee::install_termination_flush`]). In a `fork` child
     /// it acts on that child's own recorder.
     pub fn stop() {
+        Self::stop_of(None);
+    }
+
+    /// [`Bugsee::stop`], limited to the session numbered `only` when given.
+    fn stop_of(only: Option<u64>) {
         register_locks();
         check_fork();
-        if let lifecycle::StopStart::Done = lifecycle::begin_stop() {
+        if let lifecycle::StopStart::Done = lifecycle::begin_stop_of(only) {
             return;
         }
         // However the teardown ends, the state leaves `STOPPING`.
@@ -1839,7 +1844,13 @@ pub(crate) fn finish_failed(ticket: &mut lifecycle::Ticket) -> bool {
             }
         }
         let armed = matches!(*slot, EarlySlot::Armed(_));
-        if ticket.finish_unless_noted(ticket.restored(armed), false) {
+        let state = ticket.restored(armed);
+        if state == LifecycleState::Stopped {
+            // Nothing is left armed behind a `Stopped` (a panic mid-launch can leave
+            // the handler it had set up): `stop` would not look any more.
+            disarm_native();
+        }
+        if ticket.finish_unless_noted(state, false) {
             return false;
         }
     }
