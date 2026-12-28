@@ -199,6 +199,22 @@ static SEEN_FORK_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// The Bugsee SDK facade.
 pub struct Bugsee;
 
+/// What [`Bugsee::shutdown`] did: not part of the API.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    /// The session was ended and everything was delivered.
+    Delivered,
+    /// The session was ended; some reports wait in the durable queue.
+    Undelivered,
+    /// An early start that no launch took over was ended.
+    EarlyEnded,
+    /// Nothing was launched (or a stop got there first): nothing was ended.
+    NothingToEnd,
+    /// A launch or stop on another thread did not finish in time: nothing was changed.
+    Busy,
+}
+
 /// Returned by `launch`; tears the SDK down when dropped, if the session it was
 /// returned for is still the current one.
 pub struct LaunchGuard {
@@ -1069,18 +1085,29 @@ impl Bugsee {
     /// Worst-case time is `timeout` plus about 4 s (the two 2 s acknowledgement bounds on `stop`), and
     /// up to about 5 s more while an out-of-process monitor is ended.
     pub fn shutdown(timeout: Duration) -> bool {
+        matches!(
+            Self::shutdown_outcome(timeout),
+            ShutdownOutcome::Delivered | ShutdownOutcome::EarlyEnded
+        )
+    }
+
+    /// [`Bugsee::shutdown`] with what happened told apart, for the C interface: not
+    /// part of the API.
+    #[doc(hidden)]
+    pub fn shutdown_outcome(timeout: Duration) -> ShutdownOutcome {
         register_locks();
         check_fork();
         // A launch or a stop on another thread is waited for (bounded), then the
         // call goes by the state it left.
-        let flushed = match lifecycle::settle_for_end() {
-            LifecycleState::Launched => Self::flush(timeout),
-            LifecycleState::Early => true,
-            _ => return false,
+        let (flushed, early) = match lifecycle::settle_for_end() {
+            Ok(LifecycleState::Launched) => (Self::flush(timeout), false),
+            Ok(LifecycleState::Early) => (true, true),
+            Ok(_) => return ShutdownOutcome::NothingToEnd,
+            Err(_) => return ShutdownOutcome::Busy,
         };
         let Some(from) = lifecycle::begin_end() else {
             // A stop or a launch got in first: nothing was ended here.
-            return false;
+            return ShutdownOutcome::NothingToEnd;
         };
         {
             // However it ends, the state leaves `STOPPING`.
@@ -1093,7 +1120,11 @@ impl Bugsee {
             let _settle = Settle;
             end_session(from);
         }
-        flushed
+        match (early, flushed) {
+            (true, _) => ShutdownOutcome::EarlyEnded,
+            (false, true) => ShutdownOutcome::Delivered,
+            (false, false) => ShutdownOutcome::Undelivered,
+        }
     }
 
     /// The state of the SDK: see [`LifecycleState`].

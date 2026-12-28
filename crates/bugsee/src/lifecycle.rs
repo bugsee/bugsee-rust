@@ -449,13 +449,13 @@ pub(crate) fn finish_stop() {
 
 /// The state a shutdown has to deal with once the transitions around it are over:
 /// waits for a launch or a stop in progress.
-pub(crate) fn settle_for_end() -> LifecycleState {
-    let seen = wait_until(bound(LAUNCH_WAIT), |life| match life.state {
+/// `Err` with the state seen when the bound ran out: nothing is changed then.
+pub(crate) fn settle_for_end() -> Result<LifecycleState, LifecycleState> {
+    wait_until(bound(LAUNCH_WAIT), |life| match life.state {
         LifecycleState::Launching | LifecycleState::Stopping => None,
         state => Some(state),
-    });
-    // Not over by the bound: nothing is changed.
-    seen.unwrap_or_else(state)
+    })
+    .ok_or_else(state)
 }
 
 /// Claim the end of a launched or early session: `STOPPING` towards `ENDED`.

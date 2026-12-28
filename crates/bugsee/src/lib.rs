@@ -71,6 +71,8 @@ macro_rules! app_package_id {
     };
 }
 
+#[doc(hidden)]
+pub use api::ShutdownOutcome;
 pub use api::{Bugsee, EarlyGuard, LaunchGuard, ResultExt, ThreadStack};
 /// The out-of-process crash monitor (feature `out-of-process`). Unstable: use
 /// [`LaunchOptions::monitor_mode`] to choose it; this is for the one thing the

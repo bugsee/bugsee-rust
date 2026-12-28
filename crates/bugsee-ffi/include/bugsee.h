@@ -906,7 +906,8 @@ BugseeStatus bugsee_flush(uint32_t timeout_ms);
  (`flush_at_exit`, `end_early_at_exit`, the termination flush) end the session the
  same way. Returns `OK` if everything was delivered, `TIMEOUT` if not
  (undelivered reports stay in the durable queue for the next launch in disk mode;
- the session is ended either way), or `NOT_LAUNCHED` (the SDK is stopped or ended
+ the session is ended either way), `INVALID_STATE` (a launch or stop on another thread did not finish within about
+ 10 seconds: nothing was changed), or `NOT_LAUNCHED` (the SDK is stopped or ended
  already, and nothing changes; an early start (`bugsee_start_early`) that no launch
  took over is stopped here, as before).
  Worst-case blocking time is `timeout_ms` plus about 4 seconds, up to about

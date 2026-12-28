@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use bugsee::core::errors::Cause;
 use bugsee::core::model::crash::{Frame, FrameData};
-use bugsee::{Bugsee, LaunchOptions, LifecycleState, LogLevel, StorageMode};
+use bugsee::{Bugsee, LaunchOptions, LifecycleState, LogLevel, ShutdownOutcome, StorageMode};
 use serde_json::{Map, Value};
 
 /// Result of an FFI call. Callers must treat any value they do not know as an
@@ -1662,7 +1662,8 @@ pub extern "C" fn bugsee_flush(timeout_ms: u32) -> BugseeStatus {
 /// (`flush_at_exit`, `end_early_at_exit`, the termination flush) end the session the
 /// same way. Returns `OK` if everything was delivered, `TIMEOUT` if not
 /// (undelivered reports stay in the durable queue for the next launch in disk mode;
-/// the session is ended either way), or `NOT_LAUNCHED` (the SDK is stopped or ended
+/// the session is ended either way), `INVALID_STATE` (a launch or stop on another thread did not finish within about
+/// 10 seconds: nothing was changed), or `NOT_LAUNCHED` (the SDK is stopped or ended
 /// already, and nothing changes; an early start (`bugsee_start_early`) that no launch
 /// took over is stopped here, as before).
 /// Worst-case blocking time is `timeout_ms` plus about 4 seconds, up to about
@@ -1682,16 +1683,19 @@ pub extern "C" fn bugsee_shutdown(timeout_ms: u32) -> BugseeStatus {
             Bugsee::stop_early();
             return fail(BugseeStatus::NotLaunched, "the SDK is not launched");
         }
-        if Bugsee::shutdown(Duration::from_millis(timeout_ms as u64)) {
-            BugseeStatus::Ok
-        } else if Bugsee::state() != LifecycleState::Ended {
-            // A stop got there first, or nothing was launched once the wait was over.
-            fail(BugseeStatus::NotLaunched, "the SDK is not launched")
-        } else {
-            fail(
+        match Bugsee::shutdown_outcome(Duration::from_millis(timeout_ms as u64)) {
+            ShutdownOutcome::Delivered => BugseeStatus::Ok,
+            ShutdownOutcome::Undelivered => fail(
                 BugseeStatus::Timeout,
                 "shutdown flush did not drain before the timeout; the session is ended",
-            )
+            ),
+            ShutdownOutcome::EarlyEnded | ShutdownOutcome::NothingToEnd => {
+                fail(BugseeStatus::NotLaunched, "the SDK is not launched")
+            }
+            ShutdownOutcome::Busy => fail(
+                BugseeStatus::InvalidState,
+                "a launch or stop on another thread did not finish in time; nothing was changed",
+            ),
         }
     })
 }
