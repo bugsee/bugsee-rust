@@ -12,6 +12,9 @@
 //! * `correlated`: a `SIGABRT` plus a fresh panic snapshot (one managed event);
 //! * `fatal_panic`: a lone panic snapshot of an unwinding panic;
 //! * `abnormal_exit`: neither, with a context file and a capture window;
+//! * `abnormal_exit_fast_fail`, `abnormal_exit_signaled`, `abnormal_exit_code`: the
+//!   same, with the record an exit observer wrote (class, and the code or signal
+//!   as attributes; the signature is the one of `abnormal_exit`);
 //! * `minidump_only`: a minidump and nothing else.
 //!
 //! They pin what the code does today so that a later refactor can show it
@@ -141,6 +144,8 @@ struct Evidence {
     unwinding: bool,
     /// Write a context file and a capture window.
     context: bool,
+    /// The text of `crash_exit.bgsfile`, as an exit observer wrote it.
+    exit: Option<&'static str>,
 }
 
 /// Lay a crashed generation down under `data`: its dead liveness marker, one
@@ -174,6 +179,9 @@ fn seed(data: &Path, ev: Evidence) {
         ctx.note_error(NOW - 5_000, "io::Error: disk full");
         ctx.note_error(NOW - 2_000, "ParseError: bad input");
         ctx.write(l.context_dir()).unwrap();
+    }
+    if let Some(text) = ev.exit {
+        std::fs::write(l.evidence.join(layout::CRASH_EXIT_NAME), text).unwrap();
     }
     if let Some(text) = ev.crash_info {
         std::fs::write(l.crash_info(), text).unwrap();
@@ -428,6 +436,52 @@ fn abnormal_exit() {
         "abnormal_exit",
         Evidence {
             context: true,
+            ..Default::default()
+        },
+    );
+}
+
+/// A Windows fast fail as the observer records it. The class is written out, so
+/// the golden does not depend on the host the test runs on. The exit code is the
+/// UNSIGNED status, and rides as the number 3221226505.
+const FAST_FAIL_EXIT: &str = "class=FastFail\nexit_code=3221226505\ntime=1699999999000\n";
+/// A process killed by a Unix signal: the number rides as `bugsee.exit.signal`
+/// and no code is known.
+const SIGNALED_EXIT: &str = "class=Signaled\nsignal=11\ntime=1699999999000\n";
+/// A plain non-zero exit code.
+const EXIT_CODE_EXIT: &str = "class=ExitCode\nexit_code=7\ntime=1699999999000\n";
+
+#[test]
+fn abnormal_exit_fast_fail() {
+    run(
+        "abnormal_exit_fast_fail",
+        Evidence {
+            context: true,
+            exit: Some(FAST_FAIL_EXIT),
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn abnormal_exit_signaled() {
+    run(
+        "abnormal_exit_signaled",
+        Evidence {
+            context: true,
+            exit: Some(SIGNALED_EXIT),
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn abnormal_exit_code() {
+    run(
+        "abnormal_exit_code",
+        Evidence {
+            context: true,
+            exit: Some(EXIT_CODE_EXIT),
             ..Default::default()
         },
     );
