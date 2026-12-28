@@ -755,7 +755,14 @@ fn a_launch_a_shutdown_and_a_stop_at_once_end_in_a_state_that_agrees() {
         // ends stopped, because a stop that returned is honoured.
         let state = Bugsee::state();
         assert_eq!(state, S::Stopped, "round {round}");
-        let _ = launched;
+        match launched {
+            Ok(()) => {}
+            Err(e) => assert_eq!(
+                LifecycleError::of(&e),
+                Some(LifecycleError::InvalidState),
+                "round {round}"
+            ),
+        }
         Bugsee::stop();
         assert_eq!(Bugsee::state(), S::Stopped);
     }
@@ -976,7 +983,11 @@ fn a_fault_after_shutdown_still_ends_the_process_as_it_would() {
     }
     // The handler of an ended session passes the fault on and does not report it as
     // a crash of that session; the next launch finds nothing to recover.
-    let _ = reports_left_behind(&fx.dir);
+    assert_eq!(
+        reports_left_behind(&fx.dir),
+        0,
+        "not reported as a crash of the ended session"
+    );
 }
 
 #[test]
@@ -1025,4 +1036,50 @@ fn a_fork_child_is_launched_if_its_parent_was_and_stopped_otherwise() {
     assert_eq!(Bugsee::state(), S::Early);
     assert_eq!(child_state(S::Stopped), 0, "child of an early start");
     drop((guard, early));
+}
+
+#[test]
+fn a_guard_of_an_earlier_session_does_not_end_a_later_one() {
+    let fx = Fixture::new("guards");
+    let first = Bugsee::launch_with(options(&fx.dir)).unwrap();
+    assert!(Bugsee::shutdown(Duration::from_secs(5)));
+    let second = Bugsee::launch_with(options(&fx.dir)).unwrap();
+    drop(first);
+    assert_eq!(
+        Bugsee::state(),
+        S::Launched,
+        "not the first guard's session"
+    );
+    drop(second);
+    assert_eq!(Bugsee::state(), S::Stopped);
+    // A guard whose session ended by `shutdown` still disarms it.
+    let third = Bugsee::launch_with(options(&fx.dir)).unwrap();
+    assert!(Bugsee::shutdown(Duration::from_secs(5)));
+    drop(third);
+    assert_eq!(Bugsee::state(), S::Stopped);
+    assert!(!armed());
+}
+
+#[test]
+fn a_launch_behind_a_failed_early_start_goes_on() {
+    let fx = Fixture::new("launch-after-early-failed");
+    // An early start cannot use a path under a regular file; a launch runs in memory.
+    let file = fx.dir.join("a-file");
+    std::fs::write(&file, b"x").unwrap();
+    let bad = file.join("sub");
+    let hold = hooks::hold(hooks::Where::Launching);
+    let a = options(&bad);
+    let early = spawn(move || Bugsee::start_early(&a));
+    assert!(hold.wait_held(1, HELD));
+    let b = options(&bad);
+    let launch = spawn(move || Bugsee::launch_with(b).map(std::mem::forget));
+    assert!(still_waiting(&launch, Duration::from_millis(100)));
+    hold.release();
+    assert!(join(early).is_err());
+    drop(hold);
+    assert!(
+        join(launch).is_ok(),
+        "the launch is not refused for the early start's failure"
+    );
+    assert_eq!(Bugsee::state(), S::Launched);
 }

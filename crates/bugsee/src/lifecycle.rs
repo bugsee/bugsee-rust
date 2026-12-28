@@ -66,7 +66,8 @@ pub enum LifecycleError {
     AlreadyLaunched,
     /// The call cannot be honoured in the state the SDK is in or went through
     /// meanwhile: a stop is in progress, a launch it waited for failed or was
-    /// stopped, or the wait for it ran out. Nothing was changed; the caller may try
+    /// stopped, or the wait for it ran out. Nothing else was changed (a stop that a launch
+    /// had noted was acted on); the caller may try
     /// again.
     InvalidState,
 }
@@ -94,7 +95,7 @@ impl fmt::Display for LifecycleError {
                 "the SDK is already launched; the options of this call were not applied"
             }
             LifecycleError::InvalidState => {
-                "the SDK is changing state (a stop or another launch); nothing was changed"
+                "the SDK is changing state (a stop or another launch); nothing else was changed"
             }
         })
     }
@@ -111,6 +112,8 @@ enum Outcome {
     Early,
     /// It failed (the state was put back as it was).
     Failed,
+    /// An early start failed.
+    EarlyFailed,
     /// A stop was noted and acted on: the SDK is `STOPPED`.
     Stopped,
 }
@@ -182,6 +185,12 @@ pub(crate) fn register() {
     LIFE.ensure_registered();
 }
 
+/// Whether the session numbered `seq` is the current one and not stopped.
+pub(crate) fn owns(seq: u64) -> bool {
+    let life = LIFE.lock();
+    life.session == seq && matches!(life.state, LifecycleState::Launched | LifecycleState::Ended)
+}
+
 pub(crate) fn state() -> LifecycleState {
     LIFE.lock().state
 }
@@ -237,6 +246,10 @@ impl Ticket {
 
     /// Whether the session this ticket began is still the current one (no stop
     /// ended it since).
+    pub(crate) fn seq(&self) -> u64 {
+        self.seq
+    }
+
     pub(crate) fn still_current(&self) -> bool {
         let life = LIFE.lock();
         life.state == self.target && life.session == self.seq
@@ -258,7 +271,11 @@ impl Ticket {
             if stopped {
                 Outcome::Stopped
             } else {
-                Outcome::Failed
+                if self.target == LifecycleState::Early {
+                    Outcome::EarlyFailed
+                } else {
+                    Outcome::Failed
+                }
             },
         );
         self.done = true;
@@ -350,7 +367,10 @@ fn begin(early_start: bool) -> Result<Option<Ticket>, LifecycleError> {
                     }
                     (Some(Outcome::Launched | Outcome::Early), true) => return Ok(None),
                     (Some(Outcome::Early), false) => continue,
-                    (Some(Outcome::Failed), true) => continue,
+                    (Some(Outcome::Failed | Outcome::EarlyFailed), true) => continue,
+                    // A launch does not share the early start's need for a writable
+                    // directory: it goes on.
+                    (Some(Outcome::EarlyFailed), false) => continue,
                     (Some(Outcome::Failed | Outcome::Stopped), false)
                     | (Some(Outcome::Stopped), true)
                     | (None, _) => return Err(LifecycleError::InvalidState),
