@@ -4860,7 +4860,8 @@ mod imp {
         /// action put back (see `HostOutcome::RetryGivenUp`), per thread: the same
         /// fault coming straight back is the fault the host gave up. Only a record
         /// younger than [`GIVEN_UP_WINDOW_MS`] counts, so a fault the host did fix
-        /// is never taken for a repeat when the same page is protected again later.
+        /// is not taken for a repeat when the same page is protected again later than the
+        /// window.
         /// `owner` packs the thread id (high half) and the time the record was made
         /// (low half), so that claiming a slot and dating it is one step.
         struct GivenUpSlot {
