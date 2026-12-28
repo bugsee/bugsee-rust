@@ -66,9 +66,8 @@ pub enum LifecycleError {
     AlreadyLaunched,
     /// The call cannot be honoured in the state the SDK is in or went through
     /// meanwhile: a stop is in progress, a launch it waited for failed or was
-    /// stopped, or the wait for it ran out. Nothing else was changed (a stop that a launch
-    /// had noted was acted on); the caller may try
-    /// again.
+    /// stopped, or the wait for it ran out. Nothing else was changed (a stop that a
+    /// launch had noted was acted on); the caller may try again.
     InvalidState,
 }
 
@@ -387,9 +386,9 @@ pub(crate) enum StopStart {
     Teardown,
 }
 
-/// The first half of a stop.
-/// [`begin_stop`] for the guard of the session numbered `seq`: decided under the
-/// same lock as the claim, so a session that is not that one is left alone.
+/// The first half of a stop. With `only`, for the guard of the session with that
+/// number: decided under the same lock as the claim, so a session that is not that
+/// one is left alone (a launch in progress is never a returned guard's session).
 pub(crate) fn begin_stop_of(only: Option<u64>) -> StopStart {
     loop {
         let mut life = LIFE.lock();
@@ -399,6 +398,9 @@ pub(crate) fn begin_stop_of(only: Option<u64>) -> StopStart {
         match life.state {
             LifecycleState::Stopped => return StopStart::Done,
             LifecycleState::Launching => {
+                if only.is_some() {
+                    return StopStart::Done;
+                }
                 // The launch acts on it at its transition, before its first callback.
                 life.stop_noted = true;
                 return StopStart::Done;

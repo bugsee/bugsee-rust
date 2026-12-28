@@ -1095,6 +1095,26 @@ fn a_guard_of_an_earlier_session_does_not_end_a_later_one() {
 }
 
 #[test]
+fn an_old_guard_dropped_during_a_new_launch_leaves_it_be() {
+    let fx = Fixture::new("old-guard-new-launch");
+    let old = Bugsee::launch_with(options(&fx.dir)).unwrap();
+    assert!(Bugsee::shutdown(Duration::from_secs(5)));
+    Bugsee::stop();
+    let hold = hooks::hold(hooks::Where::Launching);
+    let a = options(&fx.dir);
+    let launch = spawn(move || Bugsee::launch_with(a).map(std::mem::forget));
+    assert!(hold.wait_held(1, HELD));
+    drop(old);
+    hold.release();
+    assert!(
+        join(launch).is_ok(),
+        "the old guard did not stop the new launch"
+    );
+    drop(hold);
+    assert_eq!(Bugsee::state(), S::Launched);
+}
+
+#[test]
 fn a_launch_behind_a_failed_early_start_goes_on() {
     let fx = Fixture::new("launch-after-early-failed");
     // An early start cannot use a path under a regular file; a launch runs in memory.

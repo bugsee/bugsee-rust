@@ -1394,7 +1394,7 @@ fn refused(refusal: bugsee::LifecycleError, call: &str) -> BugseeStatus {
         ),
         _ => fail(
             BugseeStatus::InvalidState,
-            format!("{call} refused: a stop or another launch is in progress"),
+            format!("{call} refused: a stop is in progress, or the launch it waited for did not complete"),
         ),
     }
 }
