@@ -106,8 +106,14 @@ fn run_as_child_if_requested() {
         return;
     };
     let marker = std::env::var(PATH_ENV).expect("marker path");
-    if kind == "ro_write_barrier" || kind == "ro_fixed_leaves_default" {
-        install_fixing_host(kind == "ro_fixed_leaves_default");
+    if kind == "ro_write_barrier"
+        || kind == "ro_fixed_leaves_default"
+        || kind == "ro_fixed_leaves_default_again"
+    {
+        install_fixing_host(kind != "ro_write_barrier");
+    }
+    if kind == "ro_host_called_once" {
+        install_counting_giving_up_host();
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if kind == "host_handler" {
@@ -411,6 +417,25 @@ fn run_as_child_if_requested() {
                 .collect();
             for h in hs {
                 h.join().unwrap();
+            }
+            report_after_survived();
+        }
+        // The host gives the fault up and says so each time it is called.
+        "ro_host_called_once" => fault_read_only(),
+        // The same host, on a page that is protected again and written at the same
+        // instruction and address, after the window in which a fault would count as
+        // the retry of the one before: the host fixes it each time and nothing is
+        // reported, the process lives.
+        "ro_fixed_leaves_default_again" => {
+            // SAFETY: a mapped page the host makes writable, then protects again.
+            unsafe {
+                let size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+                let p = read_only_page();
+                for _ in 0..4 {
+                    write_the_page(p);
+                    libc::mprotect(p.cast(), size, libc::PROT_READ);
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
             }
             report_after_survived();
         }
@@ -1105,6 +1130,35 @@ fn install_fixing_host(leave_default: bool) {
                 libc::signal(libc::SIGSEGV, libc::SIG_DFL);
                 libc::signal(libc::SIGBUS, libc::SIG_DFL);
             }
+        }
+    }
+    for sig in [libc::SIGSEGV, libc::SIGBUS] {
+        // SAFETY: installing a handler with a zeroed, then filled-in, sigaction.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = host as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+/// The same instruction and address on every call.
+#[inline(never)]
+unsafe fn write_the_page(p: *mut u8) {
+    // SAFETY: the caller's mapped page.
+    unsafe { std::ptr::write_volatile(std::hint::black_box(p), 1) }
+}
+
+/// A host (installed before the SDK's) that gives the fault up, as Rust's own handler
+/// does, and writes a line each time it is called.
+fn install_counting_giving_up_host() {
+    extern "C" fn host(sig: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        // SAFETY: async-signal-safe calls.
+        unsafe {
+            libc::write(1, b"HOST_CALL\n".as_ptr().cast(), 10);
+            libc::signal(sig, libc::SIG_DFL);
         }
     }
     for sig in [libc::SIGSEGV, libc::SIGBUS] {
@@ -2603,6 +2657,31 @@ mod read_only_write {
     #[test]
     fn a_write_barrier_host_recovers_without_a_report() {
         let c = crash("ro_write_barrier");
+        assert!(c.stdout.contains("SURVIVED_WRITES"), "{:?}", c.stdout);
+        assert!(c.stdout.contains("MARKER_BYTES=0"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
+    }
+
+    /// The host that gave the fault up is asked once, not again for the retry.
+    #[test]
+    fn a_host_that_gave_the_fault_up_is_not_called_again_for_the_retry() {
+        let c = crash("ro_host_called_once");
+        assert_eq!(c.stdout.matches("HOST_CALL").count(), 1, "{:?}", c.stdout);
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGSEGV),
+            "{:?}",
+            c.marker
+        );
+        assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);
+    }
+
+    /// A host that fixes the page and leaves the default action each time, for the
+    /// same instruction and address again and again: no fault is the repeat of the
+    /// one before (the pages fixed meanwhile), so the process lives.
+    #[test]
+    fn a_page_fixed_and_protected_again_at_the_same_address_is_not_a_repeat() {
+        let c = crash("ro_fixed_leaves_default_again");
         assert!(c.stdout.contains("SURVIVED_WRITES"), "{:?}", c.stdout);
         assert!(c.stdout.contains("MARKER_BYTES=0"), "{:?}", c.stdout);
         assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);

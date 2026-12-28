@@ -4838,10 +4838,83 @@ mod imp {
         /// readable), which a write-barrier GC does at one PC across many pages —
         /// but never at one address, dozens of times in a row.
         const RETRY_LIMIT: usize = 16;
-        /// ...and when the host put the default action back over a fault that may be
-        /// fixed (see `HostOutcome::RetryGivenUp`): a second identical fault in a row
-        /// is the answer, so there is no reason to wait for more.
-        const GIVEN_UP_LIMIT: usize = 2;
+
+        /// A fault on a readable page that its host returned from with the default
+        /// action put back (see `HostOutcome::RetryGivenUp`), per thread: the same
+        /// fault coming straight back is the fault the host gave up. Only a record
+        /// younger than [`GIVEN_UP_WINDOW_MS`] counts, so a fault the host did fix
+        /// is never taken for a repeat when the same page is protected again later.
+        struct GivenUpSlot {
+            tid: AtomicI32,
+            pc: AtomicUsize,
+            addr: AtomicUsize,
+            at: core::sync::atomic::AtomicU32,
+        }
+        const GIVEN_UP_SLOTS: usize = 16;
+        /// The retry of an instruction follows the return of the handler within
+        /// microseconds; the window is wide enough for a thread that is not
+        /// scheduled for a moment, and narrow enough that a later fault of the same
+        /// instruction and address is not its repeat. (A repeat that comes later
+        /// only costs one more round.)
+        const GIVEN_UP_WINDOW_MS: u32 = 100;
+        static GIVEN_UP: [GivenUpSlot; GIVEN_UP_SLOTS] = [const {
+            GivenUpSlot {
+                tid: AtomicI32::new(0),
+                pc: AtomicUsize::new(0),
+                addr: AtomicUsize::new(0),
+                at: core::sync::atomic::AtomicU32::new(0),
+            }
+        }; GIVEN_UP_SLOTS];
+
+        /// Is this fault the retry of one whose host gave it up a moment ago (same
+        /// thread, instruction and address)? The record is taken: it counts once.
+        fn given_up_take(tid: i32, pc: usize, addr: usize) -> bool {
+            let Some(now) = writer::monotonic_ms() else {
+                return false;
+            };
+            for i in 0..GIVEN_UP_SLOTS {
+                let s = &GIVEN_UP[(tid as usize).wrapping_add(i) % GIVEN_UP_SLOTS];
+                if s.tid.load(Ordering::Acquire) == tid {
+                    let hit = s.pc.load(Ordering::Acquire) == pc
+                        && s.addr.load(Ordering::Acquire) == addr
+                        && now.wrapping_sub(s.at.load(Ordering::Acquire)) < GIVEN_UP_WINDOW_MS;
+                    s.tid.store(0, Ordering::Release);
+                    return hit;
+                }
+            }
+            false
+        }
+
+        /// Record that the host gave this fault up. `false` when there is no room
+        /// (every slot holds a record of another thread that is still young): the
+        /// caller then decides at once instead of waiting for a repeat.
+        fn given_up_note(tid: i32, pc: usize, addr: usize) -> bool {
+            let Some(now) = writer::monotonic_ms() else {
+                return false;
+            };
+            let at = |i: usize| &GIVEN_UP[(tid as usize).wrapping_add(i) % GIVEN_UP_SLOTS];
+            // This thread's own (stale) record first, then a free or an old one.
+            let mine = (0..GIVEN_UP_SLOTS).find(|&i| at(i).tid.load(Ordering::Acquire) == tid);
+            let pick = mine.or_else(|| {
+                (0..GIVEN_UP_SLOTS).find(|&i| {
+                    let s = at(i);
+                    let cur = s.tid.load(Ordering::Acquire);
+                    (cur == 0
+                        || now.wrapping_sub(s.at.load(Ordering::Acquire)) >= GIVEN_UP_WINDOW_MS)
+                        && s.tid
+                            .compare_exchange(cur, tid, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                })
+            });
+            let Some(i) = pick else {
+                return false;
+            };
+            let s = at(i);
+            s.pc.store(pc, Ordering::Release);
+            s.addr.store(addr, Ordering::Release);
+            s.at.store(now, Ordering::Release);
+            true
+        }
 
         /// The alternate stack we installed (if any), to put the old one back.
         struct AltSave {
@@ -5651,7 +5724,6 @@ mod imp {
             let limit = match outcome {
                 HostOutcome::DidNothing => NOOP_LIMIT,
                 HostOutcome::Retry | HostOutcome::RetryOneShot => RETRY_LIMIT,
-                HostOutcome::RetryGivenUp => GIVEN_UP_LIMIT,
                 _ => {
                     // The host did something: whatever came before is not a loop.
                     let slot = &NOOP[(tid as usize) % NOOP_SLOTS];
@@ -6313,7 +6385,7 @@ mod imp {
             /// the page and left the default, or another thread's host put the default
             /// back meanwhile. Nothing here tells which, but the retry does: it faults
             /// the very same way again when the page was not fixed. Judged by that
-            /// (see `GIVEN_UP_LIMIT`), not at once.
+            /// (see `GivenUpSlot`), not at once.
             RetryGivenUp,
             /// Cannot tell (a sent signal, a breakpoint, an unsupported arch).
             Unknown,
@@ -7073,7 +7145,16 @@ mod imp {
             }
             // Our handler is back already: the host gave the fault up (see `call_host`).
             let mut back_early = false;
-            let outcome = if h != libc::SIG_IGN && async_sig {
+            // The retry of a fault whose host gave it up a moment ago: the host has
+            // said no to this one, and is not asked again (see `RetryGivenUp`).
+            let repeat = h != libc::SIG_IGN
+                && !async_sig
+                && matches!(sig, libc::SIGSEGV | libc::SIGBUS)
+                && !unsafe { is_sent(info, uc) }
+                && given_up_take(tid, regs.pc, unsafe { fault_address(info, sig) });
+            let outcome = if repeat {
+                HostOutcome::RetryGivenUp
+            } else if h != libc::SIG_IGN && async_sig {
                 on_host_stack(|| unsafe { call_async_host(prev, tid, sig, info, uc) })
             } else if h != libc::SIG_IGN {
                 unsafe { call_host(prev, tid, sig, info, uc, regs, sinks, &t, &mut back_early) }
@@ -7084,13 +7165,16 @@ mod imp {
             // found back at once (our handler is over it again): see `RetryGivenUp`.
             // (`back_early` says as much only for a fault the registers of which are
             // unchanged and which was not sent: what `Retry` is.)
+            let mut decided = repeat;
             let outcome = if outcome == HostOutcome::Retry && back_early {
+                // Waited for a repeat, unless there is no room to remember it.
+                decided |= !given_up_note(tid, regs.pc, unsafe { fault_address(info, sig) });
                 HostOutcome::RetryGivenUp
             } else {
                 outcome
             };
             let did_nothing =
-                is_noop_loop(tid, regs.pc, unsafe { fault_address(info, sig) }, outcome);
+                decided || is_noop_loop(tid, regs.pc, unsafe { fault_address(info, sig) }, outcome);
             // Judge THIS fault by what its own host did. The disposition is shared
             // by every thread: another thread's host (or `die_of`) may have put the
             // default back while this one's host was fixing its page.
