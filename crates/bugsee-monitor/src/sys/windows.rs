@@ -456,6 +456,8 @@ pub(crate) fn spawn(plan: &SpawnPlan) -> io::Result<Child> {
         }
         Ok(pi)
     };
+    // Both breakaway plans fall back the same way on purpose: with nested jobs a
+    // parent job can refuse even where the host's own job allowed it.
     let pi = if breakaway {
         match create(CREATE_BREAKAWAY_FROM_JOB) {
             Ok(pi) => Ok(pi),
@@ -708,7 +710,8 @@ pub(crate) fn host_exit_code(env: &RoleEnv, settle: Duration) -> Option<u32> {
     // signalled (which waits for the address space to be torn down: seconds for a
     // host with gigabytes committed). A host that is still running reads as
     // `STILL_ACTIVE`; one that already has a status is dying, and that is its end.
-    // (A host that really exits with 259 is signalled soon after and caught above.)
+    // (A host that really exits with 259 is recorded only if it is signalled within
+    // the settle time; otherwise it gets no record, which is the safe side.)
     const STILL_ACTIVE: u32 = 259;
     (read && (signalled || code != STILL_ACTIVE)).then_some(code)
 }
