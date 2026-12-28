@@ -1306,17 +1306,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_toolchain_source_does_not_make_an_unqualified_name_the_applications() {
+    fn an_unqualified_name_from_a_toolchain_source_is_the_librarys() {
         for src in [
             "/rustc/0123abcdef0123abcdef0123abcdef0123abcdef/library/core/src/option.rs",
-            "C:\\rustc\\abc\\library\\alloc\\src\\vec\\mod.rs",
+            "C:\\rustc\\0123abcdef0123abcdef0123abcdef0123abcdef\\library\\alloc\\src\\vec\\mod.rs",
         ] {
             let mut frames = vec![
                 frame("unwrap", false, Some(src)),
                 frame("remove", false, Some(src)),
+                frame("pay", false, Some("/work/app/src/pay.rs")),
             ];
             hide_panic_origin_frames(&mut frames);
-            assert_eq!(frames.iter().filter(|f| !f.hidden).count(), 2, "{src}");
+            // A short name from the toolchain's own file is the library's: the
+            // two helpers go, the application's `pay` stays.
+            assert_eq!(frames.iter().filter(|f| !f.hidden).count(), 1, "{src}");
         }
     }
 
