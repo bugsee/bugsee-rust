@@ -153,7 +153,7 @@ Behaviour (verified in `crates/bugsee/src/api.rs`) vs. what the header says
   injectable with `LaunchOptions::with_transport`), but **the FFI exposes
   nothing**, and the trait is the wrong level for hosts: its three methods are
   the Bugsee 3-step server protocol (register session → create issue → PUT
-  bundle), including the server's dedupe/blacklist semantics. A host should not
+  bundle), including the duplicate and too-many-similar verdict handling. A host should not
   have to reimplement that.
 - **Direction:** split the shipped `HttpTransport` into (a) the protocol layer
   (session, issue, presigned PUT, duplicate/too-many-similar/`401`/`429` handling — stays

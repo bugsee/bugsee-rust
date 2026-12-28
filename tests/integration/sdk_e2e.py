@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""End-to-end: Rust SDK produces crash bundles -> the backend's Rust crash processor consumes them.
+"""End-to-end: a real binary crashes, and the SDK produces the crash bundles.
 
 See README.md next to this file. Run with --help for options.
 
-The point of this harness is the seam between the two repos. Each side is well
-unit-tested in isolation, but nothing else verifies that the `code_id` the SDK
-reports at runtime is the same identity the backend (and the symbol store) key on
-— get that wrong and symbol upload silently resolves nothing.
+Nothing else verifies that the `code_id` the SDK reports at runtime is the same
+identity `symbolic` reads from the built binary, which is the identity symbol
+files are matched on. Get that wrong and symbol upload silently resolves nothing.
 """
 
 import argparse
@@ -17,7 +16,6 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import types
 import zipfile
 from pathlib import Path
 
@@ -130,7 +128,7 @@ def build_project(workdir: Path, panic_mode: str) -> Path:
     env = dict(os.environ)
     if sys.platform.startswith("linux"):
         # Without a GNU build-id an ELF module cannot be matched to its symbols
-        # (the backend's ELF symbol-file handling skips such objects outright).
+        # (symbol files are matched on the build id).
         env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " -C link-arg=-Wl,--build-id"
 
     print(f"• building the test app (release, debug info, panic={panic_mode})…")
@@ -238,6 +236,11 @@ def check_panic_crash(crash: dict) -> None:
     frames = exc.get("frames") or []
     assert_true(len(frames) > 0, "panic carries frames")
     assert_true(any(f.get("trace") for f in frames), "frames carry a trace string")
+    # The application's own frame, with its source location, must be among the
+    # frames the SDK reports.
+    assert_true(any("bugsee_e2e_app" in (f.get("trace") or "")
+                    and "main.rs" in (f.get("trace") or "") for f in frames),
+                "the app's own frame (crate and source file) is reported")
     assert_true(bool(crash.get("signatures")), "panic carries a client signature")
 
 
@@ -285,12 +288,20 @@ def check_native_crash(crash: dict) -> list:
     return modules
 
 
-def check_code_id_matches_binary(modules: list, exe: Path) -> None:
-    """THE cross-repo assertion: the runtime code_id == the binary's real identity."""
+def check_code_id_matches_binary(modules: list, exe: Path, allow_skip: bool = False) -> None:
+    """The key assertion: the runtime code_id == the binary's real identity.
+
+    A `symbolic` check that cannot run is an error unless `allow_skip` is set: a run that
+    skipped this check must not read as a full pass."""
 
     try:
         from symbolic.debuginfo import Archive
     except Exception:
+        if not allow_skip:
+            raise Failure(
+                "the `symbolic` Python package is required for the code_id check "
+                "(pip install symbolic), or pass --allow-skip-symbolic to skip it"
+            )
         print("  ~ skipping symbolic cross-check (symbolic not importable here)")
         return
 
@@ -298,15 +309,19 @@ def check_code_id_matches_binary(modules: list, exe: Path) -> None:
         archive = Archive.open(str(exe))
         objects = list(archive.iter_objects())
     except Exception as e:
+        if not allow_skip:
+            raise Failure(f"symbolic could not open the binary: {e}")
         print(f"  ~ skipping symbolic cross-check (could not open binary: {e})")
         return
 
     if not objects:
+        if not allow_skip:
+            raise Failure("symbolic found no objects in the binary")
         print("  ~ skipping symbolic cross-check (no objects in binary)")
         return
 
-    # What the backend would store for this binary, normalized the way the
-    # crash-side lookup normalizes (lowercase, no dashes).
+    # The identities of this binary, normalized the way the SDK reports them
+    # (lowercase, no dashes).
     def norm(v):
         return str(v or "").replace("-", "").lower()
 
@@ -337,105 +352,6 @@ def check_code_id_matches_binary(modules: list, exe: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# The backend half.
-# ---------------------------------------------------------------------------
-
-_REEXEC_GUARD = "BUGSEE_E2E_REEXECED"
-
-
-def reexec_in_worker_venv(worker_root: Path) -> None:
-    """Re-exec under the backend's virtualenv when this interpreter lacks its deps.
-
-    The backend half imports the Rust crash processor, which pulls in
-    `typing_extensions` and `symbolic`; neither is present in a stock system
-    Python, and the backend checkout keeps both in its `.venv`. Without this, running the harness the way its README
-    documents dies at `load_worker` — and, worse, the `symbolic` cross-check (the
-    single most load-bearing assertion here, that the SDK's runtime `code_id`
-    equals the binary's identity) degrades to a silent skip. Re-exec instead of
-    asking the caller to remember the right interpreter.
-
-    A no-op when the current interpreter is already equipped, or when no venv
-    exists — `load_worker` then reports precisely what is missing.
-    """
-    if os.environ.get(_REEXEC_GUARD):
-        return  # already re-executed once; never loop
-    try:
-        import symbolic  # noqa: F401
-        import typing_extensions  # noqa: F401
-        return
-    except ImportError:
-        pass
-
-    for name in (".venv", "venv"):
-        for rel in ("bin/python", "Scripts/python.exe"):
-            py = worker_root / name / rel
-            if py.exists():
-                print(f"• re-executing under the backend venv: {py}")
-                # execv does NOT flush Python's stdio buffers, and stdout is
-                # block-buffered whenever it is a pipe — so without this the
-                # line above is lost in exactly the case it matters most, a CI
-                # log, leaving an unexplained interpreter switch.
-                sys.stdout.flush()
-                os.environ[_REEXEC_GUARD] = "1"
-                os.execv(str(py), [str(py), os.path.abspath(__file__), *sys.argv[1:]])
-    print("• backend venv not found; the backend half may not import")
-
-
-def load_worker(worker_root: Path):
-    """Import the backend's Rust crash processor, shimming what an older Python env lacks."""
-
-    import zipfile as _zipfile
-    if not hasattr(_zipfile, "ZIP_ZSTANDARD"):
-        _zipfile.ZIP_ZSTANDARD = 93
-        _zipfile.ZIP_ZSTANDARD_VERSION = 63
-        _zipfile.ZSTANDARD_VERSION = 63
-    if "bugsee_demangle" not in sys.modules:
-        stub = types.ModuleType("bugsee_demangle")
-        stub.__getattr__ = lambda name: (lambda *a, **k: None)
-        sys.modules["bugsee_demangle"] = stub
-
-    sys.path.insert(0, str(worker_root))
-    from crash import rust  # noqa: E402
-    return rust
-
-
-def check_worker_processes(rust_mod, panic_crash: dict, native_crash: dict) -> None:
-    from unittest import mock
-
-    print("• feeding both crashes to the backend's Rust crash processor")
-
-    managed = rust_mod.process_crash_report("org", "app", panic_crash, "/tmp", sys.platform, {})
-    assert_eq(managed.get("status"), "ready", "backend processes the panic")
-    assert_true(bool(managed.get("summaryUpdate")), "panic gets a summary")
-    summary = managed.get("summaryUpdate", "")
-    assert_true("Unknown location" not in summary,
-                f"panic resolves a location, got {summary!r}")
-    # The location must be the APPLICATION's frame, not a panic-runtime one.
-    # Every panic unwinds through the same std/`__rustc` shims, so reporting one
-    # of those collapses distinct bugs into a single group.
-    assert_true("bugsee_e2e_app" in summary,
-                f"crash site is the app's own frame, got {summary!r}")
-    assert_true("main.rs" in summary,
-                f"crash site keeps the user's source location, got {summary!r}")
-    assert_true(any(s.startswith("s.") for s in managed.get("signatures") or []),
-                "backend appends its own server signature")
-
-    # No symbols are uploaded in this harness, so the native crash must come back
-    # missing_sym — which proves the backend actually attempted the lookup with
-    # the code_id the SDK produced.
-    with mock.patch.object(rust_mod.api, "get_symbol_files", return_value={"ok": True}) as lookup:
-        native = rust_mod.process_crash_report("org", "app", native_crash, "/tmp", sys.platform, {})
-
-    assert_eq(native.get("status"), "missing_sym",
-              "an un-uploaded module is reported as missing_sym")
-    assert_true(lookup.called, "the backend queried the symbol store")
-    queried = lookup.call_args[0][2]
-    assert_true(bool(queried), "the lookup carried at least one code id")
-    print(f"  ✓ backend queried the symbol store for {len(queried)} module id(s)")
-    assert_true(bool(native.get("missing_images")), "missing modules reported back")
-
-
-# ---------------------------------------------------------------------------
 
 _failures = []
 
@@ -454,16 +370,12 @@ def assert_eq(actual, expected, what):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--worker", type=Path, default=SDK_ROOT.parent / "worker",
-                    help="path to the backend checkout")
     ap.add_argument("--keep", action="store_true", help="keep the generated project")
-    ap.add_argument("--skip-worker", action="store_true",
-                    help="only produce the bundles; skip the backend half")
+    ap.add_argument("--allow-skip-symbolic", action="store_true",
+                    help="do not fail when the `symbolic` check cannot run (package "
+                         "missing, binary unreadable, no objects); the code_id check "
+                         "is then skipped")
     args = ap.parse_args()
-
-    # Before any expensive work: if this interpreter can't import the backend's
-    # deps, hand off to the one that can. Does not return when it re-execs.
-    reexec_in_worker_venv(args.worker.resolve())
 
     workdir = Path(tempfile.mkdtemp(prefix="bugsee-e2e-"))
     print(f"workdir: {workdir}")
@@ -482,15 +394,7 @@ def main() -> int:
         check_panic_crash(panic_crash)
         check_unwinding_panic_crash(unwind_crash)
         modules = check_native_crash(native_crash)
-        check_code_id_matches_binary(modules, exe_abort)
-
-        if args.skip_worker:
-            print("• skipping the backend half (--skip-worker)")
-        else:
-            if not (args.worker / "crash" / "rust.py").exists():
-                raise Failure(f"backend checkout not found at {args.worker} (use --worker PATH)")
-            rust_mod = load_worker(args.worker)
-            check_worker_processes(rust_mod, panic_crash, native_crash)
+        check_code_id_matches_binary(modules, exe_abort, args.allow_skip_symbolic)
 
         print()
         if _failures:

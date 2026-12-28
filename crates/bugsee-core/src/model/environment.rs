@@ -62,8 +62,8 @@ pub struct Platform {
     ///
     /// `false` on the desktop OSes, which have no such notion: a statement of
     /// fact rather than the result of a probe. On iOS-family and Android
-    /// targets the host layer runs the same file-system probes the mobile
-    /// SDKs run and supplies the answer through [`HostFacts::jailbreak`].
+    /// targets the host layer runs file-system probes and
+    /// supplies the answer through [`HostFacts::jailbreak`].
     ///
     /// It is emitted rather than skipped (`detect` always sets it), because the
     /// mobile SDKs always send it and consumers of the report expect it — see
@@ -88,7 +88,7 @@ pub struct LocaleExtendedInfo {
 }
 
 /// One display (`hardware.screen` / `hardware.screens[]`), in the snake_case
-/// form the backend declares and both mobile SDKs send in `screens`.
+/// form the shared schema declares and both mobile SDKs send in `screens`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Screen {
     /// Index of the display in the OS's list; `0` is not necessarily the main
@@ -111,9 +111,8 @@ pub struct Screen {
 /// Application identity and build.
 ///
 /// `package_id` / `version` / `build` are the keys every other Bugsee SDK
-/// sends and the only ones the backend stores. This crate previously reported
-/// `name` and `path` instead — neither exists in the shared schema, so both
-/// were silently discarded on ingest and an issue's app block arrived empty.
+/// sends and the only ones the shared schema has. This crate previously reported
+/// `name` and `path` instead, which the schema does not define.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct App {
     /// Bundle/package identifier on the mobile SDKs. A Rust binary has no such
@@ -153,9 +152,8 @@ pub struct App {
 
 /// Best-effort GPU info (`hardware.gpu`), Android-compatible placement.
 ///
-/// Only the keys the backend declares: it drops any other on ingest (the
-/// `api` / `driver_version` / `vram_mb` this struct used to carry never
-/// arrived anywhere). Nothing fills it yet; a GPU probe needs a graphics
+/// Only the keys the shared schema declares (the `api` / `driver_version` /
+/// `vram_mb` this struct used to carry are not part of it). Nothing fills it yet; a GPU probe needs a graphics
 /// context this SDK does not own.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Gpu {
@@ -218,13 +216,13 @@ pub struct Hardware {
 /// field does.
 pub const SDK_TYPE: &str = "rust";
 
-/// The platform this build targets, as the backend names platforms:
+/// The platform this build targets, named as the shared schema names platforms:
 /// `linux` / `windows` / `macos` / `android` / `ios`.
 ///
 /// Single source of truth for both `environment.platform.type` and
 /// `crash.json`'s `source_platform`, so the two can never disagree.
 pub fn source_platform() -> &'static str {
-    // `std::env::consts::OS` already uses the names the backend expects for
+    // `std::env::consts::OS` already uses the names the schema expects for
     // every target we ship (including `android` and `ios` via the FFI), so it
     // passes through; anything else is reported verbatim rather than guessed at.
     std::env::consts::OS
@@ -232,7 +230,7 @@ pub fn source_platform() -> &'static str {
 
 /// The CPU architecture, normalized to the naming the rest of Bugsee uses.
 ///
-/// Rust spells 64-bit ARM `aarch64`, but every symbol file in the pipeline is
+/// Rust spells 64-bit ARM `aarch64`, but symbol files are
 /// parsed by `symbolic`, which (like Apple and the Android NDK) spells it
 /// `arm64`. Reporting the Rust spelling would mean a crash's arch never
 /// string-matched the arch recorded on its own symbols. Everything else
@@ -532,7 +530,7 @@ impl Environment {
             platform: Platform {
                 os_type,
                 // Not optional in practice: the mobile SDKs always send it, and
-                // a report without it was rejected.
+                // the shared schema expects it.
                 jailbreak: Some(false),
                 ..Default::default()
             },
@@ -596,14 +594,13 @@ mod tests {
 
     #[test]
     fn jailbreak_is_always_emitted() {
-        // Not a nicety: a report without this field was rejected on ingest
-        // and accepted with it.
+        // Not a nicety: the shared schema expects this field.
         let env = Environment::detect("1.0.0");
         let v = serde_json::to_value(&env).unwrap();
         assert!(
             v["platform"].get("jailbreak").is_some(),
-            "platform.jailbreak must be PRESENT, not skipped — a report without \
-             it was rejected"
+            "platform.jailbreak must be PRESENT, not skipped — the shared schema \
+             expects it"
         );
         assert_eq!(
             v["platform"]["jailbreak"], false,
@@ -700,10 +697,9 @@ mod tests {
     }
 
     #[test]
-    fn every_emitted_key_is_one_the_backend_declares() {
-        // The backend's environment schema is strict: an undeclared key is
-        // dropped on ingest, so sending one is dead weight at best. This list
-        // mirrors the keys the backend declares.
+    fn every_emitted_key_is_one_the_schema_declares() {
+        // Only keys of the shared environment schema may be emitted. This list
+        // mirrors the keys it declares.
         const DECLARED: &[(&str, &[&str])] = &[
             (
                 "platform",
@@ -1002,10 +998,10 @@ mod tests {
     }
 
     #[test]
-    fn app_identity_uses_the_keys_the_backend_actually_stores() {
+    fn app_identity_uses_the_keys_of_the_shared_schema() {
         // package_id / version / build are what iOS and Android send and what
         // the schema keeps. `name` and `path` — which this SDK used to send —
-        // exist in neither, so they were discarded on ingest.
+        // exist in neither.
         let app = AppIdentity {
             package_id: Some("com.example.app".into()),
             version: Some("1.4.2".into()),
