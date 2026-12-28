@@ -113,11 +113,15 @@ fn run_as_child_if_requested() {
         install_fixing_host(kind != "ro_write_barrier");
     }
     if kind == "ro_slow_host_called_once" {
-        // The real window: a host that takes longer than it must not use it up.
-        install_counting_giving_up_host(300);
+        // A host that takes longer than the window (here 200 ms, well under its 300 ms,
+        // and far enough over a loaded machine's scheduling) must not use it up.
+        install_counting_giving_up_host(300, false);
+    }
+    if kind == "ro_host_raises" {
+        install_counting_giving_up_host(0, true);
     }
     if kind == "ro_host_called_once" {
-        install_counting_giving_up_host(0);
+        install_counting_giving_up_host(0, false);
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if kind == "host_handler" {
@@ -170,6 +174,9 @@ fn run_as_child_if_requested() {
             extern "C" fn swallow(_: libc::c_int) {}
             // SAFETY: a plain handler that does nothing, installed before the SDK's.
             unsafe { libc::signal(libc::SIGABRT, swallow as *const () as usize) };
+        }
+        if kind == "ro_slow_host_called_once" {
+            bugsee_native::set_given_up_window_for_test(200);
         }
         if kind == "ro_host_called_once" {
             // A retry on a loaded machine may come late: it is the host's count that
@@ -436,7 +443,7 @@ fn run_as_child_if_requested() {
             report_after_survived();
         }
         // The host gives the fault up and says so each time it is called.
-        "ro_host_called_once" | "ro_slow_host_called_once" => fault_read_only(),
+        "ro_host_called_once" | "ro_slow_host_called_once" | "ro_host_raises" => fault_read_only(),
         // The retry comes later than the window in which a fault counts as the retry
         // of the one before (a debugger stopping on each fault, a machine that does not
         // schedule the thread; here the window is none), so the host is asked every
@@ -1196,7 +1203,9 @@ unsafe fn write_the_page(p: *mut u8) {
 
 /// A host (installed before the SDK's) that gives the fault up, as Rust's own handler
 /// does, and writes a line each time it is called.
-fn install_counting_giving_up_host(slow_ms: u32) {
+fn install_counting_giving_up_host(slow_ms: u32, raise_again: bool) {
+    static RAISE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    RAISE.store(raise_again, std::sync::atomic::Ordering::Release);
     static SLOW_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     SLOW_MS.store(slow_ms, std::sync::atomic::Ordering::Release);
     extern "C" fn host(sig: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
@@ -1212,6 +1221,9 @@ fn install_counting_giving_up_host(slow_ms: u32) {
                 libc::nanosleep(&ts, std::ptr::null_mut());
             }
             libc::signal(sig, libc::SIG_DFL);
+            if RAISE.load(std::sync::atomic::Ordering::Acquire) {
+                libc::raise(sig);
+            }
         }
     }
     for sig in [libc::SIGSEGV, libc::SIGBUS] {
@@ -2749,8 +2761,24 @@ mod read_only_write {
         );
     }
 
-    /// The same with the real window and a host that takes 300 ms: the record is
-    /// dated when the handler ends, so a slow host does not use the window up.
+    /// A host that puts the default back and raises the signal again: it is asked
+    /// once, and the report is of the write (its address), not of the raised signal.
+    #[test]
+    fn a_host_that_raises_the_signal_again_is_asked_once_and_the_write_is_reported() {
+        let c = crash("ro_host_raises");
+        assert_eq!(c.stdout.matches("HOST_CALL").count(), 1, "{:?}", c.stdout);
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGSEGV),
+            "{:?}",
+            c.marker
+        );
+        assert!(!c.marker.contains("address=0x0\n"), "{:?}", c.marker);
+        assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);
+    }
+
+    /// The same with a host that takes 300 ms: the record is dated when the handler
+    /// ends, so a slow host does not use the window up.
     #[test]
     fn a_slow_host_is_still_asked_only_once() {
         let c = crash("ro_slow_host_called_once");

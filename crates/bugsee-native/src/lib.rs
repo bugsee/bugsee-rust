@@ -6759,6 +6759,16 @@ mod imp {
             }
         }
 
+        /// Is `sig` pending for this thread (blocked while its handler runs)?
+        #[inline(never)]
+        unsafe fn signal_pending(sig: libc::c_int) -> bool {
+            // SAFETY: async-signal-safe.
+            unsafe {
+                let mut pending: libc::sigset_t = core::mem::zeroed();
+                libc::sigpending(&mut pending) == 0 && libc::sigismember(&pending, sig) == 1
+            }
+        }
+
         /// Did the host decline? A returned handler that put the default back is
         /// declining (the fault retriggers and kills the process); anything else —
         /// or a signal that was only sent, unless the host put the default back and
@@ -7215,7 +7225,15 @@ mod imp {
             // (`back_early` says as much only for a fault the registers of which are
             // unchanged and which was not sent: what `Retry` is.)
             let outcome = if outcome == HostOutcome::Retry && back_early {
-                HostOutcome::RetryGivenUp
+                // A host that put the default back and raised the signal again (the
+                // raise is pending while this handler runs) has given the fault up
+                // for certain: the pending signal ends the process when we return,
+                // so it is not waited for.
+                if unsafe { signal_pending(sig) } {
+                    HostOutcome::DidNothing
+                } else {
+                    HostOutcome::RetryGivenUp
+                }
             } else {
                 outcome
             };
