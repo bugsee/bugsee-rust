@@ -280,6 +280,9 @@ pub enum MemHint {
 
 /// Windows `STATUS_STACK_BUFFER_OVERRUN` (a fast fail).
 pub const STATUS_FAIL_FAST_EXCEPTION: u32 = 0xC000_0409;
+/// Windows `STATUS_FAIL_FAST_EXCEPTION`, raised by `RaiseFailFastException`: also
+/// a fast fail.
+pub const STATUS_RAISE_FAIL_FAST: u32 = 0xC000_0602;
 /// Windows `STATUS_HEAP_CORRUPTION`.
 pub const STATUS_HEAP_CORRUPTION: u32 = 0xC000_0374;
 /// Windows `STATUS_CONTROL_C_EXIT`: an unserved console Ctrl+C or close.
@@ -308,7 +311,7 @@ impl ExitRecord {
     ///    record with no signal is a normal exit, so there the hint is ignored):
     ///    `low` is `LowMemory`, `limit` is `MemoryLimit`; a hint beside any other
     ///    signal is ignored;
-    /// 2. a fast-fail or heap-corruption status: `FastFail`;
+    /// 2. a fast-fail, `RaiseFailFastException` or heap-corruption status: `FastFail`;
     /// 3. `signal=15` or `signal=2`: `Terminated`; any other signal: `Signaled`;
     ///    the status of an unserved console Ctrl+C: `Terminated`; on Windows any
     ///    other exception status (an exception no handler took: a stack overflow
@@ -339,7 +342,7 @@ impl ExitRecord {
         }
         if matches!(
             self.exit_code,
-            Some(STATUS_FAIL_FAST_EXCEPTION | STATUS_HEAP_CORRUPTION)
+            Some(STATUS_FAIL_FAST_EXCEPTION | STATUS_HEAP_CORRUPTION | STATUS_RAISE_FAIL_FAST)
         ) {
             return ExitClass::FastFail;
         }
@@ -861,6 +864,11 @@ mod tests {
         );
         assert_eq!(
             parse_exit("exit_code=3221226505\n").class_for(true),
+            ExitClass::FastFail
+        );
+        // RaiseFailFastException, 0xC0000602.
+        assert_eq!(
+            parse_exit("exit_code=3221227010\n").class_for(true),
             ExitClass::FastFail
         );
         assert_eq!(

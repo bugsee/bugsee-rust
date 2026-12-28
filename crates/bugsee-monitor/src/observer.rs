@@ -46,8 +46,11 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 /// not the one that died (a host that dropped its monitor). The kernel closes a
 /// dying process's handles a moment before it signals the process. Shorter than
 /// the host's stop grace (one second, `STOP_GRACE` in the facade), so a monitor
-/// whose host dropped it without a goodbye still finishes before it is ended.
-pub(crate) const SETTLE: Duration = Duration::from_millis(500);
+/// whose host dropped it without a goodbye normally finishes before it is ended (the
+/// connection threads need up to a quarter of a second to see the stop, so on a
+/// loaded machine it can still be ended first; a clean stop sends the goodbye and
+/// is not affected).
+pub(crate) const SETTLE: Duration = Duration::from_millis(250);
 
 /// Samples the host's resident memory about once a second.
 pub(crate) struct HostSampler {

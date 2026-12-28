@@ -829,6 +829,10 @@ fn host_scenario_with(drop_it: bool, fork: bool) {
         let _ = host.wait();
     }
     wait_until("the monitor to finish", PATIENT, || !process_alive(pid));
+    #[cfg(windows)]
+    if !drop_it {
+        assert!(dir.join("crash_exit.bgsfile").exists(), "no exit record");
+    }
     if drop_it {
         // The host never died: the monitor saw its lifeline break, found the host
         // still running, and finished cleanly (done marker, no exit record: the
@@ -1184,6 +1188,8 @@ mod jobs {
             find(&dir, "monitor_done.bgsmeta")
         });
         wait_until("the monitor to end", PATIENT, || !process_alive(monitor));
+        // It worked inside the job: the end of the host is on record.
+        assert!(find(&dir, "crash_exit.bgsfile"), "no exit record");
         // SAFETY: as above.
         unsafe { CloseHandle(job) };
     }

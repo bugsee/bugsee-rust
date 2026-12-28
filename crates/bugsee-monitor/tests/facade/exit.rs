@@ -224,9 +224,12 @@ pub fn ctrl_c_is_terminated_without_the_exit_hook_and_deliberate_with_it() -> Re
 }
 
 /// `abort()` ends the process with no handler of ours run: the report is the
-/// abnormal exit, and it carries the class through the one switch that names it.
+/// abnormal exit, and its domain is the one `reported_exit_domain` gives the class.
 /// A host that restarts at once (no wait for the monitor to be gone) still gets
-/// the record: recovery waits for the monitor's done marker.
+/// exactly one such report. While the switch behind `reported_exit_domain` is off
+/// that domain is the plain unknown one, so this checks the report's shape and the
+/// restart race only; that the monitor wrote the record is proved by the cases
+/// above, which read it before recovery collects the session.
 pub fn an_abort_is_reported_with_its_class() -> Result<(), String> {
     let run = host("obs-report", "abort", "binary", "bin", &[(ENV_HOOK, "0")]);
     died_of_a_signal_or_fault(&run)?;
@@ -257,6 +260,10 @@ pub fn an_aborting_panic_keeps_its_report() -> Result<(), String> {
     died_of_a_signal_or_fault(&with)?;
     let without = host("obs-panic-ip", "panic_abort", "inprocess", "bin", &[]);
     died_of_a_signal_or_fault(&without)?;
+    // The observer ran (it recorded the abort) and still changed nothing below.
+    wait_until("the monitor's record", 30, || {
+        !find_files(&with.dir, "crash_exit.bgsfile").is_empty()
+    })?;
     let (a, b) = (recover(&with.dir), recover(&without.dir));
     expect(a.len() == 1 && b.len() == 1, || {
         format!("reports {} with the monitor, {} without", a.len(), b.len())
@@ -273,8 +280,8 @@ pub fn an_aborting_panic_keeps_its_report() -> Result<(), String> {
     })
 }
 
-/// A host that ends its monitor and keeps running was not the one that died: no
-/// record, even though the monitor sees its lifeline break.
+/// A host that stops cleanly says goodbye first: no record. (The host that merely
+/// drops its monitor and keeps running is tested by the spawn suite.)
 pub fn a_clean_stop_leaves_no_exit_record() -> Result<(), String> {
     let run = host("obs-clean", "clean", "binary", "bin", &[]);
     expect(run.out.status.success(), || run.stdout())?;

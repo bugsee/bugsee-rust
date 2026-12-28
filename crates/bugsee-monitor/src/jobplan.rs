@@ -14,6 +14,10 @@
 //! decision is kept apart from the system calls so that it can be tested
 //! everywhere.
 //!
+//! Only the host's own (innermost) job is looked at. With nested jobs a parent job
+//! that forbids breakaway still holds the monitor, whatever the inner one allows;
+//! that is the job's owner's rule and is not worked around.
+//!
 //! * Not in a job: nothing to do.
 //! * The job allows breakaway (`JOB_OBJECT_LIMIT_BREAKAWAY_OK`): the job's owner
 //!   has said a child may leave it, and the monitor asks to

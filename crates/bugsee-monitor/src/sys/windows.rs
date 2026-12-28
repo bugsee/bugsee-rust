@@ -76,10 +76,10 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::jobplan::{self, JobPlan};
-
-const LIMIT_KILL_ON_JOB_CLOSE: u32 = jobplan::LIMIT_KILL_ON_JOB_CLOSE;
 use crate::role::{RoleEnv, ROLE_ENV};
 use crate::spawn::{ExitStatus, Ready, SpawnPath, MAX_WAIT};
+
+const LIMIT_KILL_ON_JOB_CLOSE: u32 = jobplan::LIMIT_KILL_ON_JOB_CLOSE;
 
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -486,8 +486,6 @@ pub(crate) fn spawn(plan: &SpawnPlan) -> io::Result<Child> {
         return Err(e);
     }
     drop(thread);
-    // The child has its own copies of everything it was given; ours close here
-    // (the guard and the `Handle`s drop at the end of the function).
     Ok(Child {
         process,
         pid: pi.dwProcessId,
@@ -608,11 +606,11 @@ impl Child {
     pub(crate) fn end_handshake(&mut self) {
         if let Some(job) = self.job.take() {
             if set_job_limits(&job, 0).is_err() {
-                // Closing the handle would end the monitor with the host. Leak the
-                // handle on purpose until the host is gone: it closes with the
-                // process, and is the lesser harm than a monitor that dies with it
-                // (the host is already dead then, so nothing is lost either way
-                // but the evidence).
+                // Closing the handle would end the monitor now. Keeping it open ends
+                // the monitor when the host's handle table is torn down, which is
+                // the host's death: the in-process evidence stands but the exit
+                // record and the done marker are lost. The lesser harm of the two
+                // (clearing a limit on a job we own is not expected to fail).
                 std::mem::forget(job);
             }
         }
