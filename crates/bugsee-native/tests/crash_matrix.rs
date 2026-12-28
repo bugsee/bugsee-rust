@@ -2703,7 +2703,7 @@ mod read_only_write {
     /// (without the change there is none). The first, given-up pass of a fault takes
     /// no gate, so the other thread's host can put the default action back under
     /// its retry in the short time before it (the limit DESIGN.md states); that run
-    /// leaves the other thread's header or nothing.
+    /// leaves at most the other thread's report, or nothing.
     #[test]
     fn two_threads_writing_read_only_pages_at_once_leave_a_report() {
         let mut whole = 0;
