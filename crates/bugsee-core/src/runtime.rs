@@ -743,21 +743,17 @@ impl Recorder {
     /// [`Recorder::launch`] for a caller that wants to keep what it handed in: a
     /// launch that fails gives the session back (see [`LaunchFailure`]) instead
     /// of ending it, so the caller can leave an early start as it was.
-    // The failure carries the session back (large on some targets); it is a cold path
-    // that runs once per failed launch.
-    #[allow(clippy::result_large_err)]
     pub fn launch_adopting(
         config: RecorderConfig,
         transport: Arc<dyn Transport>,
-    ) -> Result<Self, LaunchFailure> {
+    ) -> Result<Self, Box<LaunchFailure>> {
         Self::launch_inner(config, transport)
     }
 
-    #[allow(clippy::result_large_err)]
     fn launch_inner(
         mut config: RecorderConfig,
         transport: Arc<dyn Transport>,
-    ) -> Result<Self, LaunchFailure> {
+    ) -> Result<Self, Box<LaunchFailure>> {
         let adopt = config.adopt_session.take();
         let mut env = Environment::detect_with(
             &config.sdk_version,
@@ -920,10 +916,10 @@ impl Recorder {
         };
         if FAIL_NEXT_LAUNCH.with(|f| f.replace(false)) {
             discard_health(&shared);
-            return Err(LaunchFailure {
+            return Err(Box::new(LaunchFailure {
                 error: std::io::Error::other("injected launch failure"),
                 session,
-            });
+            }));
         }
         let pipeline = match spawn_pipeline(
             &shared,
@@ -948,7 +944,7 @@ impl Recorder {
             Ok(pipeline) => pipeline,
             Err(error) => {
                 discard_health(&shared);
-                return Err(LaunchFailure { error, session });
+                return Err(Box::new(LaunchFailure { error, session }));
             }
         };
 
