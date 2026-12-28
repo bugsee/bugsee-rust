@@ -62,7 +62,7 @@ fn hook(_: &std::panic::PanicHookInfo<'_>) {
         }
     }
     hide_panic_origin_frames(&mut frames);
-    *STACK.lock().unwrap() = frames;
+    *STACK.lock().unwrap_or_else(|e| e.into_inner()) = frames;
 }
 
 /// 0 and 1 the optimizer cannot see.
@@ -86,11 +86,11 @@ macro_rules! cases {
             std::panic::set_hook(Box::new(hook));
             let mut bad = Vec::new();
             $(
-                STACK.lock().unwrap().clear();
+                STACK.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 if std::panic::catch_unwind($name).is_ok() {
                     bad.push(format!("{}: did not panic", stringify!($name)));
                 } else {
-                    let frames = STACK.lock().unwrap();
+                    let frames = STACK.lock().unwrap_or_else(|e| e.into_inner());
                     let first = frames.iter().find(|f| !f.hidden);
                     let name = first.and_then(|f| f.data.member.as_deref()).unwrap_or("");
                     if !(name.contains("panic_helpers") && name.contains(stringify!($name))) {
@@ -191,10 +191,10 @@ fn sort_with_panicking_closure() {
 fn library_work_below_the_applications_frame_stays_visible() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     std::panic::set_hook(Box::new(hook));
-    STACK.lock().unwrap().clear();
+    STACK.lock().unwrap_or_else(|e| e.into_inner()).clear();
     assert!(std::panic::catch_unwind(sort_with_panicking_closure).is_err());
     let _ = std::panic::take_hook();
-    let frames = STACK.lock().unwrap();
+    let frames = STACK.lock().unwrap_or_else(|e| e.into_inner());
     let visible: Vec<&str> = frames
         .iter()
         .filter(|f| !f.hidden)

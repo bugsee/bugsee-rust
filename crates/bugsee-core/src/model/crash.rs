@@ -388,8 +388,47 @@ fn is_std_owned_frame(name: &str) -> bool {
             let self_ty = path_root(self_ty);
             is_primitive_type(self_ty) || is_std_family(self_ty)
         }
-        None => is_std_family(path_root(&name)) && !trampoline_wraps_application(&name),
+        None => match windows_self_type(&name) {
+            // `enum2$<core::option::Option<u32> >::unwrap`: a method of a type
+            // that MSVC-style names wrap in a marker.
+            Some(inner) => {
+                let inner = path_root(inner);
+                is_primitive_type(inner) || (is_std_family(inner) && !is_application_path(inner))
+            }
+            None => is_std_family(path_root(&name)) && !trampoline_wraps_application(&name),
+        },
     }
+}
+
+/// The type inside a Windows-style `enum2$<T>::method`, `slice2$<T>::method`,
+/// `array$<T, N>::method`, `ref$<T>::method` and the like.
+fn windows_self_type(name: &str) -> Option<&str> {
+    const WRAPPERS: [&str; 8] = [
+        "enum2$<",
+        "slice2$<",
+        "array$<",
+        "ref$<",
+        "ref_mut$<",
+        "ptr_const$<",
+        "ptr_mut$<",
+        "tuple$<",
+    ];
+    let rest = WRAPPERS.iter().find_map(|w| name.strip_prefix(w))?;
+    let mut depth = 1;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    // Only the wrapper's own `>::method`, not a longer path.
+                    return rest[i + 1..].starts_with("::").then(|| rest[..i].trim());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// `usize`, `str`, `[T]`, `[T; N]`, `(A, B)`, `fn(..)` and the like: types an
@@ -998,6 +1037,48 @@ pub(crate) mod tests {
             "app::parse",
         ]);
         assert_eq!(visible_after(&stack).len(), 3);
+    }
+
+    #[test]
+    fn windows_method_names_of_std_types_are_std_and_the_applications_are_not() {
+        let top = [
+            "std::panicking::panic_handler",
+            "core::panicking::panic_fmt",
+        ];
+        for chain in [
+            &[
+                "core::option::unwrap_failed",
+                "enum2$<core::option::Option<u32> >::unwrap",
+            ][..],
+            &[
+                "core::result::unwrap_failed",
+                "enum2$<core::result::Result<u32,alloc::string::String> >::expect<u32,alloc::string::String>",
+            ][..],
+            &[
+                "core::option::expect_failed",
+                "enum2$<core::option::Option<ref$<slice2$<i32> > > >::expect<ref$<slice2$<i32> > >",
+                "core::time::impl$3::sub",
+            ][..],
+            &[
+                "core::result::unwrap_failed",
+                "enum2$<core::result::Result<array$<u8,4>,alloc::vec::Vec<u8,alloc::alloc::Global> > >::unwrap",
+            ][..],
+        ] {
+            let mut stack = top.to_vec();
+            stack.extend_from_slice(chain);
+            stack.extend(["app::pay", "app::main"]);
+            assert_eq!(visible_after(&stack), ["app::pay", "app::main"], "{chain:?}");
+        }
+        // An application's own enum and its methods stay.
+        let own = "enum2$<app::Order>::total";
+        let mut stack = top.to_vec();
+        stack.extend([
+            "core::option::unwrap_failed",
+            "enum2$<core::option::Option<u32> >::unwrap",
+            own,
+            "app::main",
+        ]);
+        assert_eq!(visible_after(&stack), [own, "app::main"]);
     }
 
     #[test]
