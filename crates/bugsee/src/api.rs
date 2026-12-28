@@ -636,8 +636,6 @@ impl Bugsee {
         if !ticket.reach() {
             return Err(LifecycleError::InvalidState.into_io());
         }
-        #[cfg(feature = "native")]
-        HANDLER_SWAPPED.store(false, Ordering::SeqCst);
         // Last, once the native handler and the panic hook are in place: a fault
         // inside the recovery pass is then recorded, with a stack, against THIS
         // session (the previous crash's evidence stays on disk and is retried,
@@ -1108,7 +1106,7 @@ impl Bugsee {
         check_fork();
         // A launch or a stop on another thread is waited for (bounded), then the
         // call goes by the state it left.
-        let (flushed, early) = match lifecycle::settle_for_end() {
+        let (flushed, saw_early) = match lifecycle::settle_for_end() {
             Ok(LifecycleState::Launched) => (Self::flush(timeout), false),
             Ok(LifecycleState::Early) => (true, true),
             Ok(_) => return ShutdownOutcome::NothingToEnd,
@@ -1118,6 +1116,10 @@ impl Bugsee {
             // A stop or a launch got in first: nothing was ended here.
             return ShutdownOutcome::NothingToEnd;
         };
+        // What was ended is what the claim found: a launch that took an early start
+        // over meanwhile ended a session that was not flushed.
+        let early = from == LifecycleState::Early;
+        let flushed = flushed && saw_early == early;
         {
             // However it ends, the state leaves `STOPPING`.
             struct Settle;
