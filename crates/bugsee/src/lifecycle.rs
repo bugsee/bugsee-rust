@@ -532,7 +532,7 @@ pub(crate) fn try_mark_ended() {
 }
 
 /// A `fork` child has settled what it inherited: it is `LAUNCHED` if it revived a
-/// recorder and `STOPPED` otherwise (what the parent was doing on other threads
+/// recorder (revived, or kept for a retry) and `STOPPED` otherwise (what the parent was doing on other threads
 /// does not exist here).
 pub(crate) fn settle_after_fork(launched: bool) {
     let mut life = LIFE.lock();
