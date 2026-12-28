@@ -15,7 +15,7 @@
 
 use backtrace::SymbolName;
 
-use crate::model::crash::is_internal_frame;
+use crate::model::crash::{is_internal_frame, symbol_display};
 
 /// Longest origin kept; a deeply nested generic can render very long.
 const MAX_ORIGIN_LEN: usize = 256;
@@ -24,11 +24,14 @@ const MAX_FRAMES: usize = 64;
 
 /// SDK crate directory names, for recognising SDK frames by source path when a
 /// build's symbol names are unqualified (e.g. `line-tables-only`).
-const SDK_DIRS: [&str; 8] = [
+const SDK_DIRS: [&str; 11] = [
     "bugsee",
     "bugsee-core",
+    "bugsee-evidence",
     "bugsee-panic",
+    "bugsee-native-api",
     "bugsee-native",
+    "bugsee-monitor",
     "bugsee-ffi",
     "bugsee-reqwest",
     "bugsee-tracing",
@@ -91,9 +94,9 @@ fn push_frame(syms: &mut Vec<Sym>, resolved: Vec<Sym>) {
     }
 }
 
-/// Rendered without the rustc hash suffix (`{:#}`), both mangling schemes.
+/// Rendered without the rustc hashes, both mangling schemes.
 fn display_name(name: SymbolName<'_>) -> String {
-    format!("{name:#}")
+    symbol_display(&name)
 }
 
 enum Scan {
@@ -142,6 +145,9 @@ fn is_sdk_frame(sym: &Sym) -> bool {
 
 /// std/core/alloc and compiler shims: internal to the toolchain, not the SDK.
 fn is_std_runtime(name: &str) -> bool {
+    if name.starts_with('<') && name.contains(" as core::ops::function::") {
+        return true;
+    }
     let root = name.trim_start_matches('<');
     [
         "std::",
@@ -394,6 +400,15 @@ mod tests {
             sym(&long, Some("/a/b.rs"), Some(1)),
         ];
         assert_eq!(origin(&syms).unwrap().len(), MAX_ORIGIN_LEN);
+    }
+
+    #[test]
+    fn sdk_dirs_match_the_workspace() {
+        let mut want = crate::model::crash::tests::workspace_package_names();
+        want.sort();
+        let mut have: Vec<String> = SDK_DIRS.iter().map(|s| s.to_string()).collect();
+        have.sort();
+        assert_eq!(have, want);
     }
 
     #[test]

@@ -10,6 +10,8 @@
 //! `cause` chain). The thin native variant (signal + minidump reference) is
 //! added in Phase 3. See report-bundle spec §4.14.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 use crate::model::environment::{source_arch, source_platform};
@@ -37,6 +39,81 @@ pub struct Frame {
     pub data: FrameData,
 }
 
+/// The one rendering of a resolved symbol name used in every report.
+///
+/// The alternate form (`{:#}`) drops the compiler's disambiguation hash under
+/// both mangling schemes: the legacy `::h<hash>` suffix and the `crate[hash]`
+/// crate markers of v0 (the default on recent toolchains). Both vary from build
+/// to build, so leaving either in would make the same call site read
+/// differently after every rebuild and would defeat [`is_internal_frame`], which
+/// matches on crate names.
+#[doc(hidden)]
+pub fn symbol_display(name: &backtrace::SymbolName<'_>) -> String {
+    format!("{name:#}")
+}
+
+/// Remove v0 crate-disambiguator markers: `std[d28d9deb04fda6f8]::panicking`
+/// becomes `std::panicking`. Names rendered by [`symbol_display`] carry none;
+/// this covers names that did not come through it.
+///
+/// Only a bracket directly after an identifier character, holding 1 to 16
+/// lowercase hex digits and followed by `::`, is a marker, so a slice type such
+/// as `<[f32]>::len` is left alone.
+pub(crate) fn strip_crate_hashes(name: &str) -> Cow<'_, str> {
+    if !name.contains('[') {
+        return Cow::Borrowed(name);
+    }
+    let bytes = name.as_bytes();
+    let mut out = String::with_capacity(name.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+        {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && matches!(bytes[j], b'0'..=b'9' | b'a'..=b'f') {
+                j += 1;
+            }
+            if (1..=16).contains(&(j - start)) && name[j..].starts_with("]::") {
+                out.push_str(&name[copied..i]);
+                copied = j + 1;
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return Cow::Borrowed(name);
+    }
+    out.push_str(&name[copied..]);
+    Cow::Owned(out)
+}
+
+/// Our own crates (package names with `-` written as `_`), matched on the FULL
+/// first path segment. Must list every crate of the workspace; a test keeps it
+/// in step.
+///
+/// A bare `starts_with("bugsee")` also swallows an application crate named
+/// e.g. `bugsee_e2e_app` or `bugsee_integration`, hiding the very frame we
+/// exist to report. Comparing whole segments matches only our crates.
+pub(crate) const OUR_CRATES: &[&str] = &[
+    "bugsee",
+    "bugsee_core",
+    "bugsee_evidence",
+    "bugsee_panic",
+    "bugsee_native_api",
+    "bugsee_native",
+    "bugsee_monitor",
+    "bugsee_ffi",
+    "bugsee_reqwest",
+    "bugsee_tracing",
+    "bugsee_log",
+];
+
 /// Whether a resolved symbol belongs to the SDK or the Rust panic/unwind
 /// runtime rather than to application code.
 ///
@@ -46,34 +123,94 @@ pub struct Frame {
 /// makes every panic in a binary look like it crashed in the same place (the
 /// panic machinery), collapsing distinct bugs into one group.
 ///
+/// Names are accepted as `symbol_display` renders them and also with the
+/// compiler's hashes still in (`::h<hash>` or `crate[hash]`).
+///
 /// Deliberately conservative — it matches only unambiguous SDK/runtime paths, so
 /// it can never hide the application frame we are trying to surface. Shared by
 /// the panic observer and the handled-error capture path so the two cannot drift.
 pub fn is_internal_frame(name: &str) -> bool {
-    /// Our own crates, matched on the FULL first path segment.
-    ///
-    /// A bare `starts_with("bugsee")` also swallows an application crate named
-    /// e.g. `bugsee_e2e_app` or `bugsee_integration` — hiding the very frame we
-    /// exist to report. Compare whole segments so only our crates match.
-    const OUR_CRATES: &[&str] = &[
-        "bugsee",
-        "bugsee_core",
-        "bugsee_panic",
-        "bugsee_native",
-        "bugsee_ffi",
-        "bugsee_reqwest",
-        "bugsee_tracing",
-        "bugsee_log",
-    ];
+    let name = strip_crate_hashes(name);
+    match split_impl(&name) {
+        // `<Self as Trait>::method`. The call trampolines are runtime whoever
+        // the callee is (`<fn() as core::ops::function::FnOnce<()>>::call_once`).
+        // Any other trait impl is hidden only when the SDK or the runtime owns
+        // the type and the trait is not an application's; an application's trait implemented for a
+        // std type (`<std::backtrace::Backtrace as app::Describe>::describe`) is
+        // the application's own code.
+        Some((self_ty, Some(tr))) => {
+            let tr = path_root(tr);
+            tr.starts_with("core::ops::function::")
+                || (is_internal_path(path_root(self_ty)) && is_toolchain_or_sdk_path(tr))
+        }
+        // `<Type>::method`, an inherent impl.
+        Some((self_ty, None)) => is_internal_path(path_root(self_ty)),
+        None => is_internal_path(&name),
+    }
+}
 
-    // Trait-impl symbols render as `<T as Trait>::method`; look past the `<`.
-    let root = name.trim_start_matches('<');
+/// Split `<Self as Trait>::m` into `(Self, Some(Trait))` and `<Type>::m` into
+/// `(Type, None)`; `None` for a name that does not start with `<`.
+fn split_impl(name: &str) -> Option<(&str, Option<&str>)> {
+    let inner = name.strip_prefix('<')?;
+    let bytes = inner.as_bytes();
+    let mut depth = 0usize;
+    let mut as_at = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'<' => depth += 1,
+            // The `>` of `->` in a fn type closes nothing.
+            b'>' if i > 0 && bytes[i - 1] == b'-' => {}
+            b'>' if depth == 0 => {
+                return Some(match as_at {
+                    Some(at) => (&inner[..at], Some(&inner[at + 4..i])),
+                    None => (&inner[..i], None),
+                });
+            }
+            b'>' => depth -= 1,
+            b' ' if depth == 0 && as_at.is_none() && inner[i..].starts_with(" as ") => {
+                as_at = Some(i);
+            }
+            _ => {}
+        }
+    }
+    // Unbalanced: fall back to treating the whole name as a path.
+    None
+}
+
+/// A type or trait path without its reference, pointer and `dyn` decoration.
+fn path_root(mut p: &str) -> &str {
+    loop {
+        let q = p
+            .trim_start_matches(['&', '*'])
+            .trim_start_matches("mut ")
+            .trim_start_matches("const ")
+            .trim_start_matches("dyn ")
+            .trim_start_matches('<');
+        if q.len() == p.len() {
+            return p;
+        }
+        p = q;
+    }
+}
+
+/// A path in the SDK's crates or the toolchain's (`std`, `core`, `alloc`,
+/// `backtrace`), as opposed to an application's.
+fn is_toolchain_or_sdk_path(root: &str) -> bool {
+    let first = root.split("::").next().unwrap_or("");
+    OUR_CRATES.contains(&first)
+        || first.starts_with("__rustc")
+        || matches!(first, "std" | "core" | "alloc" | "backtrace")
+}
+
+/// Whether a path (as `crate::module::item`) is the SDK's or the runtime's.
+fn is_internal_path(root: &str) -> bool {
     let first_segment = root.split("::").next().unwrap_or("");
     if OUR_CRATES.contains(&first_segment) {
         return true;
     }
 
-    // Compiler-internal shims live in a hashed namespace, e.g.
+    // Compiler-internal shims live in a namespace that may carry a hash, e.g.
     // `__rustc[16f1505adc47261a]::rust_begin_unwind` — the frame the panic
     // runtime actually unwinds through on current toolchains. Match the segment
     // so the hash (which varies per build) is irrelevant.
@@ -82,19 +219,19 @@ pub fn is_internal_frame(name: &str) -> bool {
     }
 
     // The symbolication machinery.
-    if name.starts_with("backtrace::") || name.starts_with("std::backtrace") {
+    if root.starts_with("backtrace::") || root.starts_with("std::backtrace") {
         return true;
     }
 
     // The panic/unwind runtime. `std::panicking` / `core::panicking` are matched
     // by the `std::panic` / `core::panic` prefixes.
-    if name.starts_with("std::panic")
-        || name.starts_with("core::panic")
-        || name.starts_with("std::rt::")
-        || name.starts_with("std::sys::backtrace")
-        || name.starts_with("rust_begin_unwind")
-        || name.starts_with("__rust_")
-        || name.starts_with("_Unwind_")
+    if root.starts_with("std::panic")
+        || root.starts_with("core::panic")
+        || root.starts_with("std::rt::")
+        || root.starts_with("std::sys::backtrace")
+        || root.starts_with("rust_begin_unwind")
+        || root.starts_with("__rust_")
+        || root.starts_with("_Unwind_")
     {
         return true;
     }
@@ -102,8 +239,12 @@ pub fn is_internal_frame(name: &str) -> bool {
     // The hook/closure dispatch trampolines the panic runtime goes through, e.g.
     // `<alloc::boxed::Box<F,A> as core::ops::function::Fn<Args>>::call` — this is
     // how the installed panic hook is invoked, and it sits directly above the
-    // application frame, so leaving it visible hides the real crash site.
-    if name.starts_with("<alloc::boxed::Box<") || name.starts_with("core::ops::function::") {
+    // application frame, so leaving it visible hides the real crash site. On
+    // Windows the debugger-style names read `alloc::boxed::impl$47::call<..>`.
+    if root.starts_with("alloc::boxed::Box<")
+        || root.starts_with("alloc::boxed::impl$")
+        || root.starts_with("core::ops::function::")
+    {
         return true;
     }
 
@@ -202,7 +343,7 @@ impl CrashReport {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -253,5 +394,131 @@ mod tests {
         ] {
             assert!(!is_internal_frame(name), "{name} must stay visible");
         }
+    }
+
+    #[test]
+    fn hides_runtime_frames_whatever_the_mangling() {
+        for name in [
+            // Recent toolchains: the crate hash printed inside the name.
+            "bugsee_panic[af5d33702fc4d59f]::capture_frames",
+            "std[d28d9deb04fda6f8]::panicking::panic_with_hook",
+            "backtrace[fa298b5dd6b5f29c]::backtrace::libunwind::trace",
+            "core[7c9a2465c9c3076e]::panicking::panic_fmt",
+            "std[fc2dc0e29bad0514]::sys::backtrace::__rust_end_short_backtrace::<std[fc2dc0e29bad0514]::panicking::panic_handler::{closure#0}, !>",
+            "<backtrace[8369888caf634e5f]::capture::Backtrace>::create",
+            "<backtrace::capture::Backtrace>::new",
+            "<alloc[ed648bc639c1e43f]::boxed::Box<dyn for<'a, 'b> core[7c9a2465c9c3076e]::ops::function::Fn<(&'a std[fc2dc0e29bad0514]::panic::PanicHookInfo<'b>,), Output = ()>> as core[7c9a2465c9c3076e]::ops::function::Fn<(&std[fc2dc0e29bad0514]::panic::PanicHookInfo,)>>::call",
+            "<fn() as core[7c9a2465c9c3076e]::ops::function::FnOnce<()>>::call_once",
+            "<fn() as core::ops::function::FnOnce<()>>::call_once",
+            "<&dyn core::ops::function::Fn<(), Output = i32> as core::ops::function::FnOnce<()>>::call_once",
+            "<&mut bugsee_core::Writer as std::io::Write>::write",
+            "<&bugsee::Foo as bugsee::Trait>::run",
+            "<core::panic::unwind_safe::AssertUnwindSafe<F> as core::ops::function::FnOnce<()>>::call_once",
+            "<fn() -> i32 as core::ops::function::FnOnce<()>>::call_once",
+            // Windows symbol form of the boxed panic-hook call.
+            "alloc::boxed::impl$47::call<tuple$<ref$<std::panic::PanicHookInfo> >,dyn$<core::ops::function::Fn<tuple$<ref$<std::panic::PanicHookInfo> >,assoc$<Output,tuple$<> > > > >",
+            "bugsee_evidence[1df05a9441ef429]::capture",
+            "bugsee_monitor::engine::run",
+            "bugsee_native_api::Event::new",
+            // Older toolchains: the legacy hash suffix.
+            "bugsee_panic::capture_frames::h9e98e19d8b47577e",
+            "std::panicking::rust_panic_with_hook::hdd8ceeeb04975c2b",
+            "backtrace::backtrace::libunwind::trace::h51cb62d77e2facf8",
+            "<fn() as core::ops::function::FnOnce<()>>::call_once::h0e5d8f83949ffa8a",
+        ] {
+            assert!(is_internal_frame(name), "{name} must be hidden");
+        }
+    }
+
+    #[test]
+    fn keeps_application_frames_visible_whatever_the_mangling() {
+        for name in [
+            "app[1df05a9441ef429]::main",
+            "app::main::h9e98e19d8b47577e",
+            "bugsee_e2e_app[1df05a9441ef429]::main",
+            "bugsee_e2e_app::main::h9e98e19d8b47577e",
+            "bugsee_evidence_app::run",
+            "bugsee_monitor_ui[af5d33702fc4d59f]::draw",
+            "bugsee_native_api_demo::main",
+            "<app[1df05a9441ef429]::Order as app[1df05a9441ef429]::Pay>::pay",
+            "<bugsee_e2e_app[1df05a9441ef429]::Job as core[7c9a2465c9c3076e]::ops::drop::Drop>::drop",
+            "<[f32]>::len",
+            "app[1df05a9441ef429]::run::<[f32]>",
+            // An application's trait on a runtime or SDK type is application code.
+            "<std::backtrace::Backtrace as app::ErrorExt>::summarize",
+            "<core::panic::location::Location as app::Describe>::describe",
+            "<std::panic::PanicHookInfo as app::Describe>::describe",
+            "<backtrace::Backtrace as app::Show>::show",
+            "<alloc::boxed::Box<app::Foo> as app::Run>::run",
+            "<bugsee::Options as app::Configure>::apply",
+            "<&mut bugsee_core::Writer as app::Sink>::put",
+        ] {
+            assert!(!is_internal_frame(name), "{name} must stay visible");
+        }
+    }
+
+    #[test]
+    fn crate_hash_markers_are_removed_and_nothing_else() {
+        let cases = [
+            ("std[d28d9deb04fda6f8]::panicking", "std::panicking"),
+            ("a[1]::b[ff]::c", "a::b::c"),
+            (
+                "<fn() as core[7c9a2465c9c3076e]::ops::function::FnOnce<()>>::call_once",
+                "<fn() as core::ops::function::FnOnce<()>>::call_once",
+            ),
+            // Not markers: a slice type, an array length, a too long or non-hex body.
+            ("<[f32]>::len", "<[f32]>::len"),
+            ("a::<[u8; 4]>::f", "a::<[u8; 4]>::f"),
+            ("a[0123456789abcdef0]::f", "a[0123456789abcdef0]::f"),
+            ("a[xyz]::f", "a[xyz]::f"),
+            ("a[]::f", "a[]::f"),
+            ("a[ab]", "a[ab]"),
+            ("[ab]::f", "[ab]::f"),
+            ("", ""),
+        ];
+        for (input, want) in cases {
+            assert_eq!(strip_crate_hashes(input), want, "input {input:?}");
+        }
+    }
+
+    /// The package names of the workspace members, read from the manifests, so a
+    /// crate added to the workspace cannot be forgotten in the lists that name
+    /// the SDK's crates.
+    pub(crate) fn workspace_package_names() -> Vec<String> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        let members = manifest
+            .split("members = [")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("workspace members");
+        let mut names = Vec::new();
+        for dir in members.split('"').skip(1).step_by(2) {
+            let toml = std::fs::read_to_string(root.join(dir).join("Cargo.toml")).unwrap();
+            let name = toml
+                .lines()
+                .map(str::trim)
+                .find_map(|l| l.strip_prefix("name = \""))
+                .and_then(|l| l.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("no package name in {dir}"));
+            names.push(name.to_string());
+        }
+        assert!(names.len() >= 11, "workspace members not read: {names:?}");
+        names
+    }
+
+    #[test]
+    fn our_crates_match_the_workspace() {
+        let mut want: Vec<String> = workspace_package_names()
+            .iter()
+            .map(|n| n.replace('-', "_"))
+            .collect();
+        want.sort();
+        let mut have: Vec<String> = OUR_CRATES.iter().map(|s| s.to_string()).collect();
+        have.sort();
+        assert_eq!(
+            have, want,
+            "OUR_CRATES must list exactly the workspace's crates"
+        );
     }
 }

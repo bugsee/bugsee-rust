@@ -739,7 +739,7 @@ fn capture_frames() -> Vec<Frame> {
         for symbol in frame.symbols() {
             let name = symbol
                 .name()
-                .map(|n| n.to_string())
+                .map(|n| bugsee_core::model::crash::symbol_display(&n))
                 .unwrap_or_else(|| "<unknown>".to_string());
             let file = symbol.filename().map(|p| p.to_string_lossy().into_owned());
             let line = symbol.lineno().map(|l| l as i64).unwrap_or(-1);
@@ -772,6 +772,18 @@ fn capture_frames() -> Vec<Frame> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn captured_frames_lead_with_hidden_sdk_frames_and_carry_no_hash() {
+        let frames = capture_frames();
+        assert!(frames.len() > 3, "frames: {frames:?}");
+        let leading = frames.iter().take_while(|f| f.hidden).count();
+        assert!(leading >= 3, "leading hidden frames: {leading}: {frames:?}");
+        for f in &frames {
+            let member = f.data.member.as_deref().unwrap_or("");
+            assert!(!member.contains("]::"), "crate hash in {member:?}");
+        }
+    }
 
     /// A report's reason, file, line and number of frames.
     type Detail = (String, Option<String>, u32, usize);

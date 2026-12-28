@@ -8,7 +8,7 @@
 //! Backtrace capture → `crash.json` frames. Leading SDK-internal frames are
 //! marked `hidden` so they don't pollute grouping.
 
-use bugsee_core::model::crash::{is_internal_frame, Frame, FrameData};
+use bugsee_core::model::crash::{is_internal_frame, symbol_display, Frame, FrameData};
 
 /// Capture the current call stack as `crash.json` frames, resolving symbols.
 pub fn capture() -> Vec<Frame> {
@@ -21,7 +21,7 @@ pub fn capture() -> Vec<Frame> {
         for symbol in frame.symbols() {
             let name = symbol
                 .name()
-                .map(|n| n.to_string())
+                .map(|n| symbol_display(&n))
                 .unwrap_or_else(|| "<unknown>".to_string());
             let file = symbol.filename().map(|p| p.to_string_lossy().into_owned());
             let line = symbol.lineno().map(|l| l as i64).unwrap_or(-1);
@@ -65,5 +65,24 @@ fn split_symbol(name: &str) -> (Option<String>, String) {
             stripped[idx + 2..].to_string(),
         ),
         None => (None, stripped.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stack captured here starts inside the SDK, and must say so under the
+    /// mangling of whichever toolchain runs the test.
+    #[test]
+    fn captured_frames_lead_with_hidden_sdk_frames_and_carry_no_hash() {
+        let frames = capture();
+        assert!(frames.len() > 3, "frames: {frames:?}");
+        let leading = frames.iter().take_while(|f| f.hidden).count();
+        assert!(leading >= 3, "leading hidden frames: {leading}: {frames:?}");
+        for f in &frames {
+            let member = f.data.member.as_deref().unwrap_or("");
+            assert!(!member.contains("]::"), "crate hash in {member:?}");
+        }
     }
 }
