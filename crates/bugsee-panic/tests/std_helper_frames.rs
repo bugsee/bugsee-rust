@@ -41,7 +41,7 @@ fn unwrap_a_none() -> u32 {
 
 #[inline(never)]
 fn index_out_of_range() -> i32 {
-    let v = vec![1, 2, 3];
+    let v: Vec<i32> = std::hint::black_box(vec![1, 2, 3]);
     v[std::hint::black_box(10)]
 }
 
