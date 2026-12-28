@@ -14,6 +14,9 @@ use std::process::Output;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
+mod exit;
+
 use bugsee::core::MockTransport;
 use bugsee::{Bugsee, LaunchOptions, MonitorMode};
 use serde_json::Value;
@@ -203,6 +206,10 @@ fn child_options(dir: &str) -> LaunchOptions {
             .dump_level(bugsee::DumpLevel::Off),
         other => panic!("unknown mode {other:?}"),
     };
+    #[cfg(windows)]
+    if exit::hook_on() {
+        o = o.flush_at_exit(Duration::from_secs(2));
+    }
     match std::env::var(ENV_HELPER).as_deref() {
         Ok("bin") => o.monitor_path(MONITOR_BIN),
         Ok("self") => o.monitor_path(std::env::current_exe().unwrap()),
@@ -308,6 +315,10 @@ fn run_child(kind: &str) -> ! {
     // Let the recorder establish its generation and liveness marker first, so the
     // parent sees a session that ended abnormally.
     std::thread::sleep(Duration::from_millis(300));
+    #[cfg(windows)]
+    if exit::child_death(kind) {
+        std::process::exit(0);
+    }
     match kind {
         "segv" => {
             mark_fault();
@@ -707,7 +718,27 @@ fn crash_with_a_monitor(base: &Latencies) -> Result<(), String> {
             )
         },
     )?;
-    expect_one_native_segv(&run.dir)
+    expect_one_native_segv(&run.dir)?;
+    // The observer is on top of the handler, never instead of it: the report above
+    // has its frames, and on Windows the monitor also recorded how the host ended.
+    #[cfg(windows)]
+    {
+        let files = find_files(&run.dir, "crash_exit.bgsfile");
+        expect(files.len() == 1, || {
+            "no exit record beside the report".into()
+        })?;
+        let record = bugsee_evidence::parse::read_exit(&files[0]).ok_or("unreadable record")?;
+        expect(
+            record.exit_code == run.out.status.code().map(|c| c as u32),
+            || {
+                format!(
+                    "recorded {:?}, ended {:?}",
+                    record.exit_code, run.out.status
+                )
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Recovery waits for a monitor that is starting, young by its reservation (three
@@ -1189,6 +1220,44 @@ pub fn run_parent() -> ! {
         "a_fork_child_leaves_the_parents_monitor_alone",
         a_fork_child_leaves_the_parents_monitor_alone(),
     );
+    #[cfg(windows)]
+    {
+        report("an_abort_is_a_fast_fail", exit::abort_is_a_fast_fail());
+        #[cfg(target_arch = "x86_64")]
+        report(
+            "a_fast_fail_interrupt_is_a_fast_fail",
+            exit::a_fast_fail_interrupt_is_a_fast_fail(),
+        );
+        report(
+            "a_stack_overflow_is_signaled",
+            exit::a_stack_overflow_is_signaled(),
+        );
+        report(
+            "a_corrupted_heap_is_a_fast_fail",
+            exit::a_corrupted_heap_is_a_fast_fail(),
+        );
+        report("an_exit_code_is_recorded", exit::an_exit_code_is_recorded());
+        report(
+            "a_plain_exit_without_a_stop_is_recorded_as_unknown",
+            exit::a_plain_exit_without_a_stop_is_recorded_as_unknown(),
+        );
+        report(
+            "ctrl_c_is_deliberate_only_with_the_exit_hook",
+            exit::ctrl_c_is_terminated_without_the_exit_hook_and_deliberate_with_it(),
+        );
+        report(
+            "an_abort_is_reported_with_its_class",
+            exit::an_abort_is_reported_with_its_class(),
+        );
+        report(
+            "an_aborting_panic_keeps_its_report",
+            exit::an_aborting_panic_keeps_its_report(),
+        );
+        report(
+            "a_clean_stop_leaves_no_exit_record",
+            exit::a_clean_stop_leaves_no_exit_record(),
+        );
+    }
     if failed > 0 {
         println!("{failed} failed");
         std::process::exit(1);

@@ -289,6 +289,12 @@ const SIGINT: i32 = 2;
 const SIGKILL: i32 = 9;
 const SIGTERM: i32 = 15;
 
+/// Whether `code` has the severity bits of an NTSTATUS error (`0xC0000000` to
+/// `0xCFFFFFFF`): what a process ends with when an exception reaches the top.
+fn is_error_status(code: u32) -> bool {
+    code & 0xF000_0000 == 0xC000_0000
+}
+
 impl ExitRecord {
     /// The class of this exit. `class=` wins when present; otherwise it is derived
     /// from the other keys, in this order (the table is OOP-3's to refine):
@@ -300,7 +306,10 @@ impl ExitRecord {
     ///    signal is ignored;
     /// 2. a fast-fail or heap-corruption status: `FastFail`;
     /// 3. `signal=15` or `signal=2`: `Terminated`; any other signal: `Signaled`;
-    ///    the status of an unserved console Ctrl+C: `Terminated`;
+    ///    the status of an unserved console Ctrl+C: `Terminated`; on Windows any
+    ///    other NTSTATUS error code (`0xC...`: an exception no handler took, such as
+    ///    a stack overflow `0xC00000FD` or an access violation `0xC0000005`) is the
+    ///    analogue of a fatal signal: `Signaled`;
     /// 4. a non-zero exit code: `ExitCode`; else `Unknown`.
     pub fn class(&self) -> ExitClass {
         self.class_for(cfg!(windows))
@@ -337,6 +346,7 @@ impl ExitRecord {
         }
         match self.exit_code {
             Some(STATUS_CONTROL_C_EXIT) => ExitClass::Terminated,
+            Some(code) if windows && is_error_status(code) => ExitClass::Signaled,
             Some(code) if code != 0 => ExitClass::ExitCode,
             _ => ExitClass::Unknown,
         }
@@ -815,6 +825,30 @@ mod tests {
         assert_eq!(exit(""), ExitClass::Unknown);
         // A wait status is never folded into exit_code: signal alone classifies.
         assert_eq!(exit("signal=6\ncore=1\n"), ExitClass::Signaled);
+    }
+
+    #[test]
+    fn a_windows_exception_status_is_signaled_and_only_there() {
+        let stack_overflow = parse_exit("exit_code=3221225725\n"); // 0xC00000FD
+        let access_violation = parse_exit("exit_code=3221225477\n"); // 0xC0000005
+        for r in [&stack_overflow, &access_violation] {
+            assert_eq!(r.class_for(true), ExitClass::Signaled);
+            assert_eq!(r.class_for(false), ExitClass::ExitCode);
+        }
+        // A status that is not an error severity stays a plain code, and the
+        // fast-fail and Ctrl+C statuses keep their own classes.
+        assert_eq!(
+            parse_exit("exit_code=1073807364\n").class_for(true),
+            ExitClass::ExitCode
+        );
+        assert_eq!(
+            parse_exit("exit_code=3221226505\n").class_for(true),
+            ExitClass::FastFail
+        );
+        assert_eq!(
+            parse_exit("exit_code=3221225786\n").class_for(true),
+            ExitClass::Terminated
+        );
     }
 
     #[test]

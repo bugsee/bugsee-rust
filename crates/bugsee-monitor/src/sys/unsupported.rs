@@ -64,6 +64,9 @@ impl Child {
     pub(crate) fn close_lifeline(&mut self) {
         match self.0 {}
     }
+    pub(crate) fn end_handshake(&mut self) {
+        match self.0 {}
+    }
 }
 
 pub(crate) fn read_token_frame(_env: &RoleEnv) -> Option<Vec<u8>> {
@@ -77,6 +80,14 @@ pub(crate) fn signal_ready(_env: &RoleEnv) -> io::Result<()> {
 }
 pub(crate) fn host_gone(_env: &RoleEnv, _host_pid: u32) -> bool {
     true
+}
+/// Windows only: the host's exit status once it has ended (see `observer`).
+pub(crate) fn host_exit_code(_env: &RoleEnv, _settle: Duration) -> Option<u32> {
+    None
+}
+/// Windows only: the host's resident memory in KiB.
+pub(crate) fn host_rss_kb(_env: &RoleEnv) -> Option<u64> {
+    None
 }
 pub(crate) fn set_priority() {}
 pub(crate) fn terminate_now(code: i32) -> ! {

@@ -23,6 +23,8 @@
 //!   the session lock, the progress counter, the dump published under the dump claim,
 //!   and the done marker written last;
 //!
+//! * the exit observer (Windows): the host's exit status, recorded in
+//!   `crash_exit.bgsfile` when the host ends without a goodbye;
 //! * [`spawn`]: starting the monitor and holding its process handle: the
 //!   child-side contract (clean signal state, no stray descriptors, the null
 //!   device for stdio), the start-up reservation, the handshake deadline and the
@@ -53,8 +55,10 @@ pub mod engine;
 pub mod handshake;
 pub mod host;
 mod ipc;
+mod jobplan;
 pub mod link;
 pub mod locate;
+mod observer;
 pub mod platform;
 pub mod proto;
 pub mod role;

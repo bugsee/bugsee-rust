@@ -821,6 +821,10 @@ impl Child {
         self.release_lifeline();
     }
 
+    /// The monitor confirmed its role. Nothing to give up on Unix: the process
+    /// group needs no handle.
+    pub(crate) fn end_handshake(&mut self) {}
+
     /// Close the lifeline, first forgetting its number if it is the one the fork
     /// hook would neuter.
     fn release_lifeline(&mut self) {
@@ -911,6 +915,15 @@ pub(crate) fn signal_ready(env: &RoleEnv) -> io::Result<()> {
 /// never linger after its host.
 pub(crate) fn host_gone(env: &RoleEnv, host_pid: u32) -> bool {
     super::ipc_unix::host_gone_fd(fd_of(env.token), host_pid)
+}
+
+/// Windows only: the host's exit status once it has ended (see `observer`).
+pub(crate) fn host_exit_code(_env: &RoleEnv, _settle: Duration) -> Option<u32> {
+    None
+}
+/// Windows only: the host's resident memory in KiB.
+pub(crate) fn host_rss_kb(_env: &RoleEnv) -> Option<u64> {
+    None
 }
 
 /// End this process at once, without running exit handlers of the host application
