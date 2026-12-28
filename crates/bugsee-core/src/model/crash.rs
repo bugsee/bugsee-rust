@@ -378,8 +378,7 @@ fn is_std_owned_frame(name: &str) -> bool {
         Some((self_ty, Some(tr))) => {
             let (self_ty, tr) = (path_root(self_ty), path_root(tr));
             is_std_family(tr)
-                && !mentions_application(tr)
-                && !is_application_path(look_through_box(self_ty))
+                && !could_be_the_applications_impl(self_ty, tr)
                 && (is_primitive_type(self_ty)
                     || (is_std_family(look_through_box(self_ty))
                         && !is_application_path(look_through_box(self_ty))))
@@ -429,6 +428,57 @@ fn windows_self_type(name: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// Whether the application could have written `impl Trait<..> for Type` for a
+/// trait of the toolchain: by the orphan rule, only when one of the types is
+/// the application's own and not merely inside another type. `[app::Order]`,
+/// `Vec<app::Order>` and `Range<app::Order>` are the standard library's types
+/// (so `<usize as SliceIndex<[app::Order]>>::index` is std's code); `app::Order`,
+/// `&app::Order`, `Box<app::Order>` and `dyn app::Plugin` are the application's.
+fn could_be_the_applications_impl(self_ty: &str, tr: &str) -> bool {
+    if is_local_type(self_ty) {
+        return true;
+    }
+    let Some((_, args)) = tr.split_once('<') else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, b) in args.bytes().enumerate() {
+        match b {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' | b')' | b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                if is_local_type(&args[start..i]) {
+                    return true;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    is_local_type(args[start..].trim_end_matches('>'))
+}
+
+/// A type the application defines, seen through the references and the
+/// fundamental wrappers the orphan rule looks through.
+fn is_local_type(ty: &str) -> bool {
+    let mut ty = ty.trim();
+    loop {
+        let stripped = ty
+            .strip_prefix('&')
+            .map(|t| t.strip_prefix("mut ").unwrap_or(t).trim_start())
+            .or_else(|| ty.strip_prefix("dyn "))
+            .map(|t| t.trim_start());
+        let Some(inner) = stripped else { break };
+        ty = inner;
+    }
+    let ty = look_through_box(ty);
+    if ty.starts_with(['[', '(']) {
+        return false;
+    }
+    is_application_path(path_root(ty))
 }
 
 /// `usize`, `str`, `[T]`, `[T; N]`, `(A, B)`, `fn(..)` and the like: types an
@@ -1079,6 +1129,40 @@ pub(crate) mod tests {
             "app::main",
         ]);
         assert_eq!(visible_after(&stack), [own, "app::main"]);
+    }
+
+    #[test]
+    fn std_impls_over_application_element_types_are_std() {
+        let top = ["__rustc::rust_begin_unwind", "core::panicking::panic_fmt"];
+        for chain in [
+            &[
+                "<usize as core::slice::index::SliceIndex<[app::Order]>>::index",
+                "<[app::Order] as core::ops::index::Index<usize>>::index",
+                "<alloc::vec::Vec<app::Order> as core::ops::index::Index<usize>>::index",
+            ][..],
+            &[
+                "core::slice::index::slice_index_fail",
+                "<core::ops::range::Range<usize> as core::slice::index::SliceIndex<[app::Order]>>::index",
+                "<alloc::vec::Vec<app::Order> as core::ops::index::Index<core::ops::range::Range<usize>>>::index",
+            ][..],
+        ] {
+            let mut stack = top.to_vec();
+            stack.extend_from_slice(chain);
+            stack.extend(["app::pay", "app::main"]);
+            assert_eq!(visible_after(&stack), ["app::pay", "app::main"], "{chain:?}");
+        }
+        // The application's own impls over its types, the orphan rule's way.
+        for own in [
+            "<alloc::vec::Vec<i32> as core::ops::index::Index<app::Slot>>::index",
+            "<alloc::vec::Vec<i32> as core::ops::index::Index<&app::Slot>>::index",
+            "<app::Grid as core::ops::index::Index<usize>>::index",
+            "<alloc::boxed::Box<app::Grid> as core::ops::index::Index<usize>>::index",
+            "<dyn app::Plugin as core::fmt::Debug>::fmt",
+        ] {
+            let mut stack = top.to_vec();
+            stack.extend(["core::slice::index::slice_index_fail", own, "app::main"]);
+            assert_eq!(visible_after(&stack), [own, "app::main"], "{own}");
+        }
     }
 
     #[test]

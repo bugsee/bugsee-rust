@@ -26,6 +26,11 @@ use bugsee_core::model::crash::{
     hide_panic_origin_frames, is_internal_frame, symbol_display, Frame, FrameData,
 };
 
+/// An application type, to index collections of.
+#[allow(dead_code)]
+#[derive(Clone)]
+struct Order(u32);
+
 static STACK: Mutex<Vec<Frame>> = Mutex::new(Vec::new());
 /// The panic hook is process-wide: one test at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -120,6 +125,9 @@ cases! {
     c_res_unwrap_err => { let r: Result<u32, String> = if nz() == 0 { Ok(1) } else { Err("e".into()) }; r.unwrap_err() };
     c_res_expect_err => { let r: Result<u32, String> = if nz() == 0 { Ok(1) } else { Err("e".into()) }; r.expect_err("m") };
     c_vec_index => { let v = vec![1, 2, 3]; v[big()] };
+    c_vec_index_local => { let v = vec![Order(1)]; v[big()].0 };
+    c_slice_range_local => { let v = vec![Order(1)]; v[1..big()].len() };
+    c_vec_remove_local => { let mut v = vec![Order(1)]; v.remove(big()).0 };
     c_arr_index => { let v = [1, 2, 3]; v[big()] };
     c_slice_range => { let v = vec![1, 2, 3]; v[1..big()].len() };
     c_slice_range_order => { let v = vec![1, 2, 3]; v[big().min(2) + 1..2].len() };
