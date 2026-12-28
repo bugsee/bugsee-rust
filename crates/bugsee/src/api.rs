@@ -1845,7 +1845,10 @@ fn settle_launch(mut ticket: lifecycle::Ticket, result: io::Result<()>) -> io::R
             }
         }
         Err(e) => {
-            if finish_failed(&mut ticket) {
+            // A stop that was noted during the launch is what the caller is told; a
+            // guard dropped meanwhile only makes the launch end `Stopped`, and the
+            // launch's own error is what a host needs to see.
+            if finish_failed(&mut ticket) && ticket.noted_stop() {
                 Err(LifecycleError::InvalidState.into_io())
             } else {
                 Err(e)

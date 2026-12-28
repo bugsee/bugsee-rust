@@ -1168,6 +1168,11 @@ fn a_guard_dropped_during_a_failing_launch_from_ended_still_stops() {
     hold.release();
     let failed = join(launch);
     assert!(failed.is_err());
+    assert_eq!(
+        refusal(&failed),
+        None,
+        "the launch's own error, not a refusal"
+    );
     drop(hold);
     assert_eq!(
         Bugsee::state(),

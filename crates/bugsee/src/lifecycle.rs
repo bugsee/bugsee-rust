@@ -235,6 +235,9 @@ pub(crate) struct Ticket {
     /// `Early` for an early start, `Launched` for a launch.
     target: LifecycleState,
     done: bool,
+    /// A stop was noted during this launch (as opposed to only the guard of the
+    /// session it found being dropped): the caller is then told it was stopped.
+    noted_stop: bool,
 }
 
 impl Ticket {
@@ -259,6 +262,11 @@ impl Ticket {
         true
     }
 
+    /// Whether a stop was noted during the launch (see the field).
+    pub(crate) fn noted_stop(&self) -> bool {
+        self.noted_stop
+    }
+
     pub(crate) fn seq(&self) -> u64 {
         self.seq
     }
@@ -271,6 +279,7 @@ impl Ticket {
         let mut life = LIFE.lock();
         if life.stop_noted {
             life.stop_noted = false;
+            self.noted_stop = true;
             return false;
         }
         if life.guard_stop {
@@ -349,6 +358,7 @@ fn claim(early_start: bool) -> Claim {
                     LifecycleState::Launched
                 },
                 done: false,
+                noted_stop: false,
             })
         }
     }
