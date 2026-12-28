@@ -504,8 +504,7 @@ impl bugsee::transport::HttpClient for Answers {
     }
     fn upload_file(
         &self,
-        _: &str,
-        _: &std::path::Path,
+        _: bugsee::transport::UploadRequest,
     ) -> Result<bugsee::transport::FileUpload, String> {
         let status = self.0;
         Ok(bugsee::transport::FileUpload::Done(
@@ -525,6 +524,68 @@ fn a_redirect_that_was_not_followed_does_not_store_the_bundle() {
             "{status}: {result:?}"
         );
     }
+}
+
+struct Panics;
+
+impl bugsee::transport::HttpClient for Panics {
+    fn send(
+        &self,
+        _: bugsee::transport::HttpRequest,
+    ) -> Result<bugsee::transport::HttpResponse, String> {
+        panic!("send")
+    }
+    fn upload_file(
+        &self,
+        _: bugsee::transport::UploadRequest,
+    ) -> Result<bugsee::transport::FileUpload, String> {
+        panic!("upload_file")
+    }
+    fn uploads_in_progress(&self) -> Option<Vec<String>> {
+        panic!("uploads_in_progress")
+    }
+}
+
+#[test]
+fn a_client_that_panics_has_given_no_answer() {
+    let transport = HttpTransport::with_client(None, std::sync::Arc::new(Panics));
+    let file = std::path::Path::new("x.zip");
+    for error in [
+        transport.register_session("APP", b"{}").unwrap_err(),
+        transport.upload_bundle("http://e/put", b"zip").unwrap_err(),
+        transport.upload_file("http://e/put", file).unwrap_err(),
+    ] {
+        assert!(matches!(error, TransportError::Transient(_)), "{error:?}");
+    }
+    assert_eq!(transport.uploads_in_progress(), None);
+}
+
+#[test]
+fn an_upload_does_not_wait_for_the_body_of_the_answer() {
+    let file = std::env::temp_dir().join(format!("{}.zip", bugsee::core::util::random_hex(8)));
+    std::fs::write(&file, b"bundle").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/put", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        // Kept open: the body has no length, so it ends with the connection.
+        let mut open = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            open.push(stream);
+        }
+        open
+    });
+    let transport = HttpTransport::new(None);
+    let start = std::time::Instant::now();
+    let from_disk = transport.upload_file(&url, &file);
+    let from_memory = transport.upload_bundle(&url, b"bundle");
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    drop(server.join().unwrap());
+    std::fs::remove_file(&file).unwrap();
+    assert!(matches!(from_disk, Ok(Upload::Done)), "{from_disk:?}");
+    assert!(from_memory.is_ok(), "{from_memory:?}");
 }
 
 #[test]

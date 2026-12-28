@@ -10,6 +10,7 @@
 //! the requests, so a host can use the network stack of its platform and leaves the
 //! API to the SDK. The default client is ureq (feature `net`).
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -44,8 +45,18 @@ impl HttpResponse {
     }
 }
 
+/// A file to be sent with `PUT`.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct UploadRequest<'a> {
+    pub url: &'a str,
+    /// It stays there until the outcome is known. Its name is unique and names the upload.
+    pub file: &'a Path,
+}
+
 /// What became of a file given to [`HttpClient::upload_file`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum FileUpload {
     Done(HttpResponse),
     /// It goes on by itself, also without this process. The host tells how it went
@@ -59,20 +70,28 @@ pub enum FileUpload {
 /// Called on a thread of the SDK that does nothing else: it may take its time, but has to
 /// come back, so it needs time limits of its own. One call at a time per launch; after a
 /// relaunch a call of the launch before may still be going on. A forked child that uses the
-/// SDK gets the same client.
+/// SDK gets the same client. A `flush` or `stop` waits for it, also the one at the exit of
+/// the process or its termination by a signal, if the options ask for that: the client has
+/// to work as long as the SDK does. A panic counts as no answer.
+///
+/// All processes that share a data directory take each other's reports, so with
+/// [`Started`](FileUpload::Started) one of them should be the one that gets the outcomes.
 ///
 /// It sees everything the SDK sends, tokens and upload URLs included: keep certificate
 /// checks on, and do not log requests.
 pub trait HttpClient: Send + Sync {
+    /// Mostly a short request of the API. A report that could not be kept on the disk is
+    /// uploaded with it as well: a `PUT` with the whole bundle in the body.
     fn send(&self, request: HttpRequest) -> Result<HttpResponse, String>;
 
-    /// PUT `file` to `url` from the disk. The file stays there until the outcome is
-    /// known. Its name is unique and names the upload. Follow redirects: any other
-    /// answer than 2xx means that the storage does not have the file.
-    fn upload_file(&self, url: &str, file: &Path) -> Result<FileUpload, String>;
+    /// PUT a file from the disk. Follow redirects: any other answer than 2xx means that
+    /// the storage does not have the file. Only the status of the answer matters.
+    fn upload_file(&self, request: UploadRequest) -> Result<FileUpload, String>;
 
     /// The names of the uploads that were [`Started`](FileUpload::Started), by this
     /// process or an earlier one, and are not over. `None` when that is not known now.
+    /// A client that answers `Started` has to implement it: what is not listed counts as
+    /// lost and is sent again.
     fn uploads_in_progress(&self) -> Option<Vec<String>> {
         Some(Vec::new())
     }
@@ -99,28 +118,28 @@ impl HttpTransport {
         }
     }
 
+    fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        contained(|| self.client.send(request)).map_err(TransportError::Transient)
+    }
+
     /// POST `body` to the API and return the `result` of the answer.
     fn post(&self, path: &str, body: &Value, renewing: bool) -> Result<Value, TransportError> {
         let body =
             serde_json::to_vec(body).map_err(|e| TransportError::Permanent(e.to_string()))?;
-        let response = self
-            .client
-            .send(HttpRequest {
-                method: "POST",
-                url: &format!("{}{path}", self.base_url),
-                headers: &[
-                    ("Content-Type", "application/json"),
-                    ("X-Client-Type", "rust"),
-                ],
-                body: &body,
-            })
-            .map_err(TransportError::Transient)?;
+        let response = self.send(HttpRequest {
+            method: "POST",
+            url: &format!("{}{path}", self.base_url),
+            headers: &[
+                ("Content-Type", "application/json"),
+                ("X-Client-Type", "rust"),
+            ],
+            body: &body,
+        })?;
         check_status(&response, renewing)?;
         let mut answer: Value = serde_json::from_slice(&response.body)
             .map_err(|e| TransportError::Transient(e.to_string()))?;
-        // The load-bearing one: an application error
-        // arrives as HTTP 200 + `ok:false`. Without this the report
-        // is dropped with the server's explanation discarded.
+        // The load-bearing one: an application error arrives as HTTP 200 + `ok:false`.
+        // Without this the report is dropped with the server's explanation discarded.
         check_envelope(&answer, renewing)?;
         Ok(answer
             .get_mut("result")
@@ -162,6 +181,13 @@ impl HttpTransport {
             recording_id: field("recording_id"),
         })
     }
+}
+
+/// Call the client. If it panics there is no answer: an attempt like any other, or it would
+/// be called again and again, and the reports behind this one would never have their turn.
+fn contained<T>(call: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(call))
+        .unwrap_or_else(|_| Err("the HTTP client has panicked".into()))
 }
 
 /// Pull `(code, message)` out of a `{"error":{"code":…,"message":…}}` envelope.
@@ -304,20 +330,21 @@ impl Transport for HttpTransport {
     }
 
     fn upload_bundle(&self, endpoint: &str, zip: &[u8]) -> Result<(), TransportError> {
-        let response = self
-            .client
-            .send(HttpRequest {
-                method: "PUT",
-                url: endpoint,
-                headers: &[],
-                body: zip,
-            })
-            .map_err(TransportError::Transient)?;
+        let response = self.send(HttpRequest {
+            method: "PUT",
+            url: endpoint,
+            headers: &[],
+            body: zip,
+        })?;
         upload_outcome(response.status)
     }
 
     fn upload_file(&self, endpoint: &str, bundle: &Path) -> Result<Upload, TransportError> {
-        match self.client.upload_file(endpoint, bundle) {
+        let request = UploadRequest {
+            url: endpoint,
+            file: bundle,
+        };
+        match contained(|| self.client.upload_file(request)) {
             Ok(FileUpload::Done(response)) => {
                 upload_outcome(response.status).map(|()| Upload::Done)
             }
@@ -327,7 +354,7 @@ impl Transport for HttpTransport {
     }
 
     fn uploads_in_progress(&self) -> Option<Vec<String>> {
-        self.client.uploads_in_progress()
+        catch_unwind(AssertUnwindSafe(|| self.client.uploads_in_progress())).unwrap_or(None)
     }
 }
 
@@ -379,11 +406,15 @@ impl UreqClient {
 
     fn answer(
         response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+        with_body: bool,
     ) -> Result<HttpResponse, String> {
         let mut response = response.map_err(|e| e.to_string())?;
-        // The status counts even if the rest does not arrive: a bundle that was stored must
-        // not be sent again. An answer of the API that is cut short does not parse.
-        let body = response.body_mut().read_to_vec().unwrap_or_default();
+        let body = if with_body {
+            // An answer of the API that is cut short does not parse.
+            response.body_mut().read_to_vec().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Ok(HttpResponse {
             status: response.status().as_u16(),
             body,
@@ -401,11 +432,13 @@ impl HttpClient for UreqClient {
             builder = builder.header(*name, *value);
         }
         let http = builder.body(request.body).map_err(|e| e.to_string())?;
-        Self::answer(Self::agent().run(http))
+        // The status says it all about an upload. The body may be long in coming, and if the
+        // process ends meanwhile, a bundle that was stored is sent again.
+        Self::answer(Self::agent().run(http), request.method != "PUT")
     }
 
-    fn upload_file(&self, url: &str, file: &Path) -> Result<FileUpload, String> {
-        let file = std::fs::File::open(file).map_err(|e| e.to_string())?;
-        Self::answer(Self::agent().put(url).send(file)).map(FileUpload::Done)
+    fn upload_file(&self, request: UploadRequest) -> Result<FileUpload, String> {
+        let file = std::fs::File::open(request.file).map_err(|e| e.to_string())?;
+        Self::answer(Self::agent().put(request.url).send(file), false).map(FileUpload::Done)
     }
 }

@@ -385,6 +385,10 @@ enum Way {
     Refused,
     /// The same, but the host takes the bundle and tells it afterwards.
     RefusedLater,
+    /// The storage says 400 to every upload.
+    Doubtful,
+    /// The same, but the host takes the bundle and tells it afterwards.
+    DoubtfulLater,
     /// The host takes it, and at that moment another process has the other report taken.
     WithPeer,
 }
@@ -452,7 +456,10 @@ impl Transport for Odd {
     }
     fn upload_bundle(&self, _: &str, _: &[u8]) -> Result<(), TransportError> {
         self.calls.lock().unwrap().push("put".into());
-        Err(TransportError::Transient("http 503".into()))
+        Err(match *self.way.lock().unwrap() {
+            Way::Doubtful => TransportError::LinkDoubtful("http 400".into()),
+            _ => TransportError::Transient("http 503".into()),
+        })
     }
     fn upload_file(&self, _: &str, bundle: &Path) -> Result<Upload, TransportError> {
         self.calls.lock().unwrap().push("put".into());
@@ -467,6 +474,12 @@ impl Transport for Odd {
             Way::Refused => Err(TransportError::LinkExpired),
             Way::RefusedLater => {
                 uploads::finished(&name(bundle), Err(TransportError::LinkExpired));
+                Ok(Upload::Started)
+            }
+            Way::Doubtful => Err(TransportError::LinkDoubtful("http 400".into())),
+            Way::DoubtfulLater => {
+                let doubtful = TransportError::LinkDoubtful("http 400".into());
+                uploads::finished(&name(bundle), Err(doubtful));
                 Ok(Upload::Started)
             }
             Way::WithPeer => {
@@ -521,6 +534,28 @@ fn a_refused_new_link_is_not_asked_for_again_and_again() {
     recorder.flush(Duration::from_millis(400));
     assert_eq!(host.count("create"), 1);
     assert!(dir.is_empty());
+}
+
+#[test]
+fn a_storage_that_always_says_400_gets_one_other_link_in_a_flush() {
+    for (way, in_memory) in [
+        (Way::Doubtful, false),
+        (Way::Doubtful, true),
+        (Way::DoubtfulLater, false),
+    ] {
+        let (dir, host) = (TempDir::new(), Odd::new(way, true));
+        let mut config = RecorderConfig::new(&dir.0, "TOKEN");
+        config.memory_only = in_memory.then(|| "test".into());
+        let recorder = Recorder::launch(config, host.clone()).unwrap();
+        recorder.report(manual_upload_meta(), None);
+        assert!(!recorder.flush(Duration::from_millis(4500)));
+        assert_eq!(host.count("create"), 1);
+        // The first link is tried again after a moment, since it may have been the
+        // connection.
+        let (renewals, puts) = (host.count("renew"), host.count("put"));
+        assert!(renewals <= 1, "{renewals}");
+        assert!((2..=4).contains(&puts), "{puts}");
+    }
 }
 
 #[test]

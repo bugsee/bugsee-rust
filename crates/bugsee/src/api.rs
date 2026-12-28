@@ -1266,17 +1266,18 @@ impl Bugsee {
 
     /// Tell how an upload went that an [`HttpClient`] answered with
     /// [`Started`](crate::transport::FileUpload::Started). `name` is the file's name;
-    /// `answer` is the HTTP status, or why there was none. Say it once for each upload that
-    /// was started: a second outcome would be taken for that of the report's next upload.
+    /// `answer` is the server's (only its status matters now), or why there was none. Say it
+    /// once for each upload that was started: a second outcome would be taken for that of the
+    /// report's next upload.
     ///
     /// From any thread and at any time: what comes before a launch or after a stop is
     /// kept for the next launch in this process. Does not block.
     ///
     /// [`HttpClient`]: crate::transport::HttpClient
-    pub fn upload_finished(name: &str, answer: Result<u16, String>) {
+    pub fn upload_finished(name: &str, answer: Result<crate::transport::HttpResponse, String>) {
         let outcome = answer
             .map_err(bugsee_core::TransportError::Transient)
-            .and_then(crate::transport::upload_outcome);
+            .and_then(|response| crate::transport::upload_outcome(response.status));
         bugsee_core::uploads::finished(name, outcome);
         if let Some(handle) = Self::handle() {
             handle.wake_uploader();

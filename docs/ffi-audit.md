@@ -149,6 +149,12 @@ Behaviour (verified in `crates/bugsee/src/api.rs`) vs. what the header says
 
 ### 2.7 Pluggable transport — P1 (design-heavy)
 
+- **Status:** the Rust side is done: `HttpTransport` keeps the protocol, and
+  `bugsee::transport::HttpClient` (`LaunchOptions::with_http_client`) does the
+  requests. It has two methods more than the one proposed below: `upload_file`, so
+  that a bundle goes from the disk and may outlive the process, and
+  `uploads_in_progress`. The FFI does not expose it yet. The rest of this section is
+  the audit as it was written.
 - The core already abstracts delivery (`bugsee_core::transport::Transport`,
   injectable with `LaunchOptions::with_transport`), but **the FFI exposes
   nothing**, and the trait is the wrong level for hosts: its three methods are

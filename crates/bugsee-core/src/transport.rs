@@ -15,6 +15,7 @@ use std::sync::Mutex;
 
 /// A terminal or retryable delivery failure.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TransportError {
     /// The held session/access token was rejected; caller should re-register.
     SessionExpired,
@@ -147,6 +148,11 @@ pub struct IssueLink {
 }
 
 impl IssueLink {
+    /// Whether an attempt has left anything here to go on from.
+    pub(crate) fn is_known(&self) -> bool {
+        self.endpoint.is_some() || self.issue_id.is_some()
+    }
+
     /// Take in how an upload to `endpoint` went, and say what it means for the report.
     pub(crate) fn judge<T>(
         &mut self,

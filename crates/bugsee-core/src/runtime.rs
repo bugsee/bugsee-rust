@@ -3340,7 +3340,8 @@ enum Turn {
 
 /// How a flush goes on with a report that it has sent.
 struct Sent {
-    /// How long to leave it alone, see [`flush_pause`].
+    /// How long to leave it alone: not at all if no upload was begun, [`FLUSH_PAUSE`] if one
+    /// was, and [`refused_pause`] if the storage does not take a link that was just made.
     pause: Duration,
     /// Whether the last upload had a link that was just made, not a kept one.
     new_link: bool,
@@ -3420,7 +3421,7 @@ impl Delivery<'_> {
 
     /// Deliver the loaded report. An upload that goes on without us is settled by
     /// [`claim`](Self::claim) in a later pass. Returns how long a forced flush leaves
-    /// the report alone if it is still there, see [`flush_pause`].
+    /// the report alone if it is still there, see [`Sent`].
     fn send(
         &self,
         claim: Option<crate::claim::Claim>,
@@ -3431,6 +3432,7 @@ impl Delivery<'_> {
         let (shared, report) = (self.shared, self.report);
         let name = queue::bundle_name(report);
         let mut link = queue::link(report);
+        let known = link.is_known();
         // A kept link has the first upload.
         let kept_link = usize::from(link.endpoint.is_some());
         let mut puts = 0;
@@ -3452,9 +3454,16 @@ impl Delivery<'_> {
                 crate::uploads::forget(&name);
             },
         );
+        let new_link = puts > kept_link;
         let sent = Sent {
-            pause: flush_pause(&result, puts > 0, retry, self.backoff_base),
-            new_link: puts > kept_link,
+            pause: if is_refused(&result, &link, known && new_link) {
+                refused_pause(retry, self.backoff_base)
+            } else if puts > 0 {
+                FLUSH_PAUSE
+            } else {
+                Duration::ZERO
+            },
+            new_link,
         };
         if let Ok(Upload::Started) = result {
             queue::set_uploading(report, sent.new_link, true);
@@ -3605,7 +3614,9 @@ fn drain_memory(
         tried.push(id);
         attempted = true;
 
-        let mut put = false;
+        let known = link.is_known();
+        let kept_link = usize::from(link.endpoint.is_some());
+        let mut puts = 0;
         let result = transport::deliver(
             &*shared.transport,
             &shared.app_token,
@@ -3614,10 +3625,10 @@ fn drain_memory(
             &report.request_json,
             Bundle::Memory(&report.zip),
             &mut link,
-            &mut |_| put = true,
+            &mut |_| puts += 1,
         );
 
-        let refused = matches!(result, Err(TransportError::LinkExpired));
+        let refused = is_refused(&result, &link, known && puts > kept_link);
 
         // Settle: `None` keeps the (updated) entry, `Some(reason)` ends it.
         let mut dropped = None;
@@ -3638,9 +3649,10 @@ fn drain_memory(
                 item.link = link;
                 if refused {
                     // Another link is asked for only once the backoff is over.
-                    item.next_attempt_ms = now + backoff_delay(item.retry + 1, backoff_base);
+                    let pause = refused_pause(item.retry, backoff_base);
+                    item.next_attempt_ms = now + pause.as_millis() as i64;
                     item.paused_until_ms = item.next_attempt_ms;
-                } else if put {
+                } else if puts > 0 {
                     item.paused_until_ms = epoch_ms() + FLUSH_PAUSE.as_millis() as i64;
                 }
                 if count_failure {
@@ -3691,20 +3703,14 @@ fn backoff_delay(retry: u32, base: Duration) -> i64 {
 /// whole bundle would go over the line again, or a new link be asked for.
 const FLUSH_PAUSE: Duration = Duration::from_secs(1);
 
-/// How long a flush leaves a report on disk alone after an attempt. It tries again at
-/// once if no upload was begun, and after [`FLUSH_PAUSE`] if one was. If the storage
-/// refused a link that was just made, another one is asked for only once the backoff is
-/// over, as in [`drain_memory`].
-fn flush_pause<T>(
-    result: &Result<T, TransportError>,
-    put: bool,
-    retry: u32,
-    backoff_base: Duration,
-) -> Duration {
+/// Whether the storage does not take a link that was just made, so that another one would
+/// do no better now. A doubtful answer says so only about a link that has replaced an
+/// earlier one (`renewed`): for the first link of a report it may well be a slow connection.
+fn is_refused<T>(result: &Result<T, TransportError>, link: &IssueLink, renewed: bool) -> bool {
     match result {
-        Err(TransportError::LinkExpired) => refused_pause(retry, backoff_base),
-        _ if put => FLUSH_PAUSE,
-        _ => Duration::ZERO,
+        Err(TransportError::LinkExpired) => true,
+        Err(_) => renewed && link.doubtful,
+        Ok(_) => false,
     }
 }
 
@@ -3729,7 +3735,7 @@ fn drain_until_empty(
     uploads: &mut Uploads,
 ) -> bool {
     let start = Instant::now();
-    // Until when reports that had their turn are left alone, see `flush_pause`.
+    // Until when reports that had their turn are left alone, see `Sent`.
     let mut paused: HashMap<PathBuf, Instant> = HashMap::new();
     // The reports that this flush sent with a new link. If the storage refuses it only
     // after `Upload::Started`, the backoff applies as well; a kept link that is refused
