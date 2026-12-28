@@ -721,6 +721,11 @@ mod imp {
         #[cfg(unix)]
         pub(super) static GATE_WAIT_MS: core::sync::atomic::AtomicU32 =
             core::sync::atomic::AtomicU32::new(0);
+        /// Overrides the window of a repeat of a fault its host gave up, in ms plus one
+        /// (0 = the real one).
+        #[cfg(unix)]
+        pub(super) static GIVEN_UP_WINDOW_MS: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
 
         #[cfg(unix)]
         #[inline(never)]
@@ -835,6 +840,18 @@ mod imp {
     #[doc(hidden)]
     pub fn set_gate_wait_for_test(ms: u32) {
         test_seams::GATE_WAIT_MS.store(ms, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The window in which a fault counts as the retry of one its host gave up, in
+    /// milliseconds (0 means no fault ever does; `u32::MAX` puts the real one back).
+    /// Tests only.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn set_given_up_window_for_test(ms: u32) {
+        test_seams::GIVEN_UP_WINDOW_MS.store(
+            if ms == u32::MAX { 0 } else { ms + 1 },
+            core::sync::atomic::Ordering::SeqCst,
+        );
     }
 
     /// Call `f` where the in-flight flush runs (just before it). Tests only.
@@ -4844,25 +4861,32 @@ mod imp {
         /// fault coming straight back is the fault the host gave up. Only a record
         /// younger than [`GIVEN_UP_WINDOW_MS`] counts, so a fault the host did fix
         /// is never taken for a repeat when the same page is protected again later.
+        /// `owner` packs the thread id (high half) and the time the record was made
+        /// (low half), so that claiming a slot and dating it is one step.
         struct GivenUpSlot {
-            tid: AtomicI32,
+            owner: AtomicU64,
             pc: AtomicUsize,
             addr: AtomicUsize,
-            at: core::sync::atomic::AtomicU32,
         }
         const GIVEN_UP_SLOTS: usize = 16;
         /// The retry of an instruction follows the return of the handler within
-        /// microseconds; the window is wide enough for a thread that is not
-        /// scheduled for a moment, and narrow enough that a later fault of the same
-        /// instruction and address is not its repeat. (A repeat that comes later
-        /// only costs one more round.)
+        /// microseconds (the record is dated at the very end of the handler, and read
+        /// at the very start of the next). A repeat that is later than this (a
+        /// debugger stopping on each fault, a machine that does not schedule the
+        /// thread) is not recognised, and the run of identical faults is bounded
+        /// by `RETRY_LIMIT` instead.
         const GIVEN_UP_WINDOW_MS: u32 = 100;
+        fn given_up_window_ms() -> u32 {
+            match test_seams::GIVEN_UP_WINDOW_MS.load(Ordering::Relaxed) {
+                0 => GIVEN_UP_WINDOW_MS,
+                ms => ms - 1,
+            }
+        }
         static GIVEN_UP: [GivenUpSlot; GIVEN_UP_SLOTS] = [const {
             GivenUpSlot {
-                tid: AtomicI32::new(0),
+                owner: AtomicU64::new(0),
                 pc: AtomicUsize::new(0),
                 addr: AtomicUsize::new(0),
-                at: core::sync::atomic::AtomicU32::new(0),
             }
         }; GIVEN_UP_SLOTS];
 
@@ -4874,46 +4898,56 @@ mod imp {
             };
             for i in 0..GIVEN_UP_SLOTS {
                 let s = &GIVEN_UP[(tid as usize).wrapping_add(i) % GIVEN_UP_SLOTS];
-                if s.tid.load(Ordering::Acquire) == tid {
-                    let hit = s.pc.load(Ordering::Acquire) == pc
-                        && s.addr.load(Ordering::Acquire) == addr
-                        && now.wrapping_sub(s.at.load(Ordering::Acquire)) < GIVEN_UP_WINDOW_MS;
-                    s.tid.store(0, Ordering::Release);
-                    return hit;
+                let owner = s.owner.load(Ordering::Acquire);
+                if (owner >> 32) as i32 != tid {
+                    continue;
                 }
+                let (rpc, raddr) = (s.pc.load(Ordering::Acquire), s.addr.load(Ordering::Acquire));
+                // Cleared by compare-and-swap: a hit only if the record was still this
+                // one after its fields were read (another thread may have taken over a
+                // slot it found old).
+                let ours = s
+                    .owner
+                    .compare_exchange(owner, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok();
+                return ours
+                    && rpc == pc
+                    && raddr == addr
+                    && now.wrapping_sub(owner as u32) < given_up_window_ms();
             }
             false
         }
 
-        /// Record that the host gave this fault up. `false` when there is no room
-        /// (every slot holds a record of another thread that is still young): the
-        /// caller then decides at once instead of waiting for a repeat.
-        fn given_up_note(tid: i32, pc: usize, addr: usize) -> bool {
+        /// Record that the host gave this fault up. Nothing is recorded when there is
+        /// no room (every slot holds a record of another thread that is still young):
+        /// the fault is then judged only by the run of identical faults.
+        fn given_up_note(tid: i32, pc: usize, addr: usize) {
             let Some(now) = writer::monotonic_ms() else {
-                return false;
+                return;
             };
-            let at = |i: usize| &GIVEN_UP[(tid as usize).wrapping_add(i) % GIVEN_UP_SLOTS];
+            let slot = |i: usize| &GIVEN_UP[(tid as usize).wrapping_add(i) % GIVEN_UP_SLOTS];
+            let mine = ((tid as u32 as u64) << 32) | now as u64;
             // This thread's own (stale) record first, then a free or an old one.
-            let mine = (0..GIVEN_UP_SLOTS).find(|&i| at(i).tid.load(Ordering::Acquire) == tid);
-            let pick = mine.or_else(|| {
-                (0..GIVEN_UP_SLOTS).find(|&i| {
-                    let s = at(i);
-                    let cur = s.tid.load(Ordering::Acquire);
-                    (cur == 0
-                        || now.wrapping_sub(s.at.load(Ordering::Acquire)) >= GIVEN_UP_WINDOW_MS)
-                        && s.tid
-                            .compare_exchange(cur, tid, Ordering::AcqRel, Ordering::Acquire)
+            for pass in 0..2 {
+                for i in 0..GIVEN_UP_SLOTS {
+                    let s = slot(i);
+                    let cur = s.owner.load(Ordering::Acquire);
+                    let usable = if pass == 0 {
+                        (cur >> 32) as i32 == tid
+                    } else {
+                        cur == 0 || now.wrapping_sub(cur as u32) >= given_up_window_ms()
+                    };
+                    if usable
+                        && s.owner
+                            .compare_exchange(cur, mine, Ordering::AcqRel, Ordering::Acquire)
                             .is_ok()
-                })
-            });
-            let Some(i) = pick else {
-                return false;
-            };
-            let s = at(i);
-            s.pc.store(pc, Ordering::Release);
-            s.addr.store(addr, Ordering::Release);
-            s.at.store(now, Ordering::Release);
-            true
+                    {
+                        s.pc.store(pc, Ordering::Release);
+                        s.addr.store(addr, Ordering::Release);
+                        return;
+                    }
+                }
+            }
         }
 
         /// The alternate stack we installed (if any), to put the old one back.
@@ -5723,7 +5757,9 @@ mod imp {
         fn is_noop_loop(tid: i32, pc: usize, addr: usize, outcome: HostOutcome) -> bool {
             let limit = match outcome {
                 HostOutcome::DidNothing => NOOP_LIMIT,
-                HostOutcome::Retry | HostOutcome::RetryOneShot => RETRY_LIMIT,
+                HostOutcome::Retry | HostOutcome::RetryOneShot | HostOutcome::RetryGivenUp => {
+                    RETRY_LIMIT
+                }
                 _ => {
                     // The host did something: whatever came before is not a loop.
                     let slot = &NOOP[(tid as usize) % NOOP_SLOTS];
@@ -7118,6 +7154,13 @@ mod imp {
             let path = MARKER_PATH.load(Ordering::Acquire);
 
             let regs = unsafe { regs_of(uc) };
+            // The retry of a fault whose host gave it up a moment ago: the host has
+            // said no to this one and is not asked again (see `RetryGivenUp`). Asked
+            // first of all, so that the time it measures is the retry's alone.
+            let repeat = !async_sig
+                && matches!(sig, libc::SIGSEGV | libc::SIGBUS)
+                && !unsafe { is_sent(info, uc) }
+                && given_up_take(tid, regs.pc, unsafe { fault_address(info, sig) });
             let t = unsafe { begin_phase(sinks, tid, sig, info, uc, regs) };
             let generation = t.get(0).raw();
             let early = generation != 0 && must_complete_before_host(sig, info, uc);
@@ -7145,14 +7188,7 @@ mod imp {
             }
             // Our handler is back already: the host gave the fault up (see `call_host`).
             let mut back_early = false;
-            // The retry of a fault whose host gave it up a moment ago: the host has
-            // said no to this one, and is not asked again (see `RetryGivenUp`).
-            let repeat = h != libc::SIG_IGN
-                && !async_sig
-                && matches!(sig, libc::SIGSEGV | libc::SIGBUS)
-                && !unsafe { is_sent(info, uc) }
-                && given_up_take(tid, regs.pc, unsafe { fault_address(info, sig) });
-            let outcome = if repeat {
+            let outcome = if repeat && h != libc::SIG_IGN {
                 HostOutcome::RetryGivenUp
             } else if h != libc::SIG_IGN && async_sig {
                 on_host_stack(|| unsafe { call_async_host(prev, tid, sig, info, uc) })
@@ -7165,16 +7201,13 @@ mod imp {
             // found back at once (our handler is over it again): see `RetryGivenUp`.
             // (`back_early` says as much only for a fault the registers of which are
             // unchanged and which was not sent: what `Retry` is.)
-            let mut decided = repeat;
             let outcome = if outcome == HostOutcome::Retry && back_early {
-                // Waited for a repeat, unless there is no room to remember it.
-                decided |= !given_up_note(tid, regs.pc, unsafe { fault_address(info, sig) });
                 HostOutcome::RetryGivenUp
             } else {
                 outcome
             };
             let did_nothing =
-                decided || is_noop_loop(tid, regs.pc, unsafe { fault_address(info, sig) }, outcome);
+                repeat || is_noop_loop(tid, regs.pc, unsafe { fault_address(info, sig) }, outcome);
             // Judge THIS fault by what its own host did. The disposition is shared
             // by every thread: another thread's host (or `die_of`) may have put the
             // default back while this one's host was fixing its page.
@@ -7252,6 +7285,10 @@ mod imp {
                 // which its `retract` ignores.
                 sinks.retract(tid as u32, &t);
                 sinks.end();
+                if outcome == HostOutcome::RetryGivenUp {
+                    // Dated last, so that the window measures the retry alone.
+                    given_up_note(tid, regs.pc, unsafe { fault_address(info, sig) });
+                }
             }
             // Returning means the process lives, or dies of the retried fault (or of
             // `die_of`, whose signal is delivered when this handler returns): the
@@ -7261,6 +7298,42 @@ mod imp {
             // pins the one set this fault entered (a bounded, documented limit; the
             // design note allows at most one retained endpoint per such fault).
             sinks.leave();
+        }
+
+        #[cfg(test)]
+        mod given_up_tests {
+            use super::*;
+
+            /// A record is the retry of the fault it was made for, once: not of
+            /// another instruction or address, not of another thread, and not twice.
+            #[test]
+            fn a_record_is_taken_once_by_the_same_fault_only() {
+                let tid = 900_001;
+                assert!(!given_up_take(tid, 0x10, 0x20), "nothing recorded");
+                given_up_note(tid, 0x10, 0x20);
+                assert!(!given_up_take(tid + 1, 0x10, 0x20), "another thread");
+                assert!(!given_up_take(tid, 0x11, 0x20), "another instruction");
+                // (A miss takes the record too: the fault it was for did not come back.)
+                assert!(!given_up_take(tid, 0x10, 0x20), "taken by the miss");
+                given_up_note(tid, 0x10, 0x20);
+                assert!(!given_up_take(tid, 0x10, 0x21), "another address");
+                given_up_note(tid, 0x10, 0x20);
+                assert!(given_up_take(tid, 0x10, 0x20), "the retry");
+                assert!(!given_up_take(tid, 0x10, 0x20), "counted once");
+            }
+
+            /// A new record of a thread replaces its old one, not another slot.
+            #[test]
+            fn a_thread_keeps_one_record() {
+                let tid = 900_002;
+                given_up_note(tid, 1, 2);
+                given_up_note(tid, 3, 4);
+                assert!(!given_up_take(tid, 1, 2), "the old record is gone");
+                assert!(
+                    !given_up_take(tid, 3, 4),
+                    "and so is the new one: taken above"
+                );
+            }
         }
 
         #[cfg(test)]

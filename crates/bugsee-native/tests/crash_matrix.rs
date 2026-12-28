@@ -167,6 +167,12 @@ fn run_as_child_if_requested() {
             // SAFETY: a plain handler that does nothing, installed before the SDK's.
             unsafe { libc::signal(libc::SIGABRT, swallow as *const () as usize) };
         }
+        if kind == "ro_late_retry" {
+            // No fault is taken for the retry of the one before: the bound is the run
+            // of identical faults alone.
+            bugsee_native::set_given_up_window_for_test(0);
+            counting_begin_sink();
+        }
         if kind == "second_fault_recovered_meanwhile" || kind == "second_fault_after_end" {
             // These two are about what a fault entering as the process dies finds once
             // the gate no longer holds it (a hold of a millisecond is none).
@@ -422,6 +428,12 @@ fn run_as_child_if_requested() {
         }
         // The host gives the fault up and says so each time it is called.
         "ro_host_called_once" => fault_read_only(),
+        // The retry comes later than the window in which a fault counts as the retry
+        // of the one before (a debugger stopping on each fault, a machine that does not
+        // schedule the thread; here the window is none), so the host is asked every
+        // time: the run must still end, in a report.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        "ro_late_retry" => fault_read_only(),
         // The same host, on a page that is protected again and written at the same
         // instruction and address, after the window in which a fault would count as
         // the retry of the one before: the host fixes it each time and nothing is
@@ -1142,6 +1154,28 @@ fn install_fixing_host(leave_default: bool) {
             libc::sigaction(sig, &sa, std::ptr::null_mut());
         }
     }
+}
+
+/// A sink that ends the process with status 42 after a few dozen rounds of the
+/// handler (what a loop would do for ever), so that a test sees the loop and not a
+/// timeout.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn counting_begin_sink() {
+    use bugsee_native_api::{CrashEvent, EvidenceSink, Ticket};
+    struct Count(std::sync::atomic::AtomicUsize);
+    // SAFETY: a test sink; it sleeps and keeps nothing.
+    unsafe impl EvidenceSink for Count {
+        fn begin(&self, _: &CrashEvent) -> Ticket {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= 40 {
+                // SAFETY: async-signal-safe.
+                unsafe { libc::_exit(42) };
+            }
+            Ticket::NONE
+        }
+    }
+    bugsee_native::tap_primary_sink_for_test(std::sync::Arc::new(Count(
+        std::sync::atomic::AtomicUsize::new(0),
+    )));
 }
 
 /// The same instruction and address on every call.
@@ -2674,6 +2708,26 @@ mod read_only_write {
             c.marker
         );
         assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);
+    }
+
+    /// A fault that comes back later than the window of a repeat is still reported,
+    /// after a bounded number of rounds, and not retried for ever.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn a_retry_that_is_not_recognised_does_not_become_an_endless_loop() {
+        let c = crash("ro_late_retry");
+        assert_ne!(c.status.code(), Some(42), "looped: {:?}", c.status);
+        assert!(
+            death_signals().contains(&c.status.signal().unwrap_or(0)),
+            "{:?}",
+            c.status
+        );
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGSEGV),
+            "{:?}",
+            c.marker
+        );
     }
 
     /// A host that fixes the page and leaves the default action each time, for the
