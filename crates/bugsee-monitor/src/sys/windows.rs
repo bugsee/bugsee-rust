@@ -700,12 +700,17 @@ pub(crate) fn host_exit_code(env: &RoleEnv, settle: Duration) -> Option<u32> {
     let h = handle_of(env.host)?;
     let ms = settle.min(MAX_WAIT).as_millis() as u32;
     // SAFETY: the host handle the monitor was given, validated by `parent_is`.
-    if unsafe { WaitForSingleObject(h, ms) } != WAIT_OBJECT_0 {
-        return None;
-    }
+    let signalled = unsafe { WaitForSingleObject(h, ms) } == WAIT_OBJECT_0;
     let mut code = 0u32;
     // SAFETY: valid out-pointer.
-    (unsafe { GetExitCodeProcess(h, &mut code) } != 0).then_some(code)
+    let read = unsafe { GetExitCodeProcess(h, &mut code) } != 0;
+    // The status is set when termination begins, before the process object is
+    // signalled (which waits for the address space to be torn down: seconds for a
+    // host with gigabytes committed). A host that is still running reads as
+    // `STILL_ACTIVE`; one that already has a status is dying, and that is its end.
+    // (A host that really exits with 259 is signalled soon after and caught above.)
+    const STILL_ACTIVE: u32 = 259;
+    (read && (signalled || code != STILL_ACTIVE)).then_some(code)
 }
 
 /// The host's working set in KiB, while it runs.

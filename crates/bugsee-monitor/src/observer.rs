@@ -44,7 +44,8 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 /// How long, once the host looks gone (its lifeline broke), the observer waits for
 /// the process itself to be reported ended before it concludes that the host was
 /// not the one that died (a host that dropped its monitor). The kernel closes a
-/// dying process's handles a moment before it signals the process. Shorter than
+/// dying process's handles a moment before it signals the process (and the status
+/// is set before either, which is what the wait falls back on). Shorter than
 /// the host's stop grace (one second, `STOP_GRACE` in the facade), so a monitor
 /// whose host dropped it without a goodbye normally finishes before it is ended (the
 /// connection threads need up to a quarter of a second to see the stop, so on a

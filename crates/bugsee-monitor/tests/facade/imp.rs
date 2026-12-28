@@ -1224,7 +1224,7 @@ pub fn run_parent() -> ! {
     );
     #[cfg(windows)]
     {
-        report("an_abort_is_a_fast_fail", exit::abort_is_a_fast_fail());
+        report("abort_is_a_fast_fail", exit::abort_is_a_fast_fail());
         #[cfg(target_arch = "x86_64")]
         report(
             "a_fast_fail_interrupt_is_a_fast_fail",
@@ -1244,7 +1244,7 @@ pub fn run_parent() -> ! {
             exit::a_plain_exit_without_a_stop_is_recorded_as_unknown(),
         );
         report(
-            "ctrl_c_is_deliberate_only_with_the_exit_hook",
+            "ctrl_c_is_terminated_without_the_exit_hook_and_deliberate_with_it",
             exit::ctrl_c_is_terminated_without_the_exit_hook_and_deliberate_with_it(),
         );
         report(

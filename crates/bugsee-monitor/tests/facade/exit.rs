@@ -32,10 +32,16 @@ pub fn hook_on() -> bool {
 mod sys {
     #[link(name = "kernel32")]
     extern "system" {
-        pub fn GetProcessHeap() -> *mut core::ffi::c_void;
         pub fn HeapAlloc(h: *mut core::ffi::c_void, flags: u32, n: usize)
             -> *mut core::ffi::c_void;
         pub fn HeapFree(h: *mut core::ffi::c_void, flags: u32, p: *mut core::ffi::c_void) -> i32;
+        pub fn HeapCreate(options: u32, initial: usize, max: usize) -> *mut core::ffi::c_void;
+        pub fn HeapSetInformation(
+            h: *mut core::ffi::c_void,
+            class: i32,
+            info: *mut core::ffi::c_void,
+            len: usize,
+        ) -> i32;
         pub fn GetCurrentProcess() -> *mut core::ffi::c_void;
         pub fn TerminateProcess(p: *mut core::ffi::c_void, code: u32) -> i32;
     }
@@ -64,9 +70,12 @@ pub fn child_death(kind: &str) -> bool {
         }
         #[cfg(windows)]
         "heap" => {
-            // SAFETY: deliberately corrupting the heap: a block freed twice.
+            // SAFETY: deliberately corrupting a heap of its own (no other thread
+            // can reuse the block between the two frees): a block freed twice,
+            // with termination on corruption on (HeapEnableTerminationOnCorruption).
             unsafe {
-                let heap = sys::GetProcessHeap();
+                let heap = sys::HeapCreate(0, 0, 0);
+                sys::HeapSetInformation(heap, 1, std::ptr::null_mut(), 0);
                 let p = sys::HeapAlloc(heap, 0, 64);
                 sys::HeapFree(heap, 0, p);
                 sys::HeapFree(heap, 0, p);

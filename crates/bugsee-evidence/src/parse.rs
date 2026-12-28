@@ -278,7 +278,9 @@ pub enum MemHint {
     Limit,
 }
 
-/// Windows `STATUS_STACK_BUFFER_OVERRUN` (a fast fail).
+/// `0xC0000409`, which Windows calls `STATUS_STACK_BUFFER_OVERRUN` (the status of
+/// every fast fail: `__fastfail`, `abort()`, a `/GS` overrun). The constant's name
+/// is historical.
 pub const STATUS_FAIL_FAST_EXCEPTION: u32 = 0xC000_0409;
 /// Windows `STATUS_FAIL_FAST_EXCEPTION`, raised by `RaiseFailFastException`: also
 /// a fast fail.

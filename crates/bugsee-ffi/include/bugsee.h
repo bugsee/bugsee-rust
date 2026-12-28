@@ -524,7 +524,9 @@ BugseeStatus bugsee_options_set_launch_recovery_budget_ms(BugseeOptions *options
  (`_exit` ends the same way; a host on a different C runtime than the shared UCRT
  also gets only that). Launching with it set pins the library in memory. The
  `ExitProcess` step allocates, so a host with a custom allocator that uses user-mode
- spin locks should call `bugsee_shutdown` before exiting instead.
+ spin locks should call `bugsee_shutdown` before exiting instead. With the
+ out-of-process monitor on Windows, an unserved console Ctrl+C is recorded as a
+ deliberate exit when this is set (as terminated otherwise).
  0 = off, which is the default.
 
  # Safety
