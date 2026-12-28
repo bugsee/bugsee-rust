@@ -4893,9 +4893,10 @@ mod imp {
         /// Is this fault the retry of one whose host gave it up a moment ago (same
         /// thread, instruction and address)? The record is taken: it counts once.
         fn given_up_take(tid: i32, pc: usize, addr: usize) -> bool {
-            let Some(now) = writer::monotonic_ms() else {
-                return false;
-            };
+            writer::monotonic_ms().is_some_and(|now| given_up_take_at(now, tid, pc, addr))
+        }
+
+        fn given_up_take_at(now: u32, tid: i32, pc: usize, addr: usize) -> bool {
             for i in 0..GIVEN_UP_SLOTS {
                 let s = &GIVEN_UP[(tid as usize).wrapping_add(i) % GIVEN_UP_SLOTS];
                 let owner = s.owner.load(Ordering::Acquire);
@@ -4922,9 +4923,12 @@ mod imp {
         /// no room (every slot holds a record of another thread that is still young):
         /// the fault is then judged only by the run of identical faults.
         fn given_up_note(tid: i32, pc: usize, addr: usize) {
-            let Some(now) = writer::monotonic_ms() else {
-                return;
-            };
+            if let Some(now) = writer::monotonic_ms() {
+                given_up_note_at(now, tid, pc, addr);
+            }
+        }
+
+        fn given_up_note_at(now: u32, tid: i32, pc: usize, addr: usize) -> bool {
             let slot = |i: usize| &GIVEN_UP[(tid as usize).wrapping_add(i) % GIVEN_UP_SLOTS];
             let mine = ((tid as u32 as u64) << 32) | now as u64;
             // This thread's own (stale) record first, then a free or an old one.
@@ -4944,10 +4948,11 @@ mod imp {
                     {
                         s.pc.store(pc, Ordering::Release);
                         s.addr.store(addr, Ordering::Release);
-                        return;
+                        return true;
                     }
                 }
             }
+            false
         }
 
         /// The alternate stack we installed (if any), to put the old one back.
@@ -7123,6 +7128,15 @@ mod imp {
                 }
                 return;
             }
+            // The retry of a fault whose host gave it up a moment ago: the host has
+            // said no to this one and is not asked again (see `RetryGivenUp`). Asked
+            // before anything can take time (the gate below may hold this thread for
+            // seconds), so that the time it measures is the retry's alone.
+            let regs = unsafe { regs_of(uc) };
+            let repeat = !async_sig
+                && matches!(sig, libc::SIGSEGV | libc::SIGBUS)
+                && !unsafe { is_sent(info, uc) }
+                && given_up_take(tid, regs.pc, unsafe { fault_address(info, sig) });
             // Another thread has decided that the process dies of its fault and is
             // writing the report of it: this fault waits for that (bounded), instead
             // of ending the process by its own default action under it.
@@ -7153,14 +7167,6 @@ mod imp {
             // when it has none).
             let path = MARKER_PATH.load(Ordering::Acquire);
 
-            let regs = unsafe { regs_of(uc) };
-            // The retry of a fault whose host gave it up a moment ago: the host has
-            // said no to this one and is not asked again (see `RetryGivenUp`). Asked
-            // first of all, so that the time it measures is the retry's alone.
-            let repeat = !async_sig
-                && matches!(sig, libc::SIGSEGV | libc::SIGBUS)
-                && !unsafe { is_sent(info, uc) }
-                && given_up_take(tid, regs.pc, unsafe { fault_address(info, sig) });
             let t = unsafe { begin_phase(sinks, tid, sig, info, uc, regs) };
             let generation = t.get(0).raw();
             let early = generation != 0 && must_complete_before_host(sig, info, uc);
@@ -7304,35 +7310,60 @@ mod imp {
         mod given_up_tests {
             use super::*;
 
-            /// A record is the retry of the fault it was made for, once: not of
-            /// another instruction or address, not of another thread, and not twice.
-            #[test]
-            fn a_record_is_taken_once_by_the_same_fault_only() {
-                let tid = 900_001;
-                assert!(!given_up_take(tid, 0x10, 0x20), "nothing recorded");
-                given_up_note(tid, 0x10, 0x20);
-                assert!(!given_up_take(tid + 1, 0x10, 0x20), "another thread");
-                assert!(!given_up_take(tid, 0x11, 0x20), "another instruction");
-                // (A miss takes the record too: the fault it was for did not come back.)
-                assert!(!given_up_take(tid, 0x10, 0x20), "taken by the miss");
-                given_up_note(tid, 0x10, 0x20);
-                assert!(!given_up_take(tid, 0x10, 0x21), "another address");
-                given_up_note(tid, 0x10, 0x20);
-                assert!(given_up_take(tid, 0x10, 0x20), "the retry");
-                assert!(!given_up_take(tid, 0x10, 0x20), "counted once");
-            }
+            const W: u32 = GIVEN_UP_WINDOW_MS;
 
-            /// A new record of a thread replaces its old one, not another slot.
+            /// One test, because the table is process-wide and the clocks given here
+            /// are made up: two tests at once would take each other's slots over.
             #[test]
-            fn a_thread_keeps_one_record() {
-                let tid = 900_002;
-                given_up_note(tid, 1, 2);
-                given_up_note(tid, 3, 4);
-                assert!(!given_up_take(tid, 1, 2), "the old record is gone");
+            fn the_records_of_given_up_faults() {
+                // A record is the retry of the fault it was made for, once: not of
+                // another instruction or address, not of another thread, not twice.
+                let tid = 900_001;
+                assert!(!given_up_take_at(10, tid, 0x10, 0x20), "nothing recorded");
+                assert!(given_up_note_at(10, tid, 0x10, 0x20));
+                assert!(!given_up_take_at(11, tid + 1, 0x10, 0x20), "another thread");
                 assert!(
-                    !given_up_take(tid, 3, 4),
-                    "and so is the new one: taken above"
+                    !given_up_take_at(11, tid, 0x11, 0x20),
+                    "another instruction"
                 );
+                // (A miss takes the record too: the fault it was for did not come back.)
+                assert!(!given_up_take_at(11, tid, 0x10, 0x20), "taken by the miss");
+                assert!(given_up_note_at(10, tid, 0x10, 0x20));
+                assert!(!given_up_take_at(11, tid, 0x10, 0x21), "another address");
+                assert!(given_up_note_at(10, tid, 0x10, 0x20));
+                assert!(given_up_take_at(11, tid, 0x10, 0x20), "the retry");
+                assert!(!given_up_take_at(11, tid, 0x10, 0x20), "counted once");
+
+                // The window: a record older than it is no repeat, also when the
+                // 32-bit clock has gone round between the two.
+                assert!(given_up_note_at(1000, tid, 1, 2));
+                assert!(!given_up_take_at(1000 + W, tid, 1, 2), "at the edge");
+                assert!(given_up_note_at(1000, tid, 1, 2));
+                assert!(given_up_take_at(1000 + W - 1, tid, 1, 2), "just inside");
+                assert!(given_up_note_at(u32::MAX - 5, tid, 1, 2));
+                assert!(given_up_take_at(10, tid, 1, 2), "across the wrap, inside");
+                assert!(given_up_note_at(u32::MAX - 5, tid, 1, 2));
+                assert!(!given_up_take_at(W + 20, tid, 1, 2), "across the wrap, old");
+
+                // A new record of a thread replaces its old one.
+                assert!(given_up_note_at(50, tid, 1, 2));
+                assert!(given_up_note_at(51, tid, 3, 4));
+                assert!(given_up_take_at(52, tid, 3, 4), "the new record");
+                assert!(!given_up_take_at(52, tid, 1, 2), "the old one is gone");
+
+                // With every slot young there is no room; an old slot is taken over.
+                let base = 900_100;
+                let now = 5_000;
+                for i in 0..GIVEN_UP_SLOTS as i32 {
+                    assert!(given_up_note_at(now, base + i, 1, 2), "slot {i}");
+                }
+                let extra = base + GIVEN_UP_SLOTS as i32;
+                assert!(!given_up_note_at(now + 1, extra, 1, 2), "no room");
+                assert!(
+                    given_up_note_at(now + W, extra, 1, 2),
+                    "an old slot is taken over"
+                );
+                assert!(given_up_take_at(now + W + 1, extra, 1, 2), "the new record");
             }
         }
 

@@ -167,6 +167,11 @@ fn run_as_child_if_requested() {
             // SAFETY: a plain handler that does nothing, installed before the SDK's.
             unsafe { libc::signal(libc::SIGABRT, swallow as *const () as usize) };
         }
+        if kind == "ro_host_called_once" {
+            // A retry on a loaded machine may come late: it is the host's count that
+            // is tested, not the window.
+            bugsee_native::set_given_up_window_for_test(5_000);
+        }
         if kind == "ro_late_retry" {
             // No fault is taken for the retry of the one before: the bound is the run
             // of identical faults alone.
@@ -1207,8 +1212,8 @@ fn install_counting_giving_up_host() {
     }
 }
 
-/// After faults the process lived through: say what the marker holds, then die of something else (on the calling thread)
-/// so that the parent has a report to read.
+/// After faults the process lived through: say what the marker holds, then die of
+/// something else (on the calling thread) so that the parent has a report to read.
 fn report_after_survived() {
     let marker = std::env::var(PATH_ENV).unwrap_or_default();
     println!("SURVIVED_WRITES");
@@ -2732,7 +2737,9 @@ mod read_only_write {
 
     /// A host that fixes the page and leaves the default action each time, for the
     /// same instruction and address again and again: no fault is the repeat of the
-    /// one before (the pages fixed meanwhile), so the process lives.
+    /// one before (the pages fixed meanwhile), so the process lives. (Our handler
+    /// stays over the default action, so the host is called from our chain each time;
+    /// without the SDK the second write would end the process.)
     #[test]
     fn a_page_fixed_and_protected_again_at_the_same_address_is_not_a_repeat() {
         let c = crash("ro_fixed_leaves_default_again");
