@@ -10,10 +10,9 @@
 //! `runtime.rs`, "Duplicate / permanent — abandon the report" — so
 //! `Bugsee::flush` returning `true` means "the queue is empty", not "the server
 //! got it". Combined with an SDK that does no logging, a host had no way to
-//! learn its reports were being rejected. That is not hypothetical: a
-//! deployment rejected every Rust report with a validation error for days while
-//! the SDK reported success, because the server answers `ok:false` with HTTP
-//! 200 and nothing surfaced it.
+//! learn its reports were being rejected: the server answers `ok:false` with
+//! HTTP 200, so a report that was refused still drained the queue and nothing
+//! surfaced it.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

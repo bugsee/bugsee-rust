@@ -202,7 +202,7 @@ pub(crate) fn boot_time_ms() -> Option<i64> {
 }
 
 /// This process's `kinfo_proc`: its start time (epoch ms) and whether it is
-/// being traced (`P_TRACED`, how the iOS SDK detects a debugger).
+/// being traced (`P_TRACED`).
 ///
 /// `libc` does not bind `kinfo_proc` for Apple targets, and only two fields of
 /// its leading `extern_proc` are needed, so they are read at their offsets:
@@ -261,7 +261,7 @@ pub(crate) fn debugger_attached() -> Option<bool> {
     kinfo_self().map(|(_, traced)| traced)
 }
 
-/// The iOS SDK's jailbreak probe: the files a jailbreak leaves behind.
+/// A jailbreak probe: the files a jailbreak leaves behind.
 ///
 /// Not meaningful (`None`, reported as `false`) wherever the process actually
 /// runs on macOS, which ships `/usr/sbin/sshd` and `/usr/libexec/sftp-server`
