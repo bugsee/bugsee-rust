@@ -357,9 +357,25 @@ pub fn hide_panic_origin_frames(frames: &mut [Frame]) {
 fn in_toolchain_source(source: Option<&str>) -> bool {
     source.is_some_and(|f| {
         let f = f.replace('\\', "/");
-        ["/library/core/", "/library/alloc/", "/library/std/"]
-            .iter()
-            .any(|d| f.contains(d))
+        // The prebuilt library's files are remapped to `/rustc/<commit>/library/`;
+        // a `rust-src` or `build-std` build reads them from the sysroot.
+        let remapped = f.strip_prefix("/rustc/").or_else(|| {
+            // `C:\rustc\...` and the like: a drive or a prefix before `rustc/`.
+            f.find("/rustc/").map(|at| &f[at + "/rustc/".len()..])
+        });
+        let in_remapped = remapped.is_some_and(|rest| {
+            rest.split_once('/').is_some_and(|(commit, tail)| {
+                commit.len() >= 7
+                    && commit.bytes().all(|b| b.is_ascii_hexdigit())
+                    && ["library/core/", "library/alloc/", "library/std/"]
+                        .iter()
+                        .any(|d| tail.starts_with(d))
+            })
+        });
+        in_remapped
+            || ["core", "alloc", "std"]
+                .iter()
+                .any(|c| f.contains(&format!("/lib/rustlib/src/rust/library/{c}/")))
     })
 }
 
@@ -1181,7 +1197,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_toolchain_source_file_makes_a_frame_the_librarys() {
-        let lib = "/rustc/abc/library/std/src/collections/hash/map.rs";
+        let lib = "/rustc/0123abcdef0123abcdef0123abcdef0123abcdef/library/std/src/collections/hash/map.rs";
         let mut frames = vec![
             frame("core::option::expect_failed", false, Some(lib)),
             frame(
@@ -1226,6 +1242,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_application_directory_named_library_is_not_the_toolchains() {
+        for src in [
+            "/work/proj/library/core/src/parse.rs",
+            "C:\\work\\proj\\library\\std\\src\\parse.rs",
+            "/rustc/notacommit/library/core/src/parse.rs",
+        ] {
+            let mut frames = vec![
+                frame("core::option::unwrap_failed", false, None),
+                frame("<core::option::Option<u32>>::unwrap", false, None),
+                frame("mylib::parse::read", false, Some(src)),
+                frame("app::main", false, Some("/work/proj/app/src/main.rs")),
+            ];
+            hide_panic_origin_frames(&mut frames);
+            assert_eq!(
+                frames
+                    .iter()
+                    .filter(|f| !f.hidden)
+                    .map(|f| f.trace.as_str())
+                    .collect::<Vec<_>>(),
+                ["mylib::parse::read", "app::main"],
+                "{src}"
+            );
+        }
+        let sysroot =
+            "/home/u/.rustup/toolchains/nightly/lib/rustlib/src/rust/library/core/src/option.rs";
+        assert!(in_toolchain_source(Some(sysroot)));
+    }
+
+    #[test]
     fn call_shims_of_application_code_are_kept() {
         let top = ["__rustc::rust_begin_unwind", "core::panicking::panic_fmt"];
         for shim in [
@@ -1263,7 +1308,7 @@ pub(crate) mod tests {
     #[test]
     fn a_toolchain_source_does_not_make_an_unqualified_name_the_applications() {
         for src in [
-            "/rustc/abc/library/core/src/option.rs",
+            "/rustc/0123abcdef0123abcdef0123abcdef0123abcdef/library/core/src/option.rs",
             "C:\\rustc\\abc\\library\\alloc\\src\\vec\\mod.rs",
         ] {
             let mut frames = vec![
