@@ -402,6 +402,8 @@ mod tests {
         for n in [
             "<bugsee::capture::{closure#0} as core::ops::function::FnOnce<()>>::call_once",
             "<bugsee::report::Report as core::fmt::Debug>::fmt",
+            "core::ops::function::FnOnce::call_once<bugsee::capture::closure$0,tuple$<> >",
+            "alloc::boxed::impl$48::call_once<tuple$<>,bugsee::x::closure_env$0,alloc::alloc::Global>",
             "<alloc::boxed::Box<bugsee::capture::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
             "<core::panic::unwind_safe::AssertUnwindSafe<bugsee::x::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
         ] {

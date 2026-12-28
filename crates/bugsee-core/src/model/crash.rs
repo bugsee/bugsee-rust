@@ -189,7 +189,7 @@ fn is_application_path(path: &str) -> bool {
 /// Whether a type or trait with its generic arguments names an application
 /// path anywhere (`Result<(), app::E>`, `Trait<app::A>`).
 fn mentions_application(ty: &str) -> bool {
-    ty.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':' || c == '$' || c == '{'))
+    ty.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':' || c == '$'))
         .any(|tok| tok.contains("::") && !tok.starts_with("::") && is_application_path(tok))
 }
 
@@ -217,6 +217,12 @@ fn first_segment(path: &str) -> &str {
 /// between impls). Legacy `...::<impl .. for &F>::call` names carry no such
 /// arguments.
 fn trampoline_wraps_application(root: &str) -> bool {
+    trampoline_arg_matches(root, is_application_path)
+}
+
+/// Whether any generic argument of a Windows-style trampoline name satisfies
+/// `pred`, after looking through the debuginfo wrappers, `Box` and `Pin`.
+fn trampoline_arg_matches(root: &str, pred: impl Fn(&str) -> bool) -> bool {
     if !(root.starts_with("core::ops::function::") || root.starts_with("alloc::boxed::impl$"))
         || root.contains("::<impl ")
     {
@@ -227,7 +233,7 @@ fn trampoline_wraps_application(root: &str) -> bool {
     };
     let mut depth = 0usize;
     let mut start = 0;
-    let arg_is_app = |arg: &str| is_application_path(path_root(strip_debuginfo_wrappers(arg)));
+    let arg_is_app = |arg: &str| pred(unwrap_type(arg));
     for (i, b) in args.bytes().enumerate() {
         match b {
             b'<' | b'(' => depth += 1,
@@ -242,6 +248,18 @@ fn trampoline_wraps_application(root: &str) -> bool {
         }
     }
     arg_is_app(&args[start..])
+}
+
+/// The innermost type of an argument: debuginfo wrappers, `Box` and `Pin`
+/// removed until nothing changes.
+fn unwrap_type(mut arg: &str) -> &str {
+    loop {
+        let inner = look_through_box(path_root(strip_debuginfo_wrappers(arg)));
+        if inner.len() == arg.len() {
+            return inner;
+        }
+        arg = inner;
+    }
 }
 
 /// Windows debuginfo wraps types as `ref$<T>`, `tuple$<..>`, `dyn$<..>` and so
@@ -260,8 +278,15 @@ fn strip_debuginfo_wrappers(mut arg: &str) -> &str {
         "enum2$<",
         "tuple$<",
     ];
-    if arg.contains("(*)") {
-        return "";
+    // A function pointer, `void (*)(..)`, outside any generic arguments.
+    let mut depth = 0usize;
+    for (i, b) in arg.bytes().enumerate() {
+        match b {
+            b'<' => depth += 1,
+            b'>' => depth = depth.saturating_sub(1),
+            b'(' if depth == 0 && arg[i..].starts_with("(*)") => return "",
+            _ => {}
+        }
     }
     while let Some(rest) = WRAPPERS.iter().find_map(|w| arg.strip_prefix(w)) {
         arg = rest;
@@ -294,7 +319,13 @@ pub(crate) fn is_toolchain_frame(name: &str) -> bool {
                         && is_std_family(tr)))
         }
         Some((self_ty, None)) => is_root(path_root(self_ty)),
-        None => is_root(path_root(&name)) && !trampoline_wraps_application(path_root(&name)),
+        None => {
+            let root = path_root(&name);
+            is_root(root)
+                && !trampoline_wraps_application(root)
+                // The SDK's own closure behind a Windows call shim.
+                && !trampoline_arg_matches(root, |a| OUR_CRATES.contains(&first_segment(a)))
+        }
     }
 }
 
@@ -642,6 +673,9 @@ pub(crate) mod tests {
             "<alloc::boxed::Box<app::Foo> as app::Run>::run",
             "<bugsee::Options as app::Configure>::apply",
             "core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >",
+            "core::ops::function::FnOnce::call_once<app::main::closure_env$0<void (*)(i32)>,tuple$<> >",
+            "core::ops::function::FnOnce::call_once<alloc::boxed::Box<app::main::closure_env$0,alloc::alloc::Global>,tuple$<> >",
+            "core::ops::function::impls::impl$2::call_mut<tuple$<>,ref_mut$<alloc::boxed::Box<app::main::closure_env$0,alloc::alloc::Global> > >",
             "<fn() {app::worker} as core::ops::function::FnOnce<()>>::call_once",
             "core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >",
             "core::ops::function::impls::impl$2::call_mut<tuple$<>,app::main::closure$0>",
