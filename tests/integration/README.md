@@ -79,7 +79,7 @@ the `code_id` to match against.
 
 ```sh
 export BUGSEE_APP_TOKEN=...            # never pass as an argument
-export BUGSEE_ENDPOINT=<base url>      # BASE url, no /v2
+export BUGSEE_ENDPOINT="<base url>"    # BASE url, no /v2
 python3 tests/integration/deployment_e2e.py
 ```
 

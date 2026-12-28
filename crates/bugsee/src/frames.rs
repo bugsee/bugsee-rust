@@ -8,7 +8,7 @@
 //! Backtrace capture → `crash.json` frames. Leading SDK-internal frames are
 //! marked `hidden` so they don't pollute grouping.
 
-use bugsee_core::model::crash::{is_internal_frame, Frame, FrameData};
+use bugsee_core::model::crash::{is_internal_frame, symbol_display, Frame, FrameData};
 
 /// Capture the current call stack as `crash.json` frames, resolving symbols.
 pub fn capture() -> Vec<Frame> {
@@ -21,7 +21,7 @@ pub fn capture() -> Vec<Frame> {
         for symbol in frame.symbols() {
             let name = symbol
                 .name()
-                .map(|n| n.to_string())
+                .map(|n| symbol_display(&n))
                 .unwrap_or_else(|| "<unknown>".to_string());
             let file = symbol.filename().map(|p| p.to_string_lossy().into_owned());
             let line = symbol.lineno().map(|l| l as i64).unwrap_or(-1);
@@ -50,10 +50,13 @@ pub fn capture() -> Vec<Frame> {
 
 /// Split a symbol path into `(module_path, function)`.
 fn split_symbol(name: &str) -> (Option<String>, String) {
-    // Strip a trailing rustc hash before splitting.
+    // Strip a trailing legacy rustc hash (`::h` and exactly 16 hex digits)
+    // before splitting. Names rendered by `symbol_display` carry none, and a
+    // function such as `app::hed` must keep its name.
     let stripped = match name.rfind("::h") {
         Some(idx)
-            if name[idx + 3..].chars().all(|c| c.is_ascii_hexdigit()) && idx + 3 < name.len() =>
+            if name[idx + 3..].len() == 16
+                && name[idx + 3..].chars().all(|c| c.is_ascii_hexdigit()) =>
         {
             &name[..idx]
         }
@@ -65,5 +68,36 @@ fn split_symbol(name: &str) -> (Option<String>, String) {
             stripped[idx + 2..].to_string(),
         ),
         None => (None, stripped.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_symbol_strips_only_a_real_hash() {
+        assert_eq!(
+            split_symbol("app::pay::h0123456789abcdef"),
+            (Some("app".into()), "pay".into())
+        );
+        assert_eq!(split_symbol("app::hed"), (Some("app".into()), "hed".into()));
+        assert_eq!(
+            split_symbol("app::hface"),
+            (Some("app".into()), "hface".into())
+        );
+    }
+
+    /// A stack captured here starts inside the SDK, and must say so under the
+    /// mangling of whichever toolchain runs the test.
+    #[test]
+    fn captured_frames_lead_with_hidden_sdk_frames_and_carry_no_hash() {
+        let frames = capture();
+        assert!(frames.len() > 3, "frames: {frames:?}");
+        let leading = frames.iter().take_while(|f| f.hidden).count();
+        assert!(leading >= 3, "leading hidden frames: {leading}: {frames:?}");
+        for f in &frames {
+            assert!(!f.trace.contains("]::"), "crate hash in {:?}", f.trace);
+        }
     }
 }

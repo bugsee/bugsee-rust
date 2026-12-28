@@ -15,7 +15,7 @@
 
 use backtrace::SymbolName;
 
-use crate::model::crash::is_internal_frame;
+use crate::model::crash::{is_internal_frame, is_toolchain_frame, symbol_display};
 
 /// Longest origin kept; a deeply nested generic can render very long.
 const MAX_ORIGIN_LEN: usize = 256;
@@ -24,11 +24,14 @@ const MAX_FRAMES: usize = 64;
 
 /// SDK crate directory names, for recognising SDK frames by source path when a
 /// build's symbol names are unqualified (e.g. `line-tables-only`).
-const SDK_DIRS: [&str; 8] = [
+const SDK_DIRS: [&str; 11] = [
     "bugsee",
     "bugsee-core",
+    "bugsee-evidence",
     "bugsee-panic",
+    "bugsee-native-api",
     "bugsee-native",
+    "bugsee-monitor",
     "bugsee-ffi",
     "bugsee-reqwest",
     "bugsee-tracing",
@@ -91,9 +94,9 @@ fn push_frame(syms: &mut Vec<Sym>, resolved: Vec<Sym>) {
     }
 }
 
-/// Rendered without the rustc hash suffix (`{:#}`), both mangling schemes.
+/// Rendered without the rustc hashes, both mangling schemes.
 fn display_name(name: SymbolName<'_>) -> String {
-    format!("{name:#}")
+    symbol_display(&name)
 }
 
 enum Scan {
@@ -142,17 +145,7 @@ fn is_sdk_frame(sym: &Sym) -> bool {
 
 /// std/core/alloc and compiler shims: internal to the toolchain, not the SDK.
 fn is_std_runtime(name: &str) -> bool {
-    let root = name.trim_start_matches('<');
-    [
-        "std::",
-        "core::",
-        "alloc::",
-        "__rust",
-        "_Unwind_",
-        "rust_begin_",
-    ]
-    .iter()
-    .any(|p| root.starts_with(p))
+    is_toolchain_frame(name)
 }
 
 /// Whether a source path lies inside one of the SDK crates (`<dir>/src/...`,
@@ -394,6 +387,47 @@ mod tests {
             sym(&long, Some("/a/b.rs"), Some(1)),
         ];
         assert_eq!(origin(&syms).unwrap().len(), MAX_ORIGIN_LEN);
+    }
+
+    #[test]
+    fn std_runtime_follows_who_owns_the_impl() {
+        for n in [
+            "std::rt::lang_start",
+            "<fn() as core::ops::function::FnOnce<()>>::call_once",
+            "<std::thread::Thread as core::fmt::Debug>::fmt",
+        ] {
+            assert!(is_std_runtime(n), "{n}");
+        }
+        // The SDK's own frames are not the toolchain's.
+        for n in [
+            "<bugsee::capture::{closure#0} as core::ops::function::FnOnce<()>>::call_once",
+            "<bugsee::report::Report as core::fmt::Debug>::fmt",
+            "core::ops::function::FnOnce::call_once<bugsee::capture::closure$0,tuple$<> >",
+            "alloc::boxed::impl$48::call_once<tuple$<>,bugsee::x::closure_env$0,alloc::alloc::Global>",
+            "<alloc::boxed::Box<bugsee::capture::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
+            "<core::panic::unwind_safe::AssertUnwindSafe<bugsee::x::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
+        ] {
+            assert!(!is_std_runtime(n), "{n}");
+        }
+        for n in [
+            "<std::backtrace::Backtrace as app::Describe>::describe",
+            "<app::Wrapper<<F as core::ops::function::FnOnce<()>>::Output> as app::Run>::run",
+            "<app::main::{closure#0} as core::ops::function::FnOnce<()>>::call_once",
+            "<alloc::boxed::Box<app::main::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
+        ] {
+            assert!(!is_std_runtime(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn sdk_dirs_match_the_workspace() {
+        let Some(mut want) = crate::model::crash::tests::workspace_package_names() else {
+            return;
+        };
+        want.sort();
+        let mut have: Vec<String> = SDK_DIRS.iter().map(|s| s.to_string()).collect();
+        have.sort();
+        assert_eq!(have, want);
     }
 
     #[test]

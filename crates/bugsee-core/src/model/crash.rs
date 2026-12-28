@@ -10,6 +10,8 @@
 //! `cause` chain). The thin native variant (signal + minidump reference) is
 //! added in Phase 3. See report-bundle spec §4.14.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 use crate::model::environment::{source_arch, source_platform};
@@ -37,6 +39,81 @@ pub struct Frame {
     pub data: FrameData,
 }
 
+/// The one rendering of a resolved symbol name used in every report.
+///
+/// The alternate form (`{:#}`) drops the compiler's disambiguation hash under
+/// both mangling schemes: the legacy `::h<hash>` suffix and the `crate[hash]`
+/// crate markers of v0 (the default on recent toolchains). Both vary from build
+/// to build, so leaving either in would make the same call site read
+/// differently after every rebuild and would defeat [`is_internal_frame`], which
+/// matches on crate names.
+#[doc(hidden)]
+pub fn symbol_display(name: &backtrace::SymbolName<'_>) -> String {
+    format!("{name:#}")
+}
+
+/// Remove v0 crate-disambiguator markers: `std[d28d9deb04fda6f8]::panicking`
+/// becomes `std::panicking`. Names rendered by [`symbol_display`] carry none;
+/// this covers names that did not come through it.
+///
+/// Only a bracket directly after an identifier character, holding 1 to 16
+/// lowercase hex digits and followed by `::`, is a marker, so a slice type such
+/// as `<[f32]>::len` is left alone.
+pub(crate) fn strip_crate_hashes(name: &str) -> Cow<'_, str> {
+    if !name.contains('[') {
+        return Cow::Borrowed(name);
+    }
+    let bytes = name.as_bytes();
+    let mut out = String::with_capacity(name.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+        {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && matches!(bytes[j], b'0'..=b'9' | b'a'..=b'f') {
+                j += 1;
+            }
+            if (1..=16).contains(&(j - start)) && name[j..].starts_with("]::") {
+                out.push_str(&name[copied..i]);
+                copied = j + 1;
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return Cow::Borrowed(name);
+    }
+    out.push_str(&name[copied..]);
+    Cow::Owned(out)
+}
+
+/// Our own crates (package names with `-` written as `_`), matched on the FULL
+/// first path segment. Must list every crate of the workspace; a test keeps it
+/// in step.
+///
+/// A bare `starts_with("bugsee")` also swallows an application crate named
+/// e.g. `bugsee_e2e_app` or `bugsee_integration`, hiding the very frame we
+/// exist to report. Comparing whole segments matches only our crates.
+pub(crate) const OUR_CRATES: &[&str] = &[
+    "bugsee",
+    "bugsee_core",
+    "bugsee_evidence",
+    "bugsee_panic",
+    "bugsee_native_api",
+    "bugsee_native",
+    "bugsee_monitor",
+    "bugsee_ffi",
+    "bugsee_reqwest",
+    "bugsee_tracing",
+    "bugsee_log",
+];
+
 /// Whether a resolved symbol belongs to the SDK or the Rust panic/unwind
 /// runtime rather than to application code.
 ///
@@ -46,34 +123,301 @@ pub struct Frame {
 /// makes every panic in a binary look like it crashed in the same place (the
 /// panic machinery), collapsing distinct bugs into one group.
 ///
+/// Names are accepted as `symbol_display` renders them and also with the
+/// compiler's hashes still in (`::h<hash>` or `crate[hash]`).
+///
 /// Deliberately conservative — it matches only unambiguous SDK/runtime paths, so
 /// it can never hide the application frame we are trying to surface. Shared by
 /// the panic observer and the handled-error capture path so the two cannot drift.
 pub fn is_internal_frame(name: &str) -> bool {
-    /// Our own crates, matched on the FULL first path segment.
-    ///
-    /// A bare `starts_with("bugsee")` also swallows an application crate named
-    /// e.g. `bugsee_e2e_app` or `bugsee_integration` — hiding the very frame we
-    /// exist to report. Compare whole segments so only our crates match.
-    const OUR_CRATES: &[&str] = &[
-        "bugsee",
-        "bugsee_core",
-        "bugsee_panic",
-        "bugsee_native",
-        "bugsee_ffi",
-        "bugsee_reqwest",
-        "bugsee_tracing",
-        "bugsee_log",
-    ];
+    let name = strip_crate_hashes(name);
+    match split_impl(&name) {
+        // `<Self as Trait>::method`. The call trampolines are runtime, unless
+        // they wrap an application type (see `is_call_trampoline`). Any other
+        // trait impl lives in the crate of the type or of the trait, so it is
+        // hidden when the SDK or the runtime owns the type and the trait is not
+        // an application's. An application's trait implemented for a std type
+        // (`<std::backtrace::Backtrace as app::Describe>::describe`) is the
+        // application's own code.
+        Some((self_ty, Some(tr))) => {
+            let (self_ty, tr) = (path_root(self_ty), path_root(tr));
+            is_call_trampoline(self_ty, tr)
+                || (is_internal_path(self_ty)
+                    && !is_application_path(look_through_box(self_ty))
+                    && is_trait_of_sdk_or_toolchain(tr)
+                    // `<bugsee::Severity as From<app::Level>>`: an application
+                    // may implement a std or SDK trait over its own type
+                    // argument for an SDK type.
+                    && !((is_std_family(tr) || OUR_CRATES.contains(&first_segment(tr)))
+                        && mentions_application(tr)
+                        && !mentions_application(self_ty)))
+                // By the orphan rule an impl of our trait for a type that is not
+                // the application's (`<Result<(), app::E> as bugsee::ResultExt<..>>`)
+                // is in the SDK.
+                || (OUR_CRATES.contains(&first_segment(tr))
+                    && !is_application_path(look_through_box(self_ty))
+                    // `<u8 as bugsee::Trait<app::A>>`: a local type argument lets
+                    // the application implement the trait for a foreign type.
+                    && !(mentions_application(tr) && !mentions_application(self_ty)))
+        }
+        // `<Type>::method`, an inherent impl.
+        Some((self_ty, None)) => is_internal_path(path_root(self_ty)),
+        None => is_internal_path(path_root(&name)),
+    }
+}
 
-    // Trait-impl symbols render as `<T as Trait>::method`; look past the `<`.
-    let root = name.trim_start_matches('<');
+/// `<Type as core::ops::function::FnOnce<..>>::call_once` and its siblings,
+/// including `<fn() as ..>`, `<&dyn Fn() as ..>` and `<Box<F> as ..>`. Not when
+/// `Type` is an application path (a closure `app::main::{closure#0}`): with
+/// inlining that shim can be the only frame left that names the application.
+fn is_call_trampoline(self_ty: &str, tr: &str) -> bool {
+    tr.starts_with("core::ops::function::") && !is_application_path(look_through_box(self_ty))
+}
+
+/// A path that starts in a crate which is neither the SDK's nor the toolchain's.
+/// A function-pointer type names no crate: only a function item
+/// (`fn() {app::worker}`) belongs to the application.
+fn is_application_path(path: &str) -> bool {
+    if path.starts_with("fn(") || path.starts_with("unsafe ") || path.starts_with("extern ") {
+        return path
+            .split_once(" {")
+            .is_some_and(|(_, item)| is_application_path(item.trim_end_matches('}')));
+    }
+    path.contains("::") && !is_toolchain_or_sdk_path(path)
+}
+
+/// Whether a type or trait with its generic arguments names an application
+/// path anywhere (`Result<(), app::E>`, `Trait<app::A>`).
+fn mentions_application(ty: &str) -> bool {
+    ty.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':' || c == '$'))
+        .any(|tok| tok.contains("::") && !tok.starts_with("::") && is_application_path(tok))
+}
+
+/// `Box<T>` and `Pin<T>` are fundamental: an application may implement an SDK
+/// trait for `Box<AppType>`, so judge the inner type. `AssertUnwindSafe<T>` is
+/// the wrapper every `catch_unwind` call goes through.
+fn look_through_box(mut ty: &str) -> &str {
+    while let Some(rest) = ty
+        .strip_prefix("alloc::boxed::Box<")
+        .or_else(|| ty.strip_prefix("core::pin::Pin<"))
+        .or_else(|| ty.strip_prefix("core::panic::unwind_safe::AssertUnwindSafe<"))
+    {
+        ty = path_root(rest);
+    }
+    ty
+}
+
+fn first_segment(path: &str) -> &str {
+    path.split("::").next().unwrap_or("")
+}
+
+/// Windows-style trampoline name that wraps an application type:
+/// `core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >`.
+/// Any of the generic arguments may be the application's (the order differs
+/// between impls). Legacy `...::<impl .. for &F>::call` names carry no such
+/// arguments.
+fn trampoline_wraps_application(root: &str) -> bool {
+    trampoline_arg_matches(root, is_application_path)
+}
+
+/// Whether any generic argument of a Windows-style trampoline name satisfies
+/// `pred`, after looking through the debuginfo wrappers, `Box` and `Pin`.
+fn trampoline_arg_matches(root: &str, pred: impl Fn(&str) -> bool) -> bool {
+    if !(root.starts_with("core::ops::function::") || root.starts_with("alloc::boxed::impl$"))
+        || root.contains("::<impl ")
+    {
+        return false;
+    }
+    let Some((_, args)) = root.split_once('<') else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut start = 0;
+    let arg_is_app = |arg: &str| pred(unwrap_type(arg));
+    for (i, b) in args.bytes().enumerate() {
+        match b {
+            b'<' | b'(' => depth += 1,
+            b'>' | b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                if arg_is_app(&args[start..i]) {
+                    return true;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    arg_is_app(&args[start..])
+}
+
+/// The innermost type of an argument: debuginfo wrappers, `Box` and `Pin`
+/// removed until nothing changes.
+fn unwrap_type(mut arg: &str) -> &str {
+    loop {
+        let inner = look_through_box(path_root(strip_debuginfo_wrappers(arg)));
+        if inner.len() == arg.len() {
+            return inner;
+        }
+        arg = inner;
+    }
+}
+
+/// Windows debuginfo wraps types as `ref$<T>`, `tuple$<..>`, `dyn$<..>` and so
+/// on; look through to the type. A function pointer (`void (*)(..)`) names no
+/// crate.
+fn strip_debuginfo_wrappers(mut arg: &str) -> &str {
+    const WRAPPERS: [&str; 10] = [
+        "core::panic::unwind_safe::AssertUnwindSafe<",
+        "array$<",
+        "slice2$<",
+        "ref$<",
+        "ref_mut$<",
+        "ptr_const$<",
+        "ptr_mut$<",
+        "dyn$<",
+        "enum2$<",
+        "tuple$<",
+    ];
+    // A function pointer, `void (*)(..)`, outside any generic arguments.
+    let mut depth = 0usize;
+    for (i, b) in arg.bytes().enumerate() {
+        match b {
+            b'<' => depth += 1,
+            b'>' => depth = depth.saturating_sub(1),
+            b'(' if depth == 0 && arg[i..].starts_with("(*)") => return "",
+            _ => {}
+        }
+    }
+    while let Some(rest) = WRAPPERS.iter().find_map(|w| arg.strip_prefix(w)) {
+        arg = rest;
+    }
+    arg
+}
+
+/// Whether a frame is the toolchain's own (std, core, alloc and compiler shims,
+/// not the SDK's), by the same ownership rules as [`is_internal_frame`]. Used to
+/// tell the SDK's frames from the runtime's.
+pub(crate) fn is_toolchain_frame(name: &str) -> bool {
+    const ROOTS: [&str; 6] = [
+        "std::",
+        "core::",
+        "alloc::",
+        "__rust",
+        "_Unwind_",
+        "rust_begin_",
+    ];
+    let is_root = |p: &str| ROOTS.iter().any(|r| p.starts_with(r));
+    let name = strip_crate_hashes(name);
+    match split_impl(&name) {
+        Some((self_ty, Some(tr))) => {
+            let (self_ty, tr) = (path_root(self_ty), path_root(tr));
+            // The SDK's own closures behind a call shim are the SDK's frames.
+            !OUR_CRATES.contains(&first_segment(look_through_box(self_ty)))
+                && (is_call_trampoline(self_ty, tr)
+                    || (is_root(self_ty)
+                        && !is_application_path(look_through_box(self_ty))
+                        && is_std_family(tr)))
+        }
+        Some((self_ty, None)) => is_root(path_root(self_ty)),
+        None => {
+            let root = path_root(&name);
+            is_root(root)
+                && !trampoline_wraps_application(root)
+                // The SDK's own closure behind a Windows call shim.
+                && !trampoline_arg_matches(root, |a| OUR_CRATES.contains(&first_segment(a)))
+        }
+    }
+}
+
+/// Split `<Self as Trait>::m` into `(Self, Some(Trait))` and `<Type>::m` into
+/// `(Type, None)`; `None` for a name that does not start with `<`.
+fn split_impl(name: &str) -> Option<(&str, Option<&str>)> {
+    let inner = name.strip_prefix('<')?;
+    let bytes = inner.as_bytes();
+    let mut depth = 0usize;
+    let mut as_at = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'<' => depth += 1,
+            // The `>` of `->` in a fn type closes nothing.
+            b'>' if i > 0 && bytes[i - 1] == b'-' => {}
+            b'>' if depth == 0 => {
+                return Some(match as_at {
+                    Some(at) => (&inner[..at], Some(&inner[at + 4..i])),
+                    None => (&inner[..i], None),
+                });
+            }
+            b'>' => depth -= 1,
+            b' ' if depth == 0 && as_at.is_none() && inner[i..].starts_with(" as ") => {
+                as_at = Some(i);
+            }
+            _ => {}
+        }
+    }
+    // Unbalanced: fall back to treating the whole name as a path.
+    None
+}
+
+/// A type or trait path without its reference, pointer and `dyn` decoration.
+fn path_root(mut p: &str) -> &str {
+    loop {
+        let q = p
+            .trim_start_matches(['&', '*'])
+            .trim_start_matches("mut ")
+            .trim_start_matches("const ")
+            .trim_start_matches("dyn ")
+            .trim_start_matches('<');
+        // A higher-ranked binder: `for<'a, 'b> core::ops::function::Fn<..>`.
+        let q = match q.strip_prefix("for<").and_then(|r| r.split_once("> ")) {
+            Some((_, rest)) => rest,
+            None => q,
+        };
+        if q.len() == p.len() {
+            return p;
+        }
+        p = q;
+    }
+}
+
+/// A path in the toolchain's crates (`std`, `core`, `alloc`, `backtrace`).
+fn is_std_family(root: &str) -> bool {
+    matches!(first_segment(root), "std" | "core" | "alloc" | "backtrace")
+}
+
+/// A path in the SDK's crates or the toolchain's, as opposed to an
+/// application's.
+fn is_toolchain_or_sdk_path(root: &str) -> bool {
+    let first = first_segment(root);
+    OUR_CRATES.contains(&first)
+        || first.starts_with("__rustc")
+        || matches!(first, "std" | "core" | "alloc" | "backtrace")
+}
+
+/// Traits the SDK's adapters implement for its own types: the toolchain's and
+/// the SDK's, and those of the logging, tracing and HTTP crates it plugs into.
+fn is_trait_of_sdk_or_toolchain(root: &str) -> bool {
+    let first = first_segment(root);
+    is_toolchain_or_sdk_path(root)
+        || matches!(
+            first,
+            "log"
+                | "tracing"
+                | "tracing_core"
+                | "tracing_subscriber"
+                | "reqwest_middleware"
+                | "reqwest"
+                | "serde"
+        )
+}
+
+/// Whether a path (as `crate::module::item`) is the SDK's or the runtime's.
+fn is_internal_path(root: &str) -> bool {
     let first_segment = root.split("::").next().unwrap_or("");
     if OUR_CRATES.contains(&first_segment) {
         return true;
     }
 
-    // Compiler-internal shims live in a hashed namespace, e.g.
+    // Compiler-internal shims live in a namespace that may carry a hash, e.g.
     // `__rustc[16f1505adc47261a]::rust_begin_unwind` — the frame the panic
     // runtime actually unwinds through on current toolchains. Match the segment
     // so the hash (which varies per build) is irrelevant.
@@ -82,19 +426,19 @@ pub fn is_internal_frame(name: &str) -> bool {
     }
 
     // The symbolication machinery.
-    if name.starts_with("backtrace::") || name.starts_with("std::backtrace") {
+    if root.starts_with("backtrace::") || root.starts_with("std::backtrace") {
         return true;
     }
 
     // The panic/unwind runtime. `std::panicking` / `core::panicking` are matched
     // by the `std::panic` / `core::panic` prefixes.
-    if name.starts_with("std::panic")
-        || name.starts_with("core::panic")
-        || name.starts_with("std::rt::")
-        || name.starts_with("std::sys::backtrace")
-        || name.starts_with("rust_begin_unwind")
-        || name.starts_with("__rust_")
-        || name.starts_with("_Unwind_")
+    if root.starts_with("std::panic")
+        || root.starts_with("core::panic")
+        || root.starts_with("std::rt::")
+        || root.starts_with("std::sys::backtrace")
+        || root.starts_with("rust_begin_unwind")
+        || root.starts_with("__rust_")
+        || root.starts_with("_Unwind_")
     {
         return true;
     }
@@ -102,9 +446,13 @@ pub fn is_internal_frame(name: &str) -> bool {
     // The hook/closure dispatch trampolines the panic runtime goes through, e.g.
     // `<alloc::boxed::Box<F,A> as core::ops::function::Fn<Args>>::call` — this is
     // how the installed panic hook is invoked, and it sits directly above the
-    // application frame, so leaving it visible hides the real crash site.
-    if name.starts_with("<alloc::boxed::Box<") || name.starts_with("core::ops::function::") {
-        return true;
+    // application frame, so leaving it visible hides the real crash site. On
+    // Windows the debugger-style names read `alloc::boxed::impl$47::call<..>`.
+    if root.starts_with("alloc::boxed::Box<")
+        || root.starts_with("alloc::boxed::impl$")
+        || root.starts_with("core::ops::function::")
+    {
+        return !trampoline_wraps_application(root);
     }
 
     false
@@ -202,7 +550,7 @@ impl CrashReport {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -253,5 +601,170 @@ mod tests {
         ] {
             assert!(!is_internal_frame(name), "{name} must stay visible");
         }
+    }
+
+    #[test]
+    fn hides_runtime_frames_whatever_the_mangling() {
+        for name in [
+            // Recent toolchains: the crate hash printed inside the name.
+            "bugsee_panic[af5d33702fc4d59f]::capture_frames",
+            "std[d28d9deb04fda6f8]::panicking::panic_with_hook",
+            "backtrace[fa298b5dd6b5f29c]::backtrace::libunwind::trace",
+            "core[7c9a2465c9c3076e]::panicking::panic_fmt",
+            "std[fc2dc0e29bad0514]::sys::backtrace::__rust_end_short_backtrace::<std[fc2dc0e29bad0514]::panicking::panic_handler::{closure#0}, !>",
+            "<backtrace[8369888caf634e5f]::capture::Backtrace>::create",
+            "<backtrace::capture::Backtrace>::new",
+            "<alloc[ed648bc639c1e43f]::boxed::Box<dyn for<'a, 'b> core[7c9a2465c9c3076e]::ops::function::Fn<(&'a std[fc2dc0e29bad0514]::panic::PanicHookInfo<'b>,), Output = ()>> as core[7c9a2465c9c3076e]::ops::function::Fn<(&std[fc2dc0e29bad0514]::panic::PanicHookInfo,)>>::call",
+            "<fn() as core[7c9a2465c9c3076e]::ops::function::FnOnce<()>>::call_once",
+            "<fn() as core::ops::function::FnOnce<()>>::call_once",
+            "<&dyn core::ops::function::Fn<(), Output = i32> as core::ops::function::FnOnce<()>>::call_once",
+            "<&mut bugsee_core::Writer as std::io::Write>::write",
+            "core::ops::function::impls::<impl core::ops::function::FnMut<A> for &mut F>::call_mut",
+            "core::ops::function::FnOnce::call_once<array$<ref$<std::panic::PanicHookInfo>,1>,tuple$<> >",
+            "core::ops::function::impls::<impl core::ops::function::FnOnce<A> for &F>::call_once::h0e5d8f83949ffa8a",
+            "core::ops::function::Fn::call<void (*)(ref$<std::panic::PanicHookInfo>),tuple$<ref$<std::panic::PanicHookInfo> > >",
+            "core::ops::function::FnOnce::call_once<enum2$<core::result::Result<tuple$<>,alloc::boxed::Box<dyn$<core::error::Error> > > > (*)(),tuple$<> >",
+            "core::ops::function::FnOnce::call_once<ref$<dyn$<core::ops::function::Fn<tuple$<>,assoc$<Output,i32> > > >,tuple$<> >",
+            "<core::result::Result<(), app::E> as bugsee::api::ResultExt<(), app::E>>::capture",
+            "<fn() -> core::result::Result<(), alloc::boxed::Box<dyn core::error::Error>> as core::ops::function::FnOnce<()>>::call_once",
+            "<fn(&std::panic::PanicHookInfo) as core::ops::function::Fn<(&std::panic::PanicHookInfo,)>>::call",
+            "<bugsee_core::model::crash::Frame as serde::ser::Serialize>::serialize",
+            "<bugsee_log::BugseeLogger as log::Log>::log",
+            "<bugsee_tracing::BugseeLayer as tracing_subscriber::layer::Layer<S>>::on_event",
+            // Truncated or unbalanced: still the SDK's.
+            "<bugsee_core::Writer",
+            "<&bugsee::Foo as bugsee::Trait>::run",
+            "<core::panic::unwind_safe::AssertUnwindSafe<F> as core::ops::function::FnOnce<()>>::call_once",
+            "<fn() -> i32 as core::ops::function::FnOnce<()>>::call_once",
+            // Windows symbol form of the boxed panic-hook call.
+            "alloc::boxed::impl$47::call<tuple$<ref$<std::panic::PanicHookInfo> >,dyn$<core::ops::function::Fn<tuple$<ref$<std::panic::PanicHookInfo> >,assoc$<Output,tuple$<> > > > >",
+            "bugsee_evidence[1df05a9441ef429]::capture",
+            "bugsee_monitor::engine::run",
+            "bugsee_native_api::Event::new",
+            // Older toolchains: the legacy hash suffix.
+            "bugsee_panic::capture_frames::h9e98e19d8b47577e",
+            "std::panicking::rust_panic_with_hook::hdd8ceeeb04975c2b",
+            "backtrace::backtrace::libunwind::trace::h51cb62d77e2facf8",
+            "<fn() as core::ops::function::FnOnce<()>>::call_once::h0e5d8f83949ffa8a",
+        ] {
+            assert!(is_internal_frame(name), "{name} must be hidden");
+        }
+    }
+
+    #[test]
+    fn keeps_application_frames_visible_whatever_the_mangling() {
+        for name in [
+            "app[1df05a9441ef429]::main",
+            "app::main::h9e98e19d8b47577e",
+            "bugsee_e2e_app[1df05a9441ef429]::main",
+            "bugsee_e2e_app::main::h9e98e19d8b47577e",
+            "bugsee_evidence_app::run",
+            "bugsee_monitor_ui[af5d33702fc4d59f]::draw",
+            "bugsee_native_api_demo::main",
+            "<app[1df05a9441ef429]::Order as app[1df05a9441ef429]::Pay>::pay",
+            "<bugsee_e2e_app[1df05a9441ef429]::Job as core[7c9a2465c9c3076e]::ops::drop::Drop>::drop",
+            "<[f32]>::len",
+            "app[1df05a9441ef429]::run::<[f32]>",
+            // An application's trait on a runtime or SDK type is application code.
+            "<std::backtrace::Backtrace as app::ErrorExt>::summarize",
+            "<core::panic::location::Location as app::Describe>::describe",
+            "<std::panic::PanicHookInfo as app::Describe>::describe",
+            "<backtrace::Backtrace as app::Show>::show",
+            "<alloc::boxed::Box<app::Foo> as app::Run>::run",
+            "<bugsee::Options as app::Configure>::apply",
+            "core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >",
+            "core::ops::function::FnOnce::call_once<app::main::closure_env$0<void (*)(i32)>,tuple$<> >",
+            "core::ops::function::FnOnce::call_once<alloc::boxed::Box<app::main::closure_env$0,alloc::alloc::Global>,tuple$<> >",
+            "core::ops::function::impls::impl$2::call_mut<tuple$<>,ref_mut$<alloc::boxed::Box<app::main::closure_env$0,alloc::alloc::Global> > >",
+            "<fn() {app::worker} as core::ops::function::FnOnce<()>>::call_once",
+            "core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >",
+            "core::ops::function::impls::impl$2::call_mut<tuple$<>,app::main::closure$0>",
+            "<alloc::boxed::Box<app::Foo> as bugsee::Trait>::run",
+            "<u8 as bugsee::api::ResultExt<app::Value,app::Error>>::capture",
+            "<bugsee::Severity as core::convert::From<app::Level>>::from",
+            "<bugsee::Client as bugsee::Capture<app::Ev>>::capture",
+            "<alloc::boxed::Box<app::main::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
+            "<core::panic::unwind_safe::AssertUnwindSafe<app::main::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
+            "core::ops::function::FnOnce::call_once<core::panic::unwind_safe::AssertUnwindSafe<app::main::closure_env$0>,tuple$<> >",
+            "alloc::boxed::impl$48::call_once<tuple$<>,app::main::closure_env$0,alloc::alloc::Global>",
+            "<&mut bugsee_core::Writer as app::Sink>::put",
+            // An application closure's call shim can be the only frame left
+            // naming the application when its body is inlined.
+            "<app[1df05a9441ef429]::main::{closure#0} as core[7c9a2465c9c3076e]::ops::function::FnOnce<()>>::call_once",
+            "<app::main::{closure#0} as core::ops::function::FnOnce<()>>::call_once{shim:vtable#0}",
+        ] {
+            assert!(!is_internal_frame(name), "{name} must stay visible");
+        }
+    }
+
+    #[test]
+    fn crate_hash_markers_are_removed_and_nothing_else() {
+        let cases = [
+            ("std[d28d9deb04fda6f8]::panicking", "std::panicking"),
+            ("a[1]::b[ff]::c", "a::b::c"),
+            (
+                "<fn() as core[7c9a2465c9c3076e]::ops::function::FnOnce<()>>::call_once",
+                "<fn() as core::ops::function::FnOnce<()>>::call_once",
+            ),
+            // Not markers: a slice type, an array length, a too long or non-hex body.
+            ("<[f32]>::len", "<[f32]>::len"),
+            ("a::<[u8; 4]>::f", "a::<[u8; 4]>::f"),
+            ("a[0123456789abcdef0]::f", "a[0123456789abcdef0]::f"),
+            ("a[xyz]::f", "a[xyz]::f"),
+            ("a[]::f", "a[]::f"),
+            ("a[ab]", "a[ab]"),
+            ("[ab]::f", "[ab]::f"),
+            ("", ""),
+        ];
+        for (input, want) in cases {
+            assert_eq!(strip_crate_hashes(input), want, "input {input:?}");
+        }
+    }
+
+    /// The package names of the workspace members, read from the manifests, so a
+    /// crate added to the workspace cannot be forgotten in the lists that name
+    /// the SDK's crates.
+    ///
+    /// `None` outside the repository (a packaged copy of the crate has no
+    /// workspace around it), where there is nothing to compare with.
+    pub(crate) fn workspace_package_names() -> Option<Vec<String>> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).ok()?;
+        if !manifest.contains("[workspace]") || !root.join("crates/bugsee-core").is_dir() {
+            return None;
+        }
+        let members = manifest
+            .split("members = [")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("workspace members");
+        let mut names = Vec::new();
+        for dir in members.split('"').skip(1).step_by(2) {
+            let toml = std::fs::read_to_string(root.join(dir).join("Cargo.toml")).unwrap();
+            let name = toml
+                .lines()
+                .map(str::trim)
+                .find_map(|l| l.strip_prefix("name = \""))
+                .and_then(|l| l.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("no package name in {dir}"));
+            names.push(name.to_string());
+        }
+        assert!(names.len() >= 11, "workspace members not read: {names:?}");
+        Some(names)
+    }
+
+    #[test]
+    fn our_crates_match_the_workspace() {
+        let Some(members) = workspace_package_names() else {
+            return;
+        };
+        let mut want: Vec<String> = members.iter().map(|n| n.replace('-', "_")).collect();
+        want.sort();
+        let mut have: Vec<String> = OUR_CRATES.iter().map(|s| s.to_string()).collect();
+        have.sort();
+        assert_eq!(
+            have, want,
+            "OUR_CRATES must list exactly the workspace's crates"
+        );
     }
 }
