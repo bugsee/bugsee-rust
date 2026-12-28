@@ -402,6 +402,8 @@ mod tests {
         for n in [
             "<bugsee::capture::{closure#0} as core::ops::function::FnOnce<()>>::call_once",
             "<bugsee::report::Report as core::fmt::Debug>::fmt",
+            "<alloc::boxed::Box<bugsee::capture::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
+            "<core::panic::unwind_safe::AssertUnwindSafe<bugsee::x::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
         ] {
             assert!(!is_std_runtime(n), "{n}");
         }

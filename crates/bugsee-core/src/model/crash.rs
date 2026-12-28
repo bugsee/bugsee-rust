@@ -286,11 +286,12 @@ pub(crate) fn is_toolchain_frame(name: &str) -> bool {
     match split_impl(&name) {
         Some((self_ty, Some(tr))) => {
             let (self_ty, tr) = (path_root(self_ty), path_root(tr));
-            (is_call_trampoline(self_ty, tr)
-                && !OUR_CRATES.contains(&first_segment(look_through_box(self_ty))))
-                || (is_root(self_ty)
-                    && !is_application_path(look_through_box(self_ty))
-                    && is_std_family(tr))
+            // The SDK's own closures behind a call shim are the SDK's frames.
+            !OUR_CRATES.contains(&first_segment(look_through_box(self_ty)))
+                && (is_call_trampoline(self_ty, tr)
+                    || (is_root(self_ty)
+                        && !is_application_path(look_through_box(self_ty))
+                        && is_std_family(tr)))
         }
         Some((self_ty, None)) => is_root(path_root(self_ty)),
         None => is_root(path_root(&name)) && !trampoline_wraps_application(path_root(&name)),
