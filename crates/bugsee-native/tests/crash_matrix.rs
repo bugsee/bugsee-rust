@@ -112,8 +112,12 @@ fn run_as_child_if_requested() {
     {
         install_fixing_host(kind != "ro_write_barrier");
     }
+    if kind == "ro_slow_host_called_once" {
+        // The real window: a host that takes longer than it must not use it up.
+        install_counting_giving_up_host(300);
+    }
     if kind == "ro_host_called_once" {
-        install_counting_giving_up_host();
+        install_counting_giving_up_host(0);
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if kind == "host_handler" {
@@ -432,7 +436,7 @@ fn run_as_child_if_requested() {
             report_after_survived();
         }
         // The host gives the fault up and says so each time it is called.
-        "ro_host_called_once" => fault_read_only(),
+        "ro_host_called_once" | "ro_slow_host_called_once" => fault_read_only(),
         // The retry comes later than the window in which a fault counts as the retry
         // of the one before (a debugger stopping on each fault, a machine that does not
         // schedule the thread; here the window is none), so the host is asked every
@@ -1192,11 +1196,21 @@ unsafe fn write_the_page(p: *mut u8) {
 
 /// A host (installed before the SDK's) that gives the fault up, as Rust's own handler
 /// does, and writes a line each time it is called.
-fn install_counting_giving_up_host() {
+fn install_counting_giving_up_host(slow_ms: u32) {
+    static SLOW_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    SLOW_MS.store(slow_ms, std::sync::atomic::Ordering::Release);
     extern "C" fn host(sig: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
         // SAFETY: async-signal-safe calls.
         unsafe {
             libc::write(1, b"HOST_CALL\n".as_ptr().cast(), 10);
+            let ms = SLOW_MS.load(std::sync::atomic::Ordering::Acquire);
+            if ms != 0 {
+                let ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: (ms as i64 * 1_000_000) as _,
+                };
+                libc::nanosleep(&ts, std::ptr::null_mut());
+            }
             libc::signal(sig, libc::SIG_DFL);
         }
     }
@@ -2727,6 +2741,20 @@ mod read_only_write {
             "{:?}",
             c.status
         );
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGSEGV),
+            "{:?}",
+            c.marker
+        );
+    }
+
+    /// The same with the real window and a host that takes 300 ms: the record is
+    /// dated when the handler ends, so a slow host does not use the window up.
+    #[test]
+    fn a_slow_host_is_still_asked_only_once() {
+        let c = crash("ro_slow_host_called_once");
+        assert_eq!(c.stdout.matches("HOST_CALL").count(), 1, "{:?}", c.stdout);
         assert_eq!(
             recorded_signal(&c.marker),
             Some(libc::SIGSEGV),

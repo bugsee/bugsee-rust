@@ -4939,7 +4939,12 @@ mod imp {
                     let usable = if pass == 0 {
                         (cur >> 32) as i32 == tid
                     } else {
-                        cur == 0 || now.wrapping_sub(cur as u32) >= given_up_window_ms()
+                        cur == 0 || {
+                            // (A record newer than this thread's clock reading, made while it
+                            // was delayed, wraps to a huge age: not old.)
+                            let age = now.wrapping_sub(cur as u32);
+                            age >= given_up_window_ms() && age < u32::MAX / 2
+                        }
                     };
                     if usable
                         && s.owner
@@ -6702,7 +6707,9 @@ mod imp {
                 // they were has given the fault up, and our handler goes back at
                 // once, so that the window in which a fault on another thread finds
                 // the default action is as short as it can be. (Undone by the caller
-                // when the fault turns out not to be one the process dies of.)
+                // when the fault turns out not to be one the process dies of, except a
+                // fault the host gave up but may have fixed, `RetryGivenUp`: its retry
+                // must find our handler there.)
                 let after = snapshot(uc);
                 let sent = is_sent(info, uc);
                 let unchanged =
@@ -7359,6 +7366,10 @@ mod imp {
                 }
                 let extra = base + GIVEN_UP_SLOTS as i32;
                 assert!(!given_up_note_at(now + 1, extra, 1, 2), "no room");
+                assert!(
+                    !given_up_note_at(now - 1, extra, 1, 2),
+                    "a newer record is not old"
+                );
                 assert!(
                     given_up_note_at(now + W, extra, 1, 2),
                     "an old slot is taken over"
