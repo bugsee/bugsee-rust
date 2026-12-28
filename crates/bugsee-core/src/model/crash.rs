@@ -649,9 +649,15 @@ pub(crate) mod tests {
     /// The package names of the workspace members, read from the manifests, so a
     /// crate added to the workspace cannot be forgotten in the lists that name
     /// the SDK's crates.
-    pub(crate) fn workspace_package_names() -> Vec<String> {
+    ///
+    /// `None` outside the repository (a packaged copy of the crate has no
+    /// workspace around it), where there is nothing to compare with.
+    pub(crate) fn workspace_package_names() -> Option<Vec<String>> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).ok()?;
+        if !manifest.contains("[workspace]") || !root.join("crates/bugsee-core").is_dir() {
+            return None;
+        }
         let members = manifest
             .split("members = [")
             .nth(1)
@@ -669,15 +675,15 @@ pub(crate) mod tests {
             names.push(name.to_string());
         }
         assert!(names.len() >= 11, "workspace members not read: {names:?}");
-        names
+        Some(names)
     }
 
     #[test]
     fn our_crates_match_the_workspace() {
-        let mut want: Vec<String> = workspace_package_names()
-            .iter()
-            .map(|n| n.replace('-', "_"))
-            .collect();
+        let Some(members) = workspace_package_names() else {
+            return;
+        };
+        let mut want: Vec<String> = members.iter().map(|n| n.replace('-', "_")).collect();
         want.sort();
         let mut have: Vec<String> = OUR_CRATES.iter().map(|s| s.to_string()).collect();
         have.sort();

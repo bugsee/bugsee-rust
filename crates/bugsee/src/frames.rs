@@ -50,10 +50,13 @@ pub fn capture() -> Vec<Frame> {
 
 /// Split a symbol path into `(module_path, function)`.
 fn split_symbol(name: &str) -> (Option<String>, String) {
-    // Strip a trailing rustc hash before splitting.
+    // Strip a trailing legacy rustc hash (`::h` and exactly 16 hex digits)
+    // before splitting. Names rendered by `symbol_display` carry none, and a
+    // function such as `app::hed` must keep its name.
     let stripped = match name.rfind("::h") {
         Some(idx)
-            if name[idx + 3..].chars().all(|c| c.is_ascii_hexdigit()) && idx + 3 < name.len() =>
+            if name[idx + 3..].len() == 16
+                && name[idx + 3..].chars().all(|c| c.is_ascii_hexdigit()) =>
         {
             &name[..idx]
         }
@@ -71,6 +74,19 @@ fn split_symbol(name: &str) -> (Option<String>, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_symbol_strips_only_a_real_hash() {
+        assert_eq!(
+            split_symbol("app::pay::h0123456789abcdef"),
+            (Some("app".into()), "pay".into())
+        );
+        assert_eq!(split_symbol("app::hed"), (Some("app".into()), "hed".into()));
+        assert_eq!(
+            split_symbol("app::hface"),
+            (Some("app".into()), "hface".into())
+        );
+    }
 
     /// A stack captured here starts inside the SDK, and must say so under the
     /// mangling of whichever toolchain runs the test.

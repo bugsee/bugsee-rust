@@ -409,7 +409,9 @@ mod tests {
 
     #[test]
     fn sdk_dirs_match_the_workspace() {
-        let mut want = crate::model::crash::tests::workspace_package_names();
+        let Some(mut want) = crate::model::crash::tests::workspace_package_names() else {
+            return;
+        };
         want.sort();
         let mut have: Vec<String> = SDK_DIRS.iter().map(|s| s.to_string()).collect();
         have.sort();
