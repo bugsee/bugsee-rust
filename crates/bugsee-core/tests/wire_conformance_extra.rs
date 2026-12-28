@@ -180,7 +180,7 @@ fn seed_alive_marker(data: &Path, generation: u64) {
 
 /// An abnormal exit with an exit observer's record: the domain is the class, the
 /// exit code and signal are numeric attributes (and only when recorded), and the
-/// signature is the one of every abnormal exit.
+/// signature is the reason's own (the record-less one is the `Unknown` one).
 #[test]
 fn abnormal_exit_with_a_record_names_its_class_and_carries_numbers() {
     let plain = {
@@ -228,7 +228,9 @@ fn abnormal_exit_with_a_record_names_its_class_and_carries_numbers() {
         assert_eq!(crash["exception"]["name"], json!("AppExit"));
         assert_eq!(crash["exception"]["domain"], json!(domain), "{text}");
         assert!(crash.get("signal").is_none(), "no top-level signal object");
-        assert_eq!(report.meta.signatures, plain.meta.signatures, "{text}");
+        // One signature per reason: different from the record-less (Unknown) one.
+        assert_eq!(report.meta.signatures.len(), 1, "{text}");
+        assert_ne!(report.meta.signatures, plain.meta.signatures, "{text}");
         let attrs = &report.meta.attrs;
         assert_eq!(
             attrs.get("bugsee.exit.code"),

@@ -602,11 +602,12 @@ fn an_exit_record_classifies_the_abnormal_exit_report() {
 }
 
 #[test]
-fn every_exit_class_has_a_pinned_report_domain_and_the_signature_does_not_change() {
+fn every_exit_class_has_a_pinned_report_domain_and_its_own_pinned_signature() {
     let dir = TempDir::new();
     seed_crashed(&dir.0, 1);
     let crash = common::crash_dir(&dir.0, 1);
     let plain = recovery::build_report(&pending(&dir.0, 1), 9);
+    let mut sigs: Vec<(ExitClass, Vec<String>)> = Vec::new();
     for class in [
         ExitClass::LowMemory,
         ExitClass::MemoryLimit,
@@ -632,8 +633,63 @@ fn every_exit_class_has_a_pinned_report_domain_and_the_signature_does_not_change
         let expected = format!("AppExit::{}", class.as_str());
         assert_eq!(doc["exception"]["domain"], expected);
         assert_eq!(class.domain(), expected);
-        // All exits keep the one signature, whatever the class.
-        assert_eq!(built.meta.signatures, plain.meta.signatures);
+        // Each reason has its own signature, pinned below.
+        sigs.push((class, built.meta.signatures.clone()));
+    }
+    // Pinned. `Unknown` is the value of every abnormal exit before the reasons
+    // were told apart (the one on main), so existing issues do not split; the
+    // others are new issues, one per reason, all different.
+    assert_eq!(
+        plain.meta.signatures,
+        vec!["8826990d9777559e5b098006599b44f715128d7d".to_string()]
+    );
+    let pinned = [
+        (
+            ExitClass::LowMemory,
+            "c36e888b7063edd3304eec80962d1f8f1e143dcb",
+        ),
+        (
+            ExitClass::MemoryLimit,
+            "0d888a54ebfcbba5e073e61a22bc2a41ba1918cf",
+        ),
+        (
+            ExitClass::NotResponding,
+            "8755bad219affc49eed763f6da8295fd4b4bece7",
+        ),
+        (
+            ExitClass::UserRequested,
+            "bfd83e20732f0bc32379c23f7be2c6b207146ecf",
+        ),
+        (
+            ExitClass::Unknown,
+            "8826990d9777559e5b098006599b44f715128d7d",
+        ),
+        (
+            ExitClass::FastFail,
+            "7d786a1bc86107c6ef1535d67baac2032077cc5f",
+        ),
+        (
+            ExitClass::Signaled,
+            "18e26493dc25e7de157518419b6e71bec6706a27",
+        ),
+        (
+            ExitClass::Terminated,
+            "81820966cc3e3155d7d16dc39043ded5c9d45168",
+        ),
+        (
+            ExitClass::ExitCode,
+            "5e196488a622aef7729a16916d35104391feaf81",
+        ),
+    ];
+    assert_eq!(sigs.len(), pinned.len());
+    for ((class, got), (want_class, want)) in sigs.iter().zip(pinned) {
+        assert_eq!(*class, want_class);
+        assert_eq!(got, &vec![want.to_string()], "{class:?}");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (class, got) in &sigs {
+        assert_eq!(got.len(), 1);
+        assert!(seen.insert(got[0].clone()), "{class:?} shares a signature");
     }
     // An exit record never changes which branch is built: with a native crash it
     // is ignored.
@@ -1197,4 +1253,40 @@ fn the_exit_code_and_signal_ride_as_numbers_only_when_known() {
         assert!(got_code.is_none_or(|v| v.is_number()));
         assert!(got_signal.is_none_or(|v| v.is_number()));
     }
+}
+
+/// Grouping is by reason only: the exit code and the signal number never enter
+/// the signature, so every code of one reason is one issue.
+#[test]
+fn the_exit_code_and_signal_do_not_enter_the_signature() {
+    let dir = TempDir::new();
+    seed_crashed(&dir.0, 1);
+    let crash = common::crash_dir(&dir.0, 1);
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    for record in [
+        ExitRecord {
+            class: Some(ExitClass::ExitCode),
+            exit_code: Some(1),
+            ..Default::default()
+        },
+        ExitRecord {
+            class: Some(ExitClass::ExitCode),
+            exit_code: Some(0xC000_0005),
+            ..Default::default()
+        },
+        ExitRecord {
+            class: Some(ExitClass::ExitCode),
+            exit_code: Some(7),
+            signal: Some(9),
+            ..Default::default()
+        },
+    ] {
+        store::write_crash_exit(&crash, &record).unwrap();
+        seen.push(
+            recovery::build_report(&pending(&dir.0, 1), 9)
+                .meta
+                .signatures,
+        );
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
 }

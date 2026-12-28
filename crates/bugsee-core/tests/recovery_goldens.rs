@@ -14,7 +14,8 @@
 //! * `abnormal_exit`: neither, with a context file and a capture window;
 //! * `abnormal_exit_fast_fail`, `abnormal_exit_signaled`, `abnormal_exit_code`: the
 //!   same, with the record an exit observer wrote (class, and the code or signal
-//!   as attributes; the signature is the one of `abnormal_exit`);
+//!   as attributes; the signature is the reason's own, and `abnormal_exit` (class `Unknown`) keeps
+//!   the one every abnormal exit had before the reasons were told apart);
 //! * `minidump_only`: a minidump and nothing else.
 //!
 //! They pin what the code does today so that a later refactor can show it

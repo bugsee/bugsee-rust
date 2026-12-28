@@ -307,13 +307,15 @@ fn read_minidump(evidence: &ResolvedEvidence, options: &BuildOptions) -> Vec<Ext
 /// under a prefix a host's own attributes do not use.
 pub const EXIT_ATTR_PREFIX: &str = "bugsee.exit.";
 
-/// The domain of the grouping signature of every abnormal-exit report. All exits
-/// share one signature, whatever their class (they group together); this is the
-/// one place to change to group by class instead. The class then enters the
-/// signature through this value, and `Unknown` keeps today's signature, so every
-/// report an older SDK already grouped stays in its issue.
-fn signature_domain(_class: ExitClass) -> String {
-    ExitClass::Unknown.domain()
+/// The domain that enters the grouping signature of an abnormal-exit report: the
+/// exit reason, so each reason is its own issue. Grouping is by reason ONLY: the
+/// exit code and the signal number are report attributes and never enter the
+/// signature (every code of one reason groups together). `Unknown` gives the
+/// value every abnormal exit had before the reasons were told apart, so the
+/// signature of an `Unknown` exit is the one existing issues already hold and
+/// they do not split.
+fn signature_domain(class: ExitClass) -> String {
+    class.domain()
 }
 
 /// The application identity the dead session saved, for every kind of report: a
@@ -329,15 +331,14 @@ fn saved_app(
 }
 
 /// An abnormal termination: the process just stopped. The crash document and its
-/// signature stay the same for every such exit (they group together); what the
+/// signature depend on the exit reason only (a reason is one issue); what the
 /// dead session left on disk rides alongside, as report attributes (when it
 /// started, how long it ran, what its capture window held, its last handled
 /// errors, each as a scalar) and as the application identity of the release that died.
 fn build_abnormal_exit(evidence: &ResolvedEvidence, timestamp: i64) -> RecoveredReport {
     // What an exit observer recorded enriches the report: its class is the
     // domain, and the exit code and signal, when it knows them, are attributes. The
-    // signature stays the same for every abnormal exit (they group together, see
-    // [`signature_domain`]).
+    // signature is by reason only, see [`signature_domain`].
     let exit = evidence.exit.as_deref().and_then(read_exit);
     let class = exit
         .as_ref()
