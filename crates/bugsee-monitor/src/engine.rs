@@ -38,6 +38,29 @@ use bugsee_native_api::DumpLevel;
 /// The default per-dump size cap: 2 MiB.
 pub const DEFAULT_DUMP_SIZE_CAP: u64 = 2 * 1024 * 1024;
 
+/// Whether the monitor on this target has an engine that writes real dumps.
+///
+/// It does not on any target yet: the only engine is the no-op one, which answers
+/// every fatal record with "no dump". A monitor with that engine adds a process to
+/// the host and nothing to a crash report, so the facade's `Auto` choice stays
+/// in-process until this is `true` for the target; an explicit request for the
+/// monitor is still honoured. Each engine step flips its own target here (one
+/// `cfg` arm each), so one target's engine does not switch `Auto` on for another.
+pub const fn dump_engine_available() -> bool {
+    imp::AVAILABLE
+}
+
+mod imp {
+    #[cfg(target_os = "windows")]
+    pub(super) const AVAILABLE: bool = false;
+    #[cfg(target_os = "linux")]
+    pub(super) const AVAILABLE: bool = false;
+    #[cfg(target_os = "macos")]
+    pub(super) const AVAILABLE: bool = false;
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    pub(super) const AVAILABLE: bool = false;
+}
+
 /// The largest number of bytes one dump may occupy.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DumpSizeCap(u64);
@@ -89,6 +112,14 @@ impl DumpRequest {
 pub trait Progress {
     /// One unit of work (a thread, a memory chunk) is done.
     fn tick(&self);
+
+    /// Whether the dump should be abandoned (its session was collected, so nobody
+    /// will read it). The capped writer then refuses every write, which ends an
+    /// engine that writes through [`DumpDest::writer`] early; a raw write through
+    /// [`DumpDest::file`] cannot be stopped this way, and is dropped at the end.
+    fn aborted(&self) -> bool {
+        false
+    }
 }
 
 /// A [`Progress`] that ignores every tick.
@@ -187,6 +218,12 @@ impl Write for CappedFile<'_, '_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.dest.exceeded {
             return Err(over_cap());
+        }
+        if self.dest.progress.aborted() {
+            self.dest
+                .write_error
+                .get_or_insert_with(|| "the dump was abandoned".into());
+            return Err(io::Error::other("the dump was abandoned"));
         }
         if self.pos == u64::MAX {
             return Err(io::Error::other("the dump position is unknown"));
@@ -433,6 +470,34 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    /// A progress that says the dump is no longer wanted.
+    struct Abandoned;
+    impl Progress for Abandoned {
+        fn tick(&self) {}
+        fn aborted(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn an_abandoned_dump_stops_at_its_first_write_and_is_a_failure() {
+        let (_s, mut file) = Scratch::new("abandoned");
+        let mut engine = Chunky {
+            chunks: 5,
+            size: 16,
+            swallow_errors: true,
+        };
+        let out = run_capped(
+            &mut engine,
+            &DumpRequest::new(1, DumpLevel::Minimal),
+            DumpSizeCap::default(),
+            &mut file,
+            &Abandoned,
+        );
+        assert!(matches!(out, DumpOutcome::Failed(_)), "{out:?}");
+        assert_eq!(len(&file), 0, "nothing reached the file");
     }
 
     fn len(f: &File) -> u64 {

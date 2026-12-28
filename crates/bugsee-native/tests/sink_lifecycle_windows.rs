@@ -26,7 +26,7 @@ use std::io::Write;
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 const KIND_ENV: &str = "BUGSEE_LIFECYCLE_KIND";
@@ -52,6 +52,7 @@ unsafe extern "C-unwind" {
 unsafe extern "system" {
     fn GetCurrentProcess() -> *mut core::ffi::c_void;
     fn GetProcessHandleCount(process: *mut core::ffi::c_void, count: *mut u32) -> i32;
+    fn GetCurrentThreadId() -> u32;
 }
 
 /// A host invalid-parameter handler that returns: the process goes on.
@@ -62,6 +63,28 @@ unsafe extern "C" fn host_invalid_parameter(
     _: u32,
     _: usize,
 ) {
+}
+
+/// Set once the first host handler is running; it then waits for [`GATE`].
+static HOST_ENTERED: AtomicBool = AtomicBool::new(false);
+static FIRST_HOST_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// A host invalid-parameter handler whose first call stays inside until the gate
+/// opens, so a second event can be reported while it runs; every other call returns.
+unsafe extern "C" fn blocking_host_invalid_parameter(
+    _: *const u16,
+    _: *const u16,
+    _: *const u16,
+    _: u32,
+    _: usize,
+) {
+    if !FIRST_HOST_TAKEN.swap(true, Ordering::SeqCst) {
+        HOST_ENTERED.store(true, Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        while !GATE.load(Ordering::SeqCst) && start.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 }
 
 fn dir() -> PathBuf {
@@ -89,13 +112,20 @@ fn handle_count() -> u32 {
     n
 }
 
+/// The faulting thread `begin` was given. `retract` must be handed the same one.
+static BEGIN_TID: AtomicU32 = AtomicU32::new(0);
+/// What the last `retract` was told, and the thread it ran on.
+static RETRACT_TID: AtomicU32 = AtomicU32::new(0);
+static RETRACT_THREAD: AtomicU32 = AtomicU32::new(0);
+
 /// A secondary that logs the calls that matter here.
 struct Recorder;
 
 // SAFETY: test sink; allocation and file I/O are fine for the plain events these
 // tests provoke.
 unsafe impl EvidenceSink for Recorder {
-    fn begin(&self, _: &CrashEvent) -> Ticket {
+    fn begin(&self, ev: &CrashEvent) -> Ticket {
+        BEGIN_TID.store(ev.tid, Ordering::SeqCst);
         log_line("S:begin");
         Ticket::from_raw(TICKET)
     }
@@ -103,7 +133,18 @@ unsafe impl EvidenceSink for Recorder {
         log_line(&format!("S:commit({})", t.raw()));
         Outcome::Done
     }
-    fn retract(&self, t: Ticket) {
+    fn retract(&self, tid: u32, t: Ticket) {
+        // The thread `retract` names is the faulting thread `begin` was given (and
+        // `commit` would get), not whichever thread runs the retract.
+        if tid == 0 || tid != BEGIN_TID.load(Ordering::SeqCst) {
+            log_line(&format!(
+                "BAD_TID retract={tid} begin={}",
+                BEGIN_TID.load(Ordering::SeqCst)
+            ));
+        }
+        RETRACT_TID.store(tid, Ordering::SeqCst);
+        // SAFETY: plain Win32 call.
+        RETRACT_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
         log_line(&format!("S:retract({})", t.raw()));
     }
 }
@@ -203,6 +244,40 @@ fn run_as_child_if_requested() {
             let _handler = install(config).expect("install");
             // SAFETY: deliberately invalid argument; the host handler returns.
             unsafe { _close(-1) };
+            std::process::exit(SURVIVED);
+        }
+        "recovered_on_other_thread" => {
+            // Thread A's event is admitted and its host handler stays inside. The
+            // main thread's event is admitted next and its host handler returns. A's
+            // host handler then returns last, so the settle point runs on A, for the
+            // event of the main thread.
+            // SAFETY: registers a handler with the documented signature.
+            unsafe { _set_invalid_parameter_handler(Some(blocking_host_invalid_parameter)) };
+            let config = BackendConfig::new(marker())
+                .with_sink(Arc::new(Recorder))
+                .with_observer(Arc::new(Watcher));
+            let _handler = install(config).expect("install");
+            let a = std::thread::spawn(|| {
+                // SAFETY: deliberately invalid argument; the host handler returns.
+                unsafe { _close(-1) };
+                // SAFETY: plain Win32 call.
+                unsafe { GetCurrentThreadId() }
+            });
+            let start = std::time::Instant::now();
+            while !HOST_ENTERED.load(Ordering::SeqCst) && start.elapsed().as_secs() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            // SAFETY: as above.
+            unsafe { _close(-1) };
+            // SAFETY: plain Win32 call.
+            let main_tid = unsafe { GetCurrentThreadId() };
+            GATE.store(true, Ordering::SeqCst);
+            let a_tid = a.join().expect("thread A");
+            log_line(&format!(
+                "CROSS names_faulting_thread={} settled_on_other_thread={}",
+                RETRACT_TID.load(Ordering::SeqCst) == main_tid,
+                RETRACT_THREAD.load(Ordering::SeqCst) == a_tid
+            ));
             std::process::exit(SURVIVED);
         }
         "relaunch_blocked_commit" => {
@@ -360,6 +435,22 @@ fn windows_sink_lifecycle() {
     let run = run_child("observer_recovered");
     assert_eq!(run.code, Some(SURVIVED), "{}", run.stdout);
     assert_eq!(run.log, ["S:begin", "S:retract(77)", "O:on_retract"]);
+    assert_eq!(run.marker, "");
+
+    // A recovered event settled by another thread: `retract` names the thread
+    // that faulted, not the one running it.
+    let run = run_child("recovered_on_other_thread");
+    assert_eq!(run.code, Some(SURVIVED), "{}", run.stdout);
+    assert_eq!(
+        run.log,
+        [
+            "S:begin",
+            "S:begin",
+            "S:retract(77)",
+            "O:on_retract",
+            "CROSS names_faulting_thread=true settled_on_other_thread=true"
+        ]
+    );
     assert_eq!(run.marker, "");
 
     // A relaunch while a fatal event's secondary is still committing: the old

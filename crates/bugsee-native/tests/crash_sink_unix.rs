@@ -44,7 +44,7 @@ use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Counts the allocations made while `COUNTING` is set on the calling thread. A
@@ -136,7 +136,7 @@ unsafe impl EvidenceSink for &'static Counter {
         self.commit.fetch_add(1, Ordering::SeqCst);
         Outcome::Done
     }
-    fn retract(&self, _: Ticket) {
+    fn retract(&self, _: u32, _: Ticket) {
         self.retract.fetch_add(1, Ordering::SeqCst);
     }
     fn end(&self) {
@@ -172,7 +172,7 @@ unsafe impl EvidenceSink for StressTap {
     fn end(&self) {
         ENDS.fetch_add(1, Ordering::SeqCst);
     }
-    fn retract(&self, t: Ticket) {
+    fn retract(&self, _: u32, t: Ticket) {
         if t.is_none() {
             &UNTICKETED_RETRACTS
         } else {
@@ -217,6 +217,9 @@ fn log_event(call: &str, ev: &CrashEvent) {
     .expect("write event log");
 }
 
+/// The faulting thread `begin` was given. `retract` must be handed the same one.
+static BEGIN_TID: AtomicU32 = AtomicU32::new(0);
+
 /// Records every call, in order, to the log file.
 struct Recorder {
     name: &'static str,
@@ -244,6 +247,9 @@ impl Recorder {
 // allocator).
 unsafe impl EvidenceSink for Recorder {
     fn begin(&self, ev: &CrashEvent) -> Ticket {
+        if self.name == "P" {
+            BEGIN_TID.store(ev.tid, Ordering::SeqCst);
+        }
         log_line(&format!("{}:begin", self.name));
         if self.name == "P" {
             log_event("begin", ev);
@@ -266,7 +272,15 @@ unsafe impl EvidenceSink for Recorder {
     fn end(&self) {
         log_line(&format!("{}:end", self.name));
     }
-    fn retract(&self, t: Ticket) {
+    fn retract(&self, tid: u32, t: Ticket) {
+        // The thread `retract` names is the faulting thread `begin` was given (and
+        // `commit` would get), not whichever thread runs the retract.
+        if tid == 0 || tid != BEGIN_TID.load(Ordering::SeqCst) {
+            log_line(&format!(
+                "BAD_TID retract={tid} begin={}",
+                BEGIN_TID.load(Ordering::SeqCst)
+            ));
+        }
         log_line(&format!("{}:retract({})", self.name, self.show(t)));
     }
 }

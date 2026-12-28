@@ -91,9 +91,9 @@ pub(crate) struct Selection {
 }
 
 /// Called for every admitted event, on the faulting thread, one event at a time:
-/// runs the event through the sink set and records the event's whole ticket with
-/// [`record_ticket`], which the settle point hands back to the sinks if the host
-/// recovers. (Recorded by the callback, not returned, so the dispatching frame
+/// runs the event through the sink set and records the faulting thread and the
+/// event's whole ticket with [`record_ticket`], which the settle point hands back
+/// to the sinks if the host recovers. (Recorded by the callback, not returned, so the dispatching frame
 /// holds no ticket across the deep call.)
 pub(crate) type OnEvent = fn(&'static SinkSet, &CrashContext);
 
@@ -192,9 +192,16 @@ impl Drop for Entered {
 static LAST_TICKET: [AtomicU64; SetTicket::LEN] =
     [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
-/// Record the whole ticket of the event being handled. Called by the callback, on
-/// the thread that holds the owner lock.
-pub(crate) fn record_ticket(t: &SetTicket) {
+/// The faulting thread of that event: the `tid` of its `CrashEvent`. The settle
+/// point may run on another thread (the last host handler to return), and the
+/// sinks' `retract` names the event's thread, not the settling one. Stored with
+/// [`LAST_TICKET`], under the same lock.
+static LAST_TID: AtomicU32 = AtomicU32::new(0);
+
+/// Record the faulting thread and the whole ticket of the event being handled.
+/// Called by the callback, on the thread that holds the owner lock.
+pub(crate) fn record_ticket(tid: u32, t: &SetTicket) {
+    LAST_TID.store(tid, Ordering::Release);
     for (i, slot) in LAST_TICKET.iter().enumerate() {
         slot.store(t.get(i).raw(), Ordering::Release);
     }
@@ -311,7 +318,7 @@ impl Drop for RecoveredIph {
                 let held = HELD.swap(core::ptr::null_mut(), Ordering::AcqRel);
                 // SAFETY: only ever a leaked set, never freed (see `HELD`).
                 if let Some(set) = unsafe { held.as_ref() } {
-                    set.retract(&load_last_ticket());
+                    set.retract(LAST_TID.load(Ordering::Acquire), &load_last_ticket());
                     set.leave();
                 }
             }
@@ -751,7 +758,7 @@ pub(crate) fn install(
     ON_EVENT.store(on_event as usize, Ordering::Release);
     release_held();
     crate::sinks::publish(sinks);
-    record_ticket(&SetTicket::NONE);
+    record_ticket(0, &SetTicket::NONE);
     SELECTED_BITS.store(selection.bits, Ordering::Release);
     ACCEPTS.store(selection.accepts as usize, Ordering::Release);
     CRT_INSTALLED.store(selection.crt_hooks, Ordering::Release);

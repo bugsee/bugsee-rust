@@ -20,7 +20,7 @@
 //!   `catch_unwind` is inert and a host-callback panic aborts the process. The
 //!   crate is intended to be built `panic = "unwind"` (its own release profile
 //!   sets this); native fatal-crash capture still works under `abort`, but
-//!   per-callback containment does not (DESIGN.md §5/§15).
+//!   per-callback containment does not (DESIGN.md §5/§9).
 //! - The producer→worker channel is bounded by an in-flight counter (drop-newest
 //!   under back-pressure) so a burst or a stalled worker cannot grow RSS without
 //!   limit.

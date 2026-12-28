@@ -127,13 +127,9 @@ pub struct ExceptionInfo {
 pub struct CrashReport {
     /// Which SDK produced this crash document — always [`SOURCE_SDK`].
     ///
-    /// Makes `crash.json` **self-describing** so the backend can pick its
-    /// processor from the document itself. Routing previously depended solely on
-    /// `request.json`'s `environment.sdk.type`, but the two do not travel
-    /// together: on the backend's resymbolication path `crash.json` is fetched
-    /// from storage while `environment` comes from a separate read, so a
-    /// missing or partial environment leaves the crash unroutable (or
-    /// mis-routed to a platform-guessing fallback).
+    /// Makes `crash.json` **self-describing**. The SDK was previously identified
+    /// only by `request.json`'s `environment.sdk.type`, but the two documents do
+    /// not always travel together.
     ///
     /// Consumers treat this as authoritative and fall back to
     /// `environment.sdk.type` when absent, so documents from SDKs that do not
@@ -141,8 +137,8 @@ pub struct CrashReport {
     pub source_sdk: String,
     /// Platform the crash originated on — `linux` / `windows` / `macos` /
     /// `android` / `ios`. Mirrors `environment.platform.type` (same source of
-    /// truth) but travels *with* the crash document, so a processor can be
-    /// chosen without the separately-fetched environment.
+    /// truth) but travels *with* the crash document, so it does not depend
+    /// on the separately-stored environment.
     pub source_platform: String,
     /// CPU architecture the crash originated on (`arm64`, `x86_64`, …), in the
     /// same vocabulary the symbol pipeline uses — so a crash's arch matches the

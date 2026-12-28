@@ -26,6 +26,10 @@ pub(crate) struct SpawnPlan {
 
 enum Never {}
 
+/// There is no monitor to hold a lifeline on this target.
+#[allow(dead_code)]
+pub(crate) fn neuter_lifeline_in_fork_child() {}
+
 pub(crate) struct Child(Never);
 
 pub(crate) fn spawn(_plan: &SpawnPlan) -> io::Result<Child> {
@@ -74,7 +78,10 @@ pub(crate) fn signal_ready(_env: &RoleEnv) -> io::Result<()> {
 pub(crate) fn host_gone(_env: &RoleEnv, _host_pid: u32) -> bool {
     true
 }
-pub(crate) fn lower_priority() {}
+pub(crate) fn set_priority() {}
+pub(crate) fn terminate_now(code: i32) -> ! {
+    std::process::exit(code)
+}
 
 // ----------------------------------------------------------------------------
 // The endpoint: nothing to connect to on these targets

@@ -6,9 +6,10 @@
 //
 //! How often a host may restart a monitor that died.
 //!
-//! The same shape as the SDK's restart budget for a quarantined component: one
-//! immediate restart, then at most three in any ten minutes, and past that the
-//! monitor stays off for the rest of the run (the in-process handler carries on).
+//! The shape the design plans for restarting a quarantined SDK component (not built
+//! yet), used here for the monitor: one immediate restart, then at most three in
+//! any ten minutes, and past that the monitor stays off for the rest of the run
+//! (the in-process handler carries on).
 //! Never unbounded: a monitor that dies at start-up must not be respawned in a loop.
 
 #![forbid(unsafe_code)]

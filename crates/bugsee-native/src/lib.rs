@@ -15,7 +15,7 @@
 //! The crash-time path does no allocation, locking, or formatting through the
 //! standard library — only stack buffers and raw `open`/`write`/`close`.
 //!
-//! See `DESIGN.md` §5, §15.
+//! See `DESIGN.md` §5, §9, §12.
 
 //! # Coexisting with a host runtime
 //!
@@ -218,8 +218,9 @@ mod imp {
     struct NoopGuard;
     impl bugsee_native_api::BackendGuard for NoopGuard {}
 
-    /// The in-process backend: a signal / Mach-exception / SEH handler written in
-    /// Rust (the unhandled-exception filter and CRT hooks on Windows) that writes an
+    /// The in-process backend: a POSIX signal handler (on macOS too: there
+    /// is no Mach exception handler) or, on Windows, an unhandled-exception filter
+    /// and a vectored handler with CRT hooks, written in Rust, that writes an
     /// async-signal-safe marker for next-launch recovery. Needs no helper process
     /// and no third-party native code, which is why it is the default wherever
     /// nothing better exists.
@@ -270,6 +271,8 @@ mod imp {
                 crate::modules::fork_child();
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 track::fork_child();
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                pivot::fork_child();
                 crate::sinks::fork_child();
             }
             // SAFETY: registers a plain `extern "C"` fn that only does atomic
@@ -351,8 +354,8 @@ mod imp {
     /// then, for an event the process is not expected to survive, the fixed fatal
     /// sequence of [`SinkSet::fatal`]; for one the host may recover from, the
     /// frames only (no decision is made here: the hooks' settle point retracts the
-    /// event if the host recovers). Records the event's ticket for that settle
-    /// point.
+    /// event if the host recovers). Records the event's ticket and its
+    /// faulting thread for that settle point.
     #[cfg(windows)]
     fn handle_event(sinks: &'static SinkSet, cc: &CrashContext) {
         // The watchdog ends the process when the handler overruns its budget, which
@@ -370,7 +373,7 @@ mod imp {
             // process runs it, and only when there was a marker to complete.
             sinks.fatal(ev, &t, false, !t.get(0).is_none());
         }
-        windows_hooks::record_ticket(&t);
+        windows_hooks::record_ticket(ev.tid, &t);
         if let Some(watchdog) = watchdog {
             watchdog.disarm();
         }
@@ -533,8 +536,9 @@ mod imp {
         }
 
         #[inline(never)]
-        fn retract(&self, t: Ticket) {
-            // SAFETY: as in `unwind`.
+        fn retract(&self, _tid: u32, t: Ticket) {
+            // SAFETY: as in `unwind`. (The ticket is the marker's own path, and
+            // there is one marker at a time, so the thread id adds nothing here.)
             if let Some(path) = unsafe { Self::path_of(t) } {
                 discard_marker(path);
             }
@@ -696,13 +700,30 @@ mod imp {
         pub(super) static PRIMARY_TAP: Mutex<Option<Shared>> = Mutex::new(None);
         pub(super) static FLUSH_TAP: core::sync::atomic::AtomicUsize =
             core::sync::atomic::AtomicUsize::new(0);
+        /// Called where a report written after the fault was decided fatal has its
+        /// header on disk, before the frames and, where one is staged, before it is
+        /// swapped in.
+        #[cfg(unix)]
+        pub(super) static HEADER_TAP: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+
+        #[cfg(unix)]
+        #[inline(never)]
+        pub(super) fn header_written() {
+            let tap = HEADER_TAP.load(core::sync::atomic::Ordering::SeqCst);
+            if tap != 0 {
+                // SAFETY: only ever stored from a `fn()` by `tap_header_written_for_test`.
+                unsafe { core::mem::transmute::<usize, fn()>(tap)() };
+            }
+        }
 
         /// The real writer, with every call mirrored to a recording sink first.
         pub(super) struct TappedPrimary {
             pub(super) tap: &'static (dyn EvidenceSink + Send + Sync),
         }
 
-        // SAFETY: test only; forwards to the real writer after the tap.
+        // SAFETY: test only; forwards to the real writer, after the tap (before it for
+        // `end`).
         unsafe impl EvidenceSink for TappedPrimary {
             fn begin(&self, ev: &CrashEvent) -> Ticket {
                 let _ = self.tap.begin(ev);
@@ -721,12 +742,13 @@ mod imp {
                 WRITER.fatal_decided(t);
             }
             fn end(&self) {
-                self.tap.end();
+                // After the writer's: the tap sees the flight as over.
                 WRITER.end();
+                self.tap.end();
             }
-            fn retract(&self, t: Ticket) {
-                self.tap.retract(t);
-                WRITER.retract(t);
+            fn retract(&self, tid: u32, t: Ticket) {
+                self.tap.retract(tid, t);
+                WRITER.retract(tid, t);
             }
         }
 
@@ -745,6 +767,15 @@ mod imp {
         if let Ok(mut tap) = test_seams::PRIMARY_TAP.lock() {
             *tap = Some(sink);
         }
+    }
+
+    /// Call `f` where a report written after its fault was decided fatal has its
+    /// header on disk, before the frames and, where one is staged, before it is
+    /// swapped in. Tests only.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn tap_header_written_for_test(f: fn()) {
+        test_seams::HEADER_TAP.store(f as usize, core::sync::atomic::Ordering::SeqCst);
     }
 
     /// Call `f` where the in-flight flush runs (just before it). Tests only.
@@ -1000,9 +1031,11 @@ mod imp {
             ".cfi_offset rbp, -16",
             "mov rbp, rsp",
             ".cfi_def_cfa_register rbp",
+            "mov rax, rsi",
             "mov rsp, rdi",
             "mov rdi, rdx",
-            "call rsi",
+            "mov rsi, rbp",
+            "call rax",
             "mov rsp, rbp",
             "pop rbp",
             ".cfi_def_cfa rsp, 8",
@@ -1026,9 +1059,11 @@ mod imp {
             ".cfi_offset x30, -8",
             "mov x29, sp",
             ".cfi_def_cfa_register x29",
+            "mov x16, x1",
             "mov sp, x0",
             "mov x0, x2",
-            "blr x1",
+            "mov x1, x29",
+            "blr x16",
             "mov sp, x29",
             "ldp x29, x30, [sp], #16",
             ".cfi_def_cfa sp, 0",
@@ -1038,10 +1073,13 @@ mod imp {
         );
 
         extern "C" {
-            /// Call `f(arg)` with `sp = new_sp`, then switch back.
+            /// Call `f(arg, old_sp)` with `sp = new_sp`, then switch back. `old_sp`
+            /// is the stack pointer the switch saved the caller's frame at: the
+            /// caller's stack is free below it, so a second switch to it runs code
+            /// on the original stack again (see [`on_host_stack`]).
             fn bugsee_native_switch_stack(
                 new_sp: usize,
-                f: extern "C" fn(*mut core::ffi::c_void),
+                f: extern "C" fn(*mut core::ffi::c_void, usize),
                 arg: *mut core::ffi::c_void,
             );
         }
@@ -1051,7 +1089,7 @@ mod imp {
             regs: Regs,
         }
 
-        extern "C" fn trampoline(arg: *mut core::ffi::c_void) {
+        extern "C" fn trampoline(arg: *mut core::ffi::c_void, _old_sp: usize) {
             // SAFETY: `arg` is the `Job` `run` keeps alive across the switch.
             let job = unsafe { &*arg.cast::<Job<'_>>() };
             capture_and_append(job.path, job.regs);
@@ -1061,6 +1099,7 @@ mod imp {
         /// install, outside any signal handler. A failure leaves `TOP` at 0 and
         /// the unwind falls back to keeping the header alone.
         pub(super) fn ensure() {
+            ensure_ring();
             if TOP.load(Ordering::Acquire) != 0 {
                 return;
             }
@@ -1129,6 +1168,791 @@ mod imp {
                 libc::pthread_sigmask(libc::SIG_SETMASK, &old, core::ptr::null_mut());
             }
         }
+
+        // ---- The entry pivot (#223) -------------------------------------------------
+        //
+        // A thread's alternate signal stack is whatever its creator gave it, and
+        // Rust's `std` gives a spawned thread 8 KiB. The kernel's signal frame takes
+        // 2-4 KiB of that (more with wide vector state), and the handler's first
+        // phases need a few KiB more, so on such a thread the handler overflowed
+        // before it had written anything and the process died with no report.
+        //
+        // So when the stack the handler was entered on has less than
+        // `PIVOT_BELOW` left, the whole handler runs on a stack of the SDK's: one of
+        // `RING_SLOTS` pivot stacks mapped at install (a guard page below each),
+        // claimed by compare-and-swap. The host's handler is the exception: it runs
+        // on the thread's own alternate stack, as it would without us, never on a
+        // pivot (see [`on_host_stack`]). When every slot is taken the handler runs
+        // where it was entered, exactly as before.
+        //
+        // The `ucontext` and `siginfo` stay where the kernel put them, on the original
+        // stack, so register capture and unwinding read them as they always did.
+        //
+        // While the handler is on a pivot its `sp` is outside the thread's alternate
+        // stack, so the kernel would build the frame of any further `SA_ONSTACK` signal
+        // over the live one at the TOP of that stack: over the siginfo, ucontext and
+        // entry frame the outer activation still reads and returns through. So every
+        // signal is blocked for that time (the mask is the host's again while its
+        // handler runs). That includes the fault signals and `SIGABRT`, which can be
+        // SENT to a thread (`pthread_kill`, `tgkill`): one sent then is held back
+        // and delivered once the mask opens again, which is on the original stack
+        // (when the host's handler is about to run, or as the pivot is left), where
+        // a host that swallows it still does, with the room that stack then has, as
+        // without the SDK. (A `SIGABRT` is the exception: reaching us while the host's
+        // handler is about to run, it is taken for that host's own `abort()` and ends
+        // the process of `SIGABRT`, see `aborting_inside_host`.) A signal that is
+        // blocked when the thread faults
+        // synchronously is not deferred: the kernel ends the process with its
+        // default action. So a fault in the SDK's own code on a pivot kills the
+        // process outright, as does a `SIGSYS` trap of a seccomp sandbox on a call
+        // the SDK makes there, and a breakpoint instruction in that code (under a
+        // debugger it still stops there, but `SIGTRAP` is then reset to its default
+        // action for the rest of the process). A fault
+        // there ended the process before (the latch for one while writing the marker,
+        // the overwritten frames for the rest), and what is already on disk stays:
+        // the header is written before anything that can fault. SIGALRM, the
+        // watchdog's, is blocked too; it unblocks it itself while it is armed.
+        //
+        // The mask is changed with the system call, not libc's wrapper: on Android a
+        // runtime's signal chain (ART's) wraps `sigprocmask` and `pthread_sigmask`
+        // and, outside its own handler, drops the signals it has claimed (the faults)
+        // from a request to block them, which would leave exactly those deliverable.
+        //
+        // Known limits. A host that leaves its handler by `siglongjmp` keeps the slot
+        // it was running under until that thread pivots again at the same depth, or
+        // exits: the ring is sized for that (8 slots), and once it is used up the
+        // handler runs where it was entered, as before. Signals left unblocked (on
+        // glibc its reserved real-time signals: cancellation and the setuid
+        // broadcast, whose handlers do not run on the alternate stack), and the
+        // `abort()` of the SDK's own code (which unblocks `SIGABRT` itself), would
+        // still build their frame over the live one when handled `SA_ONSTACK`. Which
+        // threads pivot depends on the room left, not on who made the stack: any
+        // alternate stack with under 16 KiB left once the kernel's frame is on it
+        // (Rust's 8 KiB, and where `SIGSTKSZ` is 16 KiB the whole stack), while a
+        // larger one is not pivoted. A stack armed with `SS_AUTODISARM` reads as
+        // disabled inside the handler, so it is not pivoted either (nor does it need
+        // the blocking: a nested signal is built below `sp`).
+        //
+        // The code that needs the pivot to be a legal stack switch: CFI in the asm
+        // keeps unwinders working across it; a shadow stack (CET) follows call and
+        // return, not `sp`, and both are balanced; BTI and pointer authentication
+        // need nothing, the asm is entered by a direct call and the indirect call
+        // lands on a function that carries its own landing pad and signs its own
+        // return address.
+
+        /// Pivot stacks in the ring.
+        const RING_SLOTS: usize = 8;
+        /// The handler is moved off an alternate stack with less than this left.
+        /// Above the unwinder's own need (`MIN_UNWIND_HEADROOM`) because the other
+        /// phases and the frames of the code that calls them come first.
+        const PIVOT_BELOW: usize = 16 * 1024;
+        /// "No slot": the handler stays where it was entered.
+        pub(super) const NONE: usize = usize::MAX;
+
+        /// Change the calling thread's signal mask by system call (see the entry
+        /// pivot's note on why not through libc). The kernel's set is the first 8
+        /// bytes of a `sigset_t`.
+        ///
+        /// # Safety
+        /// `set` and `old` are null or point to a `sigset_t`.
+        unsafe fn set_mask(how: libc::c_int, set: *const libc::sigset_t, old: *mut libc::sigset_t) {
+            // SAFETY: the caller's pointers; no libc state is touched.
+            unsafe { libc::syscall(libc::SYS_rt_sigprocmask, how, set, old, 8usize) };
+        }
+
+        struct Cell<T>(core::cell::UnsafeCell<T>);
+        // SAFETY: `BLOCK_SET` is written once before any handler is armed; a slot's
+        // `mask` is written only by the thread that owns the slot.
+        unsafe impl<T> Sync for Cell<T> {}
+
+        struct Slot {
+            /// `pthread_self` of the thread running on the slot; 0 when free.
+            owner: AtomicUsize,
+            /// Its kernel thread id (set just after the claim; 0 until then).
+            tid: core::sync::atomic::AtomicI32,
+            /// Where the owner's activation entered (an address on its original
+            /// alternate stack), and the base of that stack: a later activation of
+            /// the same thread at the same depth or higher proves this one is dead
+            /// (the host left its handler by `siglongjmp`).
+            entry_sp: AtomicUsize,
+            alt_lo: AtomicUsize,
+            /// Where the original stack is free again (below the handler's entry).
+            host_sp: AtomicUsize,
+            /// The signal mask the handler was entered with.
+            mask: Cell<libc::sigset_t>,
+        }
+        static SLOTS: [Slot; RING_SLOTS] = [const {
+            Slot {
+                owner: AtomicUsize::new(0),
+                tid: core::sync::atomic::AtomicI32::new(0),
+                entry_sp: AtomicUsize::new(0),
+                alt_lo: AtomicUsize::new(0),
+                host_sp: AtomicUsize::new(0),
+                // SAFETY: an all-zero `sigset_t` is valid (and overwritten before use).
+                mask: Cell(core::cell::UnsafeCell::new(unsafe { core::mem::zeroed() })),
+            }
+        }; RING_SLOTS];
+        /// What is blocked while the handler is on a pivot.
+        static BLOCK_SET: Cell<libc::sigset_t> =
+            // SAFETY: as above; filled by `ensure_ring`.
+            Cell(core::cell::UnsafeCell::new(unsafe { core::mem::zeroed() }));
+        /// Start of the ring mapping, 0 until it is mapped.
+        static RING_BASE: AtomicUsize = AtomicUsize::new(0);
+        static RING_PAGE: AtomicUsize = AtomicUsize::new(0);
+
+        /// Distance between two slots: a guard page, then the stack.
+        fn stride(page: usize) -> usize {
+            page + STACK_BYTES
+        }
+
+        /// Map the ring (every slot with a guard page below it) and prepare the
+        /// blocked set. Idempotent; at install, outside any handler; a failure
+        /// leaves the ring unused and the handler runs where it is entered.
+        fn ensure_ring() {
+            if RING_BASE.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            // SAFETY: anonymous mapping, leaked on purpose (a handler may be
+            // running on it for as long as the process lives); `BLOCK_SET` is not
+            // read before `RING_BASE` is published.
+            unsafe {
+                let page = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize;
+                let len = RING_SLOTS * stride(page);
+                let map = libc::mmap(
+                    core::ptr::null_mut(),
+                    len,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                );
+                if map == libc::MAP_FAILED {
+                    return;
+                }
+                for i in 0..RING_SLOTS {
+                    let usable = (map as usize + i * stride(page) + page) as *mut libc::c_void;
+                    if libc::mprotect(usable, STACK_BYTES, libc::PROT_READ | libc::PROT_WRITE) != 0
+                    {
+                        libc::munmap(map, len);
+                        return;
+                    }
+                }
+                // Everything (see the entry pivot's note): a signal sent to the thread
+                // while the handler is on a pivot waits, whatever it is. Except, on
+                // glibc, its reserved real-time signals (cancellation, the setuid
+                // broadcast): those are its to take, and its handlers for them do
+                // not run on the alternate stack. musl's do, and so do Android's
+                // (the runtime's, the debugger's): their senders wait, bounded by
+                // the handler, so they are blocked too. (musl's `sigfillset` leaves
+                // them out, so the bits are set in the kernel's word directly.)
+                libc::sigfillset(BLOCK_SET.0.get());
+                #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+                for sig in 32..libc::SIGRTMIN() {
+                    *BLOCK_SET.0.get().cast::<u64>() |= 1u64 << (sig - 1);
+                }
+                RING_PAGE.store(page, Ordering::Release);
+                RING_BASE.store(map as usize, Ordering::Release);
+            }
+        }
+
+        /// The slot whose stack `sp` is on, if any.
+        fn slot_of(sp: usize) -> Option<usize> {
+            let base = RING_BASE.load(Ordering::Acquire);
+            if base == 0 || sp < base {
+                return None;
+            }
+            let page = RING_PAGE.load(Ordering::Acquire);
+            let (i, within) = ((sp - base) / stride(page), (sp - base) % stride(page));
+            (i < RING_SLOTS && within >= page).then_some(i)
+        }
+
+        /// Top of slot `i`'s stack, 16-aligned.
+        fn top_of(i: usize) -> usize {
+            let page = RING_PAGE.load(Ordering::Acquire);
+            RING_BASE.load(Ordering::Acquire) + i * stride(page) + page + STACK_BYTES
+        }
+
+        /// Claim a free slot for this thread, first giving back the ones an earlier
+        /// activation of it left behind.
+        fn claim(entry_sp: usize, alt_lo: usize) -> usize {
+            // SAFETY: reads this thread's own id.
+            let me = unsafe { libc::pthread_self() } as usize;
+            for s in &SLOTS {
+                let theirs = s.entry_sp.load(Ordering::Acquire);
+                // (`theirs == 0`: still being set up by an activation of this thread
+                // that a signal interrupted between its claim and its stores, which
+                // is live, not dead.)
+                if s.owner.load(Ordering::Acquire) == me
+                    && theirs != 0
+                    && s.alt_lo.load(Ordering::Acquire) == alt_lo
+                    && theirs <= entry_sp
+                {
+                    // A live outer activation of this thread entered ABOVE this one;
+                    // one at or below it is dead (left by `siglongjmp`). (No signal
+                    // can arrive over a live pivot activation but the ones left
+                    // unblocked, see the entry pivot's limits.) Marked first, as the
+                    // reaper does: a slot of a dead thread whose `pthread_t` this
+                    // thread has (stacks are cached and reused) may be in its hands
+                    // at the same moment, and only one of them may clear it.
+                    if s.owner
+                        .compare_exchange(me, CLEARING, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        free_slot(s);
+                    }
+                }
+            }
+            // SAFETY: plain syscall.
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+            for pass in 0..2 {
+                for (i, s) in SLOTS.iter().enumerate() {
+                    if s.owner
+                        .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        // The thread id first: a slot left half set up (a host that
+                        // leaves a nested handler by `siglongjmp` in these few stores)
+                        // can then only be one that has no id yet, which is a single
+                        // store's window, instead of three.
+                        s.tid.store(tid, Ordering::Release);
+                        s.entry_sp.store(entry_sp, Ordering::Release);
+                        s.alt_lo.store(alt_lo, Ordering::Release);
+                        return i;
+                    }
+                }
+                // Full: give back the slots of threads that no longer exist (one that
+                // left its host handler by `siglongjmp` and then exited).
+                if pass == 0 {
+                    reap_dead_threads();
+                }
+            }
+            NONE
+        }
+
+        /// Owner value of a slot being emptied: not free, and no thread's.
+        const CLEARING: usize = usize::MAX;
+
+        /// Empty a slot: its fields go first, so that whoever claims it next never
+        /// meets the last owner's.
+        fn free_slot(s: &Slot) {
+            s.entry_sp.store(0, Ordering::Release);
+            s.tid.store(0, Ordering::Release);
+            s.owner.store(0, Ordering::Release);
+        }
+
+        /// Free every slot whose owner thread has exited.
+        fn reap_dead_threads() {
+            for s in &SLOTS {
+                let (owner, tid) = (
+                    s.owner.load(Ordering::Acquire),
+                    s.tid.load(Ordering::Acquire),
+                );
+                if owner == 0 || owner == CLEARING || tid == 0 {
+                    continue;
+                }
+                // SAFETY: signal 0 only checks that the thread exists.
+                let gone = unsafe {
+                    libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, 0) == -1
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                };
+                // Marked first, so that nobody claims the slot (or reaps it again)
+                // while its fields are cleared.
+                if gone
+                    && s.owner
+                        .compare_exchange(owner, CLEARING, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    // A thread id can be reused: if the slot was freed and claimed anew
+                    // between the reads above and the swap, its `tid` is not the one
+                    // that was checked, and it is live. Put it back, but only if it
+                    // is still marked: that activation may have returned and freed
+                    // the slot in the meantime, and the owner must not come back
+                    // over that.
+                    if s.tid.load(Ordering::Acquire) == tid {
+                        free_slot(s);
+                    } else {
+                        let _ = s.owner.compare_exchange(
+                            CLEARING,
+                            owner,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                }
+            }
+        }
+
+        /// Called first thing by the handler, on whatever stack it was entered:
+        /// does this entry need a pivot, and is a slot free for it? Returns the slot,
+        /// or `NONE`. Deliberately tiny, and out of line: its frame is the only
+        /// stack the handler spends before the switch.
+        #[inline(never)]
+        pub(super) fn enter() -> usize {
+            if RING_BASE.load(Ordering::Acquire) == 0 {
+                return NONE;
+            }
+            let here = 0u8;
+            let sp = core::ptr::addr_of!(here) as usize;
+            // SAFETY: sigaltstack query into a zeroed struct.
+            let (lo, size, flags) = unsafe {
+                let mut cur: libc::stack_t = core::mem::zeroed();
+                if libc::sigaltstack(core::ptr::null(), &mut cur) != 0 {
+                    return NONE;
+                }
+                (cur.ss_sp as usize, cur.ss_size, cur.ss_flags)
+            };
+            // Not on the alternate stack (the thread's own stack has room), or no
+            // alternate stack to measure.
+            if flags & libc::SS_DISABLE != 0 || sp < lo || sp >= lo + size {
+                return NONE;
+            }
+            if sp - lo >= PIVOT_BELOW {
+                return NONE;
+            }
+            claim(sp, lo)
+        }
+
+        /// What the handler body is called with across the switch.
+        struct Entry {
+            body: unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void, usize),
+            sig: libc::c_int,
+            info: *mut libc::siginfo_t,
+            uc: *mut libc::c_void,
+            slot: usize,
+        }
+
+        extern "C" fn entry_trampoline(arg: *mut core::ffi::c_void, old_sp: usize) {
+            // SAFETY: `arg` is the `Entry` `run_on_slot` keeps alive across the switch.
+            let e = unsafe { &*arg.cast::<Entry>() };
+            SLOTS[e.slot].host_sp.store(old_sp, Ordering::Release);
+            // SAFETY: the handler's own arguments, as the kernel gave them.
+            unsafe { (e.body)(e.sig, e.info, e.uc, old_sp) };
+        }
+
+        /// Run the handler body on slot `slot`'s stack, then give the slot back.
+        ///
+        /// # Safety
+        /// `slot` came from `enter` on this thread; the rest are the handler's own
+        /// arguments.
+        #[inline(never)]
+        pub(super) unsafe fn run_on_slot(
+            slot: usize,
+            body: unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void, usize),
+            sig: libc::c_int,
+            info: *mut libc::siginfo_t,
+            uc: *mut libc::c_void,
+        ) {
+            let mut e = Entry {
+                body,
+                sig,
+                info,
+                uc,
+                slot,
+            };
+            // SAFETY: async-signal-safe calls; the slot is this thread's.
+            unsafe {
+                set_mask(libc::SIG_BLOCK, BLOCK_SET.0.get(), SLOTS[slot].mask.0.get());
+                bugsee_native_switch_stack(
+                    top_of(slot) & !15,
+                    entry_trampoline,
+                    core::ptr::addr_of_mut!(e).cast::<core::ffi::c_void>(),
+                );
+            }
+            // Back on the original stack, the pivot no longer in use: the slot goes
+            // back before the mask opens (a host that leaves a nested handler by
+            // `siglongjmp` then cannot strand it), and the mask the handler was
+            // entered with is put back, so a caller that does not return through
+            // `sigreturn` is not left blocked. (The mask is read first: a slot that is
+            // free may be claimed, and its mask written, by another thread.)
+            // The kernel's mask is the first 8 bytes of the set: a word is all it
+            // takes, and little stack is left here to spend.
+            let mut entry_mask = 0u64;
+            // SAFETY: 8 bytes out of the slot's set into a word.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    SLOTS[slot].mask.0.get().cast::<u8>(),
+                    core::ptr::addr_of_mut!(entry_mask).cast::<u8>(),
+                    8,
+                );
+            }
+            free_slot(&SLOTS[slot]);
+            // SAFETY: the word is a kernel-format mask, as `set_mask` reads it.
+            unsafe {
+                set_mask(
+                    libc::SIG_SETMASK,
+                    core::ptr::addr_of!(entry_mask).cast(),
+                    core::ptr::null_mut(),
+                )
+            };
+        }
+
+        /// Run `f` where the handler was entered when the handler is on a pivot: the
+        /// host's handler (and the code that calls it) must see the stack and the
+        /// signal mask it would have without the SDK, and a nested signal in it is
+        /// then told apart from a fresh one by position on that stack. On the stack
+        /// the handler was entered on, `f` simply runs.
+        pub(super) fn on_host_stack<R, F: FnOnce() -> R>(f: F) -> R {
+            // `slot_of` of a local: the frame is on the pivot or it is not.
+            let here = 0u8;
+            let Some(slot) = slot_of(core::ptr::addr_of!(here) as usize) else {
+                return f();
+            };
+            struct Hop<F, R> {
+                f: Option<F>,
+                out: Option<R>,
+                mask: *const libc::sigset_t,
+            }
+            extern "C" fn hop<F: FnOnce() -> R, R>(arg: *mut core::ffi::c_void, _old_sp: usize) {
+                // SAFETY: `arg` is the `Hop` below, alive across the switch.
+                let h = unsafe { &mut *arg.cast::<Hop<F, R>>() };
+                if let Some(f) = h.f.take() {
+                    // Both mask changes happen here, on the original stack: while
+                    // `sp` is still on the pivot an unblocked signal would build its
+                    // frame at the top of the alternate stack, over the live one.
+                    // SAFETY: the mask is the one the kernel entered the handler with.
+                    unsafe {
+                        set_mask(libc::SIG_SETMASK, h.mask, core::ptr::null_mut());
+                    }
+                    h.out = Some(f());
+                    // SAFETY: as above.
+                    unsafe {
+                        set_mask(libc::SIG_BLOCK, BLOCK_SET.0.get(), core::ptr::null_mut());
+                    }
+                }
+            }
+            let s = &SLOTS[slot];
+            let mut h = Hop {
+                f: Some(f),
+                out: None,
+                mask: s.mask.0.get(),
+            };
+            // SAFETY: the original stack is free below `host_sp`.
+            unsafe {
+                bugsee_native_switch_stack(
+                    s.host_sp.load(Ordering::Acquire) & !15,
+                    hop::<F, R>,
+                    core::ptr::addr_of_mut!(h).cast::<core::ffi::c_void>(),
+                );
+            }
+            match h.out.take() {
+                Some(r) => r,
+                // Not reachable: `hop` always runs `f` to completion.
+                None => unsafe { libc::_exit(1) },
+            }
+        }
+
+        /// Is the caller's frame on a pivot stack?
+        pub(super) fn on_pivot() -> bool {
+            let here = 0u8;
+            slot_of(core::ptr::addr_of!(here) as usize).is_some()
+        }
+
+        /// For a frame at `here`: where the host's frames will be (see
+        /// [`on_host_stack`]), which is `here` unless it is on a pivot.
+        pub(super) fn host_stack_ref(here: usize) -> usize {
+            match slot_of(here) {
+                Some(i) => SLOTS[i].host_sp.load(Ordering::Acquire) & !15,
+                None => here,
+            }
+        }
+
+        /// In a fork child only the forking thread exists: every slot another thread
+        /// held is free again, and the child's own is kept if it forked from inside
+        /// the handler.
+        pub(super) fn fork_child() {
+            // SAFETY: reads this thread's own ids.
+            let (me, tid) = unsafe {
+                (
+                    libc::pthread_self() as usize,
+                    libc::syscall(libc::SYS_gettid),
+                )
+            };
+            for s in &SLOTS {
+                if s.owner.load(Ordering::Acquire) != me {
+                    free_slot(s);
+                } else {
+                    // The slot holds the PARENT's thread id: `reap_dead_threads` would
+                    // look for that one in this process, not find it, and free a slot
+                    // that is live.
+                    s.tid.store(tid as i32, Ordering::Release);
+                }
+            }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            /// The ring is process-wide: tests that hold slots take turns.
+            static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            /// The test's turn, with every slot free (an earlier test may have left
+            /// some behind on purpose).
+            fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+                let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+                for s in &SLOTS {
+                    free_slot(s);
+                }
+                turn
+            }
+
+            #[test]
+            fn the_ring_is_claimed_released_and_exhausted() {
+                let _turn = exclusive();
+                ensure_ring();
+                assert_ne!(RING_BASE.load(Ordering::Acquire), 0);
+                // All the slots held by distinct threads: one more finds none.
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+                let go_rx = std::sync::Arc::new(std::sync::Mutex::new(go_rx));
+                let mut hs = vec![];
+                for _ in 0..RING_SLOTS {
+                    let (tx, go) = (tx.clone(), go_rx.clone());
+                    hs.push(std::thread::spawn(move || {
+                        let i = claim(1000, 0x1000);
+                        tx.send(i).unwrap();
+                        let _ = go.lock().unwrap().recv();
+                        SLOTS[i].owner.store(0, Ordering::Release);
+                    }));
+                }
+                let mut got: Vec<usize> = (0..RING_SLOTS).map(|_| rx.recv().unwrap()).collect();
+                got.sort();
+                assert_eq!(got, (0..RING_SLOTS).collect::<Vec<_>>());
+                assert_eq!(claim(1000, 0x1000), NONE, "ring exhausted");
+                for _ in 0..RING_SLOTS {
+                    go_tx.send(()).unwrap();
+                }
+                for h in hs {
+                    h.join().unwrap();
+                }
+                let i = claim(1000, 0x1000);
+                assert_ne!(i, NONE, "released slots are claimable again");
+                SLOTS[i].owner.store(0, Ordering::Release);
+            }
+
+            #[test]
+            fn a_dead_activation_of_this_thread_is_reclaimed_a_live_one_is_not() {
+                let _turn = exclusive();
+                ensure_ring();
+                std::thread::spawn(|| {
+                    // An outer activation entered at 5000 is live while an inner one
+                    // enters at 4000 (deeper: lower address) ...
+                    let outer = claim(5000, 0x2000);
+                    let inner = claim(4000, 0x2000);
+                    assert_ne!(outer, inner);
+                    assert_eq!(SLOTS[outer].owner.load(Ordering::Acquire), unsafe {
+                        libc::pthread_self() as usize
+                    });
+                    // ... but a later one at 5000 or above proves both dead.
+                    let again = claim(5000, 0x2000);
+                    assert_ne!(again, NONE);
+                    let me = unsafe { libc::pthread_self() } as usize;
+                    assert_eq!(
+                        SLOTS
+                            .iter()
+                            .filter(|s| s.owner.load(Ordering::Acquire) == me)
+                            .count(),
+                        1,
+                        "only the new activation holds a slot"
+                    );
+                    SLOTS[again].owner.store(0, Ordering::Release);
+                })
+                .join()
+                .unwrap();
+            }
+
+            #[test]
+            fn a_slot_still_being_set_up_is_not_taken_for_a_dead_one() {
+                let _turn = exclusive();
+                ensure_ring();
+                std::thread::spawn(|| {
+                    // As if a signal arrived between the claim and its stores.
+                    let me = unsafe { libc::pthread_self() } as usize;
+                    SLOTS[0].alt_lo.store(0x6000, Ordering::Release);
+                    SLOTS[0].entry_sp.store(0, Ordering::Release);
+                    SLOTS[0].owner.store(me, Ordering::Release);
+                    let nested = claim(2000, 0x6000);
+                    assert_ne!(nested, 0, "the half-made slot stays with its owner");
+                    assert_ne!(nested, NONE);
+                    SLOTS[nested].owner.store(0, Ordering::Release);
+                    SLOTS[0].owner.store(0, Ordering::Release);
+                })
+                .join()
+                .unwrap();
+            }
+
+            #[test]
+            fn a_slot_of_an_exited_thread_is_taken_back_when_the_ring_is_full() {
+                let _turn = exclusive();
+                ensure_ring();
+                // One thread per slot claims it and exits without giving it back. They
+                // are alive together, so each has a thread id of its own.
+                let all_claimed = std::sync::Arc::new(std::sync::Barrier::new(RING_SLOTS));
+                let hs: Vec<_> = (0..RING_SLOTS)
+                    .map(|_| {
+                        let all_claimed = all_claimed.clone();
+                        std::thread::spawn(move || {
+                            let i = claim(1000, 0x4000);
+                            all_claimed.wait();
+                            i
+                        })
+                    })
+                    .collect();
+                let claimed: Vec<usize> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+                assert!(claimed.iter().all(|&i| i != NONE), "{claimed:?}");
+                // The ring now looks full, but every owner is gone.
+                let again = claim(1000, 0x5000);
+                assert_ne!(again, NONE, "dead owners' slots are reclaimed");
+                free_slot(&SLOTS[again]);
+            }
+
+            /// What the handler blocks on a pivot is everything: a fault signal or
+            /// `SIGABRT` sent to the thread then would be built over the live frame.
+            #[test]
+            fn every_signal_is_blocked_while_on_a_pivot() {
+                let _turn = exclusive();
+                ensure_ring();
+                for sig in [
+                    libc::SIGSEGV,
+                    libc::SIGBUS,
+                    libc::SIGILL,
+                    libc::SIGFPE,
+                    libc::SIGTRAP,
+                    libc::SIGSYS,
+                    libc::SIGABRT,
+                    libc::SIGALRM,
+                    libc::SIGQUIT,
+                    libc::SIGPIPE,
+                    libc::SIGUSR1,
+                    // musl's and Android's reserved real-time signals (glibc's are left
+                    // to it, see `ensure_ring`).
+                    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+                    33,
+                ] {
+                    // SAFETY: reads the set `ensure_ring` filled.
+                    let blocked = unsafe { libc::sigismember(BLOCK_SET.0.get(), sig) };
+                    assert_eq!(blocked, 1, "signal {sig} must be blocked on a pivot");
+                }
+            }
+
+            /// A fork child's kept slot must carry the CHILD's thread id: with the
+            /// parent's, the first reap in the child finds no such thread and frees a
+            /// slot that is live.
+            #[test]
+            fn a_fork_childs_slot_is_reaped_by_its_own_thread_id_only() {
+                let _turn = exclusive();
+                ensure_ring();
+                // SAFETY: plain syscall.
+                let parent_tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+                let slot = claim(5000, 0x7000);
+                assert_ne!(slot, NONE);
+                assert_eq!(SLOTS[slot].tid.load(Ordering::Acquire), parent_tid);
+                // SAFETY: the child only does atomics and syscalls, then `_exit`s (the
+                // test process is multi-threaded, so nothing that allocates or locks).
+                let pid = unsafe { libc::fork() };
+                if pid == 0 {
+                    fork_child();
+                    // SAFETY: plain syscall.
+                    let own = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+                    let mut code = 0;
+                    if SLOTS[slot].tid.load(Ordering::Acquire) != own {
+                        code = 1;
+                    }
+                    reap_dead_threads();
+                    if SLOTS[slot].owner.load(Ordering::Acquire)
+                        != unsafe { libc::pthread_self() } as usize
+                    {
+                        code = 2;
+                    }
+                    // SAFETY: ends the child without running the test harness.
+                    unsafe { libc::_exit(code) };
+                }
+                assert!(pid > 0, "fork");
+                let mut status = 0;
+                // SAFETY: waits for the child just forked.
+                unsafe { libc::waitpid(pid, &mut status, 0) };
+                free_slot(&SLOTS[slot]);
+                assert!(libc::WIFEXITED(status), "child status {status:#x}");
+                assert_eq!(
+                    libc::WEXITSTATUS(status),
+                    0,
+                    "1: the child's slot kept the parent's tid; 2: a live slot was reaped"
+                );
+            }
+
+            #[test]
+            fn a_slot_is_found_from_a_stack_address_inside_it_only() {
+                let _turn = exclusive();
+                ensure_ring();
+                let top = top_of(2);
+                assert_eq!(slot_of(top - 16), Some(2));
+                assert_eq!(slot_of(top - STACK_BYTES), Some(2));
+                // The guard page below the slot belongs to no slot.
+                assert_eq!(slot_of(top - STACK_BYTES - 1), None);
+                assert_eq!(slot_of(0x1000), None);
+            }
+
+            #[test]
+            fn work_runs_on_a_slots_stack_and_hops_back_to_the_original() {
+                let _turn = exclusive();
+                ensure_ring();
+                let slot = claim(usize::MAX - 1, 0x3000);
+                assert_ne!(slot, NONE);
+                struct Out(usize, usize, bool, bool, bool);
+                let mut out = Out(0, 0, false, false, false);
+                unsafe extern "C" fn body(
+                    _sig: libc::c_int,
+                    _info: *mut libc::siginfo_t,
+                    uc: *mut libc::c_void,
+                    _old_sp: usize,
+                ) {
+                    let out = &mut *uc.cast::<Out>();
+                    let here = 0u8;
+                    out.0 = core::ptr::addr_of!(here) as usize;
+                    out.1 = on_host_stack(|| {
+                        // The host sees the mask the handler was entered with.
+                        let mut seen: libc::sigset_t = core::mem::zeroed();
+                        set_mask(libc::SIG_BLOCK, core::ptr::null(), &mut seen);
+                        out.4 = [libc::SIGSEGV, libc::SIGBUS, libc::SIGABRT, libc::SIGILL]
+                            .iter()
+                            .all(|&sig| libc::sigismember(&seen, sig) == 0);
+                        let there = 0u8;
+                        core::ptr::addr_of!(there) as usize
+                    });
+                    out.2 = slot_of(out.0).is_some() && slot_of(out.1).is_none();
+                    // What the kernel holds as the thread's mask on the pivot.
+                    let mut now: libc::sigset_t = core::mem::zeroed();
+                    set_mask(libc::SIG_BLOCK, core::ptr::null(), &mut now);
+                    out.3 = [libc::SIGSEGV, libc::SIGBUS, libc::SIGABRT, libc::SIGILL]
+                        .iter()
+                        .all(|&sig| libc::sigismember(&now, sig) == 1);
+                }
+                let before = 0u8;
+                let origin = core::ptr::addr_of!(before) as usize;
+                // SAFETY: a slot claimed above; `out` outlives the call.
+                unsafe {
+                    run_on_slot(
+                        slot,
+                        body,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::addr_of_mut!(out).cast(),
+                    )
+                };
+                assert!(
+                    out.2,
+                    "body on the pivot, host work off it: {:x?}",
+                    (out.0, out.1)
+                );
+                // The hop lands just below the caller's frame, on the test's own stack.
+                assert!(origin.abs_diff(out.1) < 64 * 1024);
+                assert!(out.3, "the fault signals and SIGABRT blocked on the pivot");
+                assert!(
+                    out.4,
+                    "the entry mask (nothing blocked here) in the host's hop"
+                );
+                assert_eq!(SLOTS[slot].owner.load(Ordering::Acquire), 0, "given back");
+            }
+        }
     }
 
     /// No pivot on this target: a signal stack too small to unwind keeps the
@@ -1139,8 +1963,30 @@ mod imp {
     ))]
     mod pivot {
         use super::{PathChar, Regs};
+        pub(super) const NONE: usize = usize::MAX;
         pub(super) fn ensure() {}
         pub(super) fn run(_: &[PathChar], _: Regs) {}
+        pub(super) fn enter() -> usize {
+            NONE
+        }
+        pub(super) unsafe fn run_on_slot(
+            _: usize,
+            _: unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void, usize),
+            _: libc::c_int,
+            _: *mut libc::siginfo_t,
+            _: *mut libc::c_void,
+        ) {
+        }
+        pub(super) fn on_host_stack<R>(f: impl FnOnce() -> R) -> R {
+            f()
+        }
+        pub(super) fn fork_child() {}
+        pub(super) fn host_stack_ref(here: usize) -> usize {
+            here
+        }
+        pub(super) fn on_pivot() -> bool {
+            false
+        }
     }
 
     /// Stack the frame unwinder needs to run safely: measured at ~5.4 KiB on
@@ -1260,7 +2106,8 @@ mod imp {
     /// the rest later fails on a small signal stack.
     ///
     /// Returns the still-open descriptor (positioned after the header) for
-    /// [`write_header`] to append to, or `-1` when the file could not be opened.
+    /// [`write_header`] to append to, or `-1` when the file could not be opened or
+    /// the header not written whole (no room).
     #[cfg(unix)]
     #[inline(never)]
     unsafe fn write_marker(
@@ -1299,7 +2146,12 @@ mod imp {
         crash_info::header(&mut b, signo, code, addr, time_ms, pc);
         unsafe {
             let bytes = b.as_bytes();
-            let _ = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
+            let n = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
+            if n != bytes.len() as isize {
+                // Out of space or the like: at best a part of the header is on disk.
+                let _ = libc::close(fd);
+                return -1;
+            }
         }
         fd
     }
@@ -1478,17 +2330,20 @@ mod imp {
     /// One open of the file serves all of them (a host that recovers many faults a
     /// second pays for one `open` and one `close`). Out of line, and each part out
     /// of line again, so the stack of one is released before the next starts.
+    ///
+    /// Whether the header itself is on disk (the rest is best effort).
     #[cfg(unix)]
     #[inline(never)]
-    unsafe fn write_header(path_cbytes: &[PathChar], ev: &CrashEvent) {
+    unsafe fn write_header(path_cbytes: &[PathChar], ev: &CrashEvent) -> bool {
         unsafe {
             let fd = write_marker(path_cbytes, ev.signo, ev.code, ev.address, ev.pc);
             if fd < 0 {
-                return;
+                return false;
             }
             append_identity(fd, ev);
             append_abort_message(fd, ev);
             let _ = libc::close(fd);
+            true
         }
     }
 
@@ -2050,7 +2905,7 @@ mod imp {
     }
 
     /// The trailing path component (module file name).
-    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    #[cfg(target_vendor = "apple")]
     fn basename(path: &str) -> String {
         path.rsplit('/').next().unwrap_or(path).to_string()
     }
@@ -2181,16 +3036,17 @@ mod imp {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const NT_GNU_BUILD_ID: u32 = 3;
 
-    /// Scan a loaded `PT_NOTE` segment for the GNU build-id, returning it as
-    /// lowercase hex.
+    /// Scan a loaded `PT_NOTE` segment for the GNU build-id and return its bytes.
+    /// Allocates nothing, so it can run inside a `dl_iterate_phdr` callback.
     ///
     /// Note layout (`Elf_Nhdr` + payloads, each 4-byte aligned):
     /// `n_namesz | n_descsz | n_type | name[n_namesz] | desc[n_descsz]`.
     ///
     /// # Safety
-    /// `start` must point at `len` readable bytes of a loaded PT_NOTE segment.
+    /// `start` must point at `len` readable bytes of a loaded PT_NOTE segment, and
+    /// they must stay mapped while the result is used.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    unsafe fn gnu_build_id_from_notes(start: *const u8, len: usize) -> Option<String> {
+    unsafe fn gnu_build_id_bytes<'a>(start: *const u8, len: usize) -> Option<&'a [u8]> {
         let align4 = |n: usize| n.div_ceil(4) * 4;
         let mut off = 0usize;
         // Each iteration consumes a full note; the header alone is 12 bytes.
@@ -2210,8 +3066,9 @@ mod imp {
             if ntype == NT_GNU_BUILD_ID && namesz == 4 {
                 let name = unsafe { std::slice::from_raw_parts(start.add(name_off), 4) };
                 if name == b"GNU\0" && descsz > 0 {
-                    let desc = unsafe { std::slice::from_raw_parts(start.add(desc_off), descsz) };
-                    return Some(hex_lower(desc));
+                    return Some(unsafe {
+                        std::slice::from_raw_parts(start.add(desc_off), descsz)
+                    });
                 }
             }
             off = next;
@@ -2219,8 +3076,53 @@ mod imp {
         None
     }
 
+    /// Longest build id kept, in bytes: what the module table keeps (a longer id
+    /// is stored as absent there, so it is reported as absent here too).
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn snapshot_modules() -> Vec<(usize, usize, String, String)> {
+    const BUILD_ID_BYTES: usize = crate::modules::ID_MAX / 2;
+    /// Bytes of a module's file name copied inside the walk: the table keeps
+    /// `NAME_MAX`, and a few more so that a character the copy splits is one
+    /// the cut drops anyway.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const NAME_COPY: usize = crate::modules::NAME_MAX + 4;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const _: () = assert!(NAME_COPY <= u8::MAX as usize);
+
+    /// One module as the loader reports it, in fixed-size storage: copied inside
+    /// the `dl_iterate_phdr` callback, turned into strings after the walk.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[derive(Clone, Copy)]
+    struct RawModule {
+        base: usize,
+        extent: usize,
+        /// The build id's length, or `0` when there is none (or it is too long).
+        id_len: u8,
+        id: [u8; BUILD_ID_BYTES],
+        /// The loader reported no name (the main executable on Linux).
+        unnamed: bool,
+        name_len: u8,
+        name: [u8; NAME_COPY],
+    }
+
+    /// What one `dl_iterate_phdr` pass collects. The callback never grows `out`:
+    /// a module past its capacity is only counted.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    struct Walk {
+        out: Vec<RawModule>,
+        seen: usize,
+    }
+
+    /// Copy the loader's list into `walk.out` (reserved by the caller before this
+    /// runs) with no allocation, no lock and nothing that can take the loader's
+    /// lock again: a host allocator that holds its own lock while it walks the
+    /// stack through `dl_iterate_phdr` would otherwise meet this thread holding
+    /// the loader's lock and waiting for the allocator's, and deadlock.
+    ///
+    /// Everything read from the loader's memory is read here, while the loader's
+    /// lock keeps the library mapped and its name alive.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn walk_modules(walk: &mut Walk) {
         // Widths of `p_vaddr`/`p_memsz` differ between Elf32/Elf64 phdrs, so the
         // `as u64` casts are needed for portability even where they are no-ops.
         #[allow(clippy::unnecessary_cast)]
@@ -2229,8 +3131,15 @@ mod imp {
             _size: libc::size_t,
             data: *mut libc::c_void,
         ) -> libc::c_int {
+            // SAFETY: `data` is the `Walk` passed below and `info` is valid for the
+            // call; the phdrs, notes and name it points at are kept alive by the
+            // loader's lock, which is held for the whole callback.
             unsafe {
-                let modules = &mut *(data as *mut Vec<(usize, usize, String, String)>);
+                let walk = &mut *(data as *mut Walk);
+                walk.seen += 1;
+                if walk.out.len() == walk.out.capacity() {
+                    return 0; // counted; the caller reserves more and walks again
+                }
                 let info = &*info;
                 let base = info.dlpi_addr as usize;
                 // One phdr walk yields both the module extent (highest
@@ -2238,7 +3147,9 @@ mod imp {
                 // and the GNU build-id from PT_NOTE — the identity the symbol store
                 // is keyed on.
                 let mut extent: u64 = 0;
-                let mut code_id = String::new();
+                let mut id_len = 0usize;
+                let mut id = [0u8; BUILD_ID_BYTES];
+                let mut found_id = false;
                 if !info.dlpi_phdr.is_null() && info.dlpi_phnum > 0 {
                     let phdrs =
                         std::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize);
@@ -2246,46 +3157,158 @@ mod imp {
                         if ph.p_type == libc::PT_LOAD {
                             let end = (ph.p_vaddr as u64).saturating_add(ph.p_memsz as u64);
                             extent = extent.max(end);
-                        } else if ph.p_type == libc::PT_NOTE && code_id.is_empty() {
+                        } else if ph.p_type == libc::PT_NOTE && !found_id {
                             // PT_NOTE p_vaddr is link-time; add the load bias.
                             let addr = base.wrapping_add(ph.p_vaddr as usize);
                             if addr != 0 {
-                                if let Some(id) =
-                                    gnu_build_id_from_notes(addr as *const u8, ph.p_memsz as usize)
+                                if let Some(bytes) =
+                                    gnu_build_id_bytes(addr as *const u8, ph.p_memsz as usize)
                                 {
-                                    code_id = id;
+                                    found_id = true;
+                                    if bytes.len() <= BUILD_ID_BYTES {
+                                        id[..bytes.len()].copy_from_slice(bytes);
+                                        id_len = bytes.len();
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                let name = if info.dlpi_name.is_null() {
-                    String::new()
-                } else {
-                    std::ffi::CStr::from_ptr(info.dlpi_name)
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                // The main executable reports an empty name; recover its real file
-                // name (as Apple and Windows do) so the module is identifiable.
-                // Allocates, which is fine: this runs at install, not in a handler.
-                let name = if name.is_empty() {
-                    std::env::current_exe()
-                        .ok()
-                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                        .unwrap_or_else(|| "main".to_string())
-                } else {
-                    basename(&name)
-                };
-                modules.push((base, extent as usize, code_id, name));
+                let mut name = [0u8; NAME_COPY];
+                let mut name_len = 0usize;
+                let mut unnamed = true;
+                if !info.dlpi_name.is_null() {
+                    let full = std::ffi::CStr::from_ptr(info.dlpi_name).to_bytes();
+                    if !full.is_empty() {
+                        unnamed = false;
+                        let tail = match full.iter().rposition(|&b| b == b'/') {
+                            Some(i) => &full[i + 1..],
+                            None => full,
+                        };
+                        name_len = tail.len().min(NAME_COPY);
+                        name[..name_len].copy_from_slice(&tail[..name_len]);
+                    }
+                }
+                // Within capacity (checked above), so this does not allocate.
+                walk.out.push(RawModule {
+                    base,
+                    extent: extent as usize,
+                    id_len: id_len as u8,
+                    id,
+                    unnamed,
+                    name_len: name_len as u8,
+                    name,
+                });
             }
             0
         }
-        let mut modules: Vec<(usize, usize, String, String)> = Vec::new();
+        // SAFETY: `collect` only touches `walk`.
         unsafe {
-            libc::dl_iterate_phdr(Some(collect), &mut modules as *mut _ as *mut libc::c_void);
+            libc::dl_iterate_phdr(Some(collect), walk as *mut Walk as *mut libc::c_void);
         }
-        modules
+    }
+
+    /// How many modules the loader lists now, counted with no allocation.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn count_modules() -> usize {
+        extern "C" fn count(
+            _info: *mut libc::dl_phdr_info,
+            _size: libc::size_t,
+            data: *mut libc::c_void,
+        ) -> libc::c_int {
+            // SAFETY: `data` is the counter passed below.
+            unsafe { *(data as *mut usize) += 1 };
+            0
+        }
+        let mut n = 0usize;
+        // SAFETY: `count` only touches `n`.
+        unsafe {
+            libc::dl_iterate_phdr(Some(count), &mut n as *mut usize as *mut libc::c_void);
+        }
+        n
+    }
+
+    /// How many walks `snapshot_modules` makes while the set keeps growing past
+    /// what it reserved, before it keeps what the last one held.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const WALK_ATTEMPTS: usize = 4;
+    /// Slots reserved beyond the count: libraries that load between the count and
+    /// the walk.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const WALK_SLACK: usize = 16;
+
+    /// Enumerate loaded modules as `(load_base, vm_size, code_id, name)`. NOT
+    /// async-signal-safe — call only from ordinary context. Names are the file
+    /// name (cut to the table's `NAME_MAX`), a build id longer than the table
+    /// keeps is reported as absent.
+    ///
+    /// Storage is reserved before the walk; the strings and the main
+    /// executable's name are built after it returns.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn snapshot_modules() -> Vec<(usize, usize, String, String)> {
+        snapshot_modules_checked().0
+    }
+
+    /// `snapshot_modules`, and whether the list is complete. It is not when the
+    /// loader's set kept outgrowing the storage for every one of the bounded
+    /// walks, which takes more than `WALK_SLACK` libraries loading between each
+    /// pair of walks: the list then holds the first modules the last walk met.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn snapshot_modules_checked() -> (Vec<(usize, usize, String, String)>, bool) {
+        snapshot_modules_reserving(count_modules() + WALK_SLACK)
+    }
+
+    /// `snapshot_modules_checked` starting from `reserve` slots; a set that does
+    /// not fit (or that grows between two walks) is walked again with room for
+    /// what the last walk saw, up to `WALK_ATTEMPTS` walks. If the last one still
+    /// overflowed, it stands, marked incomplete.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn snapshot_modules_reserving(
+        mut reserve: usize,
+    ) -> (Vec<(usize, usize, String, String)>, bool) {
+        let mut walk = Walk {
+            out: Vec::new(),
+            seen: 0,
+        };
+        for attempt in 0..WALK_ATTEMPTS {
+            walk.out = Vec::with_capacity(reserve);
+            walk.seen = 0;
+            walk_modules(&mut walk);
+            if walk.seen <= walk.out.capacity() || attempt + 1 == WALK_ATTEMPTS {
+                break;
+            }
+            reserve = walk.seen + WALK_SLACK;
+        }
+        let complete = walk.seen <= walk.out.capacity();
+        let mut exe_name: Option<String> = None;
+        let list = walk
+            .out
+            .iter()
+            .map(|m| {
+                let code_id = hex_lower(&m.id[..m.id_len as usize]);
+                let name = if m.unnamed {
+                    // The main executable reports an empty name; recover its real
+                    // file name (as Apple and Windows do) so the module is
+                    // identifiable.
+                    exe_name
+                        .get_or_insert_with(|| {
+                            let name = std::env::current_exe().ok().and_then(|p| {
+                                p.file_name().map(|n| n.to_string_lossy().into_owned())
+                            });
+                            let name = name.unwrap_or_else(|| "main".to_string());
+                            let kept = crate::modules::cut(&name, crate::modules::NAME_MAX).len();
+                            name[..kept].to_string()
+                        })
+                        .clone()
+                } else {
+                    let name = String::from_utf8_lossy(&m.name[..m.name_len as usize]);
+                    let kept = crate::modules::cut(&name, crate::modules::NAME_MAX).len();
+                    name[..kept].to_string()
+                };
+                (m.base, m.extent, code_id, name)
+            })
+            .collect();
+        (list, complete)
     }
 
     // ---------------------------------------------------------------------------
@@ -2753,7 +3776,7 @@ mod imp {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     mod track {
-        use super::snapshot_modules;
+        use super::snapshot_modules_checked;
         use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
         use std::time::Duration;
 
@@ -2822,7 +3845,9 @@ mod imp {
         /// which a thread inside a library constructor holds), and applied only if
         /// no other writer changed the table meanwhile; otherwise it is read again.
         /// `live` is checked under the table's lock too: a poller that was stopped
-        /// meanwhile must not refill a table that `stop` just emptied.
+        /// meanwhile must not refill a table that `stop` just emptied. A list the
+        /// walks could not complete (see `snapshot_modules_checked`) is not applied,
+        /// and the state is not recorded, so the next call reads again.
         fn sync(live: impl Fn() -> bool) {
             for _ in 0..8 {
                 if !live() {
@@ -2833,7 +3858,13 @@ mod imp {
                 if SEEN.load(Ordering::Acquire) == now {
                     return;
                 }
-                let list = snapshot_modules();
+                let (list, complete) = snapshot_modules_checked();
+                if !complete {
+                    // The loader's set outgrew every walk: applying the list would
+                    // drop what it missed, and recording the state would stop the
+                    // next poll from trying again.
+                    continue;
+                }
                 if crate::modules::apply_if_unchanged(generation, &list, &live).is_some() {
                     SEEN.store(now, Ordering::Release);
                     return;
@@ -4343,6 +5374,49 @@ mod imp {
             /// The generation of the header currently in `crash_info.bgsfile` (0 = none): a
             /// handler may delete or extend the marker only while it is still its own.
             static OWNER: AtomicU64 = AtomicU64::new(0);
+            /// The thread that last decided a fault fatal that the process cannot
+            /// survive (0 = none), until its flight ends (see `FATAL_ENDED`).
+            static DECIDED_BY: AtomicI32 = AtomicI32::new(0);
+            /// The thread (high half) and the time in milliseconds on the monotonic
+            /// clock (low half, wrapping) at which the last flight ended that its
+            /// thread had decided fatal, with a complete report: the process is then
+            /// only dying of it, which takes microseconds (see `dying_of_another`).
+            /// 0 = never.
+            static FATAL_ENDED: AtomicU64 = AtomicU64::new(0);
+            /// How long after that the process still counts as dying. A fault decided
+            /// fatal that the process then survived (a host that swallowed a sent
+            /// `SIGABRT`) must not stop the next real crash from being recorded.
+            const DYING_WINDOW_MS: u32 = 1000;
+
+            /// Milliseconds on the monotonic clock, wrapping at 32 bits; `None` when it
+            /// cannot be read.
+            fn monotonic_ms() -> Option<u32> {
+                let mut ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                // SAFETY: async-signal-safe.
+                if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+                    return None;
+                }
+                #[allow(clippy::unnecessary_cast)]
+                Some((ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000) as u32)
+            }
+
+            /// Is the process on its way out of a fatal fault of ANOTHER thread than
+            /// `tid`, whose flight has ended with its report complete? Such a report is
+            /// not to be truncated for a header of a fault that enters now (and could
+            /// not be completed before the process is gone). A fault on the thread that
+            /// decided, or one long after, proves the process survived.
+            fn dying_of_another(tid: i32) -> bool {
+                let ended = FATAL_ENDED.load(Ordering::Acquire);
+                if ended == 0 || (ended >> 32) as i32 == tid {
+                    return false;
+                }
+                monotonic_ms().is_some_and(|now| {
+                    now.wrapping_sub(ended as u32) < DYING_WINDOW_MS && report_is_complete()
+                })
+            }
 
             /// Take the marker latch (one thread writes or deletes at a time; another
             /// crashing thread waits, bounded by the watchdog on the holder).
@@ -4394,7 +5468,10 @@ mod imp {
                 lock_writing(tid);
                 let first = IN_FLIGHT.fetch_add(1, Ordering::AcqRel) == 0;
                 let mut generation = 0;
-                if first && !path.is_null() {
+                // A fault that was decided fatal has ended its flight with its report
+                // complete, and the process is only now dying of it: a fault that
+                // enters in that window must not truncate it for a header of its own.
+                if first && !path.is_null() && !dying_of_another(tid) {
                     let watchdog = Watchdog::arm();
                     // SAFETY: the path is a leaked box.
                     unsafe { write_header(&*path, ev) };
@@ -4402,6 +5479,8 @@ mod imp {
                     generation = GEN.fetch_add(1, Ordering::AcqRel) + 1;
                     HEADER_PATH.store(path, Ordering::Release);
                     OWNER.store(generation, Ordering::Release);
+                    // The report the window protected is replaced: it protects nothing.
+                    FATAL_ENDED.store(0, Ordering::Release);
                 }
                 WRITING.store(0, Ordering::Release);
                 generation
@@ -4414,6 +5493,32 @@ mod imp {
                 owner != 0
                     && FRAMED.load(Ordering::Acquire) == owner
                     && EARLY.load(Ordering::Acquire) != owner
+            }
+
+            /// Room for `<marker>.tmp`, the name a replacement report is built under.
+            /// A static, not a stack buffer: the handler may be on a small stack.
+            struct ReplaceBuf(core::cell::UnsafeCell<[PathChar; 4096 + 8]>);
+            // SAFETY: only touched under the marker latch.
+            unsafe impl Sync for ReplaceBuf {}
+            static REPLACE_BUF: ReplaceBuf = ReplaceBuf(core::cell::UnsafeCell::new([0; 4096 + 8]));
+
+            /// `<marker>.tmp`, NUL-terminated, or `None` when it does not fit (the
+            /// report is then written in place, as it always was).
+            ///
+            /// # Safety
+            /// The marker latch is held, which makes the buffer exclusive.
+            unsafe fn replacement_path(marker: &[PathChar]) -> Option<&'static [PathChar]> {
+                // SAFETY: exclusive under the latch (see `ReplaceBuf`).
+                let buf = unsafe { &mut *REPLACE_BUF.0.get() };
+                let len = marker.iter().position(|&c| c == 0).unwrap_or(marker.len());
+                let suffix = b".tmp";
+                if len + suffix.len() + 1 > buf.len() {
+                    return None;
+                }
+                buf[..len].copy_from_slice(&marker[..len]);
+                buf[len..len + suffix.len()].copy_from_slice(suffix);
+                buf[len + suffix.len()] = 0;
+                Some(&buf[..len + suffix.len() + 1])
             }
 
             /// A fault that has no header of its own on disk and is now known fatal:
@@ -4435,21 +5540,65 @@ mod imp {
                 }
                 let watchdog = Watchdog::arm();
                 // SAFETY: the path is a leaked box.
-                unsafe { write_header(&*path, ev) };
+                let marker: &[PathChar] = unsafe { &*path };
+                let regs = Regs {
+                    pc: ev.pc,
+                    fp: ev.fp,
+                };
+                // A report already on disk (a provisional one, complete or not) is
+                // not truncated: the replacement is built BESIDE the marker and
+                // swapped in whole, so a process that dies while it is half written
+                // (the first fault's host returned with the default action back)
+                // still has the one it had. When that cannot be done (no room or
+                // no right to make the file, the swap refused) or nothing is on
+                // disk yet, the marker is written in place: a re-fault while
+                // unwinding then keeps the header, and a full disk still gets one.
+                let mut swapped = false;
+                if OWNER.load(Ordering::Acquire) != 0 {
+                    // SAFETY: the marker latch is held.
+                    if let Some(tmp) = unsafe { replacement_path(marker) } {
+                        // SAFETY: as above.
+                        if unsafe { write_header(tmp, ev) } {
+                            test_seams::header_written();
+                            if ev.frames == FrameDemand::Full {
+                                on_crash_frames(tmp, regs);
+                            }
+                            // SAFETY: both are NUL-terminated paths. (The unwind may
+                            // run again below if this is refused, within the same
+                            // watchdog budget.)
+                            swapped = unsafe {
+                                libc::rename(
+                                    tmp.as_ptr() as *const libc::c_char,
+                                    marker.as_ptr() as *const libc::c_char,
+                                )
+                            } == 0;
+                        }
+                        if !swapped {
+                            // SAFETY: as above.
+                            unsafe { libc::unlink(tmp.as_ptr() as *const libc::c_char) };
+                        }
+                    }
+                }
+                // The first fault may have been decided fatal meanwhile (that does not
+                // take the latch): its complete report is not truncated.
+                if !swapped && report_is_complete() {
+                    watchdog.disarm();
+                    WRITING.store(0, Ordering::Release);
+                    return;
+                }
+                if !swapped {
+                    // SAFETY: as above.
+                    if unsafe { write_header(marker, ev) } {
+                        test_seams::header_written();
+                    }
+                    if ev.frames == FrameDemand::Full {
+                        on_crash_frames(marker, regs);
+                    }
+                }
                 let generation = GEN.fetch_add(1, Ordering::AcqRel) + 1;
                 HEADER_PATH.store(path, Ordering::Release);
                 OWNER.store(generation, Ordering::Release);
                 FRAMED.store(generation, Ordering::Release);
-                if ev.frames == FrameDemand::Full {
-                    // SAFETY: as above.
-                    on_crash_frames(
-                        unsafe { &*path },
-                        Regs {
-                            pc: ev.pc,
-                            fp: ev.fp,
-                        },
-                    );
-                }
                 watchdog.disarm();
                 WRITING.store(0, Ordering::Release);
             }
@@ -4510,6 +5659,19 @@ mod imp {
 
                 #[inline(never)]
                 fn commit(&self, ev: &CrashEvent, t: Ticket) -> Outcome {
+                    // A fault of the interrupted instruction that the host declined to
+                    // fix is retried by the kernel and ends the process (unless a
+                    // one-shot host fixed it after all: the time bound and the thread
+                    // exemption of `dying_of_another` are for that). Anything else
+                    // decided fatal (a sent signal, an abort, a breakpoint, a trapped
+                    // call) may be survived: that one is no proof of dying.
+                    if matches!(
+                        ev.signo,
+                        libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE
+                    ) && ev.code > 0
+                    {
+                        DECIDED_BY.store(gettid(), Ordering::Release);
+                    }
                     // Under a ticket the header is on disk and `unwind` completed it.
                     // With none, the whole report is written here.
                     if t.is_none() {
@@ -4536,6 +5698,20 @@ mod imp {
 
                 #[inline(never)]
                 fn end(&self) {
+                    // Only a flight whose own fault was decided fatal, on this thread,
+                    // starts the dying window: the end of a recovered fault says
+                    // nothing about the process.
+                    let tid = gettid();
+                    if DECIDED_BY
+                        .compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                        && report_is_complete()
+                    {
+                        if let Some(now) = monotonic_ms() {
+                            FATAL_ENDED
+                                .store(((tid as u32 as u64) << 32) | now as u64, Ordering::Release);
+                        }
+                    }
                     // The fault is decided (recovered or about to be fatal): it is no
                     // longer in flight. Every fault `begin` counted is ended exactly
                     // once, with or without a ticket. (`fetch_update` is deprecated on
@@ -4556,8 +5732,13 @@ mod imp {
                 }
 
                 #[inline(never)]
-                fn retract(&self, t: Ticket) {
+                fn retract(&self, _tid: u32, t: Ticket) {
                     if !t.is_none() {
+                        // The marker is one file, and the ticket's generation says
+                        // whether it is still ours, so the faulting thread's id adds
+                        // nothing here. The latch is taken under the id of the thread
+                        // that runs this (it records who is writing, for
+                        // `holds_latch`).
                         // SAFETY: `t` is a generation `begin` returned.
                         unsafe { drop_marker(gettid(), t.raw()) };
                     }
@@ -5026,7 +6207,7 @@ mod imp {
                         regs,
                         sinks,
                         t,
-                        core::ptr::addr_of!(here) as usize,
+                        host_stack_ref(core::ptr::addr_of!(here) as usize),
                     )
                 };
             }
@@ -5042,21 +6223,26 @@ mod imp {
                     libc::sigemptyset(&mut dfl.sa_mask);
                     libc::sigaction(sig, &dfl, core::ptr::null_mut());
                 }
-                let mut saved: libc::sigset_t = core::mem::zeroed();
-                libc::pthread_sigmask(libc::SIG_BLOCK, &prev.sa_mask, &mut saved);
-                if prev.sa_flags & libc::SA_SIGINFO != 0 {
-                    let f: unsafe extern "C" fn(
-                        libc::c_int,
-                        *mut libc::siginfo_t,
-                        *mut libc::c_void,
-                    ) = core::mem::transmute(prev.sa_sigaction);
-                    f(sig, info, uc);
-                } else {
-                    let f: unsafe extern "C" fn(libc::c_int) =
-                        core::mem::transmute(prev.sa_sigaction);
-                    f(sig);
-                }
-                libc::pthread_sigmask(libc::SIG_SETMASK, &saved, core::ptr::null_mut());
+                // Only the call itself runs on the host's own stack (the rest of this
+                // function is the SDK's, and the frame it takes is not the host's to
+                // spare on a small alternate stack).
+                on_host_stack(|| {
+                    let mut saved: libc::sigset_t = core::mem::zeroed();
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &prev.sa_mask, &mut saved);
+                    if prev.sa_flags & libc::SA_SIGINFO != 0 {
+                        let f: unsafe extern "C" fn(
+                            libc::c_int,
+                            *mut libc::siginfo_t,
+                            *mut libc::c_void,
+                        ) = core::mem::transmute(prev.sa_sigaction);
+                        f(sig, info, uc);
+                    } else {
+                        let f: unsafe extern "C" fn(libc::c_int) =
+                            core::mem::transmute(prev.sa_sigaction);
+                        f(sig);
+                    }
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &saved, core::ptr::null_mut());
+                });
                 if let Some(slot) = slot {
                     // Cleared before the slot is given up: a stale set pointer must
                     // never be read by a later nested abort on this thread.
@@ -5210,13 +6396,15 @@ mod imp {
         /// Is this `SIGABRT` raised from inside the host handler we called? Returns
         /// the chain slot of the fault that called it.
         #[inline(never)]
-        fn aborting_inside_host(tid: i32, sig: libc::c_int) -> Option<&'static ChainSlot> {
+        fn aborting_inside_host(
+            tid: i32,
+            sig: libc::c_int,
+            sp: usize,
+        ) -> Option<&'static ChainSlot> {
             if sig != libc::SIGABRT {
                 return None;
             }
             let slot = find_chain(tid)?;
-            let here = 0u8;
-            let sp = core::ptr::addr_of!(here) as usize;
             let chain_sp = slot.sp.load(Ordering::Acquire);
             (chain_sp != 0 && sp < chain_sp && chain_sp - sp < NESTED_WINDOW).then_some(slot)
         }
@@ -5312,6 +6500,17 @@ mod imp {
             if sig == libc::SIGTRAP || unsafe { is_sent(info, uc) } {
                 return false;
             }
+            // On a pivot the entry stack was too small for the phases, and the
+            // pivot has all the room the unwind needs: the host that then aborts
+            // from its handler, or a second thread whose fault ends the process
+            // first, finds the report complete. The price is that a fault the host
+            // recovers on such a thread also pays an unwind and a marker append
+            // (deleted again afterwards), as it already did on a larger alternate
+            // stack; a thread whose stack was too small even for that used to skip
+            // it, and with it the report.
+            if on_pivot() {
+                return true;
+            }
             // Only when the unwind will fit: with less left it would overflow
             // here, ahead of the host, and turn a fault the host recovers into a
             // crash. Those faults keep the old behaviour (the report is completed
@@ -5320,12 +6519,91 @@ mod imp {
                 && alt_stack_headroom().is_some_and(|left| left >= MIN_UNWIND_HEADROOM)
         }
 
+        /// The signal handler. It does one thing before anything else: when the
+        /// stack it was entered on is too small to run the SDK's phases (a spawned
+        /// thread's 8 KiB alternate stack), it moves the whole body onto a stack of
+        /// the SDK's (see `pivot`). Its own frame is a few words and it stays that
+        /// way: nothing is inlined into it, so no large frame comes before the
+        /// check, in a debug build either.
+        #[inline(never)]
         unsafe extern "C" fn handler(
             sig: libc::c_int,
             info: *mut libc::siginfo_t,
             uc: *mut libc::c_void,
         ) {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let slot = super::pivot::enter();
+                if slot != super::pivot::NONE {
+                    // SAFETY: `slot` was just claimed for this thread; the arguments
+                    // are the kernel's.
+                    unsafe { super::pivot::run_on_slot(slot, handler_body, sig, info, uc) };
+                    return;
+                }
+            }
+            // SAFETY: the kernel's arguments, run where the handler was entered.
+            unsafe { handler_body(sig, info, uc, 0) };
+        }
+
+        /// What runs on a host's handler's stack: `f` where the handler was entered
+        /// (a no-op unless the body was moved to a pivot).
+        #[inline(always)]
+        fn on_host_stack<R>(f: impl FnOnce() -> R) -> R {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                super::pivot::on_host_stack(f)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                f()
+            }
+        }
+
+        /// Is the body running on a pivot stack?
+        #[inline(always)]
+        fn on_pivot() -> bool {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                super::pivot::on_pivot()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                false
+            }
+        }
+
+        /// Where the host's frames of this fault will be, as a stack address: `here`
+        /// itself, or the original stack's position when the body runs on a pivot
+        /// (nested signals of the host land below it).
+        #[inline(always)]
+        fn host_stack_ref(here: usize) -> usize {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                super::pivot::host_stack_ref(here)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                here
+            }
+        }
+
+        /// The handler proper. `entry_sp` is where the handler was entered when it
+        /// runs on a pivot (an address on the original stack, which is where nested
+        /// signals of a host handler land), else 0 and the body's own frame stands in.
+        #[inline(never)]
+        unsafe extern "C" fn handler_body(
+            sig: libc::c_int,
+            info: *mut libc::siginfo_t,
+            uc: *mut libc::c_void,
+            entry_sp: usize,
+        ) {
             let tid = gettid();
+            // The reference point for telling a nested signal from a fresh one.
+            let ref_sp = if entry_sp != 0 {
+                entry_sp
+            } else {
+                core::ptr::addr_of!(tid) as usize
+            };
             let Some(idx) = SIGNALS.iter().position(|&s| s == sig) else {
                 return;
             };
@@ -5339,7 +6617,7 @@ mod imp {
             if ARMED.load(Ordering::Acquire) == 0 {
                 // Uninstalled while a signal was in flight.
                 if async_sig {
-                    unsafe { pass_through(idx, sig, info, uc) };
+                    on_host_stack(|| unsafe { pass_through(idx, sig, info, uc) });
                 } else {
                     unsafe { die_of(sig, info) };
                 }
@@ -5349,7 +6627,7 @@ mod imp {
                 // Reached through a host's handler after a relaunch deselected it
                 // (we could not hand it back from under that host): not ours to
                 // record, so give it to whoever owned it before us.
-                unsafe { pass_through(idx, sig, info, uc) };
+                on_host_stack(|| unsafe { pass_through(idx, sig, info, uc) });
                 return;
             }
             // The host's handler (called with the signal let through again when it
@@ -5358,7 +6636,7 @@ mod imp {
             // The handler's own frame is the reference point: a live entry's frame is
             // always above it, while one left at the same depth by a host that left
             // by `siglongjmp` is below it, and so excluded by position alone.
-            if async_sig && async_reentered(tid, sig, core::ptr::addr_of!(tid) as usize) {
+            if async_sig && async_reentered(tid, sig, ref_sp) {
                 let prev = unsafe {
                     &*(*PREVIOUS.0.get())
                         .as_ptr()
@@ -5366,16 +6644,16 @@ mod imp {
                         .add(idx)
                 };
                 if prev.sa_sigaction != libc::SIG_DFL && prev.sa_sigaction != libc::SIG_IGN {
-                    unsafe { run_async_host(prev, sig, info, uc) };
+                    on_host_stack(|| unsafe { run_async_host(prev, sig, info, uc) });
                 } else {
-                    unsafe { pass_through(idx, sig, info, uc) };
+                    on_host_stack(|| unsafe { pass_through(idx, sig, info, uc) });
                 }
                 return;
             }
             // A fault while WE are writing the marker: nothing more can be done.
             if WRITER.holds_latch(tid) {
                 if async_sig {
-                    unsafe { pass_through(idx, sig, info, uc) };
+                    on_host_stack(|| unsafe { pass_through(idx, sig, info, uc) });
                 } else {
                     unsafe { die_of(sig, info) };
                 }
@@ -5386,7 +6664,7 @@ mod imp {
             // recovering, whose report is still missing its frames. It ends of
             // SIGABRT right here, as `abort()` would a moment later, so nothing is
             // swallowed.
-            if let Some(slot) = aborting_inside_host(tid, sig) {
+            if let Some(slot) = aborting_inside_host(tid, sig, ref_sp) {
                 unsafe { report_nested(slot, tid, sig, info, uc) };
                 unsafe { die_of(sig, info) };
                 return;
@@ -5428,7 +6706,7 @@ mod imp {
                 return;
             }
             let outcome = if h != libc::SIG_IGN && async_sig {
-                unsafe { call_async_host(prev, tid, sig, info, uc) }
+                on_host_stack(|| unsafe { call_async_host(prev, tid, sig, info, uc) })
             } else if h != libc::SIG_IGN {
                 unsafe { call_host(prev, tid, sig, info, uc, regs, sinks, &t) }
             } else {
@@ -5467,7 +6745,7 @@ mod imp {
                 // Every sink that has a ticket of its own gets its `retract`; the
                 // primary's is `NONE` for a fault that was not first in flight,
                 // which its `retract` ignores.
-                sinks.retract(&t);
+                sinks.retract(tid as u32, &t);
                 sinks.end();
             }
             // Returning means the process lives, or dies of the retried fault (or of
@@ -5514,6 +6792,50 @@ mod imp {
                 assert!(!async_reentered(tid, libc::SIGQUIT, sp), "stale entry");
                 slot.tid.store(0, Ordering::Release);
                 slot.frame.store(0, Ordering::Release);
+            }
+        }
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    mod snapshot_walk_tests {
+        use super::*;
+
+        /// A walk that finds more modules than were reserved for is repeated with
+        /// room for them, and reports the same list as one that had enough.
+        #[test]
+        fn a_short_reserve_is_retried_and_reports_the_same_modules() {
+            let full = snapshot_modules();
+            assert!(!full.is_empty());
+            // A zero reserve overflows whatever the process holds (a static
+            // executable lists only itself).
+            for reserve in [0, full.len() / 2] {
+                let (got, complete) = snapshot_modules_reserving(reserve);
+                assert!(complete, "reserve {reserve}");
+                assert_eq!(got.len(), full.len(), "reserve {reserve}");
+                assert_eq!(got, full, "reserve {reserve}");
+            }
+        }
+
+        /// The callback never grows the storage it was given: a module past it is
+        /// counted, which is what the retry reads.
+        #[test]
+        fn the_callback_never_grows_its_storage() {
+            let mut walk = Walk {
+                out: Vec::new(),
+                seen: 0,
+            };
+            walk_modules(&mut walk);
+            assert_eq!(walk.out.len(), 0);
+            assert_eq!(walk.out.capacity(), 0);
+            assert!(walk.seen > 0);
+        }
+
+        #[test]
+        fn names_are_file_names_cut_like_the_table() {
+            for (_, _, id, name) in snapshot_modules() {
+                assert!(!name.contains('/'));
+                assert!(name.len() <= crate::modules::NAME_MAX);
+                assert!(id.len() <= crate::modules::ID_MAX);
             }
         }
     }

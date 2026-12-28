@@ -149,7 +149,7 @@ struct Entry<'a> {
 }
 
 /// `s` cut to at most `max` bytes at a character boundary.
-fn cut(s: &str, max: usize) -> &[u8] {
+pub(crate) fn cut(s: &str, max: usize) -> &[u8] {
     if s.len() <= max {
         return s.as_bytes();
     }

@@ -459,6 +459,10 @@ impl MonitorSink {
                 link.after_fork_child();
             }
         }
+        // The lifeline write end the host holds is inherited too: this child must
+        // not keep the monitor from seeing the host go.
+        #[cfg(unix)]
+        crate::sys::neuter_lifeline_in_fork_child();
     }
 
     /// The fatal branch (see [`bugsee_native_api::EvidenceSink::commit`]). Async-signal-safe: no

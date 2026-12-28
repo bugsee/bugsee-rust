@@ -8,7 +8,7 @@
 //! keep it alive within a budget, and say goodbye.
 //!
 //! [`MonitorHost::start`] is spawn plus connect. Everything after that is driven by
-//! the host's own periodic thread (the facade's, in a later change): it calls
+//! the host's own periodic thread (the facade's `bugsee-monitor` thread in `bugsee/src/oop.rs`): it calls
 //! [`MonitorHost::heartbeat`] and [`MonitorHost::tick`]. `tick` notices a monitor
 //! that died and restarts it, once immediately and then within
 //! [`RespawnBudget`]; past the budget the sender simply fails and the in-process
@@ -22,6 +22,7 @@
 
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -78,6 +79,12 @@ pub struct MonitorHost {
     /// Held for the whole of a restart, so two threads calling `tick` cannot both
     /// start a monitor.
     respawning: Mutex<()>,
+    /// A monitor that survived a kill is still held: waited for briefly from then
+    /// on, so that a tick does not block its caller for the full wait every time.
+    stuck: AtomicBool,
+    /// [`shutdown`](MonitorHost::shutdown) was called: no restart is begun, and one
+    /// that finishes after it is ended at once.
+    closing: AtomicBool,
     owner_pid: u32,
 }
 
@@ -89,10 +96,25 @@ impl fmt::Debug for MonitorHost {
     }
 }
 
+/// Wait, a little, until nobody holds the session's `monitor.bgslock`.
+fn wait_for_monitor_lock(crash_dir: &std::path::Path) {
+    use bugsee_evidence::lock::{probe, Probe};
+    let lock = crash_dir.join(bugsee_evidence::layout::MONITOR_LOCK_NAME);
+    let end = Instant::now() + Duration::from_secs(2);
+    while probe(&lock) == Probe::Held && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn start_one(
     spawn: &SpawnOptions,
     link_opts: &LinkOptions,
 ) -> Result<(MonitorProcess, Link), StartError> {
+    // A dead monitor's session lock goes with its process, on Windows a moment
+    // later: a monitor that starts before that finds the lock held and refuses to
+    // run, which would waste a restart. Every start waits for it, whichever path
+    // ended the monitor before.
+    wait_for_monitor_lock(&spawn.crash_dir);
     let mut process = spawn_monitor(spawn).map_err(StartError::Spawn)?;
     match Link::open(
         process.session(),
@@ -130,8 +152,27 @@ impl Drop for MonitorHost {
 impl MonitorHost {
     /// Start a monitor and connect to it.
     pub fn start(spawn: SpawnOptions, link_opts: LinkOptions) -> Result<MonitorHost, StartError> {
+        let sink = Self::new_sink(&link_opts);
+        Self::start_with_sink(sink, spawn, link_opts)
+    }
+
+    /// An empty sender sink for [`start_with_sink`](Self::start_with_sink). A
+    /// crash handler may be installed with it first (`BackendConfig::with_sink`),
+    /// so that a monitor that takes a while to start does not leave the process
+    /// without one; until a link is published the sink answers "failed" at once and
+    /// the handler's own evidence stands alone.
+    pub fn new_sink(link_opts: &LinkOptions) -> Arc<MonitorSink> {
+        Arc::new(MonitorSink::new(link_opts.clamped_ack()))
+    }
+
+    /// Start a monitor, connect to it and publish the connection into `sink` (made
+    /// by [`new_sink`](Self::new_sink) with the same `link_opts`).
+    pub fn start_with_sink(
+        sink: Arc<MonitorSink>,
+        spawn: SpawnOptions,
+        link_opts: LinkOptions,
+    ) -> Result<MonitorHost, StartError> {
         let (process, link) = start_one(&spawn, &link_opts)?;
-        let sink = Arc::new(MonitorSink::new(link_opts.clamped_ack()));
         if sink.publish(link).is_err() {
             // Cannot happen with a fresh sink; fail closed if it does.
             let mut process = process;
@@ -148,6 +189,8 @@ impl MonitorHost {
             process: Mutex::new(Some(process)),
             budget: Mutex::new(RespawnBudget::new()),
             respawning: Mutex::new(()),
+            stuck: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
             owner_pid: std::process::id(),
         })
     }
@@ -244,6 +287,9 @@ impl MonitorHost {
         if !self.owner() {
             return Tick::NotOwner;
         }
+        if self.closing.load(Ordering::Acquire) {
+            return Tick::Down;
+        }
         let running = self
             .process
             .lock()
@@ -281,8 +327,25 @@ impl MonitorHost {
             // Wait for it to be gone (it was just killed, so this is brief): it is
             // reaped, no zombie is left, and its endpoint can be removed, which a
             // killed monitor cannot do itself.
-            old.wait_timeout(Duration::from_secs(5));
+            let wait = if self.stuck.load(Ordering::Acquire) {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(5)
+            };
+            if old.wait_timeout(wait).is_none() {
+                self.stuck.store(true, Ordering::Release);
+                // Still there after the kill (uninterruptible I/O): another monitor
+                // now would be a second one on the session, which on a filesystem
+                // without locks nothing else prevents. It is kept, killed again and
+                // waited for on the next tick; no budget is spent.
+                *self.process.lock().unwrap_or_else(|e| e.into_inner()) = Some(old);
+                return Tick::Down;
+            }
+            self.stuck.store(false, Ordering::Release);
             crate::sys::remove_endpoint(old.endpoint());
+        }
+        if self.closing.load(Ordering::Acquire) {
+            return Tick::Down;
         }
         if !self
             .budget
@@ -294,7 +357,9 @@ impl MonitorHost {
         }
         match start_one(&self.spawn, &self.link_opts) {
             Ok((process, link)) => {
-                if self.sink.publish(link).is_err() {
+                // The host began to stop while this one was starting: it was not
+                // told, and must not outlive the stop.
+                if self.closing.load(Ordering::Acquire) || self.sink.publish(link).is_err() {
                     let mut p = process;
                     p.kill();
                     p.wait_timeout(Duration::from_secs(2));
@@ -303,6 +368,22 @@ impl MonitorHost {
                     return Tick::Down;
                 }
                 *self.process.lock().unwrap_or_else(|e| e.into_inner()) = Some(process);
+                // `shutdown` may have looked for a process between the check above
+                // and the store: one of the two sees the other, so none is left.
+                if self.closing.load(Ordering::Acquire) {
+                    let taken = self
+                        .process
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(mut p) = taken {
+                        p.kill();
+                        p.wait_timeout(Duration::from_secs(2));
+                        crate::sys::remove_endpoint(p.endpoint());
+                    }
+                    bugsee_evidence::store::remove_monitor_start(&self.spawn.crash_dir);
+                    return Tick::Down;
+                }
                 Tick::Restarted
             }
             Err(_) => Tick::Down,
@@ -310,11 +391,15 @@ impl MonitorHost {
     }
 
     /// The host is ending normally: say goodbye, then let the monitor finish.
-    /// Returns whether the monitor was told. Does nothing in a fork child.
-    pub fn shutdown(self, grace: Duration) -> bool {
+    /// Returns whether the monitor was told. Does nothing in a fork child. From
+    /// the first call no restart is begun (another thread's `tick` may still be
+    /// finishing one; what it started is ended when it completes), and the call
+    /// may be made while that `tick` runs.
+    pub fn shutdown(&self, grace: Duration) -> bool {
         if !self.owner() {
             return false;
         }
+        self.closing.store(true, Ordering::Release);
         let told = self.sink.current().is_some_and(Link::goodbye);
         if let Some(p) = self
             .process

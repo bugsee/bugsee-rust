@@ -9,12 +9,10 @@
 //! (`platform`, `app`, `hardware`, `sdk`). The shape is shared across SDKs; the
 //! key inventory inside each sub-object is platform-reported.
 //!
-//! Two fields carry the Rust-specific backend contract (DESIGN.md §15):
-//! - `sdk.type` = `"rust"` — the authoritative routing discriminator; the backend
-//!   dispatches on it before `platform.type` (see [`SDK_TYPE`]).
+//! Two fields carry the Rust-specific contract (DESIGN.md §15):
+//! - `sdk.type` = `"rust"` — identifies the SDK (see [`SDK_TYPE`]).
 //! - `platform.type` — OS-typed (`linux`/`windows`/`macos`), unlike the mobile
-//!   SDKs' `ios`/`android`. The backend treats `rust` as an umbrella app type
-//!   with the per-session OS riding here, exactly like the `javascript` type.
+//!   SDKs' `ios`/`android`, so it does not identify the SDK by itself.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -67,9 +65,9 @@ pub struct Platform {
     /// targets the host layer runs the same file-system probes the mobile
     /// SDKs run and supplies the answer through [`HostFacts::jailbreak`].
     ///
-    /// It is emitted rather than skipped because the backend aggregates this
-    /// field arithmetically and an absent value poisons the running total —
-    /// see [`Environment::detect`].
+    /// It is emitted rather than skipped (`detect` always sets it), because the
+    /// mobile SDKs always send it and consumers of the report expect it — see
+    /// [`Environment::detect`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jailbreak: Option<bool>,
 }
@@ -214,12 +212,10 @@ pub struct Hardware {
     pub gpu: Option<Gpu>,
 }
 
-/// The SDK family this recording came from — the **authoritative backend routing
-/// discriminator**, stamped on every recording (mirrors the JS SDK's
-/// `environment.sdk.type == "javascript"`). The backend routes on this *before*
-/// looking at `platform.type`, so a `macos` Rust report is never mistaken for an
-/// Apple/iOS native crash. Must stay in sync with the backend's Rust crash
-/// routing and the backend's `rust` application type.
+/// The SDK family this recording came from, stamped on every recording (mirrors
+/// the JS SDK's `environment.sdk.type == "javascript"`). `platform.type` is the
+/// OS (`macos`, ...) and does not say which SDK produced the report, so this
+/// field does.
 pub const SDK_TYPE: &str = "rust";
 
 /// The platform this build targets, as the backend names platforms:
@@ -239,9 +235,8 @@ pub fn source_platform() -> &'static str {
 /// Rust spells 64-bit ARM `aarch64`, but every symbol file in the pipeline is
 /// parsed by `symbolic`, which (like Apple and the Android NDK) spells it
 /// `arm64`. Reporting the Rust spelling would mean a crash's arch never
-/// string-matched the arch recorded on its own symbols — the backend's
-/// arch normalization only strips ISA suffixes, it does not translate between the
-/// two vocabularies. Everything else already agrees, so it passes through.
+/// string-matched the arch recorded on its own symbols. Everything else
+/// already agrees, so it passes through.
 ///
 /// Used for both `environment.hardware.arch` and `crash.json`'s `source_arch`.
 pub fn source_arch() -> &'static str {
@@ -254,7 +249,7 @@ pub fn source_arch() -> &'static str {
 /// SDK identity and effective configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sdk {
-    /// Always [`SDK_TYPE`]. Never skipped — the backend requires it to route.
+    /// Always [`SDK_TYPE`]. Never skipped: it says which SDK produced the report.
     #[serde(rename = "type")]
     pub sdk_type: String,
     pub version: String,
@@ -536,10 +531,8 @@ impl Environment {
         Environment {
             platform: Platform {
                 os_type,
-                // Not optional in practice. The backend folds this into a
-                // running counter, so an absent value makes the sum NaN and the
-                // whole issue document fails validation — the report is
-                // rejected outright, not merely recorded without the field.
+                // Not optional in practice: the mobile SDKs always send it, and
+                // a report without it was rejected.
                 jailbreak: Some(false),
                 ..Default::default()
             },
@@ -570,12 +563,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sdk_type_is_always_emitted_for_backend_routing() {
+    fn sdk_type_is_always_emitted() {
         let env = Environment::detect("1.2.3");
         let v = serde_json::to_value(&env).unwrap();
         assert_eq!(
             v["sdk"]["type"], "rust",
-            "the backend routes on environment.sdk.type; it must always be present"
+            "environment.sdk.type identifies the SDK; it must always be present"
         );
         assert_eq!(v["sdk"]["version"], "1.2.3");
         // A default-constructed Sdk must also carry the discriminator.
@@ -602,19 +595,15 @@ mod tests {
     }
 
     #[test]
-    fn jailbreak_is_emitted_because_the_backend_sums_it() {
-        // Not a nicety. The backend aggregates this flag into a running
-        // total, and an absent value turns that total into NaN, so the
-        // backend rejects the entire issue document (a number-cast
-        // validation failure) and the crash report is thrown away. Verified
-        // against a live deployment: the same report
-        // is rejected without this field and accepted with it.
+    fn jailbreak_is_always_emitted() {
+        // Not a nicety: a report without this field was rejected on ingest
+        // and accepted with it.
         let env = Environment::detect("1.0.0");
         let v = serde_json::to_value(&env).unwrap();
         assert!(
             v["platform"].get("jailbreak").is_some(),
-            "platform.jailbreak must be PRESENT, not skipped — an absent value \
-             makes the backend's running total NaN and the report is rejected"
+            "platform.jailbreak must be PRESENT, not skipped — a report without \
+             it was rejected"
         );
         assert_eq!(
             v["platform"]["jailbreak"], false,

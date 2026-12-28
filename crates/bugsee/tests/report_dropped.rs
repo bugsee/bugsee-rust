@@ -80,7 +80,7 @@ fn a_rejected_report_notifies_the_host_with_the_server_reason() {
     let transport = Arc::new(RejectingTransport {
         // The shape a real rejection takes; the text is the only account of why
         // the report vanished, so it must survive to the host.
-        message: "server error 99006: Cast to Number failed for value \"NaN\"".to_string(),
+        message: "server error 1: bad \"input\" at field_x".to_string(),
     });
 
     let guard = Bugsee::launch_with(
@@ -109,7 +109,7 @@ fn a_rejected_report_notifies_the_host_with_the_server_reason() {
     match &seen[0] {
         DropReason::Rejected(detail) => {
             assert!(
-                detail.contains("99006"),
+                detail.contains("bad \"input\""),
                 "the server's reason must reach the host: {detail}"
             );
         }

@@ -47,9 +47,11 @@ panic = ["dep:bugsee-panic"]
 # Native fatal-crash handler (POSIX signal / Windows SEH) + next-launch recovery.
 native = ["dep:bugsee-native"]
 # Out-of-process crash monitor (a companion process that outlives the host). Off by
-# default; selecting it at runtime is a later piece. Targets that cannot run it
-# (Android, iOS) compile it as an unsupported stub.
-out-of-process = ["dep:bugsee-monitor"]
+# default. With it on, `LaunchOptions::monitor_mode` defaults to `Auto` (use the
+# monitor where supported, fall back to the in-process handler otherwise), and the
+# monitor is a secondary evidence sink of the native handler, so it needs `native`.
+# Targets that cannot run it (Android, iOS) compile it as an unsupported stub.
+out-of-process = ["native", "dep:bugsee-monitor"]
 # System/process telemetry sampling (traces.system) via sysinfo.
 telemetry = ["dep:sysinfo"]
 

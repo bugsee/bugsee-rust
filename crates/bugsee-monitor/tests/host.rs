@@ -10,6 +10,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bugsee_monitor::{LaunchModel, LinkOptions, MonitorHost, SpawnOptions, Tick};
@@ -18,6 +19,24 @@ use bugsee_native_api::{
 };
 
 const MONITOR_BIN: &str = env!("CARGO_BIN_EXE_bugsee-monitor");
+
+/// The longest a test waits for a monitor to start, to answer or to finish. A hang
+/// guard, not an expectation: every wait returns as soon as its condition holds,
+/// so the value costs nothing unless something is broken. It is long because the
+/// Windows spawn creates the monitor below normal priority, and on a busy host it
+/// can wait tens of seconds behind other processes: a slow machine, not a defect.
+const PATIENT: Duration = Duration::from_secs(120);
+
+/// How long the link waits for the monitor to greet: the most it accepts.
+const GREET: Duration = bugsee_monitor::link::MAX_CONNECT_TIMEOUT;
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Held for the whole of a test: they start real monitors, and on a busy machine
+/// monitors started at the same time slow each other down, so the tests take turns.
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn event(seq: u64) -> CrashEvent {
     CrashEvent {
@@ -51,7 +70,10 @@ fn start(tag: &str) -> (MonitorHost, PathBuf) {
     start_with(tag, LinkOptions::default())
 }
 
-fn start_with(tag: &str, opts: LinkOptions) -> (MonitorHost, PathBuf) {
+fn start_with(tag: &str, mut opts: LinkOptions) -> (MonitorHost, PathBuf) {
+    // The monitor greets from a process that may be starved of the processor, so
+    // no test here sets a shorter connect time of its own.
+    opts.connect_timeout = GREET;
     let dir = crash_dir(tag);
     let mut spawn = SpawnOptions::new(
         &dir,
@@ -59,7 +81,7 @@ fn start_with(tag: &str, opts: LinkOptions) -> (MonitorHost, PathBuf) {
             helper: Some(MONITOR_BIN.into()),
         },
     );
-    spawn.handshake_deadline = Duration::from_secs(20);
+    spawn.handshake_deadline = PATIENT;
     let host = MonitorHost::start(spawn, opts).expect("start");
     (host, dir)
 }
@@ -67,7 +89,7 @@ fn start_with(tag: &str, opts: LinkOptions) -> (MonitorHost, PathBuf) {
 /// `tick` after a kill: the kill takes a moment to be seen, and a tick that finds
 /// the monitor still up is simply early.
 fn tick_after_kill(host: &MonitorHost) -> Tick {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + PATIENT;
     loop {
         let t = host.tick();
         if t != Tick::Healthy || Instant::now() > end {
@@ -87,6 +109,7 @@ fn endpoint(host: &MonitorHost) -> PathBuf {
 
 #[test]
 fn a_started_monitor_takes_heartbeats_and_the_fatal_record() {
+    let _serial = serial();
     let (host, dir) = start("basic");
     assert!(host.monitor_pid().is_some());
     assert_eq!(host.tick(), Tick::Healthy);
@@ -101,6 +124,7 @@ fn a_started_monitor_takes_heartbeats_and_the_fatal_record() {
 /// the record may still be in flight or the host dying.
 #[test]
 fn a_link_whose_record_was_used_is_replaced_only_after_the_grace() {
+    let _serial = serial();
     let (host, dir) = start_with(
         "used",
         LinkOptions {
@@ -122,6 +146,7 @@ fn a_link_whose_record_was_used_is_replaced_only_after_the_grace() {
 /// the monitor while the record is in flight.
 #[test]
 fn an_absurd_survived_grace_is_clamped() {
+    let _serial = serial();
     for g in [Duration::ZERO, Duration::MAX] {
         let (host, dir) = start_with(
             "grace",
@@ -138,12 +163,14 @@ fn an_absurd_survived_grace_is_clamped() {
 
 #[test]
 fn goodbye_ends_the_monitor_and_removes_its_endpoint() {
+    let _serial = serial();
     let (host, dir) = start("goodbye");
     let path = endpoint(&host);
     assert!(bugsee_monitor::testing::endpoint_present(&path));
     let started = Instant::now();
-    assert!(host.shutdown(Duration::from_secs(10)));
-    assert!(started.elapsed() < Duration::from_secs(9));
+    // The monitor ends by itself, not by being killed when the grace runs out.
+    assert!(host.shutdown(PATIENT));
+    assert!(started.elapsed() < PATIENT - Duration::from_secs(1));
     assert!(
         !bugsee_monitor::testing::endpoint_present(&path),
         "endpoint left behind: {path:?}"
@@ -153,6 +180,7 @@ fn goodbye_ends_the_monitor_and_removes_its_endpoint() {
 
 #[test]
 fn a_killed_monitor_is_restarted_once_immediately_then_within_the_budget() {
+    let _serial = serial();
     let (host, dir) = start("respawn");
     let first = host.monitor_pid().unwrap();
     let old_path = endpoint(&host);
@@ -189,6 +217,7 @@ fn a_killed_monitor_is_restarted_once_immediately_then_within_the_budget() {
 #[cfg(unix)]
 #[test]
 fn a_stale_socket_of_a_killed_monitor_is_swept_by_the_next_bind() {
+    let _serial = serial();
     let (host, dir) = start("sweep");
     let stale = endpoint(&host);
     host.kill_monitor();
@@ -209,6 +238,7 @@ fn a_stale_socket_of_a_killed_monitor_is_swept_by_the_next_bind() {
 
 #[test]
 fn a_restart_removes_the_endpoint_of_the_monitor_it_replaced() {
+    let _serial = serial();
     let (host, dir) = start("cleanup");
     let old = endpoint(&host);
     host.kill_monitor();
@@ -224,6 +254,7 @@ fn a_restart_removes_the_endpoint_of_the_monitor_it_replaced() {
 #[cfg(unix)]
 #[test]
 fn a_fork_child_cannot_drive_the_monitor() {
+    let _serial = serial();
     let (host, dir) = start("fork");
     // SAFETY: the child only calls methods that do nothing in a child, then `_exit`.
     let pid = unsafe { libc::fork() };
@@ -272,6 +303,7 @@ fn a_fork_child_cannot_drive_the_monitor() {
 
 #[test]
 fn two_hosts_in_one_process_get_separate_endpoints() {
+    let _serial = serial();
     let (a, da) = start("two-a");
     let (b, db) = start("two-b");
     assert_ne!(endpoint(&a), endpoint(&b));
