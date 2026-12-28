@@ -846,7 +846,7 @@ mod tests {
         }
         // Customer-defined errors (an uncaught C++ or .NET exception) and the
         // breakpoint exception are exceptions too; a small negative exit code is not.
-        for code in ["3801079651", "3765269330", "2147483651"] {
+        for code in ["3765269347", "3762504530", "2147483651"] {
             // 0xE06D7363, 0xE0434352, 0x80000003
             assert_eq!(
                 parse_exit(&format!("exit_code={code}\n")).class_for(true),
