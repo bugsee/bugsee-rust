@@ -3163,7 +3163,7 @@ fn uploader_loop(
                     drain_memory(
                         &shared,
                         backoff_base,
-                        true,
+                        Pace::Last,
                         false,
                         Some(Instant::now() + Duration::from_millis(1500)),
                         // `stopping` is set by now; this IS the stop-time drain.
@@ -3217,6 +3217,11 @@ fn pending_reports(shared: &Shared, dir: &Path) -> Vec<queue::QueuedReport> {
     all
 }
 
+/// Whether `report` still awaits delivery, as in [`pending_reports`].
+fn is_pending(shared: &Shared, report: &queue::QueuedReport) -> bool {
+    report.bundle.exists() && !shared.delivered_stuck.lock().contains(&report.bundle)
+}
+
 /// Stop polling the legacy directory once recovery has run (it runs once per
 /// launch, so nothing new can appear) and its queue is empty.
 fn retire_legacy(shared: &Shared, legacy: &mut Vec<PathBuf>, ready: &AtomicBool) {
@@ -3255,7 +3260,8 @@ fn drain(
 ) -> bool {
     // Not `honor_stop`: the scheduled pass behaves as before #8, and the
     // stop-time drain relies on it having had its one attempt.
-    let attempted = drain_memory(shared, backoff_base, force, true, None, false);
+    let pace = if force { Pace::Flush } else { Pace::Scheduled };
+    let attempted = drain_memory(shared, backoff_base, pace, true, None, false);
     match data_dir {
         Some(dir) => drain_disk(shared, dir, backoff_base, force, uploads) | attempted,
         None => attempted,
@@ -3274,17 +3280,27 @@ fn drain_disk(
     let mut attempted = false;
     let mut in_progress = InProgress::default();
     for report in pending_reports(shared, data_dir) {
+        // A stop does not wait for a slow pass: what is queued stays queued.
+        if shared.stopping.load(Ordering::SeqCst) {
+            break;
+        }
         let delivery = Delivery {
             shared,
             data_dir,
             backoff_base,
             report: &report,
             now,
+            force,
             // Scheduled/startup attempts are backoff-paced, so they count toward the
             // durable retry cap.
             count_failure: true,
         };
-        let Turn::Send(claim) = delivery.claim(uploads, &mut in_progress) else {
+        let mut turn = delivery.claim(uploads, &mut in_progress);
+        if matches!(turn, Turn::Failed | Turn::Refused) {
+            // It may be due again already.
+            turn = delivery.claim(uploads, &mut in_progress);
+        }
+        let Turn::Send(claim) = turn else {
             continue;
         };
         let Ok((request_json, retry, next_attempt)) = queue::load(&report) else {
@@ -3303,9 +3319,13 @@ fn drain_disk(
 enum Turn {
     /// The report is to be sent now.
     Send(Option<crate::claim::Claim>),
-    /// Nothing to send: somebody else has it, or its upload is over.
+    /// Nothing to send: it is being uploaded, or it is done with.
     Over,
-    /// The same, and the storage refused the link of that upload.
+    /// Nothing to send: another process has it.
+    Taken,
+    /// Its upload has failed, and the report is still there.
+    Failed,
+    /// The same, because the storage refused the link.
     Refused,
 }
 
@@ -3324,6 +3344,8 @@ struct Delivery<'a> {
     backoff_base: Duration,
     report: &'a queue::QueuedReport,
     now: i64,
+    /// The backoff does not matter.
+    force: bool,
     /// Whether a transient failure advances the durable retry counter toward the
     /// [`UPLOAD_RETRY_CAP`] abandon-and-delete threshold. `true` on the backoff-paced
     /// drain path (each attempt is a real, spaced try) and `false` on a forced flush,
@@ -3341,32 +3363,37 @@ impl Delivery<'_> {
     fn claim(&self, uploads: &mut Uploads, in_progress: &mut InProgress) -> Turn {
         match uploads.next(self.report, &*self.shared.transport, in_progress) {
             Next::Send(claim) => return Turn::Send(claim),
-            // `Taken`: another process sharing the queue may be delivering this one.
-            Next::Wait | Next::Taken => {}
+            Next::Wait => {}
+            Next::Taken => return Turn::Taken,
             Next::Settle(_claim, outcome) => {
+                let new_link = queue::uploads_to_new_link(self.report);
                 // One that arrived keeps the mark until its files go: without the mark, the
                 // next launch would send it again and not even ask.
                 if outcome.is_err() {
                     queue::clear_uploading(self.report);
                 }
-                let refused = matches!(outcome, Err(TransportError::LinkExpired));
                 let mut link = queue::link(self.report);
-                if !matches!(outcome, Ok(()) | Err(TransportError::Transient(_))) {
-                    link.endpoint = None;
-                }
+                let outcome = link.judge(outcome);
+                let refused = matches!(outcome, Err(TransportError::LinkExpired));
                 let request_json = queue::load(self.report).map(|(request_json, ..)| request_json);
                 let retry = queue::retry_count(self.report);
                 // A flush does not wait for the backoff, and its uploads fail after it: such
                 // a failure is settled by a scheduled pass, but must not be counted either.
                 let settled = Delivery {
                     count_failure: self.count_failure
-                        && self.now >= queue::next_attempt(self.report),
+                        && (self.force || self.now >= queue::next_attempt(self.report)),
                     ..*self
                 };
                 settled.settle(outcome, link, &request_json.unwrap_or_default(), retry);
-                if refused {
-                    return Turn::Refused;
+                if !is_pending(self.shared, self.report) {
+                    return Turn::Over;
                 }
+                if refused && !new_link && self.count_failure {
+                    // An old link has expired: the next one need not wait.
+                    let retry = queue::retry_count(self.report);
+                    queue::set_meta(self.report, retry, self.now);
+                }
+                return if refused { Turn::Refused } else { Turn::Failed };
             }
         }
         Turn::Over
@@ -3385,7 +3412,8 @@ impl Delivery<'_> {
         let (shared, report) = (self.shared, self.report);
         let name = queue::bundle_name(report);
         let mut link = queue::link(report);
-        let kept_link = link.endpoint.is_some();
+        // A kept link has the first upload.
+        let kept_link = usize::from(link.endpoint.is_some());
         let mut puts = 0;
         let result = transport::deliver(
             &*shared.transport,
@@ -3400,17 +3428,17 @@ impl Delivery<'_> {
             &mut |link| {
                 puts += 1;
                 queue::set_link(report, link);
-                queue::set_uploading(report);
+                queue::set_uploading(report, puts > kept_link, false);
                 // Whatever is there is about an earlier upload of this bundle.
                 crate::uploads::forget(&name);
             },
         );
         let sent = Sent {
             pause: flush_pause(&result, puts > 0, retry, self.backoff_base),
-            // A kept link has the first upload.
-            new_link: puts > usize::from(kept_link),
+            new_link: puts > kept_link,
         };
         if let Ok(Upload::Started) = result {
+            queue::set_uploading(report, sent.new_link, true);
             uploads.started(report, claim);
             return sent;
         }
@@ -3496,6 +3524,17 @@ fn notify_dropped(shared: &Shared, reason: DropReason) {
     }
 }
 
+/// Which reports in memory [`drain_memory`] tries.
+#[derive(Clone, Copy)]
+enum Pace {
+    /// Those whose backoff is over.
+    Scheduled,
+    /// All, but one that has just failed gets a pause, see [`FLUSH_PAUSE`].
+    Flush,
+    /// All: they are gone after this.
+    Last,
+}
+
 /// Attempt delivery of the in-memory backlog. Mirrors [`Delivery`]: a
 /// transient failure keeps the report (counting toward the retry cap only on the
 /// backoff-paced path), anything terminal drops it and tells the host.
@@ -3508,7 +3547,7 @@ fn notify_dropped(shared: &Shared, reason: DropReason) {
 fn drain_memory(
     shared: &Shared,
     backoff_base: Duration,
-    force: bool,
+    pace: Pace,
     count_failure: bool,
     deadline: Option<Instant>,
     honor_stop: bool,
@@ -3534,10 +3573,10 @@ fn drain_memory(
             .find(|m| {
                 !tried.contains(&m.id)
                     && now
-                        >= if force {
-                            m.paused_until_ms
-                        } else {
-                            m.next_attempt_ms
+                        >= match pace {
+                            Pace::Scheduled => m.next_attempt_ms,
+                            Pace::Flush => m.paused_until_ms,
+                            Pace::Last => i64::MIN,
                         }
             })
             .map(|m| (m.id, m.report.clone(), m.link.clone()));
@@ -3685,7 +3724,7 @@ fn drain_until_empty(
         drain_memory(
             shared,
             backoff_base,
-            true,
+            Pace::Flush,
             false,
             Some(start + deadline),
             true,
@@ -3696,6 +3735,8 @@ fn drain_until_empty(
         if shared.stopping.load(Ordering::SeqCst) {
             return false;
         }
+        // Reports of other processes whose uploads go on by themselves.
+        let mut elsewhere: HashSet<PathBuf> = HashSet::new();
         'dirs: for &data_dir in dirs {
             let mut in_progress = InProgress::default();
             for report in pending_reports(shared, data_dir) {
@@ -3705,13 +3746,19 @@ fn drain_until_empty(
                     backoff_base,
                     report: &report,
                     now,
+                    force: true,
                     count_failure: false,
                 };
-                // One that a peer delivers, or that is being uploaded without us, is
-                // waited out by the loop.
+                // One that a peer delivers is waited out by the loop.
                 let claim = match delivery.claim(uploads, &mut in_progress) {
                     Turn::Send(claim) => claim,
-                    Turn::Over => continue,
+                    Turn::Over | Turn::Failed => continue,
+                    Turn::Taken => {
+                        if queue::is_upload_started(&report) {
+                            elsewhere.insert(report.bundle.clone());
+                        }
+                        continue;
+                    }
                     Turn::Refused => {
                         if new_links.contains(&report.bundle) {
                             let pause = refused_pause(queue::retry_count(&report), backoff_base);
@@ -3743,7 +3790,9 @@ fn drain_until_empty(
         // What goes on without this process needs no waiting for.
         let disk_empty = dirs.iter().all(|d| {
             let pending = pending_reports(shared, d);
-            pending.iter().all(|report| uploads.has(report))
+            pending
+                .iter()
+                .all(|report| uploads.has(report) || elsewhere.contains(&report.bundle))
         });
         if disk_empty && shared.mem_queue.lock().is_empty() {
             return true;

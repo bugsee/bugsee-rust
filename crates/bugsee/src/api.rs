@@ -1266,7 +1266,8 @@ impl Bugsee {
 
     /// Tell how an upload went that an [`HttpClient`] answered with
     /// [`Started`](crate::transport::FileUpload::Started). `name` is the file's name;
-    /// `answer` is the HTTP status, or why there was none.
+    /// `answer` is the HTTP status, or why there was none. Say it once for each upload that
+    /// was started: a second outcome would be taken for that of the report's next upload.
     ///
     /// From any thread and at any time: what comes before a launch or after a stop is
     /// kept for the next launch in this process. Does not block.

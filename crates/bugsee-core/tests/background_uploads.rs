@@ -621,3 +621,179 @@ fn a_flush_without_a_disk_tries_again_after_a_moment_too() {
     assert!((2..=5).contains(&puts), "{puts}");
     assert_eq!(host.count("create"), 1);
 }
+
+#[test]
+fn uploads_that_get_lost_every_time_use_up_the_attempts() {
+    let (dir, system) = (TempDir::new(), Arc::new(System::default()));
+    *system.in_progress.lock().unwrap() = Some(Vec::new());
+    drop(report(&dir, &system));
+    let mut launches = 0;
+    while !dir.is_empty() {
+        launches += 1;
+        assert!(launches <= 60, "{}", queue::retry_count(&dir.queued()));
+        let config = RecorderConfig::new(&dir.0, "TOKEN");
+        let recorder = Recorder::launch(config, system.clone()).unwrap();
+        assert!(recorder.flush(Duration::from_secs(5)));
+    }
+    let puts = system.calls().iter().filter(|c| *c == "put first").count();
+    assert_eq!(puts, 60);
+}
+
+#[test]
+fn a_flush_does_not_wait_for_an_upload_of_another_process() {
+    let (dir, system) = (TempDir::new(), Arc::new(System::default()));
+    let _first = report(&dir, &system);
+    let second = launch(&dir, &system);
+    let start = Instant::now();
+    assert!(second.flush(Duration::from_secs(5)));
+    assert!(start.elapsed() < Duration::from_secs(3));
+    system.wait_for(&["create", "put first"]);
+}
+
+#[test]
+fn a_new_link_is_asked_for_after_two_doubtful_answers() {
+    let doubtful = || Err(TransportError::LinkDoubtful("http 400".into()));
+    let expected = [
+        "create",
+        "put first",
+        "put first",
+        "renew issue recording",
+        "put second",
+    ];
+
+    let (dir, transport) = (TempDir::new(), Arc::new(Waits::default()));
+    *transport.outcomes.lock().unwrap() = vec![doubtful(), doubtful(), Ok(())];
+    let mut config = RecorderConfig::new(&dir.0, "TOKEN");
+    config.upload_backoff_base = Duration::ZERO;
+    let recorder = Recorder::launch(config, transport.clone()).unwrap();
+    recorder.report(manual_upload_meta(), None);
+    assert!(recorder.flush(Duration::from_secs(10)));
+    assert_eq!(*transport.calls.lock().unwrap(), expected);
+
+    // The same when the outcomes come later, and one of another kind in between starts
+    // the count again.
+    let (dir, system) = (TempDir::new(), Arc::new(System::default()));
+    let recorder = report(&dir, &system);
+    let name = queue::bundle_name(&dir.queued());
+    finish(&recorder, &name, doubtful());
+    system.wait_for(&expected[..3]);
+    let reset = Err(TransportError::Transient("reset".into()));
+    finish(&recorder, &name, reset);
+    let mut calls = expected[..3].to_vec();
+    calls.push("put first");
+    system.wait_for(&calls);
+    finish(&recorder, &name, doubtful());
+    calls.push("put first");
+    system.wait_for(&calls);
+    finish(&recorder, &name, doubtful());
+    calls.extend(&expected[3..]);
+    system.wait_for(&calls);
+}
+
+#[test]
+fn an_old_link_is_renewed_without_the_backoff_and_a_new_one_is_not() {
+    let (dir, system) = (TempDir::new(), Arc::new(System::default()));
+    drop(report(&dir, &system));
+    let name = queue::bundle_name(&dir.queued());
+
+    // The upload of the first launch had a new link; that of the second has the kept one.
+    let launch = || {
+        let config = RecorderConfig::new(&dir.0, "TOKEN");
+        Recorder::launch(config, system.clone()).unwrap()
+    };
+    uploads::finished(&name, Err(TransportError::Transient("reset".into())));
+    let recorder = launch();
+    system.wait_for(&["create", "put first", "put first"]);
+
+    // No flush here: that would not wait for the backoff in any case.
+    let refuse = || {
+        uploads::finished(&name, Err(TransportError::LinkExpired));
+        recorder.handle().wake_uploader();
+    };
+    refuse();
+    let renewed = [
+        "create",
+        "put first",
+        "put first",
+        "renew issue recording",
+        "put second",
+    ];
+    system.wait_for(&renewed);
+    refuse();
+    wait(
+        || !queue::is_uploading(&dir.queued()),
+        || "the refusal is not settled".into(),
+    );
+    system.wait_for(&renewed);
+}
+
+/// Takes its time to say that there is no network.
+#[derive(Default)]
+struct Slow(Mutex<usize>);
+
+impl Transport for Slow {
+    fn register_session(&self, _: &str, _: &[u8]) -> Result<String, TransportError> {
+        Ok("token".into())
+    }
+    fn create_issue(&self, _: &str, _: Option<&str>, _: &[u8]) -> Result<String, TransportError> {
+        Ok("link".into())
+    }
+    fn upload_bundle(&self, _: &str, _: &[u8]) -> Result<(), TransportError> {
+        *self.0.lock().unwrap() += 1;
+        std::thread::sleep(Duration::from_millis(2500));
+        Err(TransportError::Transient("offline".into()))
+    }
+}
+
+#[test]
+fn a_pass_does_not_go_on_after_a_stop() {
+    let dir = TempDir::new();
+    for _ in 0..3 {
+        drop(report_one_more(&dir));
+    }
+    let slow = Arc::new(Slow::default());
+    let recorder = Recorder::launch(RecorderConfig::new(&dir.0, "TOKEN"), slow.clone()).unwrap();
+    wait(|| *slow.0.lock().unwrap() == 1, || "no attempt".into());
+    // It gives up waiting for the call.
+    drop(recorder);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(*slow.0.lock().unwrap(), 1);
+    assert_eq!(queue::list_pending(&dir.0).len(), 3);
+}
+
+/// A launch that leaves one more report in the queue.
+fn report_one_more(dir: &TempDir) -> Recorder {
+    let before = queue::list_pending(&dir.0).len();
+    let host = Odd::new(Way::Busy, true);
+    let recorder = Recorder::launch(RecorderConfig::new(&dir.0, "TOKEN"), host).unwrap();
+    recorder.report(manual_upload_meta(), None);
+    wait(
+        || queue::list_pending(&dir.0).len() > before,
+        || "no report".into(),
+    );
+    recorder
+}
+
+#[test]
+fn a_report_in_memory_gets_a_last_attempt_at_stop() {
+    let (dir, host) = (TempDir::new(), Odd::new(Way::Busy, true));
+    let mut config = RecorderConfig::new(&dir.0, "TOKEN");
+    config.memory_only = Some("test".into());
+    let recorder = Recorder::launch(config, host.clone()).unwrap();
+    recorder.report(manual_upload_meta(), None);
+    wait(|| host.count("put") == 1, || "no attempt".into());
+    drop(recorder);
+    assert_eq!(host.count("put"), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_owner_can_read_the_upload_url() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, system) = (TempDir::new(), Arc::new(System::default()));
+    let _recorder = report(&dir, &system);
+    let mut path = dir.queued().bundle.into_os_string();
+    path.push(".endpoint");
+    let mode = std::fs::metadata(path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}

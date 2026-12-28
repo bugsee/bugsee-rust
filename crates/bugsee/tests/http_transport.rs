@@ -450,10 +450,10 @@ fn a_bundle_goes_from_the_disk_and_the_answer_decides_about_the_link() {
     for (status, expected) in [
         ("200 OK", "Ok(Done)"),
         ("403 Forbidden", "Err(LinkExpired)"),
-        // The storage's word for a connection that was too slow, among others.
+        // Said for a connection that was too slow, and by some for an expired URL.
         (
             "400 Bad Request",
-            "Err(Transient(\"http 400 from the storage\"))",
+            "Err(LinkDoubtful(\"http 400 from the storage\"))",
         ),
         (
             "503 Slow Down",
@@ -490,6 +490,44 @@ fn a_bundle_goes_from_the_disk_and_the_answer_decides_about_the_link() {
         HttpTransport::new(None).upload_file("http://127.0.0.1:1", &file),
         Err(TransportError::Transient(_))
     ));
+}
+
+/// A client that gives this status for every upload.
+struct Answers(u16);
+
+impl bugsee::transport::HttpClient for Answers {
+    fn send(
+        &self,
+        _: bugsee::transport::HttpRequest,
+    ) -> Result<bugsee::transport::HttpResponse, String> {
+        unreachable!("only the upload is tested")
+    }
+    fn upload_file(
+        &self,
+        _: &str,
+        _: &std::path::Path,
+    ) -> Result<bugsee::transport::FileUpload, String> {
+        let status = self.0;
+        Ok(bugsee::transport::FileUpload::Done(
+            bugsee::transport::HttpResponse {
+                status,
+                body: Vec::new(),
+            },
+        ))
+    }
+}
+
+#[test]
+fn a_redirect_that_was_not_followed_does_not_store_the_bundle() {
+    for status in [301, 302, 304, 307, 308] {
+        let client = std::sync::Arc::new(Answers(status));
+        let result = HttpTransport::with_client(None, client)
+            .upload_file("http://e/put", std::path::Path::new("x.zip"));
+        assert!(
+            matches!(result, Err(TransportError::Transient(_))),
+            "{status}: {result:?}"
+        );
+    }
 }
 
 #[test]

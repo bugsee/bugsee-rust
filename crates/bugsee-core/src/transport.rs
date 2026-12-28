@@ -25,6 +25,10 @@ pub enum TransportError {
     /// The storage refused the upload URL (it has expired). The issue is fine and
     /// needs a new one.
     LinkExpired,
+    /// The storage's answer may mean that the upload URL has expired, or a trouble that
+    /// passes (400 is used for both). The same URL is tried once more, then a new one
+    /// is asked for.
+    LinkDoubtful(String),
     /// The issue to renew an upload URL for is not on the server any more.
     IssueGone,
     /// A transient failure worth retrying (network / 5xx / 429).
@@ -138,10 +142,34 @@ pub struct IssueLink {
     pub endpoint: Option<String>,
     pub issue_id: Option<String>,
     pub recording_id: Option<String>,
+    /// The last upload to `endpoint` ended with [`TransportError::LinkDoubtful`].
+    pub doubtful: bool,
 }
 
 impl IssueLink {
+    /// Take in how an upload to `endpoint` went, and say what it means for the report.
+    pub(crate) fn judge<T>(
+        &mut self,
+        result: Result<T, TransportError>,
+    ) -> Result<T, TransportError> {
+        let doubted = std::mem::take(&mut self.doubtful);
+        let result = match result {
+            Err(TransportError::LinkDoubtful(_)) if doubted => Err(TransportError::LinkExpired),
+            Err(TransportError::LinkDoubtful(detail)) => {
+                self.doubtful = true;
+                Err(TransportError::Transient(detail))
+            }
+            result => result,
+        };
+        // Only a URL that may still work is worth keeping.
+        if !matches!(result, Ok(_) | Err(TransportError::Transient(_))) {
+            self.endpoint = None;
+        }
+        result
+    }
+
     fn adopt(&mut self, issue: CreatedIssue) {
+        self.doubtful = false;
         self.endpoint = Some(issue.endpoint);
         // A renewal may leave the ids out: the ones we have are still right.
         self.issue_id = issue.id.or(self.issue_id.take());
@@ -177,11 +205,7 @@ pub fn deliver(
                 .map(|()| Upload::Done),
             Bundle::File(path) => transport.upload_file(endpoint, path),
         };
-        // Only a URL that may still work is worth keeping.
-        if matches!(result, Err(ref e) if !matches!(e, TransportError::Transient(_))) {
-            link.endpoint = None;
-        }
-        result
+        link.judge(result)
     };
 
     if let Some(endpoint) = link.endpoint.clone() {

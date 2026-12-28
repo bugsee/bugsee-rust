@@ -20,6 +20,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crate::claim::Claim;
@@ -44,12 +45,20 @@ const MAX_FINISHED: usize = 128;
 /// It is kept in memory only. If this process ends before the uploader has collected it,
 /// or another one holds the report, the upload looks lost and is started again.
 ///
+/// Say it once for each upload: outcomes go by the name only, so a second one would be taken
+/// for that of the report's next upload.
+///
 /// The running recorder finds out by itself within a few seconds; see
 /// [`RecorderHandle::wake_uploader`](crate::RecorderHandle::wake_uploader).
 pub fn finished(name: &str, outcome: Outcome) {
     let mut finished = FINISHED.lock();
     if finished.len() >= MAX_FINISHED {
         finished.pop_front();
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        crate::util::warn_once(
+            &WARNED,
+            "bugsee: too many upload outcomes before a launch; the oldest are dropped",
+        );
     }
     finished.push_back((name.to_string(), outcome));
 }
@@ -135,6 +144,10 @@ impl Uploads {
         transport: &dyn Transport,
         in_progress: &mut InProgress,
     ) -> Next {
+        // A dying process starts nothing, not even with a claim it already has.
+        if crate::crash_flush::is_dying() {
+            return Next::Wait;
+        }
         let name = queue::bundle_name(report);
         let (claim, uploading) = match self.waiting.get(&report.bundle) {
             Some(w) if Instant::now() < w.ask_at && !is_finished(&name) => return Next::Wait,
@@ -170,9 +183,11 @@ impl Uploads {
         match in_progress.0.as_ref().and_then(Option::as_ref) {
             None => self.wait(report, claim, ASK_AGAIN_UNKNOWN),
             Some(names) if names.contains(&name) => self.wait(report, claim, ASK_AGAIN),
+            // An attempt like any other, or a host that loses every upload would be
+            // given the bundle for ever.
             Some(_) => {
-                queue::clear_uploading(report);
-                return Next::Send(claim);
+                let lost = TransportError::Transient("the upload was lost".into());
+                return Next::Settle(claim, Err(lost));
             }
         }
         Next::Wait

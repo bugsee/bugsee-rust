@@ -50,12 +50,17 @@ pub enum FileUpload {
 ///
 /// Called on a thread of the SDK that does nothing else: it may take its time, but has to
 /// come back, so it needs time limits of its own. One call at a time per launch; after a
-/// relaunch a call of the launch before may still be going on.
+/// relaunch a call of the launch before may still be going on. A forked child that uses the
+/// SDK gets the same client.
+///
+/// It sees everything the SDK sends, tokens and upload URLs included: keep certificate
+/// checks on, and do not log requests.
 pub trait HttpClient: Send + Sync {
     fn send(&self, request: HttpRequest) -> Result<HttpResponse, String>;
 
     /// PUT `file` to `url` from the disk. The file stays there until the outcome is
-    /// known. Its name is unique and names the upload.
+    /// known. Its name is unique and names the upload. Follow redirects: any other
+    /// answer than 2xx means that the storage does not have the file.
     fn upload_file(&self, url: &str, file: &Path) -> Result<FileUpload, String>;
 
     /// The names of the uploads that were [`Started`](FileUpload::Started), by this
@@ -224,15 +229,18 @@ fn check_status(response: &HttpResponse, renewing: bool) -> Result<(), Transport
     })
 }
 
-/// What the storage's answer to a PUT means. What may pass is tried again, with the same
-/// URL: 400 is among that, the storage's word for a connection that was too slow. The
-/// other refusals (too large, no such place) would be the same every time.
+/// What the storage's answer to a PUT means. Only 2xx says that it has the bundle: a
+/// redirect that the client did not follow does not. What may pass is tried again with the
+/// same URL. 400 is said for a connection that was too slow, but by some storages for an
+/// expired URL as well. The other refusals (too large, no such place) would be the same
+/// every time.
 pub(crate) fn upload_outcome(status: u16) -> Result<(), TransportError> {
     let detail = format!("http {status} from the storage");
     match status {
-        200..=399 => Ok(()),
+        200..=299 => Ok(()),
+        400 => Err(TransportError::LinkDoubtful(detail)),
         401 | 403 => Err(TransportError::LinkExpired),
-        400 | 408 | 429 => Err(TransportError::Transient(detail)),
+        408 | 429 => Err(TransportError::Transient(detail)),
         402..=499 | 501 => Err(TransportError::Permanent(detail)),
         _ => Err(TransportError::Transient(detail)),
     }

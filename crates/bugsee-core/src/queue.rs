@@ -304,18 +304,31 @@ pub fn link(report: &QueuedReport) -> IssueLink {
         endpoint: text(&read(report.endpoint_path())),
         issue_id: ids.next().and_then(text),
         recording_id: ids.next().and_then(text),
+        doubtful: ids.next().is_some(),
     }
 }
 
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(path)?, text.as_bytes())
+}
+
 /// Keep `link` for the next attempt. `.endpoint` is the bare URL, or absent, as SDK
-/// versions without `.issue` expect it; `.issue` has the two ids, a line each.
+/// versions without `.issue` expect it; `.issue` has the two ids, a line each, and a third
+/// line if the URL is doubtful. Whoever has the URL can use it, so only the owner may read it.
 pub fn set_link(report: &QueuedReport, link: &IssueLink) {
     let line = |s: &Option<String>| s.clone().unwrap_or_default();
-    let ids = [&link.issue_id, &link.recording_id].map(line).join("\n");
+    let mut ids = [&link.issue_id, &link.recording_id].map(line).join("\n");
+    if link.doubtful {
+        ids.push_str("\ndoubtful");
+    }
     let keep = |path: PathBuf, text: &str| {
         let _ = match text.trim() {
             "" => std::fs::remove_file(path),
-            _ => std::fs::write(path, text),
+            _ => write_private(&path, text),
         };
     };
     keep(report.issue_path(), &ids);
@@ -327,9 +340,26 @@ pub fn is_uploading(report: &QueuedReport) -> bool {
     report.uploading_path().exists()
 }
 
-/// Mark the report before its bundle is given away.
-pub fn set_uploading(report: &QueuedReport) {
-    let _ = std::fs::write(report.uploading_path(), "");
+/// Mark the report before its bundle is given away (`started`: once it is, and goes on
+/// without this process). `new_link` says that the URL was made for this upload.
+pub fn set_uploading(report: &QueuedReport, new_link: bool, started: bool) {
+    let link = if new_link { "new" } else { "kept" };
+    let state = if started { " started" } else { "" };
+    let _ = std::fs::write(report.uploading_path(), format!("{link}{state}"));
+}
+
+fn uploading_mark(report: &QueuedReport) -> String {
+    std::fs::read_to_string(report.uploading_path()).unwrap_or_default()
+}
+
+/// Whether the upload goes on without the process that began it.
+pub fn is_upload_started(report: &QueuedReport) -> bool {
+    uploading_mark(report).ends_with("started")
+}
+
+/// Whether the upload that the mark is about has a URL that was made for it.
+pub(crate) fn uploads_to_new_link(report: &QueuedReport) -> bool {
+    uploading_mark(report).starts_with("new")
 }
 
 pub fn clear_uploading(report: &QueuedReport) {
