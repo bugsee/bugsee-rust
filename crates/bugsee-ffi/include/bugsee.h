@@ -255,9 +255,9 @@ enum BugseeStatus
   BUGSEE_STATUS_ALREADY_LAUNCHED = 8,
   /*
    The call cannot be honoured in the state the SDK is in or went through
-   meanwhile: a stop or another launch is in progress on another thread, the
-   launch it waited for failed or was stopped, or a stop arrived during this
-   launch (the SDK is then stopped). Nothing else was changed; the call may be
+   meanwhile: a stop is in progress on another thread, the launch it waited
+   for failed, was stopped or ran out of time, or a stop arrived during this
+   call (the SDK is then stopped). Nothing else was changed; the call may be
    repeated.
    */
   BUGSEE_STATUS_INVALID_STATE = 9,

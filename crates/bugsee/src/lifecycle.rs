@@ -94,7 +94,7 @@ impl fmt::Display for LifecycleError {
                 "the SDK is already launched; the options of this call were not applied"
             }
             LifecycleError::InvalidState => {
-                "the SDK is changing state (a stop or another launch), or a stop took this launch down"
+                "the SDK is changing state (a stop is in progress, or the launch waited for did not complete), or a stop took this call down"
             }
         })
     }

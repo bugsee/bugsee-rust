@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use bugsee::core::errors::Cause;
 use bugsee::core::model::crash::{Frame, FrameData};
-use bugsee::{Bugsee, LaunchOptions, LogLevel, StorageMode};
+use bugsee::{Bugsee, LaunchOptions, LifecycleState, LogLevel, StorageMode};
 use serde_json::{Map, Value};
 
 /// Result of an FFI call. Callers must treat any value they do not know as an
@@ -56,9 +56,9 @@ pub enum BugseeStatus {
     /// the end of the session, and a caller that got this one stops nothing.
     AlreadyLaunched = 8,
     /// The call cannot be honoured in the state the SDK is in or went through
-    /// meanwhile: a stop or another launch is in progress on another thread, the
-    /// launch it waited for failed or was stopped, or a stop arrived during this
-    /// launch (the SDK is then stopped). Nothing else was changed; the call may be
+    /// meanwhile: a stop is in progress on another thread, the launch it waited
+    /// for failed, was stopped or ran out of time, or a stop arrived during this
+    /// call (the SDK is then stopped). Nothing else was changed; the call may be
     /// repeated.
     InvalidState = 9,
 }
@@ -1671,7 +1671,12 @@ pub extern "C" fn bugsee_flush(timeout_ms: u32) -> BugseeStatus {
 #[no_mangle]
 pub extern "C" fn bugsee_shutdown(timeout_ms: u32) -> BugseeStatus {
     guarded(|| {
-        if !Bugsee::is_launched() {
+        // A launch or stop under way on another thread is waited for by the facade
+        // call, so only the states with nothing to wait for are decided here.
+        if matches!(
+            Bugsee::state(),
+            LifecycleState::Stopped | LifecycleState::Ended | LifecycleState::Early
+        ) {
             // An early start that no launch took over ends here too: this is the
             // call a host makes on its way out.
             Bugsee::stop_early();
@@ -1679,6 +1684,9 @@ pub extern "C" fn bugsee_shutdown(timeout_ms: u32) -> BugseeStatus {
         }
         if Bugsee::shutdown(Duration::from_millis(timeout_ms as u64)) {
             BugseeStatus::Ok
+        } else if Bugsee::state() != LifecycleState::Ended {
+            // A stop got there first, or nothing was launched once the wait was over.
+            fail(BugseeStatus::NotLaunched, "the SDK is not launched")
         } else {
             fail(
                 BugseeStatus::Timeout,
