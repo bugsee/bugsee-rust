@@ -398,6 +398,13 @@ mod tests {
         ] {
             assert!(is_std_runtime(n), "{n}");
         }
+        // The SDK's own frames are not the toolchain's.
+        for n in [
+            "<bugsee::capture::{closure#0} as core::ops::function::FnOnce<()>>::call_once",
+            "<bugsee::report::Report as core::fmt::Debug>::fmt",
+        ] {
+            assert!(!is_std_runtime(n), "{n}");
+        }
         for n in [
             "<std::backtrace::Backtrace as app::Describe>::describe",
             "<app::Wrapper<<F as core::ops::function::FnOnce<()>>::Output> as app::Run>::run",

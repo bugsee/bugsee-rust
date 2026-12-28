@@ -162,7 +162,7 @@ pub fn is_internal_frame(name: &str) -> bool {
 /// `Type` is an application path (a closure `app::main::{closure#0}`): with
 /// inlining that shim can be the only frame left that names the application.
 fn is_call_trampoline(self_ty: &str, tr: &str) -> bool {
-    tr.starts_with("core::ops::function::") && !is_application_path(self_ty)
+    tr.starts_with("core::ops::function::") && !is_application_path(look_through_box(self_ty))
 }
 
 /// A path that starts in a crate which is neither the SDK's nor the toolchain's.
@@ -178,11 +178,13 @@ fn is_application_path(path: &str) -> bool {
 }
 
 /// `Box<T>` and `Pin<T>` are fundamental: an application may implement an SDK
-/// trait for `Box<AppType>`, so judge the inner type.
+/// trait for `Box<AppType>`, so judge the inner type. `AssertUnwindSafe<T>` is
+/// the wrapper every `catch_unwind` call goes through.
 fn look_through_box(mut ty: &str) -> &str {
     while let Some(rest) = ty
         .strip_prefix("alloc::boxed::Box<")
         .or_else(|| ty.strip_prefix("core::pin::Pin<"))
+        .or_else(|| ty.strip_prefix("core::panic::unwind_safe::AssertUnwindSafe<"))
     {
         ty = path_root(rest);
     }
@@ -199,7 +201,9 @@ fn first_segment(path: &str) -> &str {
 /// between impls). Legacy `...::<impl .. for &F>::call` names carry no such
 /// arguments.
 fn trampoline_wraps_application(root: &str) -> bool {
-    if !root.starts_with("core::ops::function::") || root.contains("::<impl ") {
+    if !(root.starts_with("core::ops::function::") || root.starts_with("alloc::boxed::impl$"))
+        || root.contains("::<impl ")
+    {
         return false;
     }
     let Some((_, args)) = root.split_once('<') else {
@@ -228,7 +232,10 @@ fn trampoline_wraps_application(root: &str) -> bool {
 /// on; look through to the type. A function pointer (`void (*)(..)`) names no
 /// crate.
 fn strip_debuginfo_wrappers(mut arg: &str) -> &str {
-    const WRAPPERS: [&str; 7] = [
+    const WRAPPERS: [&str; 10] = [
+        "core::panic::unwind_safe::AssertUnwindSafe<",
+        "array$<",
+        "slice2$<",
         "ref$<",
         "ref_mut$<",
         "ptr_const$<",
@@ -263,7 +270,9 @@ pub(crate) fn is_toolchain_frame(name: &str) -> bool {
     match split_impl(&name) {
         Some((self_ty, Some(tr))) => {
             let (self_ty, tr) = (path_root(self_ty), path_root(tr));
-            is_call_trampoline(self_ty, tr) || (is_root(self_ty) && is_std_family(tr))
+            (is_call_trampoline(self_ty, tr)
+                && !OUR_CRATES.contains(&first_segment(look_through_box(self_ty))))
+                || (is_root(self_ty) && is_std_family(tr))
         }
         Some((self_ty, None)) => is_root(path_root(self_ty)),
         None => is_root(path_root(&name)) && !trampoline_wraps_application(path_root(&name)),
@@ -308,6 +317,11 @@ fn path_root(mut p: &str) -> &str {
             .trim_start_matches("const ")
             .trim_start_matches("dyn ")
             .trim_start_matches('<');
+        // A higher-ranked binder: `for<'a, 'b> core::ops::function::Fn<..>`.
+        let q = match q.strip_prefix("for<").and_then(|r| r.split_once("> ")) {
+            Some((_, rest)) => rest,
+            None => q,
+        };
         if q.len() == p.len() {
             return p;
         }
@@ -315,15 +329,15 @@ fn path_root(mut p: &str) -> &str {
     }
 }
 
-/// A path in the SDK's crates or the toolchain's (`std`, `core`, `alloc`,
-/// `backtrace`), as opposed to an application's.
 /// A path in the toolchain's crates (`std`, `core`, `alloc`, `backtrace`).
 fn is_std_family(root: &str) -> bool {
     matches!(first_segment(root), "std" | "core" | "alloc" | "backtrace")
 }
 
+/// A path in the SDK's crates or the toolchain's, as opposed to an
+/// application's.
 fn is_toolchain_or_sdk_path(root: &str) -> bool {
-    let first = root.split("::").next().unwrap_or("");
+    let first = first_segment(root);
     OUR_CRATES.contains(&first)
         || first.starts_with("__rustc")
         || matches!(first, "std" | "core" | "alloc" | "backtrace")
@@ -332,7 +346,7 @@ fn is_toolchain_or_sdk_path(root: &str) -> bool {
 /// Traits the SDK's adapters implement for its own types: the toolchain's and
 /// the SDK's, and those of the logging, tracing and HTTP crates it plugs into.
 fn is_trait_of_sdk_or_toolchain(root: &str) -> bool {
-    let first = root.split("::").next().unwrap_or("");
+    let first = first_segment(root);
     is_toolchain_or_sdk_path(root)
         || matches!(
             first,
@@ -556,6 +570,7 @@ pub(crate) mod tests {
             "<&dyn core::ops::function::Fn<(), Output = i32> as core::ops::function::FnOnce<()>>::call_once",
             "<&mut bugsee_core::Writer as std::io::Write>::write",
             "core::ops::function::impls::<impl core::ops::function::FnMut<A> for &mut F>::call_mut",
+            "core::ops::function::FnOnce::call_once<array$<ref$<std::panic::PanicHookInfo>,1>,tuple$<> >",
             "core::ops::function::impls::<impl core::ops::function::FnOnce<A> for &F>::call_once::h0e5d8f83949ffa8a",
             "core::ops::function::Fn::call<void (*)(ref$<std::panic::PanicHookInfo>),tuple$<ref$<std::panic::PanicHookInfo> > >",
             "core::ops::function::FnOnce::call_once<enum2$<core::result::Result<tuple$<>,alloc::boxed::Box<dyn$<core::error::Error> > > > (*)(),tuple$<> >",
@@ -612,6 +627,10 @@ pub(crate) mod tests {
             "core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >",
             "core::ops::function::impls::impl$2::call_mut<tuple$<>,app::main::closure$0>",
             "<alloc::boxed::Box<app::Foo> as bugsee::Trait>::run",
+            "<alloc::boxed::Box<app::main::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
+            "<core::panic::unwind_safe::AssertUnwindSafe<app::main::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
+            "core::ops::function::FnOnce::call_once<core::panic::unwind_safe::AssertUnwindSafe<app::main::closure_env$0>,tuple$<> >",
+            "alloc::boxed::impl$48::call_once<tuple$<>,app::main::closure_env$0,alloc::alloc::Global>",
             "<&mut bugsee_core::Writer as app::Sink>::put",
             // An application closure's call shim can be the only frame left
             // naming the application when its body is inlined.
