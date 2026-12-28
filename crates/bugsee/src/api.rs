@@ -1081,7 +1081,8 @@ impl Bugsee {
     /// every report was delivered. `false` is not a loss — undelivered reports
     /// stay in the durable queue for the next launch (in disk mode) — and also covers
     /// "not launched" (stopped, or already ended: nothing changes then). Idempotent.
-    /// A launch or a stop on another thread is waited for first (up to about 10 s).
+    /// A launch or a stop on another thread is waited for first (up to about 10 s; if it has
+    /// not finished by then nothing is changed and this returns `false`).
     /// Worst-case time is `timeout` plus about 4 s (the two 2 s acknowledgement bounds on `stop`), and
     /// up to about 5 s more while an out-of-process monitor is ended.
     pub fn shutdown(timeout: Duration) -> bool {

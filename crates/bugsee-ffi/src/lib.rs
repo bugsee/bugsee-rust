@@ -1665,7 +1665,9 @@ pub extern "C" fn bugsee_flush(timeout_ms: u32) -> BugseeStatus {
 /// the session is ended either way), `INVALID_STATE` (a launch or stop on another thread did not finish within about
 /// 10 seconds: nothing was changed), or `NOT_LAUNCHED` (the SDK is stopped or ended
 /// already, and nothing changes; an early start (`bugsee_start_early`) that no launch
-/// took over is stopped here, as before).
+/// took over is stopped here, as before; one found only after a launch it waited for
+/// failed is ended with its handlers left installed, so `bugsee_stop` is the call
+/// that takes them out).
 /// Worst-case blocking time is `timeout_ms` plus about 4 seconds, up to about
 /// 5 seconds more while an out-of-process monitor is ended, and up to about 10
 /// seconds more while a launch or stop on another thread is waited for.
