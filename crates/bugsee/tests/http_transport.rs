@@ -561,6 +561,29 @@ fn a_client_that_panics_has_given_no_answer() {
 }
 
 #[test]
+fn a_client_that_panics_costs_every_report_an_attempt() {
+    use bugsee::core::{queue, Recorder, RecorderConfig};
+    let dir = std::env::temp_dir().join(format!("bugsee-{}", bugsee::core::util::random_hex(8)));
+    let config = || RecorderConfig::new(&dir, "TOKEN");
+    let transport = HttpTransport::with_client(None, std::sync::Arc::new(Panics));
+    let recorder = Recorder::launch(config(), std::sync::Arc::new(transport)).unwrap();
+    for _ in 0..2 {
+        recorder.report(bugsee::core::reporting::manual_upload_meta(), None);
+    }
+    let start = std::time::Instant::now();
+    let retries = || -> Vec<u32> {
+        let pending = queue::list_pending(&dir);
+        pending.iter().map(queue::retry_count).collect()
+    };
+    while retries() != [1, 1] {
+        assert!(start.elapsed().as_secs() < 20, "{:?}", retries());
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    drop(recorder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_upload_does_not_wait_for_the_body_of_the_answer() {
     let file = std::env::temp_dir().join(format!("{}.zip", bugsee::core::util::random_hex(8)));
     std::fs::write(&file, b"bundle").unwrap();

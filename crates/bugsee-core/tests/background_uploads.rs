@@ -558,6 +558,55 @@ fn a_storage_that_always_says_400_gets_one_other_link_in_a_flush() {
     }
 }
 
+/// Refuses every upload, after a time that is longer than the backoff.
+#[derive(Default)]
+struct SlowRefusal(Mutex<Vec<(Instant, Instant)>>);
+
+impl Transport for SlowRefusal {
+    fn register_session(&self, _: &str, _: &[u8]) -> Result<String, TransportError> {
+        Ok("token".into())
+    }
+    fn create_issue(&self, _: &str, _: Option<&str>, _: &[u8]) -> Result<String, TransportError> {
+        unreachable!("create_issue_with_id is the one that is called")
+    }
+    fn create_issue_with_id(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: &[u8],
+    ) -> Result<CreatedIssue, TransportError> {
+        Ok(CreatedIssue {
+            endpoint: "link".into(),
+            id: Some("issue".into()),
+            recording_id: Some("recording".into()),
+        })
+    }
+    fn upload_bundle(&self, _: &str, _: &[u8]) -> Result<(), TransportError> {
+        let begin = Instant::now();
+        std::thread::sleep(Duration::from_millis(1200));
+        self.0.lock().unwrap().push((begin, Instant::now()));
+        Err(TransportError::LinkExpired)
+    }
+}
+
+#[test]
+fn the_pause_after_a_slow_refusal_begins_at_its_end_in_memory_too() {
+    let (dir, slow) = (TempDir::new(), Arc::new(SlowRefusal::default()));
+    let mut config = RecorderConfig::new(&dir.0, "TOKEN");
+    config.memory_only = Some("test".into());
+    config.upload_backoff_base = Duration::from_secs(1);
+    let recorder = Recorder::launch(config, slow.clone()).unwrap();
+    recorder.report(manual_upload_meta(), None);
+    wait(|| slow.0.lock().unwrap().len() == 1, || "no upload".into());
+    recorder.flush(Duration::from_millis(4500));
+    let uploads = slow.0.lock().unwrap();
+    assert!(uploads.len() >= 2, "{}", uploads.len());
+    for pair in uploads.windows(2) {
+        let pause = pair[1].0 - pair[0].1;
+        assert!(pause >= Duration::from_millis(900), "{pause:?}");
+    }
+}
+
 #[test]
 fn a_flush_renews_a_kept_link_that_is_refused_later() {
     let (dir, host) = (TempDir::new(), Odd::new(Way::Busy, true));

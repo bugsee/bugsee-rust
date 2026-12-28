@@ -3649,8 +3649,9 @@ fn drain_memory(
                 item.link = link;
                 if refused {
                     // Another link is asked for only once the backoff is over.
+                    // From now on, not from before the upload, which may have been a slow one.
                     let pause = refused_pause(item.retry, backoff_base);
-                    item.next_attempt_ms = now + pause.as_millis() as i64;
+                    item.next_attempt_ms = epoch_ms() + pause.as_millis() as i64;
                     item.paused_until_ms = item.next_attempt_ms;
                 } else if puts > 0 {
                     item.paused_until_ms = epoch_ms() + FLUSH_PAUSE.as_millis() as i64;

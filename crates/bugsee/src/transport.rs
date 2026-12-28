@@ -70,12 +70,13 @@ pub enum FileUpload {
 /// Called on a thread of the SDK that does nothing else: it may take its time, but has to
 /// come back, so it needs time limits of its own. One call at a time per launch; after a
 /// relaunch a call of the launch before may still be going on. A forked child that uses the
-/// SDK gets the same client. A `flush` or `stop` waits for it, also the one at the exit of
-/// the process or its termination by a signal, if the options ask for that: the client has
-/// to work as long as the SDK does. A panic counts as no answer.
+/// SDK gets the same client. The flush at the exit of the process or its termination by a
+/// signal, if the host has asked for one, calls it too: it has to work for as long as the
+/// process may do that. A panic counts as no answer.
 ///
-/// All processes that share a data directory take each other's reports, so with
-/// [`Started`](FileUpload::Started) one of them should be the one that gets the outcomes.
+/// Processes that share a data directory take each other's reports. An outcome is of use only
+/// to the process that has the report, so only the one that gets the outcomes should answer
+/// [`Started`](FileUpload::Started).
 ///
 /// It sees everything the SDK sends, tokens and upload URLs included: keep certificate
 /// checks on, and do not log requests.
@@ -183,8 +184,8 @@ impl HttpTransport {
     }
 }
 
-/// Call the client. If it panics there is no answer: an attempt like any other, or it would
-/// be called again and again, and the reports behind this one would never have their turn.
+/// Call the client. If it panics there is no answer. That is an attempt like any other:
+/// uncounted it would never end, and the reports behind this one would not have their turn.
 fn contained<T>(call: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(call))
         .unwrap_or_else(|_| Err("the HTTP client has panicked".into()))
