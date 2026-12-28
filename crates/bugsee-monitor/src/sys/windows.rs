@@ -456,8 +456,10 @@ pub(crate) fn spawn(plan: &SpawnPlan) -> io::Result<Child> {
         }
         Ok(pi)
     };
-    // Both breakaway plans fall back the same way on purpose: with nested jobs a
-    // parent job can refuse even where the host's own job allowed it.
+    // Both breakaway plans fall back the same way: the limits may have been
+    // unreadable (`TryBreakaway`) or may have changed since they were read. A parent
+    // job that forbids breakaway does not refuse; the monitor just stays in it (see
+    // `jobplan`).
     let pi = if breakaway {
         match create(CREATE_BREAKAWAY_FROM_JOB) {
             Ok(pi) => Ok(pi),
