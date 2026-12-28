@@ -149,7 +149,13 @@ pub fn is_internal_frame(name: &str) -> bool {
                     // `<bugsee::Severity as From<app::Level>>`: an application
                     // may implement a std or SDK trait over its own type
                     // argument for an SDK type.
-                    && !((is_std_family(tr) || OUR_CRATES.contains(&first_segment(tr)))
+                    //
+                    // A std self type takes the exception for any trait
+                    // (`<std::backtrace::Backtrace as tracing_subscriber::Layer<app::S>>`):
+                    // the SDK writes no impls over the library's types.
+                    && !((is_std_family(tr)
+                        || OUR_CRATES.contains(&first_segment(tr))
+                        || is_std_family(self_ty))
                         && mentions_application(tr)
                         && !mentions_application(self_ty)))
                 // By the orphan rule an impl of our trait for a type that is not
@@ -159,12 +165,22 @@ pub fn is_internal_frame(name: &str) -> bool {
                     && !is_application_path(look_through_box(self_ty))
                     // `<u8 as bugsee::Trait<app::A>>`: a local type argument lets
                     // the application implement the trait for a foreign type.
-                    && !(mentions_application(tr) && !mentions_application(self_ty)))
+                    // The SDK implements its extension trait for `Result` only, so
+                    // `<Vec<app::V> as bugsee::ResultExt<app::V, app::E>>` is the
+                    // application's even though the self type names its types too.
+                    && !(mentions_application(tr)
+                        && (!mentions_application(self_ty) || !is_result_type(self_ty))))
         }
         // `<Type>::method`, an inherent impl.
         Some((self_ty, None)) => is_internal_path(path_root(self_ty)),
         None => is_internal_path(path_root(&name)),
     }
+}
+
+/// `core::result::Result<..>`, as `symbol_display` renders it (and `enum2$<..>` on
+/// Windows).
+fn is_result_type(ty: &str) -> bool {
+    ty.starts_with("core::result::Result<") || ty.starts_with("enum2$<core::result::Result<")
 }
 
 /// `<Type as core::ops::function::FnOnce<..>>::call_once` and its siblings,
@@ -234,7 +250,13 @@ fn trampoline_arg_matches(root: &str, pred: impl Fn(&str) -> bool) -> bool {
     };
     let mut depth = 0usize;
     let mut start = 0;
-    let arg_is_app = |arg: &str| pred(unwrap_type(arg));
+    // An argument tuple holds the call's arguments, and a function pointer names
+    // no item: neither is the callable's owner.
+    let arg_is_app = |arg: &str| {
+        !arg.trim_start().starts_with("tuple$<")
+            && !arg.split('<').next().unwrap_or("").contains("(*)")
+            && pred(unwrap_type(arg))
+    };
     for (i, b) in args.bytes().enumerate() {
         match b {
             b'<' | b'(' => depth += 1,
@@ -323,6 +345,7 @@ pub fn hide_panic_origin_frames(frames: &mut [Frame]) {
     let Some(start) = frames.iter().position(|f| !f.hidden) else {
         return;
     };
+    let hashbrown_is_std = hashbrown_sits_under_std_map(&frames[start..]);
     let mut run = Vec::new();
     for (i, frame) in frames.iter().enumerate().skip(start) {
         let Some(name) = frame.data.member.as_deref() else {
@@ -337,7 +360,10 @@ pub fn hide_panic_origin_frames(frames: &mut [Frame]) {
             }
             return;
         }
-        if is_std_owned_frame(name) || in_toolchain_source(frame.data.source.as_deref()) {
+        if is_std_owned_frame(name)
+            || in_toolchain_source(frame.data.source.as_deref())
+            || (hashbrown_is_std && is_hashbrown_frame(name))
+        {
             run.push(i);
         } else if is_application_frame(name, frame.data.source.as_deref()) {
             for i in run {
@@ -349,6 +375,38 @@ pub fn hide_panic_origin_frames(frames: &mut [Frame]) {
             return;
         }
     }
+}
+
+/// `hashbrown::raw::RawTable<..>::reserve_rehash`, `<hashbrown::map::HashMap<..>>::get`:
+/// the table the standard library's `HashMap` and `HashSet` are built on.
+fn is_hashbrown_frame(name: &str) -> bool {
+    first_segment(path_root(name)) == "hashbrown"
+}
+
+/// Whether the leading frames of a stack are `hashbrown`'s with the standard
+/// library's `HashMap`/`HashSet` as their caller: then they are the library's
+/// (a failed capacity reservation, `get_disjoint_mut` with a repeated key). An
+/// application that depends on `hashbrown` itself has no such frame between.
+fn hashbrown_sits_under_std_map(frames: &[Frame]) -> bool {
+    let mut seen_hashbrown = false;
+    for frame in frames {
+        let Some(name) = frame.data.member.as_deref() else {
+            return false;
+        };
+        if frame.hidden {
+            continue;
+        }
+        if is_hashbrown_frame(name) {
+            seen_hashbrown = true;
+        } else if is_std_owned_frame(name) {
+            if seen_hashbrown && strip_crate_hashes(name).contains("std::collections::hash::") {
+                return true;
+            }
+        } else {
+            return false;
+        }
+    }
+    false
 }
 
 /// Whether a frame's source file is the standard library's own. Whatever its
@@ -550,7 +608,10 @@ pub(crate) fn is_toolchain_frame(name: &str) -> bool {
                 && (is_call_trampoline(self_ty, tr)
                     || (is_root(self_ty)
                         && !is_application_path(look_through_box(self_ty))
-                        && is_std_family(tr)))
+                        && is_std_family(tr)
+                        // `<&std::backtrace::Backtrace as From<app::Trace>>`: the
+                        // application's impl, as in `is_internal_frame`.
+                        && !(mentions_application(tr) && !mentions_application(self_ty))))
         }
         Some((self_ty, None)) => is_root(path_root(self_ty)),
         None => {
@@ -1268,6 +1329,57 @@ pub(crate) mod tests {
         let sysroot =
             "/home/u/.rustup/toolchains/nightly/lib/rustlib/src/rust/library/core/src/option.rs";
         assert!(in_toolchain_source(Some(sysroot)));
+    }
+
+    #[test]
+    fn hashbrown_frames_under_a_std_map_are_the_librarys() {
+        let top = ["core::panicking::panic_fmt"];
+        let mut stack = top.to_vec();
+        stack.extend([
+            "<hashbrown::raw::Fallibility>::capacity_overflow",
+            "<hashbrown::raw::RawTable<(u32, u32)>>::reserve_rehash",
+            "<std::collections::hash::map::HashMap<u32, u32>>::reserve",
+            "app::pay",
+        ]);
+        assert_eq!(visible_after(&stack), ["app::pay"]);
+        // An application that uses hashbrown itself: its frames are not std's.
+        let mut stack = top.to_vec();
+        stack.extend([
+            "<hashbrown::raw::Fallibility>::capacity_overflow",
+            "<hashbrown::map::HashMap<u32, u32>>::reserve",
+            "app::pay",
+        ]);
+        assert_eq!(visible_after(&stack).len(), 3);
+    }
+
+    #[test]
+    fn rare_application_impls_stay_visible() {
+        for own in [
+            "<std::backtrace::Backtrace as tracing_subscriber::layer::Layer<app::Subscriber>>::on_event",
+            "<alloc::vec::Vec<app::Value> as bugsee::api::ResultExt<app::Value,app::Error>>::capture",
+            "<&std::backtrace::Backtrace as core::convert::From<app::Trace>>::from",
+        ] {
+            assert!(!is_internal_frame(own), "{own}");
+            assert!(!is_toolchain_frame(own), "{own}");
+        }
+        // The SDK's own impls stay hidden.
+        for ours in [
+            "<core::result::Result<app::Value,app::Error> as bugsee::api::ResultExt<app::Value,app::Error>>::capture",
+            "<bugsee_tracing::BugseeLayer as tracing_subscriber::layer::Layer<app::Subscriber>>::on_event",
+        ] {
+            assert!(is_internal_frame(ours), "{ours}");
+        }
+        // Function pointers and argument tuples are not the callable's owner.
+        for shim in [
+            "core::ops::function::FnOnce::call_once<void (*)(ref$<app::Arg>),tuple$<ref$<app::Arg> > >",
+            "core::ops::function::FnOnce::call_once<void (*)(),tuple$<app::Arg> >",
+        ] {
+            assert!(is_internal_frame(shim), "{shim}");
+        }
+        // An application closure behind the shim still is.
+        assert!(!is_internal_frame(
+            "core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >"
+        ));
     }
 
     #[test]

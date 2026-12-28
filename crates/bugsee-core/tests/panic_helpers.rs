@@ -68,12 +68,15 @@ fn hook(_: &std::panic::PanicHookInfo<'_>) {
             });
         }
     }
-    // This hook is the test's own code, standing in for the SDK's (whose crate is
-    // hidden by name): hide it and everything above it, as the SDK's frames are.
-    if let Some(at) = frames
+    // The frames above the panic runtime are the test's own hook and the
+    // backtrace machinery, standing in for the SDK's (hidden by crate name):
+    // hide them and everything up to the runtime's entry, as the SDK's are.
+    // Found by the runtime's name, which survives inlining and any debuginfo.
+    // (`panic_any` does not go through the entry; its last hook frame does.)
+    let entry = ["rust_begin_unwind", "panic_with_hook"]
         .iter()
-        .rposition(|f| f.trace.contains("panic_helpers::hook"))
-    {
+        .find_map(|n| frames.iter().rposition(|f| f.trace.contains(n)));
+    if let Some(at) = entry {
         for f in &mut frames[..=at] {
             f.hidden = true;
         }
@@ -143,6 +146,8 @@ cases! {
     c_hashmap_index_local => { let m: HashMap<Key, i32> = HashMap::new(); m[&Key(1)] };
     c_btreemap_index_local => { let m: std::collections::BTreeMap<Key, i32> = Default::default(); m[&Key(1)] };
     c_step_by_local => { Count(0).step_by(nz()).count() };
+    c_hashmap_capacity => { let m: HashMap<u32, u32> = HashMap::with_capacity(usize::MAX - nz()); m.len() };
+    c_hashmap_disjoint => { let mut m: HashMap<u32, u32> = HashMap::new(); m.insert(1, 1); let [a, _b] = m.get_disjoint_mut([&1, &1]); a.map(|x| *x) };
     c_arr_index => { let v = [1, 2, 3]; v[big()] };
     c_slice_range => { let v = vec![1, 2, 3]; v[1..big()].len() };
     c_slice_range_order => { let v = vec![1, 2, 3]; v[big().min(2) + 1..2].len() };
