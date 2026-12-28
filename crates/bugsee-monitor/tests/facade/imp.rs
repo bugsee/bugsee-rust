@@ -600,6 +600,21 @@ fn crash_json_from(bundle: &[u8]) -> Value {
     panic!("no crash.json in the delivered bundle");
 }
 
+/// The `manifest.json` of a delivered bundle.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn manifest_from(bundle: &[u8]) -> Value {
+    let mut zip = ZipArchive::new(Cursor::new(bundle)).expect("bundle is a zip");
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).expect("zip entry");
+        if entry.name().is_ok_and(|n| n == "manifest.json") {
+            let mut raw = Vec::new();
+            entry.read_to_end(&mut raw).expect("read manifest.json");
+            return serde_json::from_slice(&raw).expect("manifest.json parses");
+        }
+    }
+    panic!("no manifest.json in the delivered bundle");
+}
+
 /// Launch over `dir` with a mock transport and return what it delivered.
 fn recover(dir: &Path) -> Vec<Vec<u8>> {
     let mock = Arc::new(MockTransport::default());
@@ -1225,6 +1240,14 @@ pub fn run_parent() -> ! {
     #[cfg(windows)]
     {
         report("abort_is_a_fast_fail", exit::abort_is_a_fast_fail());
+        report(
+            "exits_are_reported_with_their_class_and_numbers",
+            exit::exits_are_reported_with_their_class_and_numbers(),
+        );
+        report(
+            "without_a_monitor_an_exit_is_reported_as_it_always_was",
+            exit::without_a_monitor_an_exit_is_reported_as_it_always_was(),
+        );
         #[cfg(target_arch = "x86_64")]
         report(
             "a_fast_fail_interrupt_is_a_fast_fail",

@@ -307,24 +307,15 @@ fn read_minidump(evidence: &ResolvedEvidence, options: &BuildOptions) -> Vec<Ext
 /// under a prefix a host's own attributes do not use.
 pub const EXIT_ATTR_PREFIX: &str = "bugsee.exit.";
 
-/// Whether the four desktop exit classes (`FastFail`, `Signaled`, `Terminated`,
-/// `ExitCode`) are reported under their own domain. **The one switch to flip**
-/// once the names are agreed (OOP-3 left it off); until then they are reported as
-/// `AppExit::Unknown`. The classification itself (`ExitRecord::class`, and the
-/// record kept on `ResolvedEvidence::exit`) is not affected.
-pub const REPORT_DESKTOP_EXIT_CLASSES: bool = false;
-
-/// The report domain for an exit class: `AppExit::<class>`, with the desktop
-/// additions gated by [`REPORT_DESKTOP_EXIT_CLASSES`].
-pub fn reported_exit_domain(class: ExitClass) -> String {
-    match class {
-        ExitClass::FastFail | ExitClass::Signaled | ExitClass::Terminated | ExitClass::ExitCode
-            if !REPORT_DESKTOP_EXIT_CLASSES =>
-        {
-            ExitClass::Unknown.domain()
-        }
-        other => other.domain(),
-    }
+/// The domain that enters the grouping signature of an abnormal-exit report: the
+/// exit reason, so each reason is its own issue. Grouping is by reason ONLY: the
+/// exit code and the signal number are report attributes and never enter the
+/// signature (every code of one reason groups together). `Unknown` gives the
+/// value every abnormal exit had before the reasons were told apart, so the
+/// signature of an `Unknown` exit is the one existing issues already hold and
+/// they do not split.
+fn signature_domain(class: ExitClass) -> String {
+    class.domain()
 }
 
 /// The application identity the dead session saved, for every kind of report: a
@@ -340,27 +331,26 @@ fn saved_app(
 }
 
 /// An abnormal termination: the process just stopped. The crash document and its
-/// signature stay the same for every such exit (they group together); what the
+/// signature depend on the exit reason only (a reason is one issue); what the
 /// dead session left on disk rides alongside, as report attributes (when it
 /// started, how long it ran, what its capture window held, its last handled
 /// errors, each as a scalar) and as the application identity of the release that died.
 fn build_abnormal_exit(evidence: &ResolvedEvidence, timestamp: i64) -> RecoveredReport {
     // What an exit observer recorded enriches the report: its class is the
-    // domain, through the one gate [`reported_exit_domain`] (no attribute is added:
-    // names are not agreed yet). The signature stays
-    // the same for every abnormal exit (they group together); grouping by class
-    // needs an agreement on the names and is not part of this.
+    // domain, and the exit code and signal, when it knows them, are attributes. The
+    // signature is by reason only, see [`signature_domain`].
     let exit = evidence.exit.as_deref().and_then(read_exit);
-    let domain = exit
+    let class = exit
         .as_ref()
-        .map(|e| reported_exit_domain(e.class()))
-        .unwrap_or_else(|| ExitClass::Unknown.domain());
+        .map(|e| e.class())
+        .unwrap_or(ExitClass::Unknown);
+    let domain = class.domain();
     let signature = panic_signature(
         "AppExit",
         "Application terminated abnormally",
         &[],
         true,
-        Some("AppExit::Unknown"),
+        Some(&signature_domain(class)),
     );
     let crash = CrashReport {
         source_sdk: SOURCE_SDK.to_string(),
@@ -390,6 +380,18 @@ fn build_abnormal_exit(evidence: &ResolvedEvidence, timestamp: i64) -> Recovered
     let mut put = |key: String, value: serde_json::Value| {
         meta.attrs.insert(format!("{EXIT_ATTR_PREFIX}{key}"), value);
     };
+    // How the process ended, as numbers and only when known. `code` is the OS exit
+    // code as an UNSIGNED decimal (a Windows status such as 0xC0000409 is
+    // 3221226505, never a negative number), `signal` the Unix signal number.
+    if let Some(e) = &exit {
+        if let Some(code) = e.exit_code {
+            put("code".into(), serde_json::Value::from(code));
+        }
+        // The class only counts a positive number as a signal; so does this.
+        if let Some(signal) = e.signal.filter(|s| *s > 0) {
+            put("signal".into(), serde_json::Value::from(signal));
+        }
+    }
     // The newest thing the session captured is the last sign of life. Without a
     // single record `timestamp` is just when recovery ran, so say nothing.
     let captured = !counts.is_empty();

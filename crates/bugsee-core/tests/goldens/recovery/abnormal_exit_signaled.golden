@@ -1,0 +1,76 @@
+== meta ==
+ReportMeta {
+    issue_type: Crash,
+    summary: None,
+    description: None,
+    labels: [],
+    severity: High,
+    email: None,
+    signatures: [
+        "18e26493dc25e7de157518419b6e71bec6706a27",
+    ],
+    source: Source {
+        trigger: Crash,
+        origin: None,
+    },
+    attrs: {
+        "bugsee.exit.capture.log": Number(3),
+        "bugsee.exit.last_activity": Number(1700000000000),
+        "bugsee.exit.last_error.1": String("io::Error: disk full"),
+        "bugsee.exit.last_error.1.timestamp": Number(1699999995000),
+        "bugsee.exit.last_error.2": String("ParseError: bad input"),
+        "bugsee.exit.last_error.2.timestamp": Number(1699999998000),
+        "bugsee.exit.session_duration_ms": Number(90000),
+        "bugsee.exit.session_started": Number(1699999910000),
+        "bugsee.exit.signal": Number(11),
+    },
+    attachments: [],
+}
+
+== crash_json (raw) ==
+{"source_sdk":"rust","source_platform":"<OS>","source_arch":"<ARCH>","timestamp":1700000000000,"handled":true,"obfuscated":false,"ndkCrash":false,"exception_type":"exception","signatures":["18e26493dc25e7de157518419b6e71bec6706a27"],"exception":{"name":"AppExit","reason":"Application terminated abnormally","domain":"AppExit::Signaled","frames":[]}}
+
+== crash_json (pretty) ==
+{
+  "exception": {
+    "domain": "AppExit::Signaled",
+    "frames": [],
+    "name": "AppExit",
+    "reason": "Application terminated abnormally"
+  },
+  "exception_type": "exception",
+  "handled": true,
+  "ndkCrash": false,
+  "obfuscated": false,
+  "signatures": [
+    "18e26493dc25e7de157518419b6e71bec6706a27"
+  ],
+  "source_arch": "<ARCH>",
+  "source_platform": "<OS>",
+  "source_sdk": "rust",
+  "timestamp": 1700000000000
+}
+
+== extra_files ==
+
+== session_app ==
+Some(
+    App {
+        package_id: Some(
+            "golden-app",
+        ),
+        version: Some(
+            "1.2.3",
+        ),
+        build: Some(
+            "456",
+        ),
+        uptime_s: None,
+        debugger_attached: None,
+        debug: None,
+        extension: None,
+        locale: None,
+        dt_xcode: None,
+        dt_sdk_name: None,
+    },
+)

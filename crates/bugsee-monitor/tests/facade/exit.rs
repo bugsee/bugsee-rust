@@ -83,6 +83,13 @@ pub fn child_death(kind: &str) -> bool {
             // Not reached when the heap ends the process.
             std::process::exit(0)
         }
+        // Ends the process with an exception-looking status no handler of ours saw.
+        #[cfg(windows)]
+        "terminate_av" => {
+            // SAFETY: ends this very process.
+            unsafe { sys::TerminateProcess(sys::GetCurrentProcess(), 0xC000_0005) };
+            std::process::exit(0)
+        }
         "exit_zero" => std::process::exit(0),
         "exit_seven" => std::process::exit(7),
         #[cfg(windows)]
@@ -232,13 +239,107 @@ pub fn ctrl_c_is_terminated_without_the_exit_hook_and_deliberate_with_it() -> Re
     })
 }
 
+/// What the next launch reports for a death of `kind`: the one abnormal-exit
+/// report, its domain and the numbers it carries.
+fn reported(
+    name: &str,
+    kind: &str,
+    domain: &str,
+    code: Option<u64>,
+    class: ExitClass,
+) -> Result<(), String> {
+    let d = die(name, kind, false)?;
+    expect(d.record.class_for(true) == class, || {
+        format!(
+            "{kind}: class {:?}, wanted {class:?}",
+            d.record.class_for(true)
+        )
+    })?;
+    let bundles = recover(&d.run.dir);
+    expect(bundles.len() == 1, || {
+        format!("{kind}: expected one report, got {}", bundles.len())
+    })?;
+    let crash = crash_json_from(&bundles[0]);
+    expect(crash["exception"]["name"] == "AppExit", || {
+        format!("{kind}: not an abnormal exit: {crash}")
+    })?;
+    expect(crash["exception"]["domain"] == domain, || {
+        format!(
+            "{kind}: domain {} not {domain}",
+            crash["exception"]["domain"]
+        )
+    })?;
+    let attrs = manifest_from(&bundles[0])["attrs"].clone();
+    expect(attrs["bugsee.exit.code"].as_u64() == code, || {
+        format!(
+            "{kind}: bugsee.exit.code {} not {code:?}",
+            attrs["bugsee.exit.code"]
+        )
+    })?;
+    // Windows has no signal.
+    expect(attrs.get("bugsee.exit.signal").is_none(), || {
+        format!("{kind}: a signal on Windows: {attrs}")
+    })
+}
+
+/// With the monitor on, an abnormal exit is reported under the class of the exit
+/// and carries the exit code as an unsigned number: a fast fail, a status that looks
+/// like an exception, a plain non-zero code and a zero code that no stop followed.
+pub fn exits_are_reported_with_their_class_and_numbers() -> Result<(), String> {
+    reported(
+        "rep-abort",
+        "abort",
+        "AppExit::FastFail",
+        Some(0xC000_0409),
+        ExitClass::FastFail,
+    )?;
+    reported(
+        "rep-status",
+        "terminate_av",
+        "AppExit::Signaled",
+        Some(0xC000_0005),
+        ExitClass::Signaled,
+    )?;
+    reported(
+        "rep-seven",
+        "exit_seven",
+        "AppExit::ExitCode",
+        Some(7),
+        ExitClass::ExitCode,
+    )?;
+    reported(
+        "rep-zero",
+        "exit_zero",
+        "AppExit::Unknown",
+        Some(0),
+        ExitClass::Unknown,
+    )
+}
+
+/// With no monitor nothing changes: the same death is the plain abnormal exit, no
+/// class and no number.
+pub fn without_a_monitor_an_exit_is_reported_as_it_always_was() -> Result<(), String> {
+    let run = host("rep-off", "abort", "inprocess", "bin", &[(ENV_HOOK, "0")]);
+    died_of_a_signal_or_fault(&run)?;
+    let bundles = recover(&run.dir);
+    expect(bundles.len() == 1, || {
+        format!("expected one report, got {}", bundles.len())
+    })?;
+    let crash = crash_json_from(&bundles[0]);
+    expect(crash["exception"]["domain"] == "AppExit::Unknown", || {
+        format!("domain {}", crash["exception"]["domain"])
+    })?;
+    let attrs = manifest_from(&bundles[0])["attrs"].clone();
+    expect(
+        attrs.get("bugsee.exit.code").is_none() && attrs.get("bugsee.exit.signal").is_none(),
+        || format!("numbers without a monitor: {attrs}"),
+    )
+}
+
 /// `abort()` ends the process with no handler of ours run: the report is the
-/// abnormal exit, and its domain is the one `reported_exit_domain` gives the class.
-/// A host that restarts at once (no wait for the monitor to be gone) still gets
-/// exactly one such report. While the switch behind `reported_exit_domain` is off
-/// that domain is the plain unknown one, so this checks the report's shape and the
-/// restart race only; that the monitor wrote the record is proved by the cases
-/// above, which read it before recovery collects the session.
+/// abnormal exit, and its domain is the class the monitor recorded. A host that
+/// restarts at once (no wait for the monitor to be gone) still gets exactly one
+/// such report: recovery waits for the monitor's done marker.
 pub fn an_abort_is_reported_with_its_class() -> Result<(), String> {
     let run = host("obs-report", "abort", "binary", "bin", &[(ENV_HOOK, "0")]);
     died_of_a_signal_or_fault(&run)?;
@@ -250,7 +351,7 @@ pub fn an_abort_is_reported_with_its_class() -> Result<(), String> {
     expect(crash["exception"]["name"] == "AppExit", || {
         format!("not an abnormal exit: {crash}")
     })?;
-    let want = bugsee_core::recovery::reported_exit_domain(ExitClass::FastFail);
+    let want = ExitClass::FastFail.domain();
     expect(crash["exception"]["domain"] == want.as_str(), || {
         format!("domain {} not {want}", crash["exception"]["domain"])
     })

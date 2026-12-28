@@ -178,6 +178,71 @@ fn seed_alive_marker(data: &Path, generation: u64) {
     common::seed_marker(data, generation, "0");
 }
 
+/// An abnormal exit with an exit observer's record: the domain is the class, the
+/// exit code and signal are numeric attributes (and only when recorded), and the
+/// signature is the reason's own (the record-less one is the `Unknown` one).
+#[test]
+fn abnormal_exit_with_a_record_names_its_class_and_carries_numbers() {
+    let plain = {
+        let dir = TempDir::new();
+        seed_alive_marker(&dir.path, 1);
+        let pending = find_pending(&dir.path, None);
+        build_report(&pending[0], 1_720_531_200_000)
+    };
+    for (text, domain, code, signal) in [
+        (
+            "class=FastFail\nexit_code=3221226505\n",
+            "AppExit::FastFail",
+            Some(3_221_226_505_u64),
+            None,
+        ),
+        (
+            "class=Signaled\nsignal=11\n",
+            "AppExit::Signaled",
+            None,
+            Some(11_i64),
+        ),
+        (
+            "class=ExitCode\nexit_code=7\n",
+            "AppExit::ExitCode",
+            Some(7),
+            None,
+        ),
+        (
+            "class=Terminated\nsignal=15\n",
+            "AppExit::Terminated",
+            None,
+            Some(15),
+        ),
+    ] {
+        let dir = TempDir::new();
+        seed_alive_marker(&dir.path, 1);
+        std::fs::write(
+            common::crash_dir(&dir.path, 1).join("crash_exit.bgsfile"),
+            text,
+        )
+        .unwrap();
+        let pending = find_pending(&dir.path, None);
+        let report = build_report(&pending[0], 1_720_531_200_000);
+        let crash: Value = serde_json::from_slice(&report.crash_json).unwrap();
+        assert_eq!(crash["exception"]["name"], json!("AppExit"));
+        assert_eq!(crash["exception"]["domain"], json!(domain), "{text}");
+        assert!(crash.get("signal").is_none(), "no top-level signal object");
+        // One signature per reason: different from the record-less (Unknown) one.
+        assert_eq!(report.meta.signatures.len(), 1, "{text}");
+        assert_ne!(report.meta.signatures, plain.meta.signatures, "{text}");
+        let attrs = &report.meta.attrs;
+        assert_eq!(
+            attrs.get("bugsee.exit.code"),
+            code.map(Value::from).as_ref()
+        );
+        assert_eq!(
+            attrs.get("bugsee.exit.signal"),
+            signal.map(Value::from).as_ref()
+        );
+    }
+}
+
 #[test]
 fn native_crash_json_matches_contract_4_14() {
     let dir = TempDir::new();

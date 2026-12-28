@@ -577,9 +577,7 @@ fn an_exit_record_classifies_the_abnormal_exit_report() {
     let built = recovery::build_report(&pending(&dir.0, 1), 9);
     let crash_doc: Value = serde_json::from_slice(&built.crash_json).unwrap();
     assert_eq!(crash_doc["exception"]["name"], "AppExit");
-    // The class is FastFail internally, but the four desktop names are not reported
-    // until the names are agreed: the domain is the gated one.
-    assert_eq!(crash_doc["exception"]["domain"], "AppExit::Unknown");
+    assert_eq!(crash_doc["exception"]["domain"], "AppExit::FastFail");
     let resolved = recovery::resolve(&pending(&dir.0, 1));
     let record = bugsee_evidence::parse::read_exit(resolved.exit.as_deref().unwrap()).unwrap();
     assert_eq!(
@@ -588,8 +586,9 @@ fn an_exit_record_classifies_the_abnormal_exit_report() {
         "the classification is kept"
     );
     assert_eq!(record.exit_code, Some(0xC000_0409));
-    // No new wire attribute rides along: the class is the whole difference.
-    assert!(!built.meta.attrs.contains_key("bugsee.exit.code"));
+    // The status rides as an UNSIGNED number, and there is no signal on Windows.
+    assert_eq!(built.meta.attrs["bugsee.exit.code"], 3_221_226_505_u64);
+    assert!(built.meta.attrs["bugsee.exit.code"].is_u64());
     assert!(!built.meta.attrs.contains_key("bugsee.exit.signal"));
 
     // Delivered like any abnormal exit.
@@ -598,16 +597,17 @@ fn an_exit_record_classifies_the_abnormal_exit_report() {
     assert!(recorder.flush(Duration::from_secs(5)));
     assert_eq!(uploads(&transport), 1);
     let sent = crash_json(&transport.uploaded_bundles.lock().unwrap()[0]);
-    assert_eq!(sent["exception"]["domain"], "AppExit::Unknown");
+    assert_eq!(sent["exception"]["domain"], "AppExit::FastFail");
     drop(recorder);
 }
 
 #[test]
-fn every_exit_class_has_a_pinned_report_domain_and_the_signature_does_not_change() {
+fn every_exit_class_has_a_pinned_report_domain_and_its_own_pinned_signature() {
     let dir = TempDir::new();
     seed_crashed(&dir.0, 1);
     let crash = common::crash_dir(&dir.0, 1);
     let plain = recovery::build_report(&pending(&dir.0, 1), 9);
+    let mut sigs: Vec<(ExitClass, Vec<String>)> = Vec::new();
     for class in [
         ExitClass::LowMemory,
         ExitClass::MemoryLimit,
@@ -629,19 +629,67 @@ fn every_exit_class_has_a_pinned_report_domain_and_the_signature_does_not_change
         .unwrap();
         let built = recovery::build_report(&pending(&dir.0, 1), 9);
         let doc: Value = serde_json::from_slice(&built.crash_json).unwrap();
-        // Pinned: the first five classes are reported under their names, the four
-        // desktop additions as `Unknown` until the gate is flipped.
-        let expected = match class {
-            ExitClass::FastFail
-            | ExitClass::Signaled
-            | ExitClass::Terminated
-            | ExitClass::ExitCode => "AppExit::Unknown".to_string(),
-            other => format!("AppExit::{}", other.as_str()),
-        };
+        // Pinned: every class is reported under its own name.
+        let expected = format!("AppExit::{}", class.as_str());
         assert_eq!(doc["exception"]["domain"], expected);
-        assert_eq!(recovery::reported_exit_domain(class), expected);
-        // Grouping by class awaits an agreement on the names: signatures are as before.
-        assert_eq!(built.meta.signatures, plain.meta.signatures);
+        assert_eq!(class.domain(), expected);
+        // Each reason has its own signature, pinned below.
+        sigs.push((class, built.meta.signatures.clone()));
+    }
+    // Pinned. `Unknown` is the value of every abnormal exit before the reasons
+    // were told apart (the one on main), so existing issues do not split; the
+    // others are new issues, one per reason, all different.
+    assert_eq!(
+        plain.meta.signatures,
+        vec!["8826990d9777559e5b098006599b44f715128d7d".to_string()]
+    );
+    let pinned = [
+        (
+            ExitClass::LowMemory,
+            "c36e888b7063edd3304eec80962d1f8f1e143dcb",
+        ),
+        (
+            ExitClass::MemoryLimit,
+            "0d888a54ebfcbba5e073e61a22bc2a41ba1918cf",
+        ),
+        (
+            ExitClass::NotResponding,
+            "8755bad219affc49eed763f6da8295fd4b4bece7",
+        ),
+        (
+            ExitClass::UserRequested,
+            "bfd83e20732f0bc32379c23f7be2c6b207146ecf",
+        ),
+        (
+            ExitClass::Unknown,
+            "8826990d9777559e5b098006599b44f715128d7d",
+        ),
+        (
+            ExitClass::FastFail,
+            "7d786a1bc86107c6ef1535d67baac2032077cc5f",
+        ),
+        (
+            ExitClass::Signaled,
+            "18e26493dc25e7de157518419b6e71bec6706a27",
+        ),
+        (
+            ExitClass::Terminated,
+            "81820966cc3e3155d7d16dc39043ded5c9d45168",
+        ),
+        (
+            ExitClass::ExitCode,
+            "5e196488a622aef7729a16916d35104391feaf81",
+        ),
+    ];
+    assert_eq!(sigs.len(), pinned.len());
+    for ((class, got), (want_class, want)) in sigs.iter().zip(pinned) {
+        assert_eq!(*class, want_class);
+        assert_eq!(got, &vec![want.to_string()], "{class:?}");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (class, got) in &sigs {
+        assert_eq!(got.len(), 1);
+        assert!(seen.insert(got[0].clone()), "{class:?} shares a signature");
     }
     // An exit record never changes which branch is built: with a native crash it
     // is ignored.
@@ -1136,4 +1184,109 @@ fn a_deferred_session_another_pass_recovered_but_could_not_queue_is_not_delivere
     drop(recorder);
     std::fs::set_permissions(&queue, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(sent, 2, "S and G once each; got {sent}");
+}
+
+/// How the exit code and the signal ride: numbers, only when known, the code
+/// unsigned.
+#[test]
+fn the_exit_code_and_signal_ride_as_numbers_only_when_known() {
+    let dir = TempDir::new();
+    seed_crashed(&dir.0, 1);
+    let crash = common::crash_dir(&dir.0, 1);
+    let cases: [(ExitRecord, Option<u64>, Option<i64>); 6] = [
+        // Windows: a status with the high bit set is not negative.
+        (
+            ExitRecord {
+                exit_code: Some(0xC000_0409),
+                ..Default::default()
+            },
+            Some(3_221_226_505),
+            None,
+        ),
+        // The largest value an exit code can have.
+        (
+            ExitRecord {
+                exit_code: Some(u32::MAX),
+                ..Default::default()
+            },
+            Some(4_294_967_295),
+            None,
+        ),
+        // A clean code is still a known code.
+        (
+            ExitRecord {
+                exit_code: Some(0),
+                ..Default::default()
+            },
+            Some(0),
+            None,
+        ),
+        // Unix: a signal, and no code.
+        (
+            ExitRecord {
+                signal: Some(11),
+                ..Default::default()
+            },
+            None,
+            Some(11),
+        ),
+        // Not a signal number (the class ignores it too): no attribute.
+        (
+            ExitRecord {
+                signal: Some(0),
+                ..Default::default()
+            },
+            None,
+            None,
+        ),
+        // Nothing known: no attribute.
+        (ExitRecord::default(), None, None),
+    ];
+    for (record, code, signal) in cases {
+        store::write_crash_exit(&crash, &record).unwrap();
+        let built = recovery::build_report(&pending(&dir.0, 1), 9);
+        let got_code = built.meta.attrs.get("bugsee.exit.code");
+        let got_signal = built.meta.attrs.get("bugsee.exit.signal");
+        assert_eq!(got_code.and_then(|v| v.as_u64()), code, "{record:?}");
+        assert_eq!(got_signal.and_then(|v| v.as_i64()), signal, "{record:?}");
+        // A number, never a string.
+        assert!(got_code.is_none_or(|v| v.is_number()));
+        assert!(got_signal.is_none_or(|v| v.is_number()));
+    }
+}
+
+/// Grouping is by reason only: the exit code and the signal number never enter
+/// the signature, so every code of one reason is one issue.
+#[test]
+fn the_exit_code_and_signal_do_not_enter_the_signature() {
+    let dir = TempDir::new();
+    seed_crashed(&dir.0, 1);
+    let crash = common::crash_dir(&dir.0, 1);
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    for record in [
+        ExitRecord {
+            class: Some(ExitClass::ExitCode),
+            exit_code: Some(1),
+            ..Default::default()
+        },
+        ExitRecord {
+            class: Some(ExitClass::ExitCode),
+            exit_code: Some(0xC000_0005),
+            ..Default::default()
+        },
+        ExitRecord {
+            class: Some(ExitClass::ExitCode),
+            exit_code: Some(7),
+            signal: Some(9),
+            ..Default::default()
+        },
+    ] {
+        store::write_crash_exit(&crash, &record).unwrap();
+        seen.push(
+            recovery::build_report(&pending(&dir.0, 1), 9)
+                .meta
+                .signatures,
+        );
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
 }
