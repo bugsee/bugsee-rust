@@ -18,7 +18,8 @@
 //!
 //! - the previous disposition was the default (terminate) and ours is still in
 //!   force: `shutdown` (flush, then end the session cleanly, because the exit is
-//!   deliberate; the crash handlers stay armed, as the process is not over yet), restore the default disposition and re-raise the signal, so
+//!   deliberate; the crash handlers stay installed, as the process is not over
+//!   yet), restore the default disposition and re-raise the signal, so
 //!   the process ends exactly as it would have — same exit status — only later;
 //! - anything else — the previous disposition was a host handler, or the host
 //!   installed its own handler AFTER ours (tokio, `signal-hook`), which is

@@ -752,16 +752,10 @@ fn a_launch_a_shutdown_and_a_stop_at_once_end_in_a_state_that_agrees() {
         join(stop);
         drop(hold);
         // The stop was noted by the launch or came after it: either way the SDK
-        // ends stopped (a stop that returned is honoured) or, when the stop ran
-        // before the launch's shutdown partner could end it, ended; never launched.
+        // ends stopped, because a stop that returned is honoured.
         let state = Bugsee::state();
-        assert!(
-            matches!(state, S::Stopped | S::Ended),
-            "round {round}: {state:?}"
-        );
-        if state == S::Ended {
-            assert!(launched.is_ok());
-        }
+        assert_eq!(state, S::Stopped, "round {round}");
+        let _ = launched;
         Bugsee::stop();
         assert_eq!(Bugsee::state(), S::Stopped);
     }
@@ -980,8 +974,55 @@ fn a_fault_after_shutdown_still_ends_the_process_as_it_would() {
         // not by the handler returning into the faulting instruction.
         assert_eq!(out.status.signal(), Some(libc::SIGSEGV), "{out:?}");
     }
-    // (Whether the next launch reports that fault is the fatal-evidence store's
-    // business: the handler of an ended session writes its marker where the next
-    // launch does not look for a crash.)
+    // The handler of an ended session passes the fault on and does not report it as
+    // a crash of that session; the next launch finds nothing to recover.
     let _ = reports_left_behind(&fx.dir);
+}
+
+#[test]
+fn an_early_guard_dropped_during_a_launch_that_fails_ends_the_early_start() {
+    let fx = Fixture::new("guard-during-launch");
+    let early = Bugsee::start_early(&options(&fx.dir)).unwrap();
+    let hold = hooks::hold(hooks::Where::Launching);
+    let a = options(&fx.dir);
+    let launch = spawn(move || failing_launch(a).map(std::mem::forget));
+    assert!(hold.wait_held(1, HELD));
+    drop(early);
+    hold.release();
+    assert!(join(launch).is_err());
+    assert_eq!(Bugsee::state(), S::Stopped, "nobody owns it any more");
+    assert!(!armed());
+    drop(hold);
+    assert_eq!(reports_left_behind(&fx.dir), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fork_child_is_launched_if_its_parent_was_and_stopped_otherwise() {
+    let fx = Fixture::new("fork");
+    let child_state = |expected: S| {
+        // SAFETY: the child only reads the state and leaves with `_exit`.
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                let code = if Bugsee::state() == expected { 0 } else { 1 };
+                libc::_exit(code);
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert!(libc::WIFEXITED(status));
+            libc::WEXITSTATUS(status)
+        }
+    };
+    let guard = Bugsee::launch_with(options(&fx.dir)).unwrap();
+    assert_eq!(child_state(S::Launched), 0, "child of a launched parent");
+    assert!(Bugsee::shutdown(Duration::from_secs(5)));
+    assert_eq!(child_state(S::Stopped), 0, "child of an ended parent");
+    Bugsee::stop();
+    let early = Bugsee::start_early(&options(&fx.dir));
+    assert!(early.is_ok());
+    assert_eq!(Bugsee::state(), S::Early);
+    assert_eq!(child_state(S::Stopped), 0, "child of an early start");
+    drop((guard, early));
 }

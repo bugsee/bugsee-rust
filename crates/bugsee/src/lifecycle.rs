@@ -17,7 +17,7 @@
 //! ```text
 //!   STOPPED --start_early--> LAUNCHING --> EARLY --launch--> LAUNCHING --> LAUNCHED
 //!   STOPPED ------------launch-----------^                       ENDED --launch--^
-//!   LAUNCHED, EARLY --shutdown--> STOPPING --> ENDED      (capture stays armed)
+//!   LAUNCHED, EARLY --shutdown--> STOPPING --> ENDED      (handlers stay installed)
 //!   LAUNCHED, EARLY, ENDED --stop--> STOPPING --> STOPPED (the call that disarms)
 //! ```
 //!
@@ -51,8 +51,8 @@ pub enum LifecycleState {
     Early,
     /// [`Bugsee::shutdown`](crate::Bugsee::shutdown) (or one of the SDK's own exit
     /// hooks) ended the session cleanly. Nothing runs, but the crash handlers stay
-    /// armed until the process is gone or [`Bugsee::stop`](crate::Bugsee::stop)
-    /// disarms them.
+    /// installed until the process is gone or [`Bugsee::stop`](crate::Bugsee::stop)
+    /// takes them out.
     Ended,
 }
 
@@ -215,11 +215,6 @@ pub(crate) struct Ticket {
 }
 
 impl Ticket {
-    /// Whether a stop was noted since the ticket began.
-    pub(crate) fn stop_noted(&self) -> bool {
-        LIFE.lock().stop_noted
-    }
-
     /// The `LAUNCHING` to `LAUNCHED` (or `EARLY`) transition. Returns `false`, and
     /// changes nothing, when a stop was noted: the caller undoes what it did and
     /// finishes with [`Ticket::finish`].
@@ -248,10 +243,16 @@ impl Ticket {
     }
 
     /// Leave `LAUNCHING` for `state`: the end of a launch that failed or was stopped.
-    pub(crate) fn finish(&mut self, state: LifecycleState, stopped: bool) {
+    /// Refuses (returns `false`, state unchanged) when a stop has been noted since
+    /// the last look: the flag is consumed, and the caller takes everything down
+    /// and tries again, so a stop that returned is never lost to this call.
+    pub(crate) fn finish_unless_noted(&mut self, state: LifecycleState, stopped: bool) -> bool {
         let mut life = LIFE.lock();
+        if life.stop_noted {
+            life.stop_noted = false;
+            return false;
+        }
         life.state = state;
-        life.stop_noted = false;
         life.record(
             self.seq,
             if stopped {
@@ -261,6 +262,7 @@ impl Ticket {
             },
         );
         self.done = true;
+        true
     }
 
     /// The state a failed launch leaves: what it found, except that an early start
@@ -277,8 +279,7 @@ impl Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         if !self.done {
-            let state = self.restored(crate::api::early_is_armed());
-            self.finish(state, false);
+            crate::api::finish_failed(self);
         }
     }
 }
@@ -370,30 +371,36 @@ pub(crate) enum StopStart {
 
 /// The first half of a stop.
 pub(crate) fn begin_stop() -> StopStart {
-    let mut life = LIFE.lock();
-    match life.state {
-        LifecycleState::Stopped => StopStart::Done,
-        LifecycleState::Launching => {
-            // The launch acts on it at its transition, before its first callback.
-            life.stop_noted = true;
-            StopStart::Done
-        }
-        LifecycleState::Stopping => {
-            // A shutdown in progress becomes a stop: the call that disarms always
-            // disarms.
-            life.stopping_to = LifecycleState::Stopped;
-            drop(life);
-            wait_until(bound(STOP_WAIT), |life| {
-                (life.state != LifecycleState::Stopping).then_some(())
-            });
-            StopStart::Done
-        }
-        LifecycleState::Launched | LifecycleState::Early | LifecycleState::Ended => {
-            life.state = LifecycleState::Stopping;
-            life.stopping_to = LifecycleState::Stopped;
-            drop(life);
-            testing::pause(testing::Where::Stopping);
-            StopStart::Teardown
+    loop {
+        let mut life = LIFE.lock();
+        match life.state {
+            LifecycleState::Stopped => return StopStart::Done,
+            LifecycleState::Launching => {
+                // The launch acts on it at its transition, before its first callback.
+                life.stop_noted = true;
+                return StopStart::Done;
+            }
+            LifecycleState::Stopping => {
+                // A shutdown in progress becomes a stop: the call that disarms always
+                // disarms.
+                life.stopping_to = LifecycleState::Stopped;
+                drop(life);
+                let settled = wait_until(bound(STOP_WAIT), |life| {
+                    (life.state != LifecycleState::Stopping).then_some(())
+                });
+                if settled.is_none() {
+                    return StopStart::Done;
+                }
+                // Whatever the transition left is looked at again: a state that
+                // still has something to disarm is this call's to stop.
+            }
+            LifecycleState::Launched | LifecycleState::Early | LifecycleState::Ended => {
+                life.state = LifecycleState::Stopping;
+                life.stopping_to = LifecycleState::Stopped;
+                drop(life);
+                testing::pause(testing::Where::Stopping);
+                return StopStart::Teardown;
+            }
         }
     }
 }
@@ -446,16 +453,16 @@ pub(crate) fn begin_end() -> Option<LifecycleState> {
 /// which case the handlers it left armed are taken out by `disarm` first and the
 /// state is `STOPPED`.
 pub(crate) fn finish_end(disarm: impl FnOnce()) {
-    let become_stop = LIFE.lock().stopping_to == LifecycleState::Stopped;
-    if become_stop {
-        disarm();
-    }
+    // Decided and written under one lock: a stop that arrives later finds `ENDED`
+    // and disarms it in the ordinary way; one that came earlier is seen here.
     let mut life = LIFE.lock();
-    life.state = if become_stop {
-        LifecycleState::Stopped
+    if life.stopping_to == LifecycleState::Stopped {
+        drop(life);
+        disarm();
+        LIFE.lock().state = LifecycleState::Stopped;
     } else {
-        LifecycleState::Ended
-    };
+        life.state = LifecycleState::Ended;
+    }
 }
 
 /// An exit hook ended the session: record it where the lock is free (the process is

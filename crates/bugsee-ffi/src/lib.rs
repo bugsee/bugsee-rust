@@ -1251,9 +1251,10 @@ fn library_dir() -> Option<PathBuf> {
 /// replace the running SDK). Whoever's launch returned `OK` owns the end of the
 /// session; a caller that got `ALREADY_LAUNCHED` stops nothing. A stopped SDK, an
 /// early start (`bugsee_start_early`) and an ended one (after `bugsee_shutdown`)
-/// can be launched. A launch that overlaps a stop or another launch on another
-/// thread waits for it (a few seconds at most) and then goes by what it left, or
-/// returns `INVALID_STATE` having changed nothing; a `bugsee_stop` that arrives while
+/// can be launched. A launch that finds another launch in progress waits for it (a
+/// few seconds at most) and goes by what it left; one that finds a stop in
+/// progress, or that waited and found the other launch failed or stopped, returns
+/// `INVALID_STATE` having changed nothing; a `bugsee_stop` that arrives while
 /// the launch is under way stops the SDK and the launch returns `INVALID_STATE`.
 ///
 /// # Safety
@@ -1650,10 +1651,11 @@ pub extern "C" fn bugsee_flush(timeout_ms: u32) -> BugseeStatus {
 
 /// Flush, then end the session: the call to make before a deliberate exit. Waits up
 /// to `timeout_ms` for captured work to be persisted and the queue to drain, then
-/// ends the session whatever the outcome. **Crash capture stays armed** (the crash
-/// handlers are not taken out) until the process is gone or `bugsee_stop` disarms
-/// them, because the process is not over when this returns: exit handlers and
-/// destructors still run, and a fault in one of them is still the host's crash. A
+/// ends the session whatever the outcome. **The crash handlers stay installed** until
+/// the process is gone or `bugsee_stop` takes them out, because the process is not
+/// over when this returns (exit handlers and destructors still run); a fault in
+/// that time reaches the SDK's handler, which passes it on, and is not reported as
+/// a crash of the ended session. A
 /// host that wants its signal handlers back (before it unloads the library, say)
 /// calls `bugsee_stop` after this. The SDK's own exit hooks
 /// (`flush_at_exit`, `end_early_at_exit`, the termination flush) end the session the
