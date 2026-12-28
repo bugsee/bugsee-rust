@@ -1945,6 +1945,7 @@ struct LaunchingGuard {
     old_early: Option<bugsee_core::early::EarlySession>,
     /// The new handlers could not be installed, so the ones still in place name the
     /// session that is being retired.
+    #[cfg(feature = "native")]
     handlers_stale: bool,
     /// An early start was armed when the launch began: its handlers are the
     /// launch's to take out if the launch fails without giving the session back.
@@ -1989,6 +1990,7 @@ impl LaunchingGuard {
             finished: false,
             adopted,
             old_early,
+            #[cfg(feature = "native")]
             handlers_stale: false,
             had_early,
         }
