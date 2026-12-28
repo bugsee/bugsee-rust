@@ -31,6 +31,17 @@ use bugsee_core::model::crash::{
 #[derive(Clone)]
 struct Order(u32);
 
+/// An application key type and an application iterator.
+#[derive(PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Key(u32);
+struct Count(u32);
+impl Iterator for Count {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        None
+    }
+}
+
 static STACK: Mutex<Vec<Frame>> = Mutex::new(Vec::new());
 /// The panic hook is process-wide: one test at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -128,6 +139,9 @@ cases! {
     c_vec_index_local => { let v = vec![Order(1)]; v[big()].0 };
     c_slice_range_local => { let v = vec![Order(1)]; v[1..big()].len() };
     c_vec_remove_local => { let mut v = vec![Order(1)]; v.remove(big()).0 };
+    c_hashmap_index_local => { let m: HashMap<Key, i32> = HashMap::new(); m[&Key(1)] };
+    c_btreemap_index_local => { let m: std::collections::BTreeMap<Key, i32> = Default::default(); m[&Key(1)] };
+    c_step_by_local => { Count(0).step_by(nz()).count() };
     c_arr_index => { let v = [1, 2, 3]; v[big()] };
     c_slice_range => { let v = vec![1, 2, 3]; v[1..big()].len() };
     c_slice_range_order => { let v = vec![1, 2, 3]; v[big().min(2) + 1..2].len() };

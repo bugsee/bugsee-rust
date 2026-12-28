@@ -337,7 +337,7 @@ pub fn hide_panic_origin_frames(frames: &mut [Frame]) {
             }
             return;
         }
-        if is_std_owned_frame(name) {
+        if is_std_owned_frame(name) || in_toolchain_source(frame.data.source.as_deref()) {
             run.push(i);
         } else if is_application_frame(name, frame.data.source.as_deref()) {
             for i in run {
@@ -351,18 +351,24 @@ pub fn hide_panic_origin_frames(frames: &mut [Frame]) {
     }
 }
 
+/// Whether a frame's source file is the standard library's own. Whatever its
+/// name says (a trait's provided method on an application type, an impl whose
+/// name carries an application key type), the code in it is the library's.
+fn in_toolchain_source(source: Option<&str>) -> bool {
+    source.is_some_and(|f| {
+        let f = f.replace('\\', "/");
+        ["/library/core/", "/library/alloc/", "/library/std/"]
+            .iter()
+            .any(|d| f.contains(d))
+    })
+}
+
 /// A Rust frame that belongs to neither the toolchain nor the SDK.
 fn is_application_frame(name: &str, source: Option<&str>) -> bool {
     // A name with no module path still counts when it comes from a Rust file
     // that is not the toolchain's own (an inlined `unwrap` names its function
     // only, and its file is under the toolchain's `library` directory).
-    let rust_file = source.is_some_and(|f| {
-        let f = f.replace('\\', "/");
-        f.ends_with(".rs")
-            && !["/library/core/", "/library/alloc/", "/library/std/"]
-                .iter()
-                .any(|d| f.contains(d))
-    });
+    let rust_file = source.is_some_and(|f| f.ends_with(".rs")) && !in_toolchain_source(source);
     (name.contains("::") || rust_file) && !is_std_owned_frame(name) && !is_internal_frame(name)
 }
 
@@ -386,6 +392,14 @@ fn is_std_owned_frame(name: &str) -> bool {
         Some((self_ty, None)) => {
             let self_ty = path_root(self_ty);
             is_primitive_type(self_ty) || is_std_family(self_ty)
+        }
+        // Slices, arrays and tuples are primitives: only std has methods on them.
+        None if ["slice2$<", "array$<", "tuple$<"]
+            .iter()
+            .any(|w| name.starts_with(w))
+            && windows_self_type(&name).is_some() =>
+        {
+            true
         }
         None => match windows_self_type(&name) {
             // `enum2$<core::option::Option<u32> >::unwrap`: a method of a type
@@ -1163,6 +1177,52 @@ pub(crate) mod tests {
             stack.extend(["core::slice::index::slice_index_fail", own, "app::main"]);
             assert_eq!(visible_after(&stack), [own, "app::main"], "{own}");
         }
+    }
+
+    #[test]
+    fn a_toolchain_source_file_makes_a_frame_the_librarys() {
+        let lib = "/rustc/abc/library/std/src/collections/hash/map.rs";
+        let mut frames = vec![
+            frame("core::option::expect_failed", false, Some(lib)),
+            frame(
+                "<std::collections::hash::map::HashMap<app::Order, i32> as core::ops::index::Index<&app::Order>>::index",
+                false,
+                Some(lib),
+            ),
+            frame("app::pay", false, Some("/work/app/src/pay.rs")),
+        ];
+        hide_panic_origin_frames(&mut frames);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| !f.hidden)
+                .map(|f| f.trace.as_str())
+                .collect::<Vec<_>>(),
+            ["app::pay"]
+        );
+        // The same name from the application's own file is the application's.
+        let mut frames = vec![
+            frame("core::option::expect_failed", false, None),
+            frame(
+                "<app::Grid as core::ops::index::Index<&app::Cell>>::index",
+                false,
+                Some("/work/app/src/grid.rs"),
+            ),
+            frame("app::pay", false, Some("/work/app/src/pay.rs")),
+        ];
+        hide_panic_origin_frames(&mut frames);
+        assert_eq!(frames.iter().filter(|f| !f.hidden).count(), 2);
+    }
+
+    #[test]
+    fn windows_slice_array_and_tuple_methods_are_std() {
+        let stack = [
+            "core::panicking::panic_fmt",
+            "core::slice::impl$0::swap",
+            "slice2$<app::Order>::swap<app::Order>",
+            "app::pay",
+        ];
+        assert_eq!(visible_after(&stack), ["app::pay"]);
     }
 
     #[test]
