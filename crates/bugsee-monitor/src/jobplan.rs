@@ -9,10 +9,10 @@
 //! A host inside a job (a service manager, a test harness, a container, a
 //! launcher that kills its children with it) hands that job to every process it
 //! starts, the monitor included. A job with `KILL_ON_JOB_CLOSE` ends all its
-//! processes the moment its last handle closes, which is usually the moment the
-//! host dies: a monitor inside it would die with the host and record nothing. The
-//! decision is kept apart from the system calls so that it can be tested
-//! everywhere.
+//! processes the moment its last handle closes: when its owner closes it, which
+//! may be the moment the host dies, and a monitor inside it would then die with
+//! the host and record nothing. The decision is kept apart from the system calls
+//! so that it can be tested everywhere.
 //!
 //! Only the host's own (innermost) job is looked at. With nested jobs a parent job
 //! that forbids breakaway still holds the monitor, whatever the inner one allows;

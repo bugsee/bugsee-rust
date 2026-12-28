@@ -64,7 +64,7 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
 };
 use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
-use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
     GetProcessId, InitializeProcThreadAttributeList, ResumeThread, SetPriorityClass,
@@ -709,6 +709,8 @@ pub(crate) fn host_exit_code(env: &RoleEnv, settle: Duration) -> Option<u32> {
 }
 
 /// The host's working set in KiB, while it runs.
+// The `K32` form lives in kernel32 itself: no extra library is loaded into a host
+// that links this crate (the in-process handler does the same).
 pub(crate) fn host_rss_kb(env: &RoleEnv) -> Option<u64> {
     let h = handle_of(env.host)?;
     // SAFETY: zeroed is a valid out-buffer for this plain struct.
@@ -716,6 +718,6 @@ pub(crate) fn host_rss_kb(env: &RoleEnv) -> Option<u64> {
     counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     // SAFETY: the host handle (it has `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`)
     // and a buffer of the size passed.
-    let ok = unsafe { GetProcessMemoryInfo(h, &mut counters, counters.cb) };
+    let ok = unsafe { K32GetProcessMemoryInfo(h, &mut counters, counters.cb) };
     (ok != 0).then_some(counters.WorkingSetSize as u64 / 1024)
 }

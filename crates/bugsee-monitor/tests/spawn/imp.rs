@@ -194,12 +194,8 @@ fn helper_main() {
         // A non-diverting application whose main process leaves at once, with a
         // worker of its own still running (and holding the inherited descriptors).
         "leader_exits" => {
-            #[allow(clippy::zombie_processes)]
-            let worker = Command::new("sleep")
-                .arg(HELPER_LIFETIME_SECS)
-                .spawn()
-                .expect("sleep");
-            write_marker_text(&worker.id().to_string());
+            let worker = start_worker();
+            write_marker_text(&worker.to_string());
             std::process::exit(0);
         }
         // A non-diverting application that has started a worker of its own.
@@ -524,7 +520,6 @@ fn the_deadline_also_ends_what_the_second_instance_started() {
 
 /// Even when the second instance's main process is already gone, a worker it left
 /// behind in the same group is ended.
-#[cfg(unix)]
 fn a_worker_left_by_an_exited_second_instance_is_ended() {
     let dir = tmp("leader-exits");
     let marker = dir.join("pid");
@@ -1268,6 +1263,10 @@ pub fn main() {
             "the_deadline_also_ends_what_the_second_instance_started",
             the_deadline_also_ends_what_the_second_instance_started,
         ),
+        (
+            "a_worker_left_by_an_exited_second_instance_is_ended",
+            a_worker_left_by_an_exited_second_instance_is_ended,
+        ),
         ("a_spoofed_role_never_diverts", a_spoofed_role_never_diverts),
         (
             "the_binary_run_by_hand_explains_and_exits",
@@ -1288,10 +1287,6 @@ pub fn main() {
     ];
     #[cfg(unix)]
     {
-        tests.push((
-            "a_worker_left_by_an_exited_second_instance_is_ended",
-            a_worker_left_by_an_exited_second_instance_is_ended,
-        ));
         tests.push((
             "a_monitor_reaped_by_the_kernel_is_reported_gone",
             hostile::reaped_by_the_kernel,

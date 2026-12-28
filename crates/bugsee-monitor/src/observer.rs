@@ -10,7 +10,7 @@
 //! having said goodbye, the monitor reads the host's exit status and records it in
 //! `crash_exit.bgsfile` (the evidence of a death that left no crash, section 5.4 of
 //! the design), under the session lock and before the done marker. A fast fail
-//! (Rust's `std::process::abort`, `__fastfail`, a `/GS` overrun, heap corruption;
+//! (Rust's `std::process::abort`, `__fastfail`, a `/GS` overrun;
 //! the C runtime's `abort()` raises `SIGABRT` first, which the in-process hook sees)
 //! never reaches an in-process hook, and its exit status is all there is to tell it
 //! from a plain exit; this is what upgrades it from an unexplained abnormal exit.
