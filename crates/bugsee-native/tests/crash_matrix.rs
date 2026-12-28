@@ -106,6 +106,9 @@ fn run_as_child_if_requested() {
         return;
     };
     let marker = std::env::var(PATH_ENV).expect("marker path");
+    if kind == "ro_write_barrier" || kind == "ro_fixed_leaves_default" {
+        install_fixing_host(kind == "ro_fixed_leaves_default");
+    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if kind == "host_handler" {
         install_host_segv_handler(false, 0);
@@ -352,6 +355,71 @@ fn run_as_child_if_requested() {
                 SWALLOWED_NESTED.load(std::sync::atomic::Ordering::Acquire)
             );
         }
+        // A write to a page that is mapped and readable but not writable, on the main
+        // thread, on a spawned one, and to a `static` in read-only data. Rust's own
+        // handler is the host: it puts the default action back and returns, so the
+        // retry ends the process, and the report has to be written before that.
+        "ro_page" => fault_read_only(),
+        "ro_page_thread" => {
+            std::thread::Builder::new()
+                .name(WORKER_NAME.into())
+                .spawn(fault_read_only)
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+        "ro_static" => fault_read_only_static(),
+        // Two threads fault at the same moment, each on its own: a write to a
+        // read-only page, or a null write.
+        "ro_two_threads" | "null_two_threads" => {
+            let ro = kind == "ro_two_threads";
+            let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let hs: Vec<_> = (0..2)
+                .map(|_| {
+                    let gate = gate.clone();
+                    std::thread::spawn(move || {
+                        let p = if ro {
+                            read_only_page()
+                        } else {
+                            std::ptr::null_mut()
+                        };
+                        gate.wait();
+                        // SAFETY: deliberately faulting.
+                        unsafe { std::ptr::write_volatile(std::hint::black_box(p), 1) };
+                    })
+                })
+                .collect();
+            for h in hs {
+                let _ = h.join();
+            }
+        }
+        // A write barrier: the host makes each page writable and keeps its own handler
+        // in place, on two threads at once. Nothing crashes, so nothing is reported.
+        "ro_write_barrier" => {
+            let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let hs: Vec<_> = (0..2)
+                .map(|_| {
+                    let gate = gate.clone();
+                    std::thread::spawn(move || {
+                        gate.wait();
+                        for _ in 0..64 {
+                            // SAFETY: a mapped page the host makes writable.
+                            unsafe { std::ptr::write_volatile(read_only_page(), 1) };
+                        }
+                    })
+                })
+                .collect();
+            for h in hs {
+                h.join().unwrap();
+            }
+            report_after_survived();
+        }
+        // A host that fixes the page and also leaves the default action in place.
+        "ro_fixed_leaves_default" => {
+            // SAFETY: a mapped page the host makes writable.
+            unsafe { std::ptr::write_volatile(read_only_page(), 1) };
+            report_after_survived();
+        }
         "abort" => std::process::abort(),
         // The first thread's host gives its fault up (puts the default action back and
         // returns, as Rust's own handler does for a fault that is not a stack
@@ -359,6 +427,7 @@ fn run_as_child_if_requested() {
         // must wait for the first, not end the process under it.
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         "gate_second_thread"
+        | "gate_second_thread_ro"
         | "gate_second_thread_small"
         | "gate_wait_is_bounded"
         | "gate_stop_while_waiting" => {
@@ -371,14 +440,14 @@ fn run_as_child_if_requested() {
                         // for a host's small handler.
                         small_altstack(6 * 1024);
                     }
-                    fault_null();
+                    fault_gate_thread();
                 })
                 .unwrap();
             let second = std::thread::Builder::new()
                 .name("second-fault".into())
                 .spawn(|| {
                     wait_for(&SECOND_GO);
-                    fault_null();
+                    fault_gate_thread();
                 })
                 .unwrap();
             // (An `if`, not `then`: the closure of that would take the handler, and
@@ -967,6 +1036,115 @@ fn install_host_segv_handler(report_stack: bool, wait_for: usize) {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+/// A page that is mapped and readable but not writable (a fresh one on each call).
+fn read_only_page() -> *mut u8 {
+    // SAFETY: an anonymous private mapping.
+    unsafe {
+        let size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        );
+        assert_ne!(p, libc::MAP_FAILED, "mmap");
+        p.cast()
+    }
+}
+
+/// A write to a page that cannot be written.
+#[inline(never)]
+fn fault_read_only() {
+    // SAFETY: deliberately faulting.
+    unsafe { std::ptr::write_volatile(std::hint::black_box(read_only_page()), 1) }
+}
+
+/// Read-only data: the linker puts it in a section that is mapped without write.
+static READ_ONLY_DATA: [u8; 64] = [7; 64];
+
+/// A write to a `static` in read-only data.
+#[inline(never)]
+fn fault_read_only_static() {
+    // SAFETY: deliberately faulting.
+    unsafe {
+        let p = std::hint::black_box(READ_ONLY_DATA.as_ptr());
+        std::ptr::write_volatile(p as *mut u8, 1)
+    }
+}
+
+/// The fault of the two-thread gate cases: a write to read-only memory in
+/// `gate_second_thread_ro`, a null write in the others.
+#[inline(never)]
+fn fault_gate_thread() {
+    if std::env::var(KIND_ENV).is_ok_and(|k| k == "gate_second_thread_ro") {
+        fault_read_only();
+    } else {
+        fault_null();
+    }
+}
+
+/// A host (installed before the SDK's) that fixes a write fault by making the page
+/// writable. By default it keeps its own handler in place, as a write-barrier garbage
+/// collector does; with `leave_default` it also puts the default action back.
+fn install_fixing_host(leave_default: bool) {
+    static LEAVE_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    LEAVE_DEFAULT.store(leave_default, std::sync::atomic::Ordering::Release);
+    extern "C" fn host(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        // SAFETY: async-signal-safe calls, the kernel's siginfo.
+        unsafe {
+            let size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let page = ((*info).si_addr() as usize) & !(size - 1);
+            libc::mprotect(
+                page as *mut libc::c_void,
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+            );
+            if LEAVE_DEFAULT.load(std::sync::atomic::Ordering::Acquire) {
+                libc::signal(libc::SIGSEGV, libc::SIG_DFL);
+                libc::signal(libc::SIGBUS, libc::SIG_DFL);
+            }
+        }
+    }
+    for sig in [libc::SIGSEGV, libc::SIGBUS] {
+        // SAFETY: installing a handler with a zeroed, then filled-in, sigaction.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = host as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+/// After faults the process lived through: say what the marker holds and whether the
+/// default action is in place, then die of something else (on the calling thread)
+/// so that the parent has a report to read.
+fn report_after_survived() {
+    let marker = std::env::var(PATH_ENV).unwrap_or_default();
+    println!("SURVIVED_WRITES");
+    println!(
+        "MARKER_BYTES={}",
+        std::fs::metadata(marker).map(|m| m.len()).unwrap_or(0)
+    );
+    // SAFETY: reading the dispositions.
+    unsafe {
+        let disposition = |sig| {
+            let mut cur: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(sig, std::ptr::null(), &mut cur);
+            cur.sa_sigaction
+        };
+        let default = disposition(libc::SIGSEGV) == libc::SIG_DFL
+            || disposition(libc::SIGBUS) == libc::SIG_DFL;
+        println!("DISPOSITION_DEFAULT={}", default as u8);
+    }
+    // On this thread: a fault decided fatal that the process then lived through is
+    // told from a dying process by a crash on the very thread that took it.
+    fault_illegal_instruction();
+}
+
 mod second_fault_support {
     /// How many faults the host of the two-fault cases has seen.
     pub(crate) static HOST_CALLS: std::sync::atomic::AtomicUsize =
@@ -2336,6 +2514,123 @@ mod second_fault {
         assert!(
             c.marker.contains("thread=first-fault"),
             "the first fault's report was replaced: {:?}",
+            c.marker
+        );
+        assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);
+    }
+}
+
+/// A write to memory that is readable but not writable, where the host's handler is
+/// Rust's own: it puts the default action back and returns for a fault that is not a
+/// stack overflow, and the retry of the write ends the process. A host that fixes
+/// the page and keeps its handler (a write barrier) is not a crash.
+mod read_only_write {
+    use super::*;
+
+    /// What the process dies of for a protection fault: `SIGBUS` on Apple silicon.
+    fn death_signals() -> [i32; 2] {
+        if cfg!(target_vendor = "apple") {
+            [libc::SIGBUS, libc::SIGSEGV]
+        } else {
+            [libc::SIGSEGV, libc::SIGSEGV]
+        }
+    }
+
+    fn assert_reported(kind: &str, thread: Option<&str>) {
+        let c = crash(kind);
+        assert!(
+            death_signals().contains(&c.status.signal().unwrap_or(0)),
+            "{:?}",
+            c.status
+        );
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGSEGV),
+            "no report: {:?}",
+            c.marker
+        );
+        assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);
+        if let Some(thread) = thread {
+            assert!(
+                c.marker.contains(&format!("thread={thread}")),
+                "{:?}",
+                c.marker
+            );
+        }
+    }
+
+    #[test]
+    fn a_write_to_a_read_only_page_is_reported() {
+        assert_reported("ro_page", None);
+    }
+
+    #[test]
+    fn a_write_to_a_read_only_page_on_a_spawned_thread_is_reported() {
+        assert_reported("ro_page_thread", Some(WORKER_NAME));
+    }
+
+    #[test]
+    fn a_write_to_read_only_data_is_reported() {
+        assert_reported("ro_static", None);
+    }
+
+    /// The second thread faults while the first one's report is being written: it
+    /// waits, and the report is the first one's, with its frames.
+    #[test]
+    fn a_second_thread_writing_read_only_memory_waits_for_the_first_report() {
+        let c = crash("gate_second_thread_ro");
+        assert!(c.stdout.contains("GATED"), "{:?}", c.stdout);
+        assert!(
+            death_signals().contains(&c.status.signal().unwrap_or(0)),
+            "{:?}",
+            c.status
+        );
+        assert!(c.marker.contains("thread=first-fault"), "{:?}", c.marker);
+        assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);
+    }
+
+    /// Two threads write read-only pages at the same moment, with nothing held: the
+    /// process dies of one of them, with a report of that one whole.
+    #[test]
+    fn two_threads_writing_read_only_pages_at_once_leave_a_whole_report() {
+        for _ in 0..5 {
+            assert_reported("ro_two_threads", None);
+        }
+    }
+
+    /// The same with a null write on both threads (where Rust's host gives each up
+    /// as well), which is how the two-thread loss of frames was measured.
+    #[test]
+    fn two_threads_writing_null_at_once_leave_a_whole_report() {
+        for _ in 0..5 {
+            assert_reported("null_two_threads", None);
+        }
+    }
+
+    /// A write-barrier host makes pages writable and keeps its handler: no report is
+    /// left for it, and the report that follows is of the real crash.
+    #[test]
+    fn a_write_barrier_host_recovers_without_a_report() {
+        let c = crash("ro_write_barrier");
+        assert!(c.stdout.contains("SURVIVED_WRITES"), "{:?}", c.stdout);
+        assert!(c.stdout.contains("MARKER_BYTES=0"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
+    }
+
+    /// A host that fixes the page and also leaves the default action in place: the
+    /// process lives (the host's state is as it left it) and the report of the crash
+    /// after it is the one kept. (The fault itself may be reported: nothing tells a
+    /// host that fixed a page from one that gave up but the default action put back.)
+    #[test]
+    fn a_host_that_fixes_the_page_and_leaves_the_default_action_survives() {
+        let c = crash("ro_fixed_leaves_default");
+        assert!(c.stdout.contains("SURVIVED_WRITES"), "{:?}", c.stdout);
+        assert!(c.stdout.contains("DISPOSITION_DEFAULT=1"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGILL),
+            "{:?}",
             c.marker
         );
         assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);

@@ -7073,20 +7073,25 @@ mod imp {
             // by every thread: another thread's host (or `die_of`) may have put the
             // default back while this one's host was fixing its page.
             //
-            //
-            // `Retry` (a mapped page the host may have just made writable, a write
-            // barrier) says nothing by itself: the shared default may have been put
-            // back by another thread's host. It is fatal only once the same fault
-            // has repeated (`did_nothing`), or when THIS call reset a one-shot host
-            // (`RetryOneShot`) and the default is indeed back.
+            // `Retry` (a mapped page, readable before and after, which the host may
+            // have made writable: a write barrier) is judged like the others, by
+            // whether the host gave the fault up: it did when the default action is
+            // back. A write barrier keeps its handler in place, so nothing is back
+            // and the fault is its own; Rust's own handler puts the default back
+            // and returns, and the retry ends the process (issue #255). Only a run
+            // of the very same fault (`did_nothing`) is fatal without that. A
+            // `RetryOneShot` host had the default put back by this call itself,
+            // which says nothing about what it meant, so it is judged the same way
+            // but is not given the early reinstall and the gate below.
             let fatal = did_nothing
                 || match outcome {
-                    HostOutcome::Changed | HostOutcome::Retry => false,
+                    HostOutcome::Changed => false,
                     // (The default action put back, with our handler already over it
                     // again: nothing to ask.)
-                    HostOutcome::DidNothing | HostOutcome::RetryOneShot | HostOutcome::Unknown => {
-                        back_early || unsafe { host_declined(sig, info, uc) }
-                    }
+                    HostOutcome::DidNothing
+                    | HostOutcome::Retry
+                    | HostOutcome::RetryOneShot
+                    | HostOutcome::Unknown => back_early || unsafe { host_declined(sig, info, uc) },
                 };
             if fatal {
                 // The process is about to die of this fault: finish the report.
@@ -7097,10 +7102,12 @@ mod imp {
                 // and until then our handler must be in place again, or a fault on
                 // another thread would end the process under the report (Rust's own
                 // handler does exactly this). The gate holds that thread.
-                // A fault the host may have fixed (`RetryOneShot`), a sent signal
-                // and `SIGABRT` (which `abort()` ends itself) are left as they were.
-                let eligible =
-                    !did_nothing && outcome == HostOutcome::DidNothing && sig != libc::SIGABRT;
+                // A fault the host may have fixed by a one-shot handler
+                // (`RetryOneShot`), a sent signal and `SIGABRT` (which `abort()` ends
+                // itself) are left as they were.
+                let eligible = !did_nothing
+                    && matches!(outcome, HostOutcome::DidNothing | HostOutcome::Retry)
+                    && sig != libc::SIGABRT;
                 let gated = eligible && gate_close(tid);
                 let back = gated && unsafe { ensure_ours(sig) };
                 if back_early && !back && !gate_held_by_other(tid) {
