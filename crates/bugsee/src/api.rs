@@ -290,6 +290,8 @@ impl Bugsee {
     /// `ENDED`. Reaches `LAUNCHED` through the ticket as soon as the recorder is
     /// published, before it runs any callback.
     fn launch_run(mut options: LaunchOptions, ticket: &mut lifecycle::Ticket) -> io::Result<()> {
+        #[cfg(feature = "native")]
+        HANDLER_SWAPPED.store(false, Ordering::SeqCst);
         // Threads the SDK starts below (and later, and in a fork child) prepare
         // themselves for stack-overflow capture; see `Bugsee::prepare_current_thread`.
         // (Settled below, once the launch knows whether a handler is installed; a
@@ -524,7 +526,9 @@ impl Bugsee {
                         // The old handler (and its monitor, which says goodbye as
                         // it goes) is dropped before the old recorder is, below.
                         let old = NATIVE.lock().replace(handler);
+                        HANDLER_SWAPPED.store(true, Ordering::SeqCst);
                         drop(old);
+                        lifecycle::testing::maybe_panic_after_swap();
                         // A stop meanwhile may have cleared what was set on entry.
                         bugsee_core::thread::set_prepare_hook(Some(
                             bugsee_native::prepare_current_thread,
@@ -1875,6 +1879,17 @@ pub(crate) fn finish_failed(ticket: &mut lifecycle::Ticket) -> bool {
                 early.end();
             }
         }
+        // The launch replaced the early start's handler with one for its own session
+        // and did not get to the end: the early session no longer has one that
+        // names it, so it ends with the launch instead of going back.
+        #[cfg(feature = "native")]
+        if HANDLER_SWAPPED.swap(false, Ordering::SeqCst) {
+            if let EarlySlot::Armed(early) = std::mem::replace(&mut *slot, EarlySlot::Idle) {
+                disarm_early_handlers();
+                clear_prepare_hook_if_unhandled();
+                early.end();
+            }
+        }
         let armed = matches!(*slot, EarlySlot::Armed(_));
         let state = ticket.restored(armed);
         if state == LifecycleState::Stopped {
@@ -2047,6 +2062,11 @@ fn disarm_early_handlers() {
     #[cfg(feature = "panic")]
     bugsee_panic::clear_snapshot_path();
 }
+
+/// Set by a launch that replaced the installed native handler with its own; the
+/// launch in progress is the only one (the state is `Launching`).
+#[cfg(feature = "native")]
+static HANDLER_SWAPPED: AtomicBool = AtomicBool::new(false);
 
 /// The early session a launch in progress has taken (or left alone), and whether its
 /// owner let go of it (a guard dropped, `stop_early`) while the launch ran: a launch

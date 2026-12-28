@@ -354,3 +354,43 @@ fn launch_while_launched_is_refused_and_shutdown_leaves_capture_armed() {
     }
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// `bugsee_shutdown` while a launch is in progress on another thread waits for it;
+/// when the wait runs out it reports `INVALID_STATE` and changes nothing. (`TIMEOUT`
+/// for a flush that cannot drain is covered in `options.rs`.)
+#[test]
+fn shutdown_reports_invalid_state_when_a_launch_does_not_finish_in_time() {
+    use bugsee::__lifecycle_testing as hooks;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let data = std::env::temp_dir().join(format!("bugsee-ffi-busy-{}", std::process::id()));
+    let token = c(&format!("ffiBusy{}", std::process::id()));
+    let mut options: *mut BugseeOptions = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { bugsee_options_new(BUGSEE_ABI_VERSION, token.as_ptr(), &mut options) },
+        BugseeStatus::Ok
+    );
+    assert_eq!(
+        unsafe { bugsee_options_set_data_dir(options, c(data.to_str().unwrap()).as_ptr()) },
+        BugseeStatus::Ok
+    );
+    assert_eq!(
+        unsafe { bugsee_options_set_endpoint(options, c("http://127.0.0.1:1").as_ptr()) },
+        BugseeStatus::Ok
+    );
+    let hold = hooks::hold(hooks::Where::Launching);
+    let raw = options as usize;
+    let launch = std::thread::spawn(move || unsafe {
+        bugsee_launch_with_options(raw as *const BugseeOptions)
+    });
+    assert!(hold.wait_held(1, std::time::Duration::from_secs(10)));
+    hooks::set_wait_bound(Some(std::time::Duration::from_millis(50)));
+    assert_eq!(bugsee_shutdown(100), BugseeStatus::InvalidState);
+    hooks::set_wait_bound(None);
+    hold.release();
+    assert_eq!(launch.join().unwrap(), BugseeStatus::Ok);
+    drop(hold);
+    assert_eq!(bugsee_is_active(), 1, "the launch it did not end went on");
+    assert_eq!(bugsee_stop(), BugseeStatus::Ok);
+    unsafe { bugsee_options_free(options) };
+    let _ = std::fs::remove_dir_all(&data);
+}

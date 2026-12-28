@@ -142,6 +142,10 @@ struct Life {
     session: u64,
     /// A stop arrived while the launch in progress was `LAUNCHING`.
     stop_noted: bool,
+    /// The guard of the current session was dropped while a launch from `Ended`
+    /// was in progress: the stop is owed only if that launch fails and the session
+    /// stays current (a launch that succeeds replaced it).
+    guard_stop: bool,
     /// What a `STOPPING` is going to: `Ended` or `Stopped`.
     stopping_to: LifecycleState,
     outcomes: VecDeque<(u64, Outcome)>,
@@ -154,6 +158,7 @@ impl Life {
             seq: 0,
             session: 0,
             stop_noted: false,
+            guard_stop: false,
             stopping_to: LifecycleState::Stopped,
             outcomes: VecDeque::new(),
         }
@@ -203,9 +208,15 @@ pub(crate) fn state() -> LifecycleState {
 /// are for rare overlaps and last as long as the SDK's own bounded work.
 fn wait_until<T>(limit: Duration, mut check: impl FnMut(&mut Life) -> Option<T>) -> Option<T> {
     let deadline = Instant::now() + limit;
+    let mut counted = false;
     loop {
         if let Some(found) = check(&mut LIFE.lock()) {
             return Some(found);
+        }
+        if !counted {
+            // For the tests: a call that has found something to wait for.
+            testing::WAITERS.fetch_add(1, Ordering::SeqCst);
+            counted = true;
         }
         if Instant::now() >= deadline {
             return None;
@@ -235,6 +246,7 @@ impl Ticket {
         if life.stop_noted {
             return false;
         }
+        life.guard_stop = false;
         life.state = self.target;
         life.session = self.seq;
         let outcome = if self.target == LifecycleState::Early {
@@ -260,6 +272,13 @@ impl Ticket {
         if life.stop_noted {
             life.stop_noted = false;
             return false;
+        }
+        if life.guard_stop {
+            life.guard_stop = false;
+            if state == LifecycleState::Ended {
+                // The session the launch found is current again and its guard is gone.
+                return false;
+            }
         }
         life.state = state;
         life.record(
@@ -318,6 +337,7 @@ fn claim(early_start: bool) -> Claim {
         from @ (LifecycleState::Stopped | LifecycleState::Early | LifecycleState::Ended) => {
             life.seq += 1;
             life.stop_noted = false;
+            life.guard_stop = false;
             life.state = LifecycleState::Launching;
             Claim::Go(Ticket {
                 seq: life.seq,
@@ -353,7 +373,6 @@ fn begin(early_start: bool) -> Result<Option<Ticket>, LifecycleError> {
             Claim::Refused(e) => return Err(e),
             Claim::Noop => return Ok(None),
             Claim::Wait(seq) => {
-                testing::WAITERS.fetch_add(1, Ordering::SeqCst);
                 // Read the outcome of the launch waited on, never the state value:
                 // a third thread may have begun another since.
                 let outcome = wait_until(bound(LAUNCH_WAIT), |life| life.outcome_of(seq));
@@ -399,6 +418,7 @@ pub(crate) fn begin_stop_of(only: Option<u64>) -> StopStart {
             LifecycleState::Stopped => return StopStart::Done,
             LifecycleState::Launching => {
                 if only.is_some() {
+                    life.guard_stop = true;
                     return StopStart::Done;
                 }
                 // The launch acts on it at its transition, before its first callback.
@@ -559,8 +579,19 @@ pub mod testing {
         let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
         state.1 += 1;
         gate.changed.notify_all();
+        // A hard limit: a test that failed before it released the hold must not
+        // hang the suite.
+        let until = Instant::now() + Duration::from_secs(60);
         while !state.0 {
-            state = gate.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            state = gate
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 
@@ -613,6 +644,22 @@ pub mod testing {
             self.release();
             ARMED.store(false, Ordering::SeqCst);
             *GATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    thread_local! {
+        static PANIC_AFTER_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The next launch on this thread panics right after it replaced the native
+    /// handler (a failure no error path covers).
+    pub fn panic_after_handler_swap_on_this_thread() {
+        PANIC_AFTER_SWAP.with(|f| f.set(true));
+    }
+
+    pub(crate) fn maybe_panic_after_swap() {
+        if PANIC_AFTER_SWAP.with(|f| f.replace(false)) {
+            panic!("injected panic after the handler swap");
         }
     }
 

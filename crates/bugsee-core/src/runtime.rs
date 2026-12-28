@@ -907,7 +907,15 @@ impl Recorder {
             shared.launch_wait_ms.store(wait_ms, Ordering::SeqCst);
             shared.launch_armed.store(true, Ordering::SeqCst);
         }
+        // A launch that fails leaves no live health record behind: its generation may
+        // be one the adopted early session goes on with, and nothing ends the record.
+        let discard_health = |shared: &Shared| {
+            if let Some(tracker) = shared.health.lock().take() {
+                tracker.discard();
+            }
+        };
         if FAIL_NEXT_LAUNCH.with(|f| f.replace(false)) {
+            discard_health(&shared);
             return Err(LaunchFailure {
                 error: std::io::Error::other("injected launch failure"),
                 session,
@@ -934,7 +942,10 @@ impl Recorder {
             ),
         ) {
             Ok(pipeline) => pipeline,
-            Err(error) => return Err(LaunchFailure { error, session }),
+            Err(error) => {
+                discard_health(&shared);
+                return Err(LaunchFailure { error, session });
+            }
         };
 
         Ok(Recorder {

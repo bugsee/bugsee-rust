@@ -37,7 +37,19 @@ struct Fixture {
 
 impl Fixture {
     fn new(tag: &str) -> Fixture {
-        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // A hard limit on the wait for the other tests, so a test that holds the
+        // lock (or takes a second fixture) fails instead of hanging the suite.
+        let until = Instant::now() + Duration::from_secs(300);
+        let serial = loop {
+            match SERIAL.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    assert!(Instant::now() < until, "the fixture lock was never freed");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
         Bugsee::stop();
         assert_eq!(Bugsee::state(), S::Stopped);
         let dir = std::env::temp_dir().join(format!(
@@ -98,10 +110,15 @@ fn spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> JoinHandl
     std::thread::spawn(f)
 }
 
-/// Whether `handle` has not finished after `wait` (a call that waits for another).
-fn still_waiting<T>(handle: &JoinHandle<T>, wait: Duration) -> bool {
-    std::thread::sleep(wait);
-    !handle.is_finished()
+/// Whether `handle` is waiting for another thread: the SDK has counted `n` waits
+/// since `base` (a hook inside the wait, not elapsed time), and the thread has not
+/// finished.
+fn waiting<T>(handle: &JoinHandle<T>, base: u64, n: u64) -> bool {
+    let until = Instant::now() + HELD;
+    while hooks::waiters() < base + n && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    hooks::waiters() >= base + n && !handle.is_finished()
 }
 
 fn join<T>(handle: JoinHandle<T>) -> T {
@@ -379,8 +396,9 @@ fn a_launch_waits_for_one_in_progress_and_is_told_it_is_launched() {
     let first = spawn(move || Bugsee::launch_with(a).map(std::mem::forget));
     assert!(hold.wait_held(1, HELD));
     assert_eq!(Bugsee::state(), S::Launching);
+    let base_second = hooks::waiters();
     let second = spawn(move || Bugsee::launch_with(b).map(std::mem::forget));
-    assert!(still_waiting(&second, Duration::from_millis(150)));
+    assert!(waiting(&second, base_second, 1));
     hold.release();
     assert!(join(first).is_ok());
     assert_eq!(
@@ -397,15 +415,9 @@ fn a_launch_behind_one_that_fails_is_refused_and_may_try_again() {
     let (a, b) = (options(&fx.dir), options(&fx.dir));
     let first = spawn(move || failing_launch(a).map(std::mem::forget));
     assert!(hold.wait_held(1, HELD));
-    let seen = hooks::waiters();
+    let base_second = hooks::waiters();
     let second = spawn(move || Bugsee::launch_with(b).map(std::mem::forget));
-    // Released only once the second launch is waiting for the first.
-    let until = std::time::Instant::now() + HELD;
-    while hooks::waiters() == seen && std::time::Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(hooks::waiters() > seen, "the second launch is waiting");
-    assert!(still_waiting(&second, Duration::from_millis(50)));
+    assert!(waiting(&second, base_second, 1));
     hold.release();
     let failed = join(first);
     assert!(failed.is_err() && refusal(&failed).is_none());
@@ -425,8 +437,9 @@ fn a_launch_behind_an_early_start_goes_on_as_a_launch_from_early() {
     let (a, b) = (options(&fx.dir), options(&fx.dir));
     let first = spawn(move || Bugsee::start_early(&a));
     assert!(hold.wait_held(1, HELD));
+    let base_second = hooks::waiters();
     let second = spawn(move || Bugsee::launch_with(b));
-    assert!(still_waiting(&second, Duration::from_millis(100)));
+    assert!(waiting(&second, base_second, 1));
     hold.release();
     let early: EarlyGuard = join(first).expect("early start");
     assert!(early.owns_early_start());
@@ -443,8 +456,9 @@ fn an_early_start_waits_for_a_launch_and_is_a_noop_after_it() {
     let (a, b) = (options(&fx.dir), options(&fx.dir));
     let first = spawn(move || Bugsee::launch_with(a));
     assert!(hold.wait_held(1, HELD));
+    let base_second = hooks::waiters();
     let second = spawn(move || Bugsee::start_early(&b));
-    assert!(still_waiting(&second, Duration::from_millis(100)));
+    assert!(waiting(&second, base_second, 1));
     hold.release();
     let guard = join(first).expect("launch");
     let early = join(second).expect("noop");
@@ -460,8 +474,9 @@ fn an_early_start_behind_a_launch_that_failed_arms_as_from_stopped() {
     let (a, b) = (options(&fx.dir), options(&fx.dir));
     let first = spawn(move || failing_launch(a).map(std::mem::forget));
     assert!(hold.wait_held(1, HELD));
+    let base_second = hooks::waiters();
     let second = spawn(move || Bugsee::start_early(&b));
-    assert!(still_waiting(&second, Duration::from_millis(100)));
+    assert!(waiting(&second, base_second, 1));
     hold.release();
     assert!(join(first).is_err());
     drop(hold);
@@ -564,8 +579,9 @@ fn a_shutdown_waits_for_a_launch_and_ends_what_it_launched() {
     let a = options(&fx.dir);
     let launch = spawn(move || Bugsee::launch_with(a));
     assert!(hold.wait_held(1, HELD));
+    let base_end = hooks::waiters();
     let end = spawn(|| Bugsee::shutdown(Duration::from_secs(5)));
-    assert!(still_waiting(&end, Duration::from_millis(100)));
+    assert!(waiting(&end, base_end, 1));
     hold.release();
     let guard = join(launch).expect("launch");
     assert!(join(end), "ended what the launch left");
@@ -643,11 +659,12 @@ fn a_second_stop_waits_for_the_first_and_a_shutdown_during_a_stop_does_nothing()
     let hold = hooks::hold(hooks::Where::Stopping);
     let first = spawn(Bugsee::stop);
     assert!(hold.wait_held(1, HELD));
+    let base_second = hooks::waiters();
     let second = spawn(Bugsee::stop);
     let end = spawn(|| Bugsee::shutdown(Duration::from_millis(100)));
-    assert!(still_waiting(&second, Duration::from_millis(150)));
+    assert!(waiting(&second, base_second, 1));
     // A shutdown that finds a stop in progress waits for it and is "not launched".
-    assert!(still_waiting(&end, Duration::from_millis(10)));
+    assert!(waiting(&end, base_second, 2));
     hold.release();
     join(first);
     join(second);
@@ -670,11 +687,9 @@ fn a_stop_turns_a_shutdown_in_progress_into_a_stop() {
     let end = spawn(|| Bugsee::shutdown(Duration::from_secs(5)));
     assert!(hold.wait_held(1, HELD));
     assert_eq!(Bugsee::state(), S::Stopping);
+    let base_stop = hooks::waiters();
     let stop = spawn(Bugsee::stop);
-    assert!(
-        still_waiting(&stop, Duration::from_millis(150)),
-        "waits for the transition"
-    );
+    assert!(waiting(&stop, base_stop, 1), "waits for the transition");
     hold.release();
     join(end);
     join(stop);
@@ -1126,8 +1141,9 @@ fn a_launch_behind_a_failed_early_start_goes_on() {
     let early = spawn(move || Bugsee::start_early(&a));
     assert!(hold.wait_held(1, HELD));
     let b = options(&bad);
+    let base_launch = hooks::waiters();
     let launch = spawn(move || Bugsee::launch_with(b).map(std::mem::forget));
-    assert!(still_waiting(&launch, Duration::from_millis(100)));
+    assert!(waiting(&launch, base_launch, 1));
     hold.release();
     assert!(join(early).is_err());
     drop(hold);
@@ -1136,4 +1152,70 @@ fn a_launch_behind_a_failed_early_start_goes_on() {
         "the launch is not refused for the early start's failure"
     );
     assert_eq!(Bugsee::state(), S::Launched);
+}
+
+#[test]
+fn a_guard_dropped_during_a_failing_launch_from_ended_still_stops() {
+    let fx = Fixture::new("guard-during-failing-relaunch");
+    let guard = Bugsee::launch_with(options(&fx.dir)).unwrap();
+    assert!(Bugsee::shutdown(Duration::from_secs(5)));
+    assert_eq!(Bugsee::state(), S::Ended);
+    let hold = hooks::hold(hooks::Where::Launching);
+    let a = options(&fx.dir);
+    let launch = spawn(move || failing_launch(a).map(std::mem::forget));
+    assert!(hold.wait_held(1, HELD));
+    drop(guard);
+    hold.release();
+    let failed = join(launch);
+    assert!(failed.is_err());
+    drop(hold);
+    assert_eq!(
+        Bugsee::state(),
+        S::Stopped,
+        "the stop that returned is not lost"
+    );
+    assert!(!armed());
+}
+
+#[test]
+fn a_panic_after_the_handler_swap_does_not_leave_the_wrong_handler_for_the_early_start() {
+    let fx = Fixture::new("swap-panic");
+    let (first, second) = (fx.sub("a"), fx.sub("b"));
+    let early = Bugsee::start_early(&options(&first)).unwrap();
+    assert_eq!(Bugsee::state(), S::Early);
+    hooks::panic_after_handler_swap_on_this_thread();
+    let b = options(&second);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Bugsee::launch_with(b).map(std::mem::forget)
+    }));
+    assert!(r.is_err(), "the launch panicked");
+    assert_eq!(Bugsee::state(), S::Stopped);
+    assert!(!armed(), "no handler is left that names a dead launch");
+    drop(early);
+    assert_eq!(Bugsee::state(), S::Stopped);
+    assert!(
+        Bugsee::launch_with(options(&second)).is_ok(),
+        "usable again"
+    );
+}
+
+#[test]
+fn a_failed_launch_from_early_leaves_no_live_health_record() {
+    let fx = Fixture::new("failed-health");
+    let early = Bugsee::start_early(&options(&fx.dir)).unwrap();
+    let r = failing_launch(options(&fx.dir).release_health(true));
+    assert!(r.is_err());
+    assert_eq!(Bugsee::state(), S::Early);
+    let live = std::fs::read_dir(fx.dir.join("health"))
+        .map(|d| {
+            d.flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".live"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        live, 0,
+        "nothing of the failed launch is left to be counted"
+    );
+    drop(early);
 }
