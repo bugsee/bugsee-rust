@@ -155,6 +155,9 @@ fn expect_record(d: &Death, class: ExitClass) -> Result<(), String> {
         )
     })?;
     expect(d.record.time > 0, || "no time in the record".into())?;
+    expect(d.record.rss_kb.is_some_and(|kb| kb > 0), || {
+        format!("no memory use in the record: {:?}", d.record)
+    })?;
     expect(d.record.monitor_version.is_some(), || {
         "no monitor version".into()
     })

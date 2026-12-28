@@ -10,7 +10,8 @@
 //! having said goodbye, the monitor reads the host's exit status and records it in
 //! `crash_exit.bgsfile` (the evidence of a death that left no crash, section 5.4 of
 //! the design), under the session lock and before the done marker. A fast fail
-//! (`abort()` of the C runtime, `__fastfail`, a `/GS` overrun, heap corruption)
+//! (Rust's `std::process::abort`, `__fastfail`, a `/GS` overrun, heap corruption;
+//! the C runtime's `abort()` raises `SIGABRT` first, which the in-process hook sees)
 //! never reaches an in-process hook, and its exit status is all there is to tell it
 //! from a plain exit; this is what upgrades it from an unexplained abnormal exit.
 //!
@@ -43,8 +44,10 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 /// How long, once the host looks gone (its lifeline broke), the observer waits for
 /// the process itself to be reported ended before it concludes that the host was
 /// not the one that died (a host that dropped its monitor). The kernel closes a
-/// dying process's handles a moment before it signals the process.
-pub(crate) const SETTLE: Duration = Duration::from_millis(1500);
+/// dying process's handles a moment before it signals the process. Shorter than
+/// the host's stop grace (one second, `STOP_GRACE` in the facade), so a monitor
+/// whose host dropped it without a goodbye still finishes before it is ended.
+pub(crate) const SETTLE: Duration = Duration::from_millis(500);
 
 /// Samples the host's resident memory about once a second.
 pub(crate) struct HostSampler {
@@ -67,7 +70,9 @@ impl HostSampler {
             return;
         }
         self.last_at = Some(now);
-        if let Some(kb) = sys::host_rss_kb(env) {
+        // A zero is no sample (a process that just ended reads as zero): it never
+        // replaces a good one.
+        if let Some(kb) = sys::host_rss_kb(env).filter(|kb| *kb > 0) {
             self.rss_kb = Some(kb);
         }
     }

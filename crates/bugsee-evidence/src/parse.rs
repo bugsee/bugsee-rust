@@ -289,15 +289,19 @@ const SIGINT: i32 = 2;
 const SIGKILL: i32 = 9;
 const SIGTERM: i32 = 15;
 
-/// Whether `code` has the severity bits of an NTSTATUS error (`0xC0000000` to
-/// `0xCFFFFFFF`): what a process ends with when an exception reaches the top.
+/// Whether `code` is what a process ends with when an exception reaches the top:
+/// an NTSTATUS error (`0xC...`, such as an access violation), a customer-defined
+/// error (`0xE...`, such as an uncaught C++ exception `0xE06D7363` or an unhandled
+/// .NET exception `0xE0434352`) or the breakpoint and single-step exceptions
+/// (`0x80000003`, `0x80000004`). A small negative `exit()` code starts with `0xF`
+/// and is not one.
 fn is_error_status(code: u32) -> bool {
-    code & 0xF000_0000 == 0xC000_0000
+    matches!(code >> 28, 0xC | 0xE) || matches!(code, 0x8000_0003 | 0x8000_0004)
 }
 
 impl ExitRecord {
     /// The class of this exit. `class=` wins when present; otherwise it is derived
-    /// from the other keys, in this order (the table is OOP-3's to refine):
+    /// from the other keys, in this order (OOP-3 added the Windows exception rows):
     ///
     /// 1. a `mem_hint` together with `signal=9` on Unix, or with no signal on
     ///    Windows (a job-object kill has an exit code and no signal; on Unix a
@@ -307,9 +311,9 @@ impl ExitRecord {
     /// 2. a fast-fail or heap-corruption status: `FastFail`;
     /// 3. `signal=15` or `signal=2`: `Terminated`; any other signal: `Signaled`;
     ///    the status of an unserved console Ctrl+C: `Terminated`; on Windows any
-    ///    other NTSTATUS error code (`0xC...`: an exception no handler took, such as
-    ///    a stack overflow `0xC00000FD` or an access violation `0xC0000005`) is the
-    ///    analogue of a fatal signal: `Signaled`;
+    ///    other exception status (an exception no handler took: a stack overflow
+    ///    `0xC00000FD`, an access violation `0xC0000005`, an uncaught C++
+    ///    exception `0xE06D7363`) is the analogue of a fatal signal: `Signaled`;
     /// 4. a non-zero exit code: `ExitCode`; else `Unknown`.
     pub fn class(&self) -> ExitClass {
         self.class_for(cfg!(windows))
@@ -835,6 +839,20 @@ mod tests {
             assert_eq!(r.class_for(true), ExitClass::Signaled);
             assert_eq!(r.class_for(false), ExitClass::ExitCode);
         }
+        // Customer-defined errors (an uncaught C++ or .NET exception) and the
+        // breakpoint exception are exceptions too; a small negative exit code is not.
+        for code in ["3801079651", "3765269330", "2147483651"] {
+            // 0xE06D7363, 0xE0434352, 0x80000003
+            assert_eq!(
+                parse_exit(&format!("exit_code={code}\n")).class_for(true),
+                ExitClass::Signaled,
+                "{code}"
+            );
+        }
+        assert_eq!(
+            parse_exit("exit_code=4294967295\n").class_for(true),
+            ExitClass::ExitCode
+        );
         // A status that is not an error severity stays a plain code, and the
         // fast-fail and Ctrl+C statuses keep their own classes.
         assert_eq!(

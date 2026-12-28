@@ -829,6 +829,13 @@ fn host_scenario_with(drop_it: bool, fork: bool) {
         let _ = host.wait();
     }
     wait_until("the monitor to finish", PATIENT, || !process_alive(pid));
+    if drop_it {
+        // The host never died: the monitor saw its lifeline break, found the host
+        // still running, and finished cleanly (done marker, no exit record: the
+        // host was not the one that died).
+        assert!(dir.join("monitor_done.bgsmeta").exists(), "no done marker");
+        assert!(!dir.join("crash_exit.bgsfile").exists(), "an exit record");
+    }
     let _ = host.kill();
     let _ = host.wait();
     #[cfg(unix)]

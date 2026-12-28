@@ -315,6 +315,9 @@ pub(crate) struct Child {
 }
 
 pub(crate) fn spawn(plan: &SpawnPlan) -> io::Result<Child> {
+    // Asked first: the window in which the handles below are inheritable stays short.
+    let (in_job, flags) = host_job();
+    let job_plan = jobplan::plan(in_job, flags);
     let (token_r0, token_w) = pipe()?;
     let (ready_r, ready_w0) = pipe()?;
     write_all(token_w.raw(), &plan.frame)?;
@@ -345,8 +348,6 @@ pub(crate) fn spawn(plan: &SpawnPlan) -> io::Result<Child> {
     let ready_w = dup_inheritable(&ready_w0)?;
     drop((token_r0, ready_w0));
 
-    let (in_job, flags) = host_job();
-    let job_plan = jobplan::plan(in_job, flags);
     let mut env = plan.env_template.clone();
     env.token = token_r.raw() as usize as u64;
     env.ready = ready_w.raw() as usize as u64;
@@ -458,9 +459,8 @@ pub(crate) fn spawn(plan: &SpawnPlan) -> io::Result<Child> {
     let pi = if breakaway {
         match create(CREATE_BREAKAWAY_FROM_JOB) {
             Ok(pi) => Ok(pi),
-            // The job does not allow it after all: stay inside, as the plan says
-            // for a job that does not end its processes on close (and, for a job
-            // whose limits could not be read, the best that can be done).
+            // The job does not allow it after all (or its limits could not be
+            // read, so it was only a try): stay inside it.
             Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => create(0),
             Err(e) => Err(e),
         }
@@ -468,6 +468,9 @@ pub(crate) fn spawn(plan: &SpawnPlan) -> io::Result<Child> {
         create(0)
     }?;
     let (process, thread) = (Handle(pi.hProcess), Handle(pi.hThread));
+    // The child has its own copies: ours close now, before the job work, so the
+    // handles are inheritable for as short a time as possible.
+    drop((token_r, ready_w, host, nul_in, nul_out, nul_err));
     // Into its own job, then let it run. A job that cannot be made or joined (a
     // system without nested jobs, a host job that forbids it) leaves the deadline
     // kill to reach the child alone: that is the weaker guarantee, not a failure.

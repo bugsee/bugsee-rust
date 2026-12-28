@@ -407,8 +407,12 @@ fn serve(role: Role, engine: Box<dyn OopEngine>) -> i32 {
     let mut sampler = crate::observer::HostSampler::new();
     let observed = server.run_then(
         || {
-            sampler.sample(&role.env);
-            sys::host_gone(&role.env, role.host_pid)
+            let gone = sys::host_gone(&role.env, role.host_pid);
+            // Sampled only while the host is there to be read.
+            if !gone {
+                sampler.sample(&role.env);
+            }
+            gone
         },
         || crate::server::spawn_wind_down_watchdog(session.clone()),
     );
@@ -587,6 +591,29 @@ mod tests {
         // A level that is not one, and a cap that is not a number.
         assert!(decode_frame(text.replace("stacks", "all").as_bytes()).is_none());
         assert!(decode_frame(text.replace("2097152", "lots").as_bytes()).is_none());
+        // The deliberate-Ctrl+C flag is "0" or "1" and nothing else, and present.
+        let flag = text
+            .trim_end_matches('\n')
+            .rsplit('\n')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(flag, "1");
+        for bad in ["2", "", "true", "11"] {
+            let mut t = text.trim_end_matches('\n').to_string();
+            t.truncate(t.len() - 1);
+            t.push_str(bad);
+            t.push('\n');
+            assert!(decode_frame(t.as_bytes()).is_none(), "{bad:?}");
+        }
+        let missing = text
+            .trim_end_matches('\n')
+            .rsplit_once('\n')
+            .unwrap()
+            .0
+            .to_string()
+            + "\n";
+        assert!(decode_frame(missing.as_bytes()).is_none());
     }
 
     #[test]
