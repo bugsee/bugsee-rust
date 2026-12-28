@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
+#[path = "exit.rs"]
 mod exit;
 
 use bugsee::core::MockTransport;
