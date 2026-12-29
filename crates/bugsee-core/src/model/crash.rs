@@ -332,6 +332,69 @@ fn strip_debuginfo_wrappers(mut arg: &str) -> &str {
     arg
 }
 
+/// Hide everything above the panic runtime's entry in a panic stack: the
+/// capture code's own frames and the hook that called it.
+///
+/// Those are the SDK's, and `is_internal_frame` hides them by their crate names.
+/// A build with only line tables (`debug = "line-tables-only"`) names the frames
+/// of its own crates without a module path (`trace`, `new`, `capture_frames`,
+/// `{closure#0}`), so no name check can tell them from the
+/// application's and every report would lead with the capture library's own
+/// `trace`. The runtime's entry (`rust_begin_unwind`; `panic_with_hook` where
+/// there is none, as for `panic_any` and on Windows) is a symbol and keeps its
+/// full name whatever the debuginfo is, and everything above it is ours. The
+/// frame is looked for by its last path segment and its module, so an
+/// application's function of any other name, `trace` included, is not
+/// affected; with no entry in the stack nothing is changed.
+///
+/// `frames` has the innermost frame first and each frame's name is its
+/// `data.member`.
+pub fn hide_frames_above_panic_entry(frames: &mut [Frame]) {
+    // `rust_begin_unwind` is the deeper of the two in a `panic!`; a `panic_any`
+    // has no such frame and ends at `panic_with_hook`.
+    let find = |entry: PanicEntry| {
+        frames.iter().position(|f| {
+            f.data
+                .member
+                .as_deref()
+                .is_some_and(|n| panic_runtime_entry(n) == Some(entry))
+        })
+    };
+    let entry = find(PanicEntry::BeginUnwind).or_else(|| find(PanicEntry::WithHook));
+    if let Some(at) = entry {
+        for f in &mut frames[..=at] {
+            f.hidden = true;
+        }
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum PanicEntry {
+    BeginUnwind,
+    WithHook,
+}
+
+/// `__rustc::rust_begin_unwind` and `std::panicking::panic_with_hook` (also
+/// `rust_panic_with_hook` before 1.90), with or without generics or a crate hash.
+fn panic_runtime_entry(name: &str) -> Option<PanicEntry> {
+    let name = strip_crate_hashes(name);
+    if name.starts_with('<') {
+        return None;
+    }
+    let path = name.split('<').next().unwrap_or("").trim_end_matches("::");
+    let (module, last) = path.rsplit_once("::").unwrap_or(("", path));
+    match last {
+        // The module is `__rustc` (v0 and legacy alike) or, on some targets, none.
+        "rust_begin_unwind" if module.is_empty() || module.starts_with("__rustc") => {
+            Some(PanicEntry::BeginUnwind)
+        }
+        "panic_with_hook" | "rust_panic_with_hook" if module == "std::panicking" => {
+            Some(PanicEntry::WithHook)
+        }
+        _ => None,
+    }
+}
+
 /// Hide the standard library's frames that sit directly above the
 /// application's code in a panic stack, so the first visible frame is the
 /// application's line that called into the standard library.
@@ -436,7 +499,13 @@ fn hashbrown_sits_under_std_map(frames: &[Frame]) -> bool {
 fn is_application_owned_name(name: &str) -> bool {
     let name = strip_crate_hashes(name);
     match split_impl(&name) {
-        None => is_application_path(path_root(&name)),
+        // The path before the generics: `unwrap<u32, core::num::ParseIntError>` is an
+        // unqualified name, whatever its arguments say.
+        None => match windows_self_type(&name) {
+            // `enum2$<app::Shape>::area`: judge the type inside the marker.
+            Some(inner) => is_application_path(path_root(inner)),
+            None => is_application_path(path_root(name.split('<').next().unwrap_or(&name))),
+        },
         Some((self_ty, None)) => is_application_path(look_through_box(path_root(self_ty))),
         Some((self_ty, Some(tr))) => {
             !is_std_family(path_root(tr))
@@ -1461,6 +1530,8 @@ pub(crate) mod tests {
             "<&app::Grid>::cell",
             "<app::Grid as app::Lookup>::find",
             "app::Grid::cell",
+            "enum2$<app::Shape>::area",
+            "enum2$<app::Shape>::area<u32>",
         ] {
             let mut frames = vec![
                 frame("core::option::unwrap_failed", false, Some(lib)),
@@ -1482,6 +1553,111 @@ pub(crate) mod tests {
         ];
         hide_panic_origin_frames(&mut frames);
         assert_eq!(frames.iter().filter(|f| !f.hidden).count(), 1);
+    }
+
+    /// The names still visible after hiding everything above the panic entry.
+    fn visible_after_entry(names: &[&str]) -> Vec<String> {
+        let mut frames: Vec<Frame> = names.iter().map(|n| frame(n, false, None)).collect();
+        hide_frames_above_panic_entry(&mut frames);
+        frames
+            .iter()
+            .filter(|f| !f.hidden)
+            .map(|f| f.trace.clone())
+            .collect()
+    }
+
+    #[test]
+    fn everything_above_the_panic_entry_is_hidden_whatever_the_names() {
+        // Line tables only: the capture library's inlined frames carry no module path.
+        let line_tables = [
+            "trace",
+            "trace_unsynchronized<backtrace::capture::{impl#4}::create::{closure_env#0}>",
+            "new",
+            "capture_frames",
+            "{closure#0}",
+            "std::panicking::panic_with_hook",
+            "std::panicking::panic_handler::{closure#0}",
+            "__rustc::rust_begin_unwind",
+            "core::panicking::panic_fmt",
+            "checkout_total",
+            "main",
+        ];
+        assert_eq!(
+            visible_after_entry(&line_tables),
+            ["core::panicking::panic_fmt", "checkout_total", "main"]
+        );
+        // v0 with a crate hash, legacy, and Windows names of the same entry.
+        for entry in [
+            "__rustc[d28d9deb04fda6f8]::rust_begin_unwind",
+            "rust_begin_unwind",
+            "std::panicking::panic_with_hook",
+            "std::panicking::rust_panic_with_hook",
+            "std[d28d9deb04fda6f8]::panicking::panic_with_hook",
+            "std::panicking::panic_with_hook<core::fmt::Arguments>",
+        ] {
+            let stack = ["trace", "new", entry, "app::pay", "app::main"];
+            assert_eq!(
+                visible_after_entry(&stack),
+                ["app::pay", "app::main"],
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_application_function_named_like_a_capture_frame_is_kept() {
+        let stack = [
+            "trace",
+            "__rustc::rust_begin_unwind",
+            "trace",
+            "new",
+            "main",
+        ];
+        // Only what is above the entry goes; the application's `trace` below stays.
+        assert_eq!(visible_after_entry(&stack), ["trace", "new", "main"]);
+        // Application functions that share the entry's name are not the entry.
+        for own in [
+            "app::rust_begin_unwind",
+            "<app::Hook>::panic_with_hook",
+            "app::panicking::panic_with_hook",
+            "rust_begin_unwind_not",
+        ] {
+            let stack = ["trace", own, "main"];
+            assert_eq!(visible_after_entry(&stack).len(), 3, "{own}");
+        }
+    }
+
+    #[test]
+    fn a_stack_with_no_panic_entry_is_unchanged() {
+        let stack = ["app::pay", "app::main"];
+        assert_eq!(visible_after_entry(&stack), ["app::pay", "app::main"]);
+        assert!(visible_after_entry(&[]).is_empty());
+    }
+
+    #[test]
+    fn an_unqualified_library_frame_with_generic_arguments_is_the_librarys() {
+        // Line tables only: `unwrap<u32, core::num::error::ParseIntError>` names its
+        // function without a path; its arguments are not a path.
+        let lib = "/rustc/0123abcdef0123abcdef0123abcdef0123abcdef/library/core/src/result.rs";
+        let mut frames = vec![
+            frame("core::result::unwrap_failed", false, Some(lib)),
+            frame(
+                "unwrap<u32, core::num::error::ParseIntError>",
+                false,
+                Some(lib),
+            ),
+            frame("parse_amount", false, Some("/work/app/src/main.rs")),
+            frame("main", false, Some("/work/app/src/main.rs")),
+        ];
+        hide_panic_origin_frames(&mut frames);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| !f.hidden)
+                .map(|f| f.trace.as_str())
+                .collect::<Vec<_>>(),
+            ["parse_amount", "main"]
+        );
     }
 
     #[test]

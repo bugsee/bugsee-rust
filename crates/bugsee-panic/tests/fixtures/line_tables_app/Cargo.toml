@@ -1,0 +1,12 @@
+# A stand-alone application the `line_tables_frames` test builds with different
+# debuginfo settings. Not a workspace member: it needs its own profile and target.
+[package]
+name = "line-tables-app"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+bugsee-panic = { path = "../../.." }
+
+[workspace]

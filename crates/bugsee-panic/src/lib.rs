@@ -765,6 +765,9 @@ fn capture_frames() -> Vec<Frame> {
             });
         }
     }
+    // Hide our own frames by position as well as by name: a line-tables-only
+    // build leaves the inlined ones without a module path.
+    bugsee_core::model::crash::hide_frames_above_panic_entry(&mut frames);
     // `unwrap`, an out-of-range index and the like report from inside the
     // standard library: show the application's line that called it.
     bugsee_core::model::crash::hide_panic_origin_frames(&mut frames);
