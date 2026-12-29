@@ -31,20 +31,29 @@ impl PanicReporter for Print {
     }
 }
 
+// The four functions below are exported under the names the compiler would give
+// them (the legacy scheme, which demangles to `line_tables_app::<name>`), so that
+// they have a public symbol. In a build with no debuginfo on Windows the symbol
+// table holds public symbols only, and an ordinary function, internal to the
+// executable, is named after whichever public symbol precedes it
+// (`std::rt::lang_start`, `main`).
+#[unsafe(export_name = "_ZN15line_tables_app14checkout_total17h0000000000000001E")]
 #[inline(never)]
-fn checkout_total(v: &[u32]) -> u32 {
+pub fn checkout_total(v: &[u32]) -> u32 {
     v[std::hint::black_box(9)]
 }
 
+#[unsafe(export_name = "_ZN15line_tables_app12parse_amount17h0000000000000002E")]
 #[inline(never)]
-fn parse_amount(s: &str) -> u32 {
+pub fn parse_amount(s: &str) -> u32 {
     s.parse::<u32>().unwrap()
 }
 
 /// An application function that happens to share its name with the capture
 /// library's own frame.
+#[unsafe(export_name = "_ZN15line_tables_app5trace17h0000000000000003E")]
 #[inline(never)]
-fn trace(n: u32) -> u32 {
+pub fn trace(n: u32) -> u32 {
     if std::hint::black_box(n) > 0 {
         panic!("trace-fn panic");
     }
@@ -53,8 +62,9 @@ fn trace(n: u32) -> u32 {
 
 /// A panic that does not come through `panic!`: its stack has no
 /// `rust_begin_unwind`, as on Windows for every panic.
+#[unsafe(export_name = "_ZN15line_tables_app12reject_order17h0000000000000004E")]
 #[inline(never)]
-fn reject_order(n: u32) {
+pub fn reject_order(n: u32) {
     if std::hint::black_box(n) > 0 {
         std::panic::panic_any(format!("order-rejected {n}"));
     }
