@@ -355,7 +355,11 @@ pub fn hide_frames_above_panic_entry(frames: &mut [Frame]) {
     // `rust_begin_unwind` is called by `core::panicking`, which an application
     // function that merely carries that name (unqualified in a line-tables-only
     // build) is not.
-    let name = |i: usize| frames[i].data.member.as_deref();
+    //
+    // This runs inside the panic hook, so nothing here may panic: frames are
+    // read with `get`, and a missing next frame (the entry is the last one of a
+    // truncated stack) means the entry is not confirmed.
+    let name = |i: usize| frames.get(i).and_then(|f| f.data.member.as_deref());
     let begin_unwind = (0..frames.len()).find(|&i| {
         name(i).is_some_and(|n| panic_runtime_entry(n) == Some(PanicEntry::BeginUnwind))
             && name(i + 1).is_some_and(|n| strip_crate_hashes(n).starts_with("core::panicking::"))
@@ -365,7 +369,9 @@ pub fn hide_frames_above_panic_entry(frames: &mut [Frame]) {
             name(i).is_some_and(|n| panic_runtime_entry(n) == Some(PanicEntry::WithHook))
         })
     });
-    if let Some(at) = entry {
+    // A stack is never emptied: with nothing visible below the entry (a
+    // truncated stack ending at it) the frames are left as they were.
+    if let Some(at) = entry.filter(|&at| frames[at + 1..].iter().any(|f| !f.hidden)) {
         for f in &mut frames[..=at] {
             f.hidden = true;
         }
@@ -511,7 +517,7 @@ fn is_application_owned_name(name: &str) -> bool {
             None => {
                 let head = name.split('<').next().unwrap_or(&name);
                 if head.ends_with('$') {
-                    // A marker we do not unwrap (`closure_env$0<app::X>`): the whole
+                    // A marker we do not unwrap (`closure_env$<app::X>`): the whole
                     // name decides, as it did before generics were cut off.
                     is_application_path(path_root(&name))
                 } else {
@@ -1676,6 +1682,106 @@ pub(crate) mod tests {
             let stack = ["trace", own, "main"];
             assert_eq!(visible_after_entry(&stack).len(), 3, "{own}");
         }
+    }
+
+    #[test]
+    fn a_truncated_stack_does_not_panic_and_keeps_a_visible_frame() {
+        // The entry is the last frame, or the only one: there is nothing below it
+        // to confirm it by or to show, and the hook must not panic.
+        for stack in [
+            &["trace", "new", "__rustc::rust_begin_unwind"][..],
+            &["__rustc::rust_begin_unwind"],
+            &["trace", "std::panicking::panic_with_hook"],
+            &["std::panicking::panic_with_hook"],
+            &["trace", "rust_begin_unwind"],
+        ] {
+            let mut frames: Vec<Frame> = stack.iter().map(|n| frame(n, false, None)).collect();
+            hide_frames_above_panic_entry(&mut frames);
+            assert!(frames.iter().any(|f| !f.hidden), "{stack:?} was emptied");
+            assert!(frames.iter().all(|f| !f.hidden), "{stack:?} was changed");
+        }
+        // An empty stack, frames with no names at all, and only SDK frames.
+        hide_frames_above_panic_entry(&mut []);
+        let mut unnamed: Vec<Frame> = (0..3).map(|_| frame_without_name()).collect();
+        hide_frames_above_panic_entry(&mut unnamed);
+        assert!(unnamed.iter().all(|f| !f.hidden));
+        let sdk = ["bugsee_panic::capture_frames", "bugsee::frames::capture"];
+        assert_eq!(visible_after_entry(&sdk), sdk);
+        // The entry with a frame below it that is already hidden: nothing is left
+        // to show, so the stack is left as it was.
+        let mut frames = vec![
+            frame("trace", false, None),
+            frame("std::panicking::panic_with_hook", false, None),
+            frame("core::panicking::panic_fmt", true, None),
+        ];
+        hide_frames_above_panic_entry(&mut frames);
+        assert!(!frames[0].hidden && !frames[1].hidden);
+    }
+
+    fn frame_without_name() -> Frame {
+        Frame {
+            trace: String::new(),
+            hidden: false,
+            data: FrameData {
+                source: None,
+                member_class: None,
+                member: None,
+                line: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn no_short_stack_panics_or_loses_its_last_visible_frame() {
+        // Every stack of up to four frames over names that matter to the code
+        // (the entries, the frame that confirms one, SDK and application frames,
+        // odd strings, no name at all).
+        let pool: [Option<&str>; 11] = [
+            None,
+            Some(""),
+            Some("trace"),
+            Some("__rustc::rust_begin_unwind"),
+            Some("rust_begin_unwind"),
+            Some("std::panicking::panic_with_hook"),
+            Some("core::panicking::panic_fmt"),
+            Some("bugsee_panic::capture_frames"),
+            Some("app::pay"),
+            Some("\u{1F980}[0123]::\u{e9}<\u{1F980}"),
+            Some("std[d28d9deb04fda6f8]::panicking::panic_with_hook<"),
+        ];
+        let make = |picks: &[usize]| -> Vec<Frame> {
+            picks
+                .iter()
+                .map(|&p| match pool[p] {
+                    Some(n) => frame(n, false, None),
+                    None => frame_without_name(),
+                })
+                .collect()
+        };
+        let mut picks: Vec<usize> = Vec::new();
+        let mut checked = 0;
+        // Odometer over lengths 0..=4.
+        for len in 0..=4usize {
+            picks.clear();
+            picks.resize(len, 0);
+            loop {
+                let mut frames = make(&picks);
+                let had_visible = frames.iter().any(|f| !f.hidden);
+                hide_frames_above_panic_entry(&mut frames);
+                assert_eq!(frames.iter().any(|f| !f.hidden), had_visible, "{picks:?}");
+                checked += 1;
+                let mut k = len;
+                while k > 0 && picks[k - 1] == pool.len() - 1 {
+                    picks[k - 1] = 0;
+                    k -= 1;
+                }
+                if k == 0 {
+                    break;
+                }
+                picks[k - 1] += 1;
+            }
+        }
+        assert!(checked > 10_000);
     }
 
     #[test]
