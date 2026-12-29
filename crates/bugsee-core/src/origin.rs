@@ -24,7 +24,7 @@ const MAX_FRAMES: usize = 64;
 
 /// SDK crate directory names, for recognising SDK frames by source path when a
 /// build's symbol names are unqualified (e.g. `line-tables-only`).
-const SDK_DIRS: [&str; 11] = [
+const SDK_DIRS: [&str; 12] = [
     "bugsee",
     "bugsee-core",
     "bugsee-evidence",
@@ -33,6 +33,7 @@ const SDK_DIRS: [&str; 11] = [
     "bugsee-native",
     "bugsee-monitor",
     "bugsee-ffi",
+    "bugsee-capi",
     "bugsee-reqwest",
     "bugsee-tracing",
     "bugsee-log",

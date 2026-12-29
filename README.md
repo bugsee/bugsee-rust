@@ -114,6 +114,7 @@ to a crash report, never replace what the in-process handler writes.
 | `bugsee-reqwest` | `reqwest` network-capture middleware. |
 | `bugsee-tracing`, `bugsee-log` | `tracing` layer and `log` adapter. |
 | `bugsee-ffi` | C ABI for embedding in iOS, Android and other hosts. |
+| `bugsee-capi` | The C interface `libbugseesdk`: header, export list and library, still growing; every function is exported, and those not built yet answer `UNSUPPORTED`. See [`crates/bugsee-capi`](./crates/bugsee-capi/README.md). |
 
 ## Documentation
 

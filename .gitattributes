@@ -1,2 +1,7 @@
 # Golden files are compared byte for byte: never convert line endings.
 crates/*/tests/goldens/** -text
+*.sh text eol=lf
+*.py text eol=lf
+crates/bugsee-capi/bugsee.exports text eol=lf
+crates/bugsee-capi/include/*.h text eol=lf
+crates/bugsee-capi/tests/c/*.c text eol=lf

@@ -12,6 +12,11 @@
 //! [`BugseeStatus::Panic`]. String arguments are borrowed C strings (UTF-8);
 //! null or invalid arguments yield [`BugseeStatus::InvalidArgument`].
 //!
+//! This library is to be replaced by `libbugseesdk` (the `bugsee-capi` crate), after
+//! which this crate is removed. The new library exports many of the same names, not all
+//! with the same signatures, so a program must never link or load both. Until the new one is
+//! complete, this is the library to use.
+//!
 //! See `include/bugsee.h` for the C declarations, `docs/ffi-audit.md` for the
 //! design record, and `DESIGN.md` §7/§9/§33.
 
