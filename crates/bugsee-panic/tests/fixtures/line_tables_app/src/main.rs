@@ -1,4 +1,4 @@
-//! Panics three ways under the panic observer and prints the first frame of each
+//! Panics four ways under the panic observer and prints the first frame of each
 //! report that is not hidden.
 
 use std::sync::Arc;

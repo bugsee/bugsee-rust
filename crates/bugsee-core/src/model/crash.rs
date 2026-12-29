@@ -507,7 +507,7 @@ fn is_application_owned_name(name: &str) -> bool {
             None => {
                 let head = name.split('<').next().unwrap_or(&name);
                 if head.ends_with('$') {
-                    // A marker we do not unwrap (`dyn$<app::Plugin>::run`): the whole
+                    // A marker we do not unwrap (`closure_env$0<app::X>`): the whole
                     // name decides, as it did before generics were cut off.
                     is_application_path(path_root(&name))
                 } else {
