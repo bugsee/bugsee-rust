@@ -698,6 +698,28 @@ struct Pipeline {
     crash_flush: Option<CrashFlush>,
 }
 
+/// Why [`Recorder::launch_adopting`] failed, and what it can give back.
+pub struct LaunchFailure {
+    /// What went wrong.
+    pub error: std::io::Error,
+    /// The session the launch had open when it failed (the one it was asked to
+    /// adopt, when that was usable), with its liveness marker still in place.
+    /// `None` when there is no session to give back.
+    pub session: Option<Session>,
+}
+
+thread_local! {
+    static FAIL_NEXT_LAUNCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make the next [`Recorder::launch`] on this thread fail at the point where its
+/// threads would be started, as a thread that cannot be spawned does. For tests
+/// of what a failed launch leaves behind; not part of the API.
+#[doc(hidden)]
+pub fn fail_next_launch_on_this_thread() {
+    FAIL_NEXT_LAUNCH.with(|f| f.set(true));
+}
+
 impl Recorder {
     /// Start the workers and begin capturing. Recovers any prior session that
     /// ended abnormally, queueing it for delivery.
@@ -707,26 +729,31 @@ impl Recorder {
     /// calls after installing its crash handlers (see there). Whatever it does not
     /// cover is recovered by the worker thread.
     pub fn launch(config: RecorderConfig, transport: Arc<dyn Transport>) -> std::io::Result<Self> {
-        let adopted = config
-            .adopt_session
-            .as_ref()
-            .map(|s| (s.data_dir().to_path_buf(), s.generation()));
-        let result = Self::launch_inner(config, transport);
-        if result.is_err() {
+        Self::launch_adopting(config, transport).map_err(|failure| {
             // The session handed in was dropped with the failed launch, which
             // leaves its liveness marker: end it, or the next launch would report
             // an abnormal exit that never happened.
-            if let Some((dir, generation)) = adopted {
-                Session::end_generation(&dir, generation);
+            if let Some(session) = &failure.session {
+                session.end();
             }
-        }
-        result
+            failure.error
+        })
+    }
+
+    /// [`Recorder::launch`] for a caller that wants to keep what it handed in: a
+    /// launch that fails gives the session back (see [`LaunchFailure`]) instead
+    /// of ending it, so the caller can leave an early start as it was.
+    pub fn launch_adopting(
+        config: RecorderConfig,
+        transport: Arc<dyn Transport>,
+    ) -> Result<Self, Box<LaunchFailure>> {
+        Self::launch_inner(config, transport)
     }
 
     fn launch_inner(
         mut config: RecorderConfig,
         transport: Arc<dyn Transport>,
-    ) -> std::io::Result<Self> {
+    ) -> Result<Self, Box<LaunchFailure>> {
         let adopt = config.adopt_session.take();
         let mut env = Environment::detect_with(
             &config.sdk_version,
@@ -880,7 +907,21 @@ impl Recorder {
             shared.launch_wait_ms.store(wait_ms, Ordering::SeqCst);
             shared.launch_armed.store(true, Ordering::SeqCst);
         }
-        let pipeline = spawn_pipeline(
+        // A launch that fails leaves no live health record behind: its generation may
+        // be one the adopted early session goes on with, and nothing ends the record.
+        let discard_health = |shared: &Shared| {
+            if let Some(tracker) = shared.health.lock().take() {
+                tracker.discard();
+            }
+        };
+        if FAIL_NEXT_LAUNCH.with(|f| f.replace(false)) {
+            discard_health(&shared);
+            return Err(Box::new(LaunchFailure {
+                error: std::io::Error::other("injected launch failure"),
+                session,
+            }));
+        }
+        let pipeline = match spawn_pipeline(
             &shared,
             store.is_some().then_some(data_dir.as_path()),
             drain_dir,
@@ -899,7 +940,13 @@ impl Recorder {
                     .chain(config.extra_data_dirs)
                     .collect(),
             ),
-        )?;
+        ) {
+            Ok(pipeline) => pipeline,
+            Err(error) => {
+                discard_health(&shared);
+                return Err(Box::new(LaunchFailure { error, session }));
+            }
+        };
 
         Ok(Recorder {
             tx: pipeline.tx,

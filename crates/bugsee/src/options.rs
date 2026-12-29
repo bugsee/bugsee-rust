@@ -584,8 +584,8 @@ impl LaunchOptions {
     /// (the lock, handshake and connect bounds; nine if a monitor that fails
     /// resists being ended) before it gives up and runs in-process. The crash
     /// handler, the panic hook and the recorder are all in place before that wait.
-    /// A relaunch first ends the previous launch's monitor, up to about five
-    /// seconds more.
+    /// A launch after a [`shutdown`](crate::Bugsee::shutdown) finds the previous
+    /// session's monitor already ended with it.
     pub fn monitor_mode(mut self, mode: MonitorMode) -> Self {
         self.monitor_mode = mode;
         self

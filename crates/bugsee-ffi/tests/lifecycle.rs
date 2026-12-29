@@ -276,3 +276,129 @@ fn end_early_at_exit_through_the_c_abi() {
         let _ = std::fs::remove_dir_all(&data);
     }
 }
+
+/// Launching while launched is refused (it used to replace the running SDK);
+/// `bugsee_shutdown` ends the session and leaves crash capture armed, and
+/// `bugsee_stop` is the call that disarms.
+#[cfg(unix)]
+#[test]
+fn launch_while_launched_is_refused_and_shutdown_leaves_capture_armed() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let data = std::env::temp_dir().join(format!("bugsee-ffi-life-{}", std::process::id()));
+    let other = data.join("other");
+    let token = c(&format!("ffiLife{}", std::process::id()));
+    let new_options = |dir: &std::path::Path| {
+        let mut options: *mut BugseeOptions = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { bugsee_options_new(BUGSEE_ABI_VERSION, token.as_ptr(), &mut options) },
+            BugseeStatus::Ok
+        );
+        assert_eq!(
+            unsafe { bugsee_options_set_data_dir(options, c(dir.to_str().unwrap()).as_ptr()) },
+            BugseeStatus::Ok
+        );
+        assert_eq!(
+            unsafe { bugsee_options_set_endpoint(options, c("http://127.0.0.1:1").as_ptr()) },
+            BugseeStatus::Ok
+        );
+        assert_eq!(
+            unsafe { bugsee_options_set_crash_signals(options, BUGSEE_CRASH_SIGNAL_ILL) },
+            BugseeStatus::Ok
+        );
+        options
+    };
+    let first = new_options(&data);
+    let second = new_options(&other);
+    assert!(!handled(libc::SIGILL));
+
+    assert_eq!(
+        unsafe { bugsee_launch_with_options(first) },
+        BugseeStatus::Ok
+    );
+    assert!(handled(libc::SIGILL));
+    // Refused, with the option that was in force kept: nothing was created for the
+    // second options.
+    assert_eq!(
+        unsafe { bugsee_launch_with_options(second) },
+        BugseeStatus::AlreadyLaunched
+    );
+    assert_eq!(
+        unsafe { bugsee_launch(token.as_ptr()) },
+        BugseeStatus::AlreadyLaunched
+    );
+    assert!(!other.exists(), "the refused launch applied nothing");
+    assert_eq!(bugsee_is_active(), 1);
+
+    // Shutdown ends the session; the handler stays until stop.
+    assert_ne!(bugsee_shutdown(500), BugseeStatus::NotLaunched);
+    assert_eq!(bugsee_is_active(), 0);
+    assert!(handled(libc::SIGILL), "shutdown leaves crash capture armed");
+    assert_eq!(
+        bugsee_shutdown(100),
+        BugseeStatus::NotLaunched,
+        "ended already"
+    );
+    assert_eq!(bugsee_flush(100), BugseeStatus::NotLaunched);
+
+    // A launch from the ended state is ordinary; stop disarms.
+    assert_eq!(
+        unsafe { bugsee_launch_with_options(second) },
+        BugseeStatus::Ok
+    );
+    assert_eq!(bugsee_is_active(), 1);
+    assert_eq!(bugsee_stop(), BugseeStatus::Ok);
+    assert!(!handled(libc::SIGILL), "stop disarms");
+    unsafe {
+        bugsee_options_free(first);
+        bugsee_options_free(second);
+    }
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `bugsee_shutdown` while a launch is in progress on another thread waits for it;
+/// when the wait runs out it reports `INVALID_STATE` and changes nothing. (`TIMEOUT`
+/// for a flush that cannot drain is covered in `options.rs`.)
+#[test]
+fn shutdown_reports_invalid_state_when_a_launch_does_not_finish_in_time() {
+    use bugsee::__lifecycle_testing as hooks;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let data = std::env::temp_dir().join(format!("bugsee-ffi-busy-{}", std::process::id()));
+    let token = c(&format!("ffiBusy{}", std::process::id()));
+    let mut options: *mut BugseeOptions = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { bugsee_options_new(BUGSEE_ABI_VERSION, token.as_ptr(), &mut options) },
+        BugseeStatus::Ok
+    );
+    assert_eq!(
+        unsafe { bugsee_options_set_data_dir(options, c(data.to_str().unwrap()).as_ptr()) },
+        BugseeStatus::Ok
+    );
+    assert_eq!(
+        unsafe { bugsee_options_set_endpoint(options, c("http://127.0.0.1:1").as_ptr()) },
+        BugseeStatus::Ok
+    );
+    let hold = hooks::hold(hooks::Where::Launching);
+    // Undone even if an assertion below fails, so later tests are not affected.
+    struct Bound;
+    impl Drop for Bound {
+        fn drop(&mut self) {
+            hooks::set_wait_bound(None);
+        }
+    }
+    let _bound = Bound;
+    let raw = options as usize;
+    let launch = std::thread::spawn(move || unsafe {
+        bugsee_launch_with_options(raw as *const BugseeOptions)
+    });
+    assert!(hold.wait_held(1, std::time::Duration::from_secs(10)));
+    hooks::set_wait_bound(Some(std::time::Duration::from_millis(50)));
+    assert_eq!(bugsee_shutdown(100), BugseeStatus::InvalidState);
+    hooks::set_wait_bound(None);
+    hold.release();
+    assert_eq!(launch.join().unwrap(), BugseeStatus::Ok);
+    drop(hold);
+    assert_eq!(bugsee_is_active(), 1, "the launch it did not end went on");
+    assert_eq!(bugsee_stop(), BugseeStatus::Ok);
+    unsafe { bugsee_options_free(options) };
+    let _ = std::fs::remove_dir_all(&data);
+}

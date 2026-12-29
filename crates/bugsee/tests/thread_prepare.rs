@@ -68,9 +68,11 @@ fn prepare_current_thread_outcomes_and_launch_hook() {
     drop(guard);
     // Stopping removes the handler, and the hook with it.
     assert!(!bugsee::core::thread::has_prepare_hook());
-    // A relaunch with capture off, while the first launch is still live, uninstalls
-    // its handler and takes the hook away with it.
+    // A shutdown leaves the handler (and the hook) armed; a launch with capture off
+    // from that state uninstalls the handler and takes the hook away with it.
     let guard = launch(None);
+    assert_eq!(bugsee::core::thread::has_prepare_hook(), handler_installs);
+    Bugsee::shutdown(std::time::Duration::from_secs(1));
     assert_eq!(bugsee::core::thread::has_prepare_hook(), handler_installs);
     let relaunched = launch(Some(CrashSignals::NONE));
     assert!(!bugsee::core::thread::has_prepare_hook());

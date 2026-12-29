@@ -234,7 +234,7 @@ enum BugseeStatus
   BUGSEE_STATUS_NOT_LAUNCHED = 4,
   /*
    A `flush` or `shutdown` did not drain before its timeout (after a
-   `shutdown` the SDK is stopped regardless).
+   `shutdown` the session is ended regardless).
    */
   BUGSEE_STATUS_TIMEOUT = 5,
   /*
@@ -247,6 +247,20 @@ enum BugseeStatus
    `bugsee_prepare_current_thread`).
    */
   BUGSEE_STATUS_UNSUPPORTED = 7,
+  /*
+   A launch found the SDK launched already. Nothing was changed and the
+   options of the call were not applied: whoever's launch returned `OK` owns
+   the end of the session, and a caller that got this one stops nothing.
+   */
+  BUGSEE_STATUS_ALREADY_LAUNCHED = 8,
+  /*
+   The call cannot be honoured in the state the SDK is in or went through
+   meanwhile: a stop is in progress on another thread, the launch it waited
+   for failed, was stopped or ran out of time, or a stop arrived during this
+   call (the SDK is then stopped). Nothing else was changed; the call may be
+   repeated.
+   */
+  BUGSEE_STATUS_INVALID_STATE = 9,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -598,8 +612,8 @@ BugseeStatus bugsee_options_set_end_early_at_exit(BugseeOptions *options, int32_
  monitor, `bugsee_launch*` waits for it to start: normally a few tens of
  milliseconds, at worst about seven seconds (nine if a monitor that fails resists
  being ended) before it gives up and runs in-process. The crash handler is
- already installed during that wait. A relaunch first ends the previous launch's
- monitor, up to about five seconds more.
+ already installed during that wait. A launch after `bugsee_shutdown` finds the
+ previous session's monitor already ended with it.
 
  `AUTO` starts the monitor only when the dump level is not `OFF` and the monitor
  has an engine that writes real dumps, which this release does not: until one
@@ -697,8 +711,18 @@ size_t bugsee_crash_backend_reason(char *buf, size_t cap);
 
 /*
  Launch the SDK with the settings in `options`. The handle is only read, not
- consumed: free it with `bugsee_options_free` afterwards. Launching while
- already launched replaces the running SDK.
+ consumed: free it with `bugsee_options_free` afterwards.
+
+ Launching while the SDK is launched is refused: the call returns
+ `ALREADY_LAUNCHED`, changes nothing and does not apply `options` (it used to
+ replace the running SDK). Whoever's launch returned `OK` owns the end of the
+ session; a caller that got `ALREADY_LAUNCHED` stops nothing. A stopped SDK, an
+ early start (`bugsee_start_early`) and an ended one (after `bugsee_shutdown`)
+ can be launched. A launch that finds another launch in progress waits for it (up
+ to about 10 seconds) and goes by what it left; one that finds a stop in
+ progress, or that waited and found the other launch failed or stopped, returns
+ `INVALID_STATE` having changed nothing; a `bugsee_stop` that arrives while
+ the launch is under way stops the SDK and the launch returns `INVALID_STATE`.
 
  # Safety
  `options` must be a live handle from `bugsee_options_new` that no other
@@ -731,8 +755,12 @@ BugseeStatus bugsee_launch_with_options(const BugseeOptions *options);
  `bugsee_options_set_end_early_at_exit` to have a clean process exit end it.
  Calling it again, or after the launch, is a no-op that returns `OK`. It
  returns `INTERNAL_ERROR` when there is no writable data directory or the
- session or the handlers cannot be set up. A forked
- child does not inherit the early start.
+ session or the handlers cannot be set up. It waits up to about 10 seconds for a
+ launch or early start in progress on another thread, and returns
+ `INVALID_STATE` when a stop is in progress, the launch it waited for was
+ stopped, the wait ran out, or a stop arrived during the call (nothing is armed
+ then).
+ A forked child does not inherit the early start.
 
  # Safety
  `options` must be a live handle from `bugsee_options_new` that no other
@@ -761,8 +789,13 @@ BugseeStatus bugsee_launch(const char *app_token);
 BugseeStatus bugsee_launch_with_endpoint(const char *app_token, const char *endpoint);
 
 /*
- Stop the SDK, flushing pending work. Also ends an early start
- (`bugsee_start_early`) that no launch has taken over.
+ Stop the SDK: end the session cleanly and **disarm crash capture**. This is the
+ call that takes the crash handlers out; `bugsee_shutdown` ends the session but
+ leaves them armed. Also ends an early start (`bugsee_start_early`) that no launch
+ has taken over, and disarms what an earlier `bugsee_shutdown` left armed. A stop
+ that arrives while a launch is under way on another thread is acted on by the
+ launch, which then returns `INVALID_STATE`; a stop that finds another stop or a
+ shutdown in progress waits for it.
  */
 BugseeStatus bugsee_stop(void);
 
@@ -864,14 +897,27 @@ BugseeStatus bugsee_upload(void);
 BugseeStatus bugsee_flush(uint32_t timeout_ms);
 
 /*
- Flush, then stop: the call to make before a deliberate exit. Waits up to
- `timeout_ms` for captured work to be persisted and the queue to drain, then
- stops the SDK whatever the outcome. Returns `OK` if everything was delivered,
- `TIMEOUT` if not (undelivered reports stay in the durable queue for the next
- launch in disk mode; the SDK is stopped either way), or `NOT_LAUNCHED` (an
- early start (`bugsee_start_early`) that no launch took over is ended too).
- Worst-case blocking time is `timeout_ms` plus about 4 seconds, and up to about
- 5 seconds more while an out-of-process monitor is ended.
+ Flush, then end the session: the call to make before a deliberate exit. Waits up
+ to `timeout_ms` for captured work to be persisted and the queue to drain, then
+ ends the session whatever the outcome. **The crash handlers stay installed** until
+ the process is gone or `bugsee_stop` takes them out, because the process is not
+ over when this returns (exit handlers and destructors still run); a fault in
+ that time reaches the SDK's handler, which passes it on, and is not reported as
+ a crash of the ended session. A
+ host that wants its signal handlers back (before it unloads the library, say)
+ calls `bugsee_stop` after this. The SDK's own exit hooks
+ (`flush_at_exit`, `end_early_at_exit`, the termination flush) end the session the
+ same way. Returns `OK` if everything was delivered, `TIMEOUT` if not
+ (undelivered reports stay in the durable queue for the next launch in disk mode;
+ the session is ended either way), `INVALID_STATE` (a launch or stop on another thread did not finish within about
+ 10 seconds: nothing was changed), or `NOT_LAUNCHED` (the SDK is stopped or ended
+ already, and nothing changes; an early start (`bugsee_start_early`) that no launch
+ took over is stopped here, as before; one found only after a launch it waited for
+ failed is ended with its handlers left installed, so `bugsee_stop` is the call
+ that takes them out).
+ Worst-case blocking time is `timeout_ms` plus about 4 seconds, up to about
+ 5 seconds more while an out-of-process monitor is ended, and up to about 10
+ seconds more while a launch or stop on another thread is waited for.
  */
 BugseeStatus bugsee_shutdown(uint32_t timeout_ms);
 

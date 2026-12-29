@@ -29,6 +29,7 @@ mod api;
 mod frames;
 #[cfg(feature = "telemetry")]
 mod hostinfo;
+mod lifecycle;
 mod oop;
 mod options;
 mod perf;
@@ -70,6 +71,8 @@ macro_rules! app_package_id {
     };
 }
 
+#[doc(hidden)]
+pub use api::ShutdownOutcome;
 pub use api::{Bugsee, EarlyGuard, LaunchGuard, ResultExt, ThreadStack};
 /// The out-of-process crash monitor (feature `out-of-process`). Unstable: use
 /// [`LaunchOptions::monitor_mode`] to choose it; this is for the one thing the
@@ -78,6 +81,10 @@ pub use api::{Bugsee, EarlyGuard, LaunchGuard, ResultExt, ThreadStack};
 #[cfg(feature = "out-of-process")]
 pub use bugsee_monitor as monitor;
 pub use bugsee_native_api::{CrashSignals, DumpLevel};
+/// Hooks for the crate's own tests of the lifecycle: not an API.
+#[doc(hidden)]
+pub use lifecycle::testing as __lifecycle_testing;
+pub use lifecycle::{LifecycleError, LifecycleState};
 pub use oop::{CrashBackend, CrashBackendStatus};
 pub use options::{DataDirSource, LaunchOptions, MonitorMode, StorageStatus, DATA_DIR_ENV};
 pub use perf::{Span, Transaction};

@@ -252,6 +252,14 @@ impl HealthTracker {
         &self.record
     }
 
+    /// Drop the live record of a session that never began (a launch that failed
+    /// after this tracker started): nothing of it is to be counted.
+    pub fn discard(&self) {
+        let live = live_path(&self.data_dir, self.record.generation);
+        let _ = std::fs::remove_file(tmp_path(&live));
+        let _ = std::fs::remove_file(live);
+    }
+
     /// End the session cleanly: publish the finished record, then drop the live
     /// one.
     pub fn finish_clean(&self, errors: u64) {

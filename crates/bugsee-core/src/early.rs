@@ -81,6 +81,13 @@ impl EarlySession {
         self.session
     }
 
+    /// Take a session back that a launch gave up (see
+    /// [`crate::runtime::LaunchFailure`]), as the early start it was.
+    /// `requested` is the spelling [`EarlySession::begin`] was given.
+    pub fn from_session(session: Session, requested: PathBuf) -> Self {
+        EarlySession { session, requested }
+    }
+
     /// End the session. Clean unless the calling thread is unwinding from a
     /// panic: then the marker stays, with a note that the process is dying of
     /// that panic, so the next launch reports it.

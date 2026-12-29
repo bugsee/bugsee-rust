@@ -17,8 +17,9 @@
 //! threads are all fine:
 //!
 //! - the previous disposition was the default (terminate) and ours is still in
-//!   force: `shutdown` (flush, then a clean stop, because the exit is
-//!   deliberate), restore the default disposition and re-raise the signal, so
+//!   force: `shutdown` (flush, then end the session cleanly, because the exit is
+//!   deliberate; the crash handlers stay installed, as the process is not over
+//!   yet), restore the default disposition and re-raise the signal, so
 //!   the process ends exactly as it would have — same exit status — only later;
 //! - anything else — the previous disposition was a host handler, or the host
 //!   installed its own handler AFTER ours (tokio, `signal-hook`), which is
@@ -36,7 +37,7 @@
 //!
 //! A console control handler. Windows runs it on a thread of its own, so it
 //! flushes in place, then returns `FALSE` so the next handler (the host's, or
-//! the default) still runs. Close, logoff and shutdown also stop the SDK, as
+//! the default) still runs. Close, logoff and shutdown also end the session, as
 //! the process ends regardless. Ctrl+C and Ctrl+Break do the same: Windows
 //! cannot say whether a later handler will end the process, so a host that
 //! swallows the event and keeps running must register its handler AFTER the
@@ -459,7 +460,7 @@ mod imp {
         const CTRL_SHUTDOWN_EVENT: u32 = 6;
 
         /// The routine is registered with the console, and for every event kind
-        /// it flushes and stops the SDK, then answers FALSE so the next handler
+        /// it flushes and ends the session, then answers FALSE so the next handler
         /// (the host's, or the default one that ends the process) still runs.
         ///
         /// Launching the SDK installs a process-wide panic hook and claims the
@@ -526,13 +527,13 @@ mod imp {
                 // SAFETY: calling the routine as Windows would, on this thread.
                 let answer = unsafe { on_event(kind) };
                 assert_eq!(answer, 0, "event {kind} must be passed on, not swallowed");
-                assert!(!Bugsee::is_launched(), "event {kind} stops the SDK");
+                assert!(!Bugsee::is_launched(), "event {kind} ends the session");
                 assert_eq!(
                     mock.uploaded_bundles.lock().unwrap().len(),
                     1,
                     "event {kind} flushes the queued report"
                 );
-                drop(guard); // already stopped: a no-op
+                drop(guard); // the session ended already; this is the stop that disarms
                 let _ = std::fs::remove_dir_all(&dir);
             }
 
