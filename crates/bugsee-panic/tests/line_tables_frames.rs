@@ -48,7 +48,13 @@ fn run_fixture(debug: &str) -> Option<String> {
     copy_fixture(&app)?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = Command::new(cargo);
-    cmd.args(["run", "--quiet", "--manifest-path"])
+    cmd.args(["run", "--quiet"]);
+    // An offline outer build (`CARGO_NET_OFFLINE`) means an offline nested one:
+    // the lockfile is the workspace's, so its crates are in the cache.
+    if std::env::var("CARGO_NET_OFFLINE").is_ok_and(|v| v == "true" || v == "1") {
+        cmd.arg("--offline");
+    }
+    cmd.arg("--manifest-path")
         .arg(app.join("Cargo.toml"))
         .env("CARGO_PROFILE_DEV_DEBUG", debug)
         .env("CARGO_TARGET_DIR", base.join("target"));

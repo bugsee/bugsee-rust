@@ -504,7 +504,16 @@ fn is_application_owned_name(name: &str) -> bool {
         None => match windows_self_type(&name) {
             // `enum2$<app::Shape>::area`: judge the type inside the marker.
             Some(inner) => is_application_path(path_root(inner)),
-            None => is_application_path(path_root(name.split('<').next().unwrap_or(&name))),
+            None => {
+                let head = name.split('<').next().unwrap_or(&name);
+                if head.ends_with('$') {
+                    // A marker we do not unwrap (`dyn$<app::Plugin>::run`): the whole
+                    // name decides, as it did before generics were cut off.
+                    is_application_path(path_root(&name))
+                } else {
+                    is_application_path(path_root(head))
+                }
+            }
         },
         Some((self_ty, None)) => is_application_path(look_through_box(path_root(self_ty))),
         Some((self_ty, Some(tr))) => {
@@ -595,7 +604,8 @@ fn is_std_owned_frame(name: &str) -> bool {
 /// The type inside a Windows-style `enum2$<T>::method`, `slice2$<T>::method`,
 /// `array$<T, N>::method`, `ref$<T>::method` and the like.
 fn windows_self_type(name: &str) -> Option<&str> {
-    const WRAPPERS: [&str; 8] = [
+    const WRAPPERS: [&str; 9] = [
+        "dyn$<",
         "enum2$<",
         "slice2$<",
         "array$<",
@@ -1532,6 +1542,8 @@ pub(crate) mod tests {
             "app::Grid::cell",
             "enum2$<app::Shape>::area",
             "enum2$<app::Shape>::area<u32>",
+            "dyn$<app::Plugin>::run",
+            "dyn$<app::Plugin + core::marker::Send>::run",
         ] {
             let mut frames = vec![
                 frame("core::option::unwrap_failed", false, Some(lib)),
