@@ -737,6 +737,38 @@ mod imp {
             }
         }
 
+        /// Called where the first pass of a fault its host gave up has recorded it,
+        /// before it returns.
+        #[cfg(unix)]
+        pub(super) static NOTED_TAP: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+
+        /// Called where another thread's fault, recovered by its host, is about to
+        /// take our handler off again.
+        #[cfg(unix)]
+        pub(super) static UNDO_TAP: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+
+        #[cfg(unix)]
+        #[inline(never)]
+        pub(super) fn before_undo() {
+            let tap = UNDO_TAP.load(core::sync::atomic::Ordering::SeqCst);
+            if tap != 0 {
+                // SAFETY: only ever stored from a `fn()` by `tap_before_undo_for_test`.
+                unsafe { core::mem::transmute::<usize, fn()>(tap)() };
+            }
+        }
+
+        #[cfg(unix)]
+        #[inline(never)]
+        pub(super) fn given_up_noted() {
+            let tap = NOTED_TAP.load(core::sync::atomic::Ordering::SeqCst);
+            if tap != 0 {
+                // SAFETY: only ever stored from a `fn()` by `tap_given_up_noted_for_test`.
+                unsafe { core::mem::transmute::<usize, fn()>(tap)() };
+            }
+        }
+
         #[cfg(unix)]
         #[inline(never)]
         pub(super) fn reinstalled() {
@@ -824,6 +856,22 @@ mod imp {
     #[doc(hidden)]
     pub fn tap_gate_wait_for_test(f: fn()) {
         test_seams::GATE_WAIT_TAP.store(f as usize, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Call `f` where another thread's recovered fault is about to take our handler
+    /// off again (after it found no record waiting). Tests only.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn tap_before_undo_for_test(f: fn()) {
+        test_seams::UNDO_TAP.store(f as usize, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Call `f` where the first pass of a fault its host gave up has recorded it,
+    /// just before it returns to the retry. Tests only.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn tap_given_up_noted_for_test(f: fn()) {
+        test_seams::NOTED_TAP.store(f as usize, core::sync::atomic::Ordering::SeqCst);
     }
 
     /// Call `f` where the handler has put itself back after a host left the default
@@ -4518,7 +4566,7 @@ mod imp {
         use core::cell::UnsafeCell;
         use core::mem::MaybeUninit;
         use core::sync::atomic::{
-            AtomicI32, AtomicPtr, AtomicU16, AtomicU64, AtomicUsize, Ordering,
+            AtomicI32, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
         };
 
         /// The signals the SDK can take over. The first six are the faults; the
@@ -4678,6 +4726,58 @@ mod imp {
         /// ours cannot be handed back; it stays armed (reachable through the host's
         /// chain) but unselected, and the handler only passes it on.
         static SELECTED_MASK: AtomicU16 = AtomicU16::new(0);
+        /// Which signals' hosts are one-shot (`SA_RESETHAND`) ones that have run: the
+        /// process's own disposition is the default from then on, so a fault of that
+        /// signal that reaches us while our handler stands over it (see
+        /// `HostOutcome::RetryGivenUp`) is not given to the host again. The high half
+        /// is the installation (`INSTALL_GEN`) the bits are of: a word of another one
+        /// says nothing, so a stop (which gives the signal and its host back) clears
+        /// it, and a handler still inside its host from before the stop can only mark
+        /// its own installation. Cleared per signal when it is armed afresh.
+        static SPENT: AtomicU64 = AtomicU64::new(0);
+
+        /// Mark `bit` spent for installation `epoch`, unless a newer installation has
+        /// the word already.
+        fn spent_set(epoch: u32, bit: u16) {
+            let mut w = SPENT.load(Ordering::Acquire);
+            loop {
+                let theirs = (w >> 32) as u32;
+                if (theirs.wrapping_sub(epoch) as i32) > 0 {
+                    return;
+                }
+                let new = if theirs == epoch {
+                    w | bit as u64
+                } else {
+                    ((epoch as u64) << 32) | bit as u64
+                };
+                match SPENT.compare_exchange(w, new, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return,
+                    Err(cur) => w = cur,
+                }
+            }
+        }
+
+        fn spent_is(epoch: u32, bit: u16) -> bool {
+            let w = SPENT.load(Ordering::Acquire);
+            (w >> 32) as u32 == epoch && w & bit as u64 != 0
+        }
+
+        /// A signal is armed afresh (under `STATE`): its host is not spent.
+        fn spent_clear(bit: u16) {
+            let epoch = INSTALL_GEN.load(Ordering::Acquire);
+            let mut w = SPENT.load(Ordering::Acquire);
+            while (w >> 32) as u32 == epoch && w & bit as u64 != 0 {
+                match SPENT.compare_exchange(
+                    w,
+                    w & !(bit as u64),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return,
+                    Err(cur) => w = cur,
+                }
+            }
+        }
         /// Which `PREVIOUS` entries have been filled at least once. Written under
         /// `STATE`. A filled entry may still be read by a handler running on another
         /// thread, so it is only rewritten when the saved disposition really changed.
@@ -4861,15 +4961,23 @@ mod imp {
         /// fault coming straight back is the fault the host gave up. Only a record
         /// younger than [`GIVEN_UP_WINDOW_MS`] counts, so a fault the host did fix
         /// is not taken for a repeat when the same page is protected again later than the
-        /// window.
+        /// window, and only one of the installation that is live: a record made
+        /// before a stop (or by a handler still running from before it) is never read
+        /// by the next installation.
         /// `owner` packs the thread id (high half) and the time the record was made
-        /// (low half), so that claiming a slot and dating it is one step.
+        /// (low half); it is `GIVEN_UP_WRITING` while the fields are being written,
+        /// and is stored last, so that a slot is never read, or taken over, half
+        /// written.
         struct GivenUpSlot {
             owner: AtomicU64,
             pc: AtomicUsize,
             addr: AtomicUsize,
+            epoch: AtomicU32,
         }
         const GIVEN_UP_SLOTS: usize = 16;
+        /// `owner` of a slot that has been claimed and is not yet written (no thread
+        /// has this id).
+        const GIVEN_UP_WRITING: u64 = u64::MAX;
         /// The retry of an instruction follows the return of the handler within
         /// microseconds (the record is dated at the very end of the handler, and read
         /// at the very start of the next). A repeat that is later than this (a
@@ -4888,23 +4996,32 @@ mod imp {
                 owner: AtomicU64::new(0),
                 pc: AtomicUsize::new(0),
                 addr: AtomicUsize::new(0),
+                epoch: AtomicU32::new(0),
             }
         }; GIVEN_UP_SLOTS];
+        /// Which installation is live: it changes with every install from nothing and
+        /// every stop, and a handler keeps the one it was entered under.
+        static INSTALL_GEN: AtomicU32 = AtomicU32::new(0);
 
         /// Is this fault the retry of one whose host gave it up a moment ago (same
-        /// thread, instruction and address)? The record is taken: it counts once.
-        fn given_up_take(tid: i32, pc: usize, addr: usize) -> bool {
-            writer::monotonic_ms().is_some_and(|now| given_up_take_at(now, tid, pc, addr))
+        /// thread, instruction and address, same installation)? The record is
+        /// taken: it counts once.
+        fn given_up_take(epoch: u32, tid: i32, pc: usize, addr: usize) -> bool {
+            writer::monotonic_ms().is_some_and(|now| given_up_take_at(now, epoch, tid, pc, addr))
         }
 
-        fn given_up_take_at(now: u32, tid: i32, pc: usize, addr: usize) -> bool {
+        fn given_up_take_at(now: u32, epoch: u32, tid: i32, pc: usize, addr: usize) -> bool {
             for i in 0..GIVEN_UP_SLOTS {
                 let s = &GIVEN_UP[(tid as usize).wrapping_add(i) % GIVEN_UP_SLOTS];
                 let owner = s.owner.load(Ordering::Acquire);
-                if (owner >> 32) as i32 != tid {
+                if owner == GIVEN_UP_WRITING || (owner >> 32) as i32 != tid {
                     continue;
                 }
-                let (rpc, raddr) = (s.pc.load(Ordering::Acquire), s.addr.load(Ordering::Acquire));
+                let (rpc, raddr, repoch) = (
+                    s.pc.load(Ordering::Acquire),
+                    s.addr.load(Ordering::Acquire),
+                    s.epoch.load(Ordering::Acquire),
+                );
                 // Cleared by compare-and-swap: a hit only if the record was still this
                 // one after its fields were read (another thread may have taken over a
                 // slot it found old).
@@ -4913,6 +5030,7 @@ mod imp {
                     .compare_exchange(owner, 0, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok();
                 return ours
+                    && repoch == epoch
                     && rpc == pc
                     && raddr == addr
                     && now.wrapping_sub(owner as u32) < given_up_window_ms();
@@ -4920,45 +5038,100 @@ mod imp {
             false
         }
 
+        /// Is there a record of ANOTHER thread's given-up fault, made by this
+        /// installation, that is still waiting for its retry? The default action must
+        /// not be put under that retry. (A record still being written is not counted:
+        /// its writer puts our handler back once it is published, which is what
+        /// repairs an undo that came before.)
+        fn given_up_live_other(epoch: u32, tid: i32) -> bool {
+            let Some(now) = writer::monotonic_ms() else {
+                return false;
+            };
+            // Both sides of the exchange (a record, then the disposition read; the
+            // disposition, then the record read) are store-then-load: ordered here, as
+            // the other side orders them after the record is published.
+            core::sync::atomic::fence(Ordering::SeqCst);
+            GIVEN_UP.iter().any(|s| {
+                let owner = s.owner.load(Ordering::Acquire);
+                owner != GIVEN_UP_WRITING
+                    && (owner != 0
+                        && (owner >> 32) as i32 != tid
+                        && s.epoch.load(Ordering::Acquire) == epoch
+                        && now.wrapping_sub(owner as u32) < given_up_window_ms())
+            })
+        }
+
         /// Record that the host gave this fault up. Nothing is recorded when there is
         /// no room (every slot holds a record of another thread that is still young):
         /// the fault is then judged only by the run of identical faults.
-        fn given_up_note(tid: i32, pc: usize, addr: usize) {
+        fn given_up_note(epoch: u32, tid: i32, pc: usize, addr: usize) {
             if let Some(now) = writer::monotonic_ms() {
-                given_up_note_at(now, tid, pc, addr);
+                if let Some(slot) = given_up_claim_at(now, tid) {
+                    // Dated when it is complete, not when it was claimed.
+                    let done = writer::monotonic_ms().unwrap_or(now);
+                    given_up_publish(slot, done, epoch, tid, pc, addr);
+                }
             }
         }
 
-        fn given_up_note_at(now: u32, tid: i32, pc: usize, addr: usize) -> bool {
+        #[cfg(test)]
+        fn given_up_note_at(now: u32, epoch: u32, tid: i32, pc: usize, addr: usize) -> bool {
+            given_up_claim_at(now, tid)
+                .map(|s| given_up_publish(s, now, epoch, tid, pc, addr))
+                .is_some()
+        }
+
+        /// Claim a slot for this thread's record: its own stale one first, then a free
+        /// or an old one. The claim is one compare-and-swap to `GIVEN_UP_WRITING`,
+        /// which nothing reads or takes over until [`given_up_publish`].
+        fn given_up_claim_at(now: u32, tid: i32) -> Option<&'static GivenUpSlot> {
             let slot = |i: usize| &GIVEN_UP[(tid as usize).wrapping_add(i) % GIVEN_UP_SLOTS];
-            let mine = ((tid as u32 as u64) << 32) | now as u64;
-            // This thread's own (stale) record first, then a free or an old one.
             for pass in 0..2 {
                 for i in 0..GIVEN_UP_SLOTS {
                     let s = slot(i);
                     let cur = s.owner.load(Ordering::Acquire);
-                    let usable = if pass == 0 {
-                        (cur >> 32) as i32 == tid
-                    } else {
-                        cur == 0 || {
-                            // (A record newer than this thread's clock reading, made while it
-                            // was delayed, wraps to a huge age: not old.)
-                            let age = now.wrapping_sub(cur as u32);
-                            age >= given_up_window_ms() && age < u32::MAX / 2
-                        }
-                    };
+                    let usable = cur != GIVEN_UP_WRITING
+                        && if pass == 0 {
+                            (cur >> 32) as i32 == tid
+                        } else {
+                            cur == 0 || {
+                                // (A record newer than this thread's clock reading, made while it
+                                // was delayed, wraps to a huge age: not old.)
+                                let age = now.wrapping_sub(cur as u32);
+                                age >= given_up_window_ms() && age < u32::MAX / 2
+                            }
+                        };
                     if usable
                         && s.owner
-                            .compare_exchange(cur, mine, Ordering::AcqRel, Ordering::Acquire)
+                            .compare_exchange(
+                                cur,
+                                GIVEN_UP_WRITING,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
                             .is_ok()
                     {
-                        s.pc.store(pc, Ordering::Release);
-                        s.addr.store(addr, Ordering::Release);
-                        return true;
+                        return Some(s);
                     }
                 }
             }
-            false
+            None
+        }
+
+        /// Write the claimed slot's fields, then make it a record (the owner last).
+        fn given_up_publish(
+            s: &GivenUpSlot,
+            now: u32,
+            epoch: u32,
+            tid: i32,
+            pc: usize,
+            addr: usize,
+        ) {
+            s.pc.store(pc, Ordering::Release);
+            s.addr.store(addr, Ordering::Release);
+            s.epoch.store(epoch, Ordering::Release);
+            s.owner
+                .store(((tid as u32 as u64) << 32) | now as u64, Ordering::Release);
         }
 
         /// The alternate stack we installed (if any), to put the old one back.
@@ -5239,6 +5412,7 @@ mod imp {
             }
             // Published before any signal can be armed.
             crate::sinks::publish(sinks);
+            INSTALL_GEN.fetch_add(1, Ordering::AcqRel);
             ensure_alt_stack();
             #[cfg(any(target_os = "linux", target_os = "android"))]
             super::pivot::ensure();
@@ -5293,6 +5467,7 @@ mod imp {
                     if mask & bit == 0 || before & bit != 0 {
                         continue;
                     }
+                    spent_clear(bit);
                     // Save the disposition to chain to BEFORE installing ours: the
                     // kernel installs the new handler before it copies the old one
                     // out, so letting `sigaction` fill the slot leaves a window in
@@ -5418,6 +5593,8 @@ mod imp {
             }
             ARMED.store(0, Ordering::Release);
             GATE.store(0, Ordering::Release);
+            // Whatever was recorded of given-up faults belongs to this installation.
+            INSTALL_GEN.fetch_add(1, Ordering::AcqRel);
             // Nothing can be handed to the sinks any more; they are released as
             // soon as no handler that is already running is using them.
             crate::sinks::unpublish();
@@ -6111,9 +6288,10 @@ mod imp {
                 #[inline(never)]
                 fn commit(&self, ev: &CrashEvent, t: Ticket) -> Outcome {
                     // A fault of the interrupted instruction that the host declined to
-                    // fix is retried by the kernel and ends the process (unless a
-                    // one-shot host fixed it after all: the time bound and the thread
-                    // exemption of `dying_of_another` are for that). Anything else
+                    // fix is retried by the kernel and ends the process (unless the
+                    // page is made good before the retry, by another thread, say: the
+                    // time bound and the thread exemption of `dying_of_another` are
+                    // for that). Anything else
                     // decided fatal (a sent signal, an abort, a breakpoint, a trapped
                     // call) may be survived: that one is no proof of dying.
                     if matches!(
@@ -6424,7 +6602,8 @@ mod imp {
             /// tells.
             Retry,
             /// As `Retry`, but this call reset a one-shot (`SA_RESETHAND`) host, so
-            /// the default really is back for the retry.
+            /// the default being back says nothing about its intent: judged as
+            /// `RetryGivenUp` when it is back, by the retry.
             RetryOneShot,
             /// As `Retry`, but the default action was found back right after the host
             /// returned (and our handler has gone over it): the host gave the fault up
@@ -7085,6 +7264,10 @@ mod imp {
             entry_sp: usize,
         ) {
             let tid = gettid();
+            // The installation this handler was entered under (read before anything
+            // else is asked of the state): what it records, reads and marks is only of
+            // that one.
+            let epoch = INSTALL_GEN.load(Ordering::Acquire);
             // The reference point for telling a nested signal from a fresh one.
             let ref_sp = if entry_sp != 0 {
                 entry_sp
@@ -7154,7 +7337,7 @@ mod imp {
             let repeat = !async_sig
                 && matches!(sig, libc::SIGSEGV | libc::SIGBUS)
                 && !unsafe { is_sent(info, uc) }
-                && given_up_take(tid, regs.pc, unsafe { fault_address(info, sig) });
+                && given_up_take(epoch, tid, regs.pc, unsafe { fault_address(info, sig) });
             // Another thread has decided that the process dies of its fault and is
             // writing the report of it: this fault waits for that (bounded), instead
             // of ending the process by its own default action under it.
@@ -7200,7 +7383,11 @@ mod imp {
                     .add(idx)
             };
             let h = prev.sa_sigaction;
-            if h == libc::SIG_DFL || (h == libc::SIG_IGN && !unsafe { is_sent(info, uc) }) {
+            // A one-shot host that has run is gone, as it is for the process: what is
+            // left is the default action.
+            let spent = !async_sig && spent_is(epoch, SIGNAL_BITS[idx]);
+            if h == libc::SIG_DFL || spent || (h == libc::SIG_IGN && !unsafe { is_sent(info, uc) })
+            {
                 // Nobody else handles it: the process dies of this fault.
                 gate_close(tid);
                 if !path.is_null() || generation != 0 {
@@ -7212,6 +7399,17 @@ mod imp {
             }
             // Our handler is back already: the host gave the fault up (see `call_host`).
             let mut back_early = false;
+            // Whether the host about to be called is a one-shot one (asked now: the
+            // slot may be rewritten by a stop and a start while it runs).
+            let one_shot = prev.sa_flags & libc::SA_RESETHAND != 0;
+            // It is spent from the moment it is called (the default action is in place
+            // for it, as the kernel would leave it): a fault of this signal that reaches
+            // us meanwhile, or after, is not given to it again. Only of the installation
+            // that called it: a stop and a start while it ran gave the signal to
+            // whatever was there meanwhile.
+            if one_shot && !repeat && !async_sig && h != libc::SIG_IGN {
+                spent_set(epoch, SIGNAL_BITS[idx]);
+            }
             let outcome = if repeat && h != libc::SIG_IGN {
                 HostOutcome::RetryGivenUp
             } else if h != libc::SIG_IGN && async_sig {
@@ -7225,7 +7423,11 @@ mod imp {
             // found back at once (our handler is over it again): see `RetryGivenUp`.
             // (`back_early` says as much only for a fault the registers of which are
             // unchanged and which was not sent: what `Retry` is.)
-            let outcome = if outcome == HostOutcome::Retry && back_early {
+            // (A one-shot host reset the default itself for the call, so for it the
+            // default being back says nothing about its intent either.)
+            let outcome = if matches!(outcome, HostOutcome::Retry | HostOutcome::RetryOneShot)
+                && back_early
+            {
                 // A host that put the default back and raised the signal again (the
                 // raise is pending while this handler runs) has given the fault up
                 // for certain: the pending signal ends the process when we return,
@@ -7248,8 +7450,9 @@ mod imp {
             // `Retry` (a mapped page the host may have just made writable, a write
             // barrier) says nothing by itself: the shared default may have been put
             // back by another thread's host. It is fatal only once the same fault
-            // has repeated (`did_nothing`), or when THIS call reset a one-shot host
-            // (`RetryOneShot`) and the default is indeed back.
+            // has repeated (`did_nothing`). A one-shot host (`RetryOneShot`) with the
+            // default back is that same `Retry` (it was reset for the call), and the
+            // retry decides.
             let fatal = did_nothing
                 || match outcome {
                     // (`RetryGivenUp` is fatal only as a repeat: the first time the page
@@ -7258,9 +7461,12 @@ mod imp {
                     HostOutcome::Changed | HostOutcome::Retry | HostOutcome::RetryGivenUp => false,
                     // (The default action put back, with our handler already over it
                     // again: nothing to ask.)
-                    HostOutcome::DidNothing | HostOutcome::RetryOneShot | HostOutcome::Unknown => {
+                    HostOutcome::DidNothing | HostOutcome::Unknown => {
                         back_early || unsafe { host_declined(sig, info, uc) }
                     }
+                    // (A one-shot host with the default back is `RetryGivenUp` above;
+                    // one whose default is not back was replaced by another handler.)
+                    HostOutcome::RetryOneShot => unsafe { host_declined(sig, info, uc) },
                 };
             if fatal {
                 // The process is about to die of this fault: finish the report.
@@ -7271,8 +7477,8 @@ mod imp {
                 // and until then our handler must be in place again, or a fault on
                 // another thread would end the process under the report (Rust's own
                 // handler does exactly this). The gate holds that thread.
-                // A fault the host may have fixed (`RetryOneShot`), a sent signal
-                // and `SIGABRT` (which `abort()` ends itself) are left as they were.
+                // A sent signal and `SIGABRT` (which `abort()` ends itself) are left as
+                // they were.
                 // A repeated fault the host gave up (`RetryGivenUp`) is the one that
                 // does die of it: the retry meets the default action.
                 let eligible = sig != libc::SIGABRT
@@ -7310,7 +7516,19 @@ mod imp {
                 // (Not for a fault the host gave up but may have fixed: the retry is
                 // what tells, and it must find our handler there.)
                 if back_early && outcome != HostOutcome::RetryGivenUp && !gate_held_by_other(tid) {
-                    unsafe { undo_reinstall(sig) };
+                    // Not under the retry of another thread's given-up fault, which
+                    // must find our handler: skipped while one waits, and asked again
+                    // after, since that thread may have recorded it meanwhile.
+                    if !given_up_live_other(epoch, tid) {
+                        test_seams::before_undo();
+                        unsafe { undo_reinstall(sig) };
+                        core::sync::atomic::fence(Ordering::SeqCst);
+                        // (Not while another thread is dying of its fault: the default
+                        // action it put back is for its own retry.)
+                        if given_up_live_other(epoch, tid) && !gate_held_by_other(tid) {
+                            unsafe { ensure_ours(sig) };
+                        }
+                    }
                 }
                 // Every sink that has a ticket of its own gets its `retract`; the
                 // primary's is `NONE` for a fault that was not first in flight,
@@ -7319,7 +7537,18 @@ mod imp {
                 sinks.end();
                 if outcome == HostOutcome::RetryGivenUp {
                     // Dated last, so that the window measures the retry alone.
-                    given_up_note(tid, regs.pc, unsafe { fault_address(info, sig) });
+                    given_up_note(epoch, tid, regs.pc, unsafe { fault_address(info, sig) });
+                    core::sync::atomic::fence(Ordering::SeqCst);
+                    test_seams::given_up_noted();
+                    // Another thread's undo may have put the default back since this
+                    // host returned; asked after the record is there, which is what
+                    // keeps that thread from doing it from now on. (Not while another
+                    // thread holds the gate: it is dying of its fault and the default
+                    // action it put back is for its own retry; this one's costs a
+                    // report that thread's whole one stands for.)
+                    if !gate_held_by_other(tid) {
+                        unsafe { ensure_ours(sig) };
+                    }
                 }
             }
             // Returning means the process lives, or dies of the retried fault (or of
@@ -7337,6 +7566,7 @@ mod imp {
             use super::*;
 
             const W: u32 = GIVEN_UP_WINDOW_MS;
+            const E: u32 = 7;
 
             /// One test, because the table is process-wide and the clocks given here
             /// are made up: two tests at once would take each other's slots over.
@@ -7345,55 +7575,125 @@ mod imp {
                 // A record is the retry of the fault it was made for, once: not of
                 // another instruction or address, not of another thread, not twice.
                 let tid = 900_001;
-                assert!(!given_up_take_at(10, tid, 0x10, 0x20), "nothing recorded");
-                assert!(given_up_note_at(10, tid, 0x10, 0x20));
-                assert!(!given_up_take_at(11, tid + 1, 0x10, 0x20), "another thread");
                 assert!(
-                    !given_up_take_at(11, tid, 0x11, 0x20),
+                    !given_up_take_at(10, E, tid, 0x10, 0x20),
+                    "nothing recorded"
+                );
+                assert!(given_up_note_at(10, E, tid, 0x10, 0x20));
+                assert!(
+                    !given_up_take_at(11, E, tid + 1, 0x10, 0x20),
+                    "another thread"
+                );
+                assert!(
+                    !given_up_take_at(11, E, tid, 0x11, 0x20),
                     "another instruction"
                 );
                 // (A miss takes the record too: the fault it was for did not come back.)
-                assert!(!given_up_take_at(11, tid, 0x10, 0x20), "taken by the miss");
-                assert!(given_up_note_at(10, tid, 0x10, 0x20));
-                assert!(!given_up_take_at(11, tid, 0x10, 0x21), "another address");
-                assert!(given_up_note_at(10, tid, 0x10, 0x20));
-                assert!(given_up_take_at(11, tid, 0x10, 0x20), "the retry");
-                assert!(!given_up_take_at(11, tid, 0x10, 0x20), "counted once");
+                assert!(
+                    !given_up_take_at(11, E, tid, 0x10, 0x20),
+                    "taken by the miss"
+                );
+                assert!(given_up_note_at(10, E, tid, 0x10, 0x20));
+                assert!(!given_up_take_at(11, E, tid, 0x10, 0x21), "another address");
+                assert!(given_up_note_at(10, E, tid, 0x10, 0x20));
+                assert!(given_up_take_at(11, E, tid, 0x10, 0x20), "the retry");
+                assert!(!given_up_take_at(11, E, tid, 0x10, 0x20), "counted once");
 
                 // The window: a record older than it is no repeat, also when the
                 // 32-bit clock has gone round between the two.
-                assert!(given_up_note_at(1000, tid, 1, 2));
-                assert!(!given_up_take_at(1000 + W, tid, 1, 2), "at the edge");
-                assert!(given_up_note_at(1000, tid, 1, 2));
-                assert!(given_up_take_at(1000 + W - 1, tid, 1, 2), "just inside");
-                assert!(given_up_note_at(u32::MAX - 5, tid, 1, 2));
-                assert!(given_up_take_at(10, tid, 1, 2), "across the wrap, inside");
-                assert!(given_up_note_at(u32::MAX - 5, tid, 1, 2));
-                assert!(!given_up_take_at(W + 20, tid, 1, 2), "across the wrap, old");
+                assert!(given_up_note_at(1000, E, tid, 1, 2));
+                assert!(!given_up_take_at(1000 + W, E, tid, 1, 2), "at the edge");
+                assert!(given_up_note_at(1000, E, tid, 1, 2));
+                assert!(given_up_take_at(1000 + W - 1, E, tid, 1, 2), "just inside");
+                assert!(given_up_note_at(u32::MAX - 5, E, tid, 1, 2));
+                assert!(
+                    given_up_take_at(10, E, tid, 1, 2),
+                    "across the wrap, inside"
+                );
+                assert!(given_up_note_at(u32::MAX - 5, E, tid, 1, 2));
+                assert!(
+                    !given_up_take_at(W + 20, E, tid, 1, 2),
+                    "across the wrap, old"
+                );
 
                 // A new record of a thread replaces its old one.
-                assert!(given_up_note_at(50, tid, 1, 2));
-                assert!(given_up_note_at(51, tid, 3, 4));
-                assert!(given_up_take_at(52, tid, 3, 4), "the new record");
-                assert!(!given_up_take_at(52, tid, 1, 2), "the old one is gone");
+                assert!(given_up_note_at(50, E, tid, 1, 2));
+                assert!(given_up_note_at(51, E, tid, 3, 4));
+                assert!(given_up_take_at(52, E, tid, 3, 4), "the new record");
+                assert!(!given_up_take_at(52, E, tid, 1, 2), "the old one is gone");
 
                 // With every slot young there is no room; an old slot is taken over.
                 let base = 900_100;
                 let now = 5_000;
                 for i in 0..GIVEN_UP_SLOTS as i32 {
-                    assert!(given_up_note_at(now, base + i, 1, 2), "slot {i}");
+                    assert!(given_up_note_at(now, E, base + i, 1, 2), "slot {i}");
                 }
                 let extra = base + GIVEN_UP_SLOTS as i32;
-                assert!(!given_up_note_at(now + 1, extra, 1, 2), "no room");
+                assert!(!given_up_note_at(now + 1, E, extra, 1, 2), "no room");
                 assert!(
-                    !given_up_note_at(now - 1, extra, 1, 2),
+                    !given_up_note_at(now - 1, E, extra, 1, 2),
                     "a newer record is not old"
                 );
                 assert!(
-                    given_up_note_at(now + W, extra, 1, 2),
+                    given_up_note_at(now + W, E, extra, 1, 2),
                     "an old slot is taken over"
                 );
-                assert!(given_up_take_at(now + W + 1, extra, 1, 2), "the new record");
+                assert!(
+                    given_up_take_at(now + W + 1, E, extra, 1, 2),
+                    "the new record"
+                );
+
+                // A slot claimed by a thread that is slow to write it is not an old
+                // record: another thread, finding the table full, takes none over,
+                // and the claimed one is a whole record once written.
+                clear();
+                let t0 = 30_000;
+                let slow = given_up_claim_at(t0, 900_200).expect("a free slot");
+                for i in 0..GIVEN_UP_SLOTS as i32 - 1 {
+                    assert!(
+                        given_up_note_at(t0 + W + 1, E, 900_300 + i, 3, 4),
+                        "slot {i}"
+                    );
+                }
+                assert!(
+                    !given_up_note_at(t0 + W + 1, E, 900_400, 5, 6),
+                    "a claimed slot is not taken over"
+                );
+                given_up_publish(slow, t0 + W + 1, E, 900_200, 1, 2);
+                assert!(
+                    given_up_take_at(t0 + W + 2, E, 900_200, 1, 2),
+                    "the slow one"
+                );
+                assert!(
+                    given_up_take_at(t0 + W + 2, E, 900_300, 3, 4),
+                    "a neighbour"
+                );
+
+                // A record is of the installation that made it.
+                clear();
+                assert!(given_up_note_at(60_000, E, tid, 1, 2));
+                assert!(
+                    !given_up_take_at(60_001, E + 1, tid, 1, 2),
+                    "a later installation"
+                );
+                assert!(given_up_note_at(60_000, E, tid, 1, 2));
+                assert!(given_up_take_at(60_001, E, tid, 1, 2), "the same one");
+
+                // Another thread's record that waits for its retry is known, its own
+                // and an old one are not.
+                clear();
+                given_up_note(E, tid, 1, 2);
+                assert!(given_up_live_other(E, tid + 1), "waiting for its retry");
+                assert!(!given_up_live_other(E, tid), "its own");
+                assert!(!given_up_live_other(E + 1, tid + 1), "another installation");
+                assert!(given_up_take(E, tid, 1, 2));
+                assert!(!given_up_live_other(E, tid + 1), "taken");
+            }
+
+            fn clear() {
+                for s in GIVEN_UP.iter() {
+                    s.owner.store(0, Ordering::SeqCst);
+                }
             }
         }
 

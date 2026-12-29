@@ -112,6 +112,22 @@ fn run_as_child_if_requested() {
     {
         install_fixing_host(kind != "ro_write_barrier");
     }
+    match kind.as_str() {
+        // A one-shot host that fixes the page, and one that gives the fault up.
+        "ro_one_shot_fixes" | "ro_one_shot_second_fault" | "ro_one_shot_after_restart" => {
+            install_host(true, 0, false, true)
+        }
+        "ro_one_shot_spent_in_flight" => install_host(true, 10_000, false, true),
+        "ro_one_shot_gives_up" => install_host(false, 0, false, true),
+        // A host that fixes the page and leaves the default action, as a slow one too.
+        "ro_reinstall_stale_record" => install_host(true, 0, true, false),
+        "ro_reinstall_in_flight" => install_host(true, 10_000, true, false),
+        // A host that gives the fault up (default action left, page not fixed).
+        "ro_default_put_back_meanwhile"
+        | "ro_undo_of_another_thread"
+        | "ro_undo_after_the_check" => install_host(false, 0, true, false),
+        _ => {}
+    }
     if kind == "ro_slow_host_called_once" {
         // A host that takes longer than the window (here 200 ms, well under its 300 ms,
         // and far enough over a loaded machine's scheduling) must not use it up.
@@ -148,7 +164,7 @@ fn run_as_child_if_requested() {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     {
         if kind == "survived_fault_then_late_ill" || kind == "survived_fault_then_ill_at_once" {
-            extern "C" fn fix(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+            fn fix_the_page() {
                 let p = PAGE.load(std::sync::atomic::Ordering::Acquire);
                 // SAFETY: async-signal-safe.
                 unsafe {
@@ -159,16 +175,11 @@ fn run_as_child_if_requested() {
                     )
                 };
             }
-            // SAFETY: installing a one-shot handler, before the SDK's.
-            unsafe {
-                let mut sa: libc::sigaction = std::mem::zeroed();
-                sa.sa_sigaction = fix as *const () as usize;
-                sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESETHAND;
-                libc::sigemptyset(&mut sa.sa_mask);
-                // A protection fault is a `SIGBUS` on Apple.
-                libc::sigaction(libc::SIGSEGV, &sa, std::ptr::null_mut());
-                libc::sigaction(libc::SIGBUS, &sa, std::ptr::null_mut());
-            }
+            // A host that gives the fault up on a page nothing can read, which is
+            // decided fatal; the page is then mapped (as another thread might) while
+            // the report is finished, so that the retry succeeds and the process lives.
+            install_host(false, 0, true, false);
+            bugsee_native::tap_reinstalled_for_test(fix_the_page);
         }
         if kind.starts_with("survived_abort_then_") {
             extern "C" fn swallow(_: libc::c_int) {}
@@ -182,6 +193,31 @@ fn run_as_child_if_requested() {
             // A retry on a loaded machine may come late: it is the host's count that
             // is tested, not the window.
             bugsee_native::set_given_up_window_for_test(5_000);
+        }
+        if kind == "ro_reinstall_stale_record"
+            || kind == "ro_reinstall_in_flight"
+            || kind == "ro_undo_of_another_thread"
+            || kind == "ro_undo_after_the_check"
+        {
+            // A repeat on a loaded machine may be late: it is the installation that is
+            // tested, not the window.
+            bugsee_native::set_given_up_window_for_test(5_000);
+        }
+        if kind == "ro_default_put_back_meanwhile" {
+            fn put_default_back() {
+                // SAFETY: what another thread's host does, from the handler.
+                unsafe {
+                    libc::signal(libc::SIGSEGV, libc::SIG_DFL);
+                    libc::signal(libc::SIGBUS, libc::SIG_DFL);
+                }
+            }
+            bugsee_native::tap_given_up_noted_for_test(put_default_back);
+        }
+        if kind == "ro_undo_of_another_thread" || kind == "ro_undo_after_the_check" {
+            bugsee_native::tap_given_up_noted_for_test(park_for_other_thread);
+        }
+        if kind == "ro_undo_after_the_check" {
+            bugsee_native::tap_before_undo_for_test(wait_for_the_given_up_fault);
         }
         if kind == "ro_late_retry" {
             // No fault is taken for the retry of the one before: the bound is the run
@@ -223,11 +259,11 @@ fn run_as_child_if_requested() {
     let _handler = if kind.ends_with("_no_abrt") {
         bugsee_native::install_with(
             &*bugsee_native::default_backend(),
-            bugsee_native::BackendConfig::new(PathBuf::from(marker))
+            bugsee_native::BackendConfig::new(PathBuf::from(marker.clone()))
                 .with_crash_signals(bugsee_native::CrashSignals::SEGV),
         )
     } else {
-        bugsee_native::install(PathBuf::from(marker))
+        bugsee_native::install(PathBuf::from(marker.clone()))
     }
     .expect("install handler");
     if let Some(f) = crash_fn(&kind) {
@@ -441,6 +477,163 @@ fn run_as_child_if_requested() {
                 h.join().unwrap();
             }
             report_after_survived();
+        }
+        // A one-shot host fixes the page: the process lives, nothing is reported.
+        "ro_one_shot_fixes" => {
+            fault_read_only();
+            report_after_survived();
+        }
+        // A one-shot host that does nothing: the write is reported.
+        "ro_one_shot_gives_up" => fault_read_only(),
+        // The one-shot host has run: for the process it is gone, so a second fault
+        // that nothing fixes ends it, and is reported.
+        "ro_one_shot_second_fault" => {
+            fault_read_only();
+            println!("SURVIVED_FIRST");
+            fault_read_only();
+        }
+        // The one-shot host has run and the SDK is stopped and started again: the
+        // host is back, one-shot again, and is asked for the next fault.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "ro_one_shot_after_restart" => {
+            fault_read_only();
+            drop(_handler);
+            let _again = bugsee_native::install(PathBuf::from(marker.clone())).expect("install");
+            fault_read_only();
+            report_after_survived();
+        }
+        // The same while the first fault is still inside its (slow) one-shot host when
+        // the SDK is stopped, another host takes the signal and the SDK starts again:
+        // the one-shot host has not run for that installation, and the other host is
+        // the one to be asked.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "ro_one_shot_spent_in_flight" => {
+            let a = std::thread::spawn(|| {
+                fault_read_only();
+                fault_read_only();
+            });
+            for _ in 0..5_000 {
+                if HOST_RUNS.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_ne!(
+                HOST_RUNS.load(std::sync::atomic::Ordering::Acquire),
+                0,
+                "the host was never entered"
+            );
+            drop(_handler);
+            // (A one-shot one as well: the mark of a host is read from the saved
+            // disposition, which the new installation has rewritten.)
+            install_host(true, 0, false, true);
+            let _again = bugsee_native::install(PathBuf::from(marker.clone())).expect("install");
+            HOST_RELEASE.store(true, std::sync::atomic::Ordering::Release);
+            a.join().unwrap();
+            report_after_survived();
+        }
+        // A fixed fault whose record is still young when the SDK is stopped and
+        // started again: the new installation asks the host for the same write.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        "ro_reinstall_stale_record" => {
+            let p = read_only_page();
+            // SAFETY: a mapped page the host makes writable, then protects again.
+            unsafe {
+                write_the_page(p);
+                drop(_handler);
+                let _again = bugsee_native::install(PathBuf::from(&marker)).expect("install");
+                libc::mprotect(
+                    p.cast(),
+                    libc::sysconf(libc::_SC_PAGESIZE) as usize,
+                    libc::PROT_READ,
+                );
+                write_the_page(p);
+            }
+            report_after_survived();
+        }
+        // The same while the first fault's handler is still inside a slow host, so
+        // that it records its fault after the stop and the start.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        "ro_reinstall_in_flight" => {
+            let p = read_only_page() as usize;
+            let a = std::thread::spawn(move || {
+                // SAFETY: a mapped page the host makes writable, then protects again.
+                unsafe {
+                    write_the_page(p as *mut u8);
+                    libc::mprotect(
+                        p as *mut libc::c_void,
+                        libc::sysconf(libc::_SC_PAGESIZE) as usize,
+                        libc::PROT_READ,
+                    );
+                    write_the_page(p as *mut u8);
+                }
+            });
+            for _ in 0..5_000 {
+                if HOST_RUNS.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_ne!(
+                HOST_RUNS.load(std::sync::atomic::Ordering::Acquire),
+                0,
+                "the host was never entered"
+            );
+            drop(_handler);
+            let _again = bugsee_native::install(PathBuf::from(&marker)).expect("install");
+            HOST_RELEASE.store(true, std::sync::atomic::Ordering::Release);
+            a.join().unwrap();
+            report_after_survived();
+        }
+        // The default action is put back after the first pass of the fault its host
+        // gave up has finished.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        "ro_default_put_back_meanwhile" => fault_read_only(),
+        // While the first pass waits for its retry, another thread has a fault of its
+        // own recovered (a page made readable, the default action left): that must not
+        // take our handler off from under the retry.
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        "ro_undo_of_another_thread" | "ro_undo_after_the_check" => {
+            let other_first = kind == "ro_undo_after_the_check";
+            // SAFETY: a page nothing can touch until the host maps it.
+            let b = unsafe {
+                let size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+                let p = libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                );
+                assert_ne!(p, libc::MAP_FAILED, "mmap");
+                p as usize
+            };
+            FIX_ONLY_PAGE.store(b, std::sync::atomic::Ordering::Release);
+            let other = std::thread::spawn(move || {
+                use std::sync::atomic::Ordering;
+                for _ in 0..5_000 {
+                    if other_first || A_PARKED.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                // SAFETY: the host maps the page.
+                unsafe { std::ptr::write_volatile(b as *mut u8, 1) };
+                B_DONE.store(true, Ordering::Release);
+            });
+            if other_first {
+                // This thread faults once the other is on its way to taking our
+                // handler off.
+                for _ in 0..5_000 {
+                    if B_AT_TAP.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            fault_read_only();
+            let _ = other.join();
         }
         // The host gives the fault up and says so each time it is called.
         "ro_host_called_once" | "ro_slow_host_called_once" | "ro_host_raises" => fault_read_only(),
@@ -666,13 +859,13 @@ fn run_as_child_if_requested() {
         // The same, on the same thread, at once.
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         "survived_fault_then_ill_at_once" => {
-            // SAFETY: a mapped page, written once the host has made it writable.
+            // SAFETY: a mapped page nothing can read, written once the tap has mapped it.
             unsafe {
                 let size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
                 let p = libc::mmap(
                     std::ptr::null_mut(),
                     size,
-                    libc::PROT_READ,
+                    libc::PROT_NONE,
                     libc::MAP_PRIVATE | libc::MAP_ANON,
                     -1,
                     0,
@@ -692,17 +885,18 @@ fn run_as_child_if_requested() {
             println!("SURVIVED_ABORT");
             std::thread::spawn(fault_null).join().unwrap();
         }
-        // A one-shot host fixes a write-protected page and the process survives a fault
-        // that was decided fatal; much later another thread dies of `SIGILL`.
+        // A host gives a fault up on a page nothing can read, and the page is mapped
+        // before the retry: the process survives a fault that was decided fatal; much
+        // later another thread dies of `SIGILL`.
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         "survived_fault_then_late_ill" => {
-            // SAFETY: a mapped page, written once the host has made it writable.
+            // SAFETY: a mapped page nothing can read, written once the tap has mapped it.
             unsafe {
                 let size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
                 let p = libc::mmap(
                     std::ptr::null_mut(),
                     size,
-                    libc::PROT_READ,
+                    libc::PROT_NONE,
                     libc::MAP_PRIVATE | libc::MAP_ANON,
                     -1,
                     0,
@@ -1169,6 +1363,146 @@ fn install_fixing_host(leave_default: bool) {
             libc::sigemptyset(&mut sa.sa_mask);
             libc::sigaction(sig, &sa, std::ptr::null_mut());
         }
+    }
+}
+
+/// How many times [`install_host`]'s handler has run.
+static HOST_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Set by a test once it is done with what a slow [`install_host`] host waits for.
+static HOST_RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A page the host of the two-thread undo case maps (an address of this page is
+/// the only one it fixes when `FIX_ONLY_PAGE` is set); 0 when none.
+static FIX_ONLY_PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A host (installed before the SDK's) with the parts of the cases about one-shot and
+/// slow hosts spelled out: it says `HOST_CALL` each time it runs, waits for `HOST_RELEASE` for up to `slow_ms`,
+/// makes the page written writable when `fix` (or only `FIX_ONLY_PAGE` if that is
+/// set), puts the default action back when `leave_default`, and is a one-shot
+/// (`SA_RESETHAND`) host when `one_shot`.
+fn install_host(fix: bool, slow_ms: u32, leave_default: bool, one_shot: bool) {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    static FIX: AtomicBool = AtomicBool::new(false);
+    static LEAVE: AtomicBool = AtomicBool::new(false);
+    static SLOW: AtomicU32 = AtomicU32::new(0);
+    FIX.store(fix, Ordering::Release);
+    LEAVE.store(leave_default, Ordering::Release);
+    SLOW.store(slow_ms, Ordering::Release);
+    extern "C" fn host(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        // SAFETY: async-signal-safe calls, the kernel's siginfo.
+        unsafe {
+            libc::write(1, b"HOST_CALL\n".as_ptr().cast(), 10);
+            HOST_RUNS.fetch_add(1, Ordering::AcqRel);
+            // A slow host waits for `HOST_RELEASE` (bounded by `slow_ms` milliseconds).
+            let ms = SLOW.load(Ordering::Acquire);
+            for _ in 0..ms {
+                if HOST_RELEASE.load(Ordering::Acquire) {
+                    break;
+                }
+                let ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 1_000_000,
+                };
+                libc::nanosleep(&ts, std::ptr::null_mut());
+            }
+            if ms != 0 && !HOST_RELEASE.load(Ordering::Acquire) {
+                // The test never released it: said, and asserted on by the test.
+                libc::write(1, b"RENDEZVOUS_TIMEOUT\n".as_ptr().cast(), 19);
+            }
+            let size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let page = ((*info).si_addr() as usize) & !(size - 1);
+            let only = FIX_ONLY_PAGE.load(Ordering::Acquire);
+            if (FIX.load(Ordering::Acquire) && only == 0) || (only != 0 && only == page) {
+                libc::mprotect(
+                    page as *mut libc::c_void,
+                    size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                );
+            }
+            if LEAVE.load(Ordering::Acquire) {
+                libc::signal(libc::SIGSEGV, libc::SIG_DFL);
+                libc::signal(libc::SIGBUS, libc::SIG_DFL);
+            }
+        }
+    }
+    for sig in [libc::SIGSEGV, libc::SIGBUS] {
+        // SAFETY: installing a handler with a zeroed, then filled-in, sigaction.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = host as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            if one_shot {
+                sa.sa_flags |= libc::SA_RESETHAND;
+            }
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+static A_PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+static B_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+static B_AT_TAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Where the recovered fault of the other thread waits, just before it takes our
+/// handler off, until the given-up fault has recorded itself.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn wait_for_the_given_up_fault() {
+    use std::sync::atomic::Ordering;
+    B_AT_TAP.store(true, Ordering::Release);
+    for _ in 0..5_000 {
+        if A_PARKED.load(Ordering::Acquire) {
+            break;
+        }
+        let ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 1_000_000,
+        };
+        // SAFETY: async-signal-safe.
+        unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
+    }
+}
+
+/// Where the first pass of the given-up fault waits, after it has recorded it, until
+/// another thread has had a fault of its own recovered; then says whether the
+/// default action is in place.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn park_for_other_thread() {
+    use std::sync::atomic::Ordering;
+    A_PARKED.store(true, Ordering::Release);
+    for _ in 0..5_000 {
+        if B_DONE.load(Ordering::Acquire) {
+            break;
+        }
+        let ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 1_000_000,
+        };
+        // SAFETY: async-signal-safe.
+        unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
+    }
+    if default_action_in_place() {
+        // SAFETY: async-signal-safe.
+        unsafe { libc::write(1, b"DISP_DEFAULT\n".as_ptr().cast(), 13) };
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+/// Is the default action in place for the signal a write to protected memory raises
+/// (`SIGBUS` on Apple)? (The host of these cases puts it back for both.)
+fn default_action_in_place() -> bool {
+    let sig = if cfg!(target_vendor = "apple") {
+        libc::SIGBUS
+    } else {
+        libc::SIGSEGV
+    };
+    // SAFETY: reading the disposition.
+    unsafe {
+        let mut cur: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(sig, std::ptr::null(), &mut cur) == 0 && cur.sa_sigaction == libc::SIG_DFL
     }
 }
 
@@ -2467,8 +2801,8 @@ mod second_fault {
         );
     }
 
-    /// A fault decided fatal that the process survived (a one-shot host fixed the
-    /// page) is no reason to drop a crash of another thread much later.
+    /// A fault decided fatal that the process survived (the page was mapped before the
+    /// retry) is no reason to drop a crash of another thread much later.
     #[test]
     fn a_crash_long_after_a_fault_the_process_survived_is_reported() {
         let c = crash("survived_fault_then_late_ill");
@@ -2818,6 +3152,180 @@ mod read_only_write {
         assert!(c.stdout.contains("SURVIVED_WRITES"), "{:?}", c.stdout);
         assert!(c.stdout.contains("MARKER_BYTES=0"), "{:?}", c.stdout);
         assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
+    }
+
+    /// A one-shot (`SA_RESETHAND`) host that repairs the page: the process lives on,
+    /// so nothing is reported for the fault (a guard where the flag is not reported
+    /// back, as on Apple, which cannot tell such a host).
+    #[test]
+    fn a_one_shot_host_that_fixes_the_page_is_not_reported() {
+        let c = crash("ro_one_shot_fixes");
+        assert!(c.stdout.contains("SURVIVED_WRITES"), "{:?}", c.stdout);
+        assert!(c.stdout.contains("MARKER_BYTES=0"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
+    }
+
+    /// A one-shot host that gives the fault up is still reported, with the write's
+    /// frames, and is not asked a second time for the retry.
+    #[test]
+    fn a_one_shot_host_that_gives_the_fault_up_is_reported() {
+        let c = crash("ro_one_shot_gives_up");
+        assert!(
+            death_signals().contains(&c.status.signal().unwrap_or(0)),
+            "{:?}",
+            c.status
+        );
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGSEGV),
+            "{:?}",
+            c.marker
+        );
+        assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(c.stdout.matches("HOST_CALL").count(), 1, "{:?}", c.stdout);
+    }
+
+    /// A one-shot host that has run is gone, as it is for the process: the next
+    /// fault that nothing repairs ends the process, and is reported, without the
+    /// host being asked again.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_one_shot_host_is_not_asked_again_after_it_has_run() {
+        let c = crash("ro_one_shot_second_fault");
+        assert!(c.stdout.contains("SURVIVED_FIRST"), "{:?}", c.stdout);
+        assert_eq!(c.stdout.matches("HOST_CALL").count(), 1, "{:?}", c.stdout);
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGSEGV),
+            "{:?}",
+            c.marker
+        );
+        assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);
+    }
+
+    /// The SDK stopped and started again has its host back, one-shot as it was:
+    /// what it ran for before the stop is not held against it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_one_shot_host_is_asked_again_after_a_restart() {
+        let c = crash("ro_one_shot_after_restart");
+        assert!(c.stdout.contains("SURVIVED_WRITES"), "{:?}", c.stdout);
+        assert_eq!(c.stdout.matches("HOST_CALL").count(), 2, "{:?}", c.stdout);
+        assert!(c.stdout.contains("MARKER_BYTES=0"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
+    }
+
+    /// A one-shot host that was called before the SDK was stopped and started does
+    /// not mark the signal spent for the new installation, where another host has the
+    /// signal: that host recovers the next fault.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_one_shot_host_running_across_a_restart_does_not_spend_the_next_host() {
+        let c = crash("ro_one_shot_spent_in_flight");
+        assert!(
+            !c.stdout.contains("RENDEZVOUS_TIMEOUT"),
+            "the host was never released (the restart did not happen in time): {:?}",
+            c.stdout
+        );
+        assert!(c.stdout.contains("SURVIVED_WRITES"), "{:?}", c.stdout);
+        assert_eq!(c.stdout.matches("HOST_CALL").count(), 2, "{:?}", c.stdout);
+        assert!(c.stdout.contains("MARKER_BYTES=0"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
+    }
+
+    /// A record of a fixed fault is of the installation that made it: when the SDK
+    /// is stopped and started again, the same write to the same page is a fault of
+    /// its own, for the host to repair, and not the retry of a fault given up.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn a_record_does_not_outlive_the_installation_that_made_it() {
+        let c = crash("ro_reinstall_stale_record");
+        assert!(c.stdout.contains("SURVIVED_WRITES"), "{:?}", c.stdout);
+        assert!(c.stdout.contains("MARKER_BYTES=0"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
+    }
+
+    /// The same for a handler that is still inside its host when the SDK is stopped
+    /// and started: it records its fault when it returns, for an installation that
+    /// is gone.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn a_handler_in_flight_across_a_restart_leaves_no_record_for_the_new_installation() {
+        let c = crash("ro_reinstall_in_flight");
+        assert!(
+            !c.stdout.contains("RENDEZVOUS_TIMEOUT"),
+            "the host was never released (the restart did not happen in time): {:?}",
+            c.stdout
+        );
+        assert!(c.stdout.contains("SURVIVED_WRITES"), "{:?}", c.stdout);
+        assert!(c.stdout.contains("MARKER_BYTES=0"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
+    }
+
+    /// The default action is put back (by another thread's host) after the first
+    /// pass of a given-up fault has finished and before its retry: the retry still
+    /// finds our handler, so the write is reported.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn a_default_action_put_back_before_the_retry_does_not_lose_the_report() {
+        let c = crash("ro_default_put_back_meanwhile");
+        assert!(
+            death_signals().contains(&c.status.signal().unwrap_or(0)),
+            "{:?}",
+            c.status
+        );
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGSEGV),
+            "no report: {:?}",
+            c.marker
+        );
+        assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);
+    }
+
+    /// Another thread has a fault of its own recovered (the page made readable, the
+    /// default action left) while a given-up fault waits for its retry: it does not
+    /// take our handler off from under that retry.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn another_threads_recovered_fault_leaves_our_handler_for_the_retry() {
+        let c = crash("ro_undo_of_another_thread");
+        assert!(!c.stdout.contains("DISP_DEFAULT"), "{:?}", c.stdout);
+        assert!(
+            death_signals().contains(&c.status.signal().unwrap_or(0)),
+            "{:?}",
+            c.status
+        );
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGSEGV),
+            "no report: {:?}",
+            c.marker
+        );
+        assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);
+    }
+
+    /// The same when the other thread has looked and found no record, and the
+    /// given-up fault records itself before the other takes our handler off: it is put
+    /// back at once.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn a_handler_taken_off_after_a_record_appeared_is_put_back() {
+        let c = crash("ro_undo_after_the_check");
+        assert!(!c.stdout.contains("DISP_DEFAULT"), "{:?}", c.stdout);
+        assert!(
+            death_signals().contains(&c.status.signal().unwrap_or(0)),
+            "{:?}",
+            c.status
+        );
+        assert_eq!(
+            recorded_signal(&c.marker),
+            Some(libc::SIGSEGV),
+            "no report: {:?}",
+            c.marker
+        );
+        assert!(frames(&c.marker).len() > 1, "no frames: {:?}", c.marker);
     }
 
     /// A host that fixes the page and also leaves the default action in place is
