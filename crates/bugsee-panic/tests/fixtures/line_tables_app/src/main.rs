@@ -9,6 +9,17 @@ struct Print;
 
 impl PanicReporter for Print {
     fn report_panic(&self, report: PanicReport) {
+        let reason = report.reason.lines().next().unwrap_or("");
+        // Every frame, so a failing test shows the real stack.
+        for (i, f) in report.frames.iter().enumerate() {
+            println!(
+                "FRAME {reason} | {i} | hidden={} | {} | {}:{}",
+                f.hidden,
+                f.data.member.as_deref().unwrap_or("<none>"),
+                f.data.source.as_deref().unwrap_or("<none>"),
+                f.data.line
+            );
+        }
         let first = report.frames.iter().find(|f| !f.hidden);
         println!(
             "FIRST-VISIBLE {} => {}",

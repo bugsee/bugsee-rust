@@ -104,17 +104,23 @@ fn the_first_visible_frame_is_the_applications_whatever_the_debuginfo() {
             return;
         };
         let index = first_visible(&out, "index out of bounds");
-        assert!(index.contains("checkout_total"), "debug={debug}: {index}");
+        assert!(
+            index.contains("checkout_total"),
+            "debug={debug}: {index}\n{out}"
+        );
         let parse = first_visible(&out, "called `Result::unwrap()`");
-        assert!(parse.contains("parse_amount"), "debug={debug}: {parse}");
+        assert!(
+            parse.contains("parse_amount"),
+            "debug={debug}: {parse}\n{out}"
+        );
         // `panic_any`: no `rust_begin_unwind` in the stack, the other anchor.
         let any = first_visible(&out, "order-rejected");
-        assert!(any.contains("reject_order"), "debug={debug}: {any}");
+        assert!(any.contains("reject_order"), "debug={debug}: {any}\n{out}");
         // The application's own function called `trace` keeps its frame.
         let own = first_visible(&out, "trace-fn panic");
         assert!(
             own == "trace" || own.ends_with("::trace"),
-            "debug={debug}: {own}"
+            "debug={debug}: {own}\n{out}"
         );
     }
 }
