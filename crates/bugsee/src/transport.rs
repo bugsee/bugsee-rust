@@ -10,7 +10,6 @@
 //! the requests, so a host can use the network stack of its platform and leaves the
 //! API to the SDK. The default client is ureq (feature `net`).
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -120,7 +119,7 @@ impl HttpTransport {
     }
 
     fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-        contained(|| self.client.send(request)).map_err(TransportError::Transient)
+        self.client.send(request).map_err(TransportError::Transient)
     }
 
     /// POST `body` to the API and return the `result` of the answer.
@@ -182,13 +181,6 @@ impl HttpTransport {
             recording_id: field("recording_id"),
         })
     }
-}
-
-/// Call the client. If it panics there is no answer. That is an attempt like any other:
-/// uncounted it would never end, and the reports behind this one would not have their turn.
-fn contained<T>(call: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    catch_unwind(AssertUnwindSafe(call))
-        .unwrap_or_else(|_| Err("the HTTP client has panicked".into()))
 }
 
 /// Pull `(code, message)` out of a `{"error":{"code":…,"message":…}}` envelope.
@@ -345,7 +337,7 @@ impl Transport for HttpTransport {
             url: endpoint,
             file: bundle,
         };
-        match contained(|| self.client.upload_file(request)) {
+        match self.client.upload_file(request) {
             Ok(FileUpload::Done(response)) => {
                 upload_outcome(response.status).map(|()| Upload::Done)
             }
@@ -355,7 +347,7 @@ impl Transport for HttpTransport {
     }
 
     fn uploads_in_progress(&self) -> Option<Vec<String>> {
-        catch_unwind(AssertUnwindSafe(|| self.client.uploads_in_progress())).unwrap_or(None)
+        self.client.uploads_in_progress()
     }
 }
 

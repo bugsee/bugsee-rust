@@ -607,6 +607,67 @@ fn the_pause_after_a_slow_refusal_begins_at_its_end_in_memory_too() {
     }
 }
 
+/// Panics before any upload, and when it is asked.
+#[derive(Default)]
+struct Panics(Mutex<usize>);
+
+impl Transport for Panics {
+    fn register_session(&self, _: &str, _: &[u8]) -> Result<String, TransportError> {
+        *self.0.lock().unwrap() += 1;
+        panic!("register_session")
+    }
+    fn create_issue(&self, _: &str, _: Option<&str>, _: &[u8]) -> Result<String, TransportError> {
+        unreachable!("there is no session")
+    }
+    fn upload_bundle(&self, _: &str, _: &[u8]) -> Result<(), TransportError> {
+        panic!("upload_bundle")
+    }
+    fn uploads_in_progress(&self) -> Option<Vec<String>> {
+        panic!("uploads_in_progress")
+    }
+}
+
+#[test]
+fn a_flush_pauses_after_a_transport_that_panics() {
+    for in_memory in [false, true] {
+        let (dir, panics) = (TempDir::new(), Arc::new(Panics::default()));
+        let mut config = RecorderConfig::new(&dir.0, "TOKEN");
+        config.memory_only = in_memory.then(|| "test".into());
+        let recorder = Recorder::launch(config, panics.clone()).unwrap();
+        recorder.report(manual_upload_meta(), None);
+        assert!(!recorder.flush(Duration::from_millis(2500)));
+        let calls = *panics.0.lock().unwrap();
+        assert!((2..=5).contains(&calls), "{calls}");
+    }
+}
+
+#[test]
+fn a_transport_that_panics_when_asked_does_not_hold_up_the_other_reports() {
+    let (dir, system) = (TempDir::new(), Arc::new(System::default()));
+    drop(report(&dir, &system));
+    let marked = dir.queued();
+    drop(report_one_more(&dir));
+    let other = queue::list_pending(&dir.0)
+        .into_iter()
+        .find(|r| r.bundle != marked.bundle)
+        .unwrap();
+    // The launch in between has settled it.
+    queue::set_uploading(&marked, false, true);
+    let count = |r: &QueuedReport| queue::retry_count(r);
+    let before = (count(&marked), count(&other));
+    let _recorder = Recorder::launch(
+        RecorderConfig::new(&dir.0, "TOKEN"),
+        Arc::new(Panics::default()),
+    )
+    .unwrap();
+    wait(
+        || count(&other) > before.1,
+        || "the other report had no attempt".into(),
+    );
+    assert!(queue::is_uploading(&marked), "nobody knows yet");
+    assert_eq!(count(&marked), before.0);
+}
+
 #[test]
 fn a_flush_renews_a_kept_link_that_is_refused_later() {
     let (dir, host) = (TempDir::new(), Odd::new(Way::Busy, true));

@@ -526,63 +526,6 @@ fn a_redirect_that_was_not_followed_does_not_store_the_bundle() {
     }
 }
 
-struct Panics;
-
-impl bugsee::transport::HttpClient for Panics {
-    fn send(
-        &self,
-        _: bugsee::transport::HttpRequest,
-    ) -> Result<bugsee::transport::HttpResponse, String> {
-        panic!("send")
-    }
-    fn upload_file(
-        &self,
-        _: bugsee::transport::UploadRequest,
-    ) -> Result<bugsee::transport::FileUpload, String> {
-        panic!("upload_file")
-    }
-    fn uploads_in_progress(&self) -> Option<Vec<String>> {
-        panic!("uploads_in_progress")
-    }
-}
-
-#[test]
-fn a_client_that_panics_has_given_no_answer() {
-    let transport = HttpTransport::with_client(None, std::sync::Arc::new(Panics));
-    let file = std::path::Path::new("x.zip");
-    for error in [
-        transport.register_session("APP", b"{}").unwrap_err(),
-        transport.upload_bundle("http://e/put", b"zip").unwrap_err(),
-        transport.upload_file("http://e/put", file).unwrap_err(),
-    ] {
-        assert!(matches!(error, TransportError::Transient(_)), "{error:?}");
-    }
-    assert_eq!(transport.uploads_in_progress(), None);
-}
-
-#[test]
-fn a_client_that_panics_costs_every_report_an_attempt() {
-    use bugsee::core::{queue, Recorder, RecorderConfig};
-    let dir = std::env::temp_dir().join(format!("bugsee-{}", bugsee::core::util::random_hex(8)));
-    let config = || RecorderConfig::new(&dir, "TOKEN");
-    let transport = HttpTransport::with_client(None, std::sync::Arc::new(Panics));
-    let recorder = Recorder::launch(config(), std::sync::Arc::new(transport)).unwrap();
-    for _ in 0..2 {
-        recorder.report(bugsee::core::reporting::manual_upload_meta(), None);
-    }
-    let start = std::time::Instant::now();
-    let retries = || -> Vec<u32> {
-        let pending = queue::list_pending(&dir);
-        pending.iter().map(queue::retry_count).collect()
-    };
-    while retries() != [1, 1] {
-        assert!(start.elapsed().as_secs() < 20, "{:?}", retries());
-        thread::sleep(std::time::Duration::from_millis(20));
-    }
-    drop(recorder);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 #[test]
 fn an_upload_does_not_wait_for_the_body_of_the_answer() {
     let file = std::env::temp_dir().join(format!("{}.zip", bugsee::core::util::random_hex(8)));

@@ -3341,7 +3341,7 @@ enum Turn {
 /// How a flush goes on with a report that it has sent.
 struct Sent {
     /// How long to leave it alone: not at all if no upload was begun, [`FLUSH_PAUSE`] if one
-    /// was, and [`refused_pause`] if the storage does not take a link that was just made.
+    /// was or the transport has panicked, and [`refused_pause`] if the storage does not take a link that was just made.
     pause: Duration,
     /// Whether the last upload had a link that was just made, not a kept one.
     new_link: bool,
@@ -3436,29 +3436,31 @@ impl Delivery<'_> {
         // A kept link has the first upload.
         let kept_link = usize::from(link.endpoint.is_some());
         let mut puts = 0;
-        let result = transport::deliver(
-            &*shared.transport,
-            &shared.app_token,
-            &shared.environment_json,
-            &shared.session,
-            &request_json,
-            Bundle::File(&report.bundle),
-            &mut link,
-            // Kept before the PUT: if the process dies in it, the next launch goes on
-            // with this issue, and asks first who is uploading the bundle.
-            &mut |link| {
-                puts += 1;
-                queue::set_link(report, link);
-                queue::set_uploading(report, puts > kept_link, false);
-                // Whatever is there is about an earlier upload of this bundle.
-                crate::uploads::forget(&name);
-            },
-        );
+        let (result, panicked) = contained(|| {
+            transport::deliver(
+                &*shared.transport,
+                &shared.app_token,
+                &shared.environment_json,
+                &shared.session,
+                &request_json,
+                Bundle::File(&report.bundle),
+                &mut link,
+                // Kept before the PUT: if the process dies in it, the next launch goes on
+                // with this issue, and asks first who is uploading the bundle.
+                &mut |link| {
+                    puts += 1;
+                    queue::set_link(report, link);
+                    queue::set_uploading(report, puts > kept_link, false);
+                    // Whatever is there is about an earlier upload of this bundle.
+                    crate::uploads::forget(&name);
+                },
+            )
+        });
         let new_link = puts > kept_link;
         let sent = Sent {
             pause: if is_refused(&result, &link, known && new_link) {
                 refused_pause(retry, self.backoff_base)
-            } else if puts > 0 {
+            } else if puts > 0 || panicked {
                 FLUSH_PAUSE
             } else {
                 Duration::ZERO
@@ -3617,16 +3619,18 @@ fn drain_memory(
         let known = link.is_known();
         let kept_link = usize::from(link.endpoint.is_some());
         let mut puts = 0;
-        let result = transport::deliver(
-            &*shared.transport,
-            &shared.app_token,
-            &shared.environment_json,
-            &shared.session,
-            &report.request_json,
-            Bundle::Memory(&report.zip),
-            &mut link,
-            &mut |_| puts += 1,
-        );
+        let (result, panicked) = contained(|| {
+            transport::deliver(
+                &*shared.transport,
+                &shared.app_token,
+                &shared.environment_json,
+                &shared.session,
+                &report.request_json,
+                Bundle::Memory(&report.zip),
+                &mut link,
+                &mut |_| puts += 1,
+            )
+        });
 
         let refused = is_refused(&result, &link, known && puts > kept_link);
 
@@ -3653,7 +3657,7 @@ fn drain_memory(
                     let pause = refused_pause(item.retry, backoff_base);
                     item.next_attempt_ms = epoch_ms() + pause.as_millis() as i64;
                     item.paused_until_ms = item.next_attempt_ms;
-                } else if puts > 0 {
+                } else if puts > 0 || panicked {
                     item.paused_until_ms = epoch_ms() + FLUSH_PAUSE.as_millis() as i64;
                 }
                 if count_failure {
@@ -3703,6 +3707,21 @@ fn backoff_delay(retry: u32, base: Duration) -> i64 {
 /// How long a flush leaves a report alone whose upload was begun and is not done: the
 /// whole bundle would go over the line again, or a new link be asked for.
 const FLUSH_PAUSE: Duration = Duration::from_secs(1);
+
+/// Call the transport, and say whether it has panicked. That is a failed attempt like any
+/// other: uncounted it would never end, and the reports behind this one would not have
+/// their turn. A flush pauses after it, since each panic is reported in its turn.
+fn contained<T>(
+    call: impl FnOnce() -> Result<T, TransportError>,
+) -> (Result<T, TransportError>, bool) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+        Ok(result) => (result, false),
+        Err(_) => {
+            let text = "the transport has panicked";
+            (Err(TransportError::Transient(text.into())), true)
+        }
+    }
+}
 
 /// Whether the storage does not take a link that was just made, so that another one would
 /// do no better now. A doubtful answer says so only about a link that has replaced an

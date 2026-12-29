@@ -188,7 +188,10 @@ impl Uploads {
             None => true,
         };
         if !in_progress.0.as_ref().is_some_and(known) {
-            in_progress.0 = Some(transport.uploads_in_progress());
+            // One that panics does not know, or the reports behind this one would never have
+            // their turn.
+            let ask = std::panic::AssertUnwindSafe(|| transport.uploads_in_progress());
+            in_progress.0 = Some(std::panic::catch_unwind(ask).unwrap_or(None));
         }
         // Asking may have brought the outcome, and then the upload is over for the
         // transport: looked at in this order, it cannot be taken for a lost one.
