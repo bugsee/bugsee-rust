@@ -117,11 +117,11 @@ fn run_as_child_if_requested() {
         "ro_one_shot_fixes" | "ro_one_shot_second_fault" | "ro_one_shot_after_restart" => {
             install_host(true, 0, false, true)
         }
-        "ro_one_shot_spent_in_flight" => install_host(true, 300, false, true),
+        "ro_one_shot_spent_in_flight" => install_host(true, 10_000, false, true),
         "ro_one_shot_gives_up" => install_host(false, 0, false, true),
         // A host that fixes the page and leaves the default action, as a slow one too.
         "ro_reinstall_stale_record" => install_host(true, 0, true, false),
-        "ro_reinstall_in_flight" => install_host(true, 300, true, false),
+        "ro_reinstall_in_flight" => install_host(true, 10_000, true, false),
         // A host that gives the fault up (default action left, page not fixed).
         "ro_default_put_back_meanwhile"
         | "ro_undo_of_another_thread"
@@ -518,11 +518,17 @@ fn run_as_child_if_requested() {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
+            assert_ne!(
+                HOST_RUNS.load(std::sync::atomic::Ordering::Acquire),
+                0,
+                "the host was never entered"
+            );
             drop(_handler);
             // (A one-shot one as well: the mark of a host is read from the saved
             // disposition, which the new installation has rewritten.)
             install_host(true, 0, false, true);
             let _again = bugsee_native::install(PathBuf::from(marker.clone())).expect("install");
+            HOST_RELEASE.store(true, std::sync::atomic::Ordering::Release);
             a.join().unwrap();
             report_after_survived();
         }
@@ -568,8 +574,14 @@ fn run_as_child_if_requested() {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
+            assert_ne!(
+                HOST_RUNS.load(std::sync::atomic::Ordering::Acquire),
+                0,
+                "the host was never entered"
+            );
             drop(_handler);
             let _again = bugsee_native::install(PathBuf::from(&marker)).expect("install");
+            HOST_RELEASE.store(true, std::sync::atomic::Ordering::Release);
             a.join().unwrap();
             report_after_survived();
         }
@@ -1356,12 +1368,14 @@ fn install_fixing_host(leave_default: bool) {
 
 /// How many times [`install_host`]'s handler has run.
 static HOST_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Set by a test once it is done with what a slow [`install_host`] host waits for.
+static HOST_RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// A page the host of the two-thread undo case maps (an address of this page is
 /// the only one it fixes when `FIX_ONLY_PAGE` is set); 0 when none.
 static FIX_ONLY_PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A host (installed before the SDK's) with the parts of the cases about one-shot and
-/// slow hosts spelled out: it says `HOST_CALL` each time it runs, takes `slow_ms`,
+/// slow hosts spelled out: it says `HOST_CALL` each time it runs, waits for `HOST_RELEASE` for up to `slow_ms`,
 /// makes the page written writable when `fix` (or only `FIX_ONLY_PAGE` if that is
 /// set), puts the default action back when `leave_default`, and is a one-shot
 /// (`SA_RESETHAND`) host when `one_shot`.
@@ -1378,13 +1392,21 @@ fn install_host(fix: bool, slow_ms: u32, leave_default: bool, one_shot: bool) {
         unsafe {
             libc::write(1, b"HOST_CALL\n".as_ptr().cast(), 10);
             HOST_RUNS.fetch_add(1, Ordering::AcqRel);
+            // A slow host waits for `HOST_RELEASE` (bounded by `slow_ms` milliseconds).
             let ms = SLOW.load(Ordering::Acquire);
-            if ms != 0 {
+            for _ in 0..ms {
+                if HOST_RELEASE.load(Ordering::Acquire) {
+                    break;
+                }
                 let ts = libc::timespec {
                     tv_sec: 0,
-                    tv_nsec: (ms as i64 * 1_000_000) as _,
+                    tv_nsec: 1_000_000,
                 };
                 libc::nanosleep(&ts, std::ptr::null_mut());
+            }
+            if ms != 0 && !HOST_RELEASE.load(Ordering::Acquire) {
+                // The test never released it: said, and asserted on by the test.
+                libc::write(1, b"RENDEZVOUS_TIMEOUT\n".as_ptr().cast(), 19);
             }
             let size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
             let page = ((*info).si_addr() as usize) & !(size - 1);
@@ -3201,6 +3223,11 @@ mod read_only_write {
     #[test]
     fn a_one_shot_host_running_across_a_restart_does_not_spend_the_next_host() {
         let c = crash("ro_one_shot_spent_in_flight");
+        assert!(
+            !c.stdout.contains("RENDEZVOUS_TIMEOUT"),
+            "the host was never released (the restart did not happen in time): {:?}",
+            c.stdout
+        );
         assert!(c.stdout.contains("SURVIVED_WRITES"), "{:?}", c.stdout);
         assert_eq!(c.stdout.matches("HOST_CALL").count(), 2, "{:?}", c.stdout);
         assert!(c.stdout.contains("MARKER_BYTES=0"), "{:?}", c.stdout);
@@ -3226,6 +3253,11 @@ mod read_only_write {
     #[test]
     fn a_handler_in_flight_across_a_restart_leaves_no_record_for_the_new_installation() {
         let c = crash("ro_reinstall_in_flight");
+        assert!(
+            !c.stdout.contains("RENDEZVOUS_TIMEOUT"),
+            "the host was never released (the restart did not happen in time): {:?}",
+            c.stdout
+        );
         assert!(c.stdout.contains("SURVIVED_WRITES"), "{:?}", c.stdout);
         assert!(c.stdout.contains("MARKER_BYTES=0"), "{:?}", c.stdout);
         assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
