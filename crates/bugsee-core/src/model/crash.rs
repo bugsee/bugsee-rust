@@ -351,16 +351,20 @@ fn strip_debuginfo_wrappers(mut arg: &str) -> &str {
 /// `data.member`.
 pub fn hide_frames_above_panic_entry(frames: &mut [Frame]) {
     // `rust_begin_unwind` is the deeper of the two in a `panic!`; a `panic_any`
-    // has no such frame and ends at `panic_with_hook`.
-    let find = |entry: PanicEntry| {
-        frames.iter().position(|f| {
-            f.data
-                .member
-                .as_deref()
-                .is_some_and(|n| panic_runtime_entry(n) == Some(entry))
+    // has no such frame and ends at `panic_with_hook`. A genuine
+    // `rust_begin_unwind` is called by `core::panicking`, which an application
+    // function that merely carries that name (unqualified in a line-tables-only
+    // build) is not.
+    let name = |i: usize| frames[i].data.member.as_deref();
+    let begin_unwind = (0..frames.len()).find(|&i| {
+        name(i).is_some_and(|n| panic_runtime_entry(n) == Some(PanicEntry::BeginUnwind))
+            && name(i + 1).is_some_and(|n| strip_crate_hashes(n).starts_with("core::panicking::"))
+    });
+    let entry = begin_unwind.or_else(|| {
+        (0..frames.len()).find(|&i| {
+            name(i).is_some_and(|n| panic_runtime_entry(n) == Some(PanicEntry::WithHook))
         })
-    };
-    let entry = find(PanicEntry::BeginUnwind).or_else(|| find(PanicEntry::WithHook));
+    });
     if let Some(at) = entry {
         for f in &mut frames[..=at] {
             f.hidden = true;
@@ -1607,13 +1611,44 @@ pub(crate) mod tests {
             "std[d28d9deb04fda6f8]::panicking::panic_with_hook",
             "std::panicking::panic_with_hook<core::fmt::Arguments>",
         ] {
-            let stack = ["trace", "new", entry, "app::pay", "app::main"];
+            let stack = [
+                "trace",
+                "new",
+                entry,
+                "core::panicking::panic_fmt",
+                "app::pay",
+                "app::main",
+            ];
             assert_eq!(
                 visible_after_entry(&stack),
-                ["app::pay", "app::main"],
+                ["core::panicking::panic_fmt", "app::pay", "app::main"],
                 "{entry}"
             );
         }
+    }
+
+    #[test]
+    fn an_application_function_named_like_the_entry_does_not_move_the_cut() {
+        // A `panic_any` has no real `rust_begin_unwind`; the application's caller
+        // that carries the name (unqualified in a line-tables-only build) is not
+        // called by `core::panicking`.
+        let stack = [
+            "trace",
+            "std::panicking::panic_with_hook",
+            "std::panic::panic_any<alloc::string::String>",
+            "reject_order",
+            "rust_begin_unwind",
+            "app::main",
+        ];
+        assert_eq!(
+            visible_after_entry(&stack),
+            [
+                "std::panic::panic_any<alloc::string::String>",
+                "reject_order",
+                "rust_begin_unwind",
+                "app::main"
+            ]
+        );
     }
 
     #[test]
@@ -1621,12 +1656,16 @@ pub(crate) mod tests {
         let stack = [
             "trace",
             "__rustc::rust_begin_unwind",
+            "core::panicking::panic_fmt",
             "trace",
             "new",
             "main",
         ];
         // Only what is above the entry goes; the application's `trace` below stays.
-        assert_eq!(visible_after_entry(&stack), ["trace", "new", "main"]);
+        assert_eq!(
+            visible_after_entry(&stack),
+            ["core::panicking::panic_fmt", "trace", "new", "main"]
+        );
         // Application functions that share the entry's name are not the entry.
         for own in [
             "app::rust_begin_unwind",
