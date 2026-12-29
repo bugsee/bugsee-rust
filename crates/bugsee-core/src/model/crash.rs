@@ -149,8 +149,16 @@ pub fn is_internal_frame(name: &str) -> bool {
                     // `<bugsee::Severity as From<app::Level>>`: an application
                     // may implement a std or SDK trait over its own type
                     // argument for an SDK type.
+                    //
+                    // A std self type takes the exception for any trait
+                    // (`<std::backtrace::Backtrace as tracing_subscriber::Layer<app::S>>`):
+                    // the SDK writes no impls over the library's types.
                     && !((is_std_family(tr) || OUR_CRATES.contains(&first_segment(tr)))
                         && mentions_application(tr)
+                        && !mentions_application(self_ty))
+                    && !(is_std_family(look_through_box(self_ty))
+                        && !names_sdk_crate(self_ty)
+                        && mentions_application(trait_arguments(tr))
                         && !mentions_application(self_ty)))
                 // By the orphan rule an impl of our trait for a type that is not
                 // the application's (`<Result<(), app::E> as bugsee::ResultExt<..>>`)
@@ -159,12 +167,35 @@ pub fn is_internal_frame(name: &str) -> bool {
                     && !is_application_path(look_through_box(self_ty))
                     // `<u8 as bugsee::Trait<app::A>>`: a local type argument lets
                     // the application implement the trait for a foreign type.
-                    && !(mentions_application(tr) && !mentions_application(self_ty)))
+                    // The SDK implements its extension trait for `Result` only, so
+                    // `<Vec<app::V> as bugsee::ResultExt<app::V, app::E>>` is the
+                    // application's even though the self type names its types too.
+                    && !(mentions_application(tr)
+                        && (!mentions_application(self_ty) || !is_result_type(self_ty))))
         }
         // `<Type>::method`, an inherent impl.
         Some((self_ty, None)) => is_internal_path(path_root(self_ty)),
         None => is_internal_path(path_root(&name)),
     }
+}
+
+/// Whether a type names one of the SDK's crates anywhere in it
+/// (`Box<Option<bugsee_tracing::Layer>>`).
+fn names_sdk_crate(ty: &str) -> bool {
+    ty.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+        .any(|tok| OUR_CRATES.contains(&first_segment(tok)))
+}
+
+/// The generic arguments of a trait path (`Layer<app::S>` gives `app::S>`), so
+/// that the trait's own crate is not taken for an application's.
+fn trait_arguments(tr: &str) -> &str {
+    tr.split_once('<').map_or("", |(_, args)| args)
+}
+
+/// `core::result::Result<..>`, as `symbol_display` renders it (and `enum2$<..>` on
+/// Windows).
+fn is_result_type(ty: &str) -> bool {
+    ty.starts_with("core::result::Result<") || ty.starts_with("enum2$<core::result::Result<")
 }
 
 /// `<Type as core::ops::function::FnOnce<..>>::call_once` and its siblings,
@@ -234,7 +265,13 @@ fn trampoline_arg_matches(root: &str, pred: impl Fn(&str) -> bool) -> bool {
     };
     let mut depth = 0usize;
     let mut start = 0;
-    let arg_is_app = |arg: &str| pred(unwrap_type(arg));
+    // An argument tuple holds the call's arguments, and a function pointer names
+    // no item: neither is the callable's owner.
+    let arg_is_app = |arg: &str| {
+        !arg.trim_start().starts_with("tuple$<")
+            && !arg.split('<').next().unwrap_or("").contains("(*)")
+            && pred(unwrap_type(arg))
+    };
     for (i, b) in args.bytes().enumerate() {
         match b {
             b'<' | b'(' => depth += 1,
@@ -295,6 +332,296 @@ fn strip_debuginfo_wrappers(mut arg: &str) -> &str {
     arg
 }
 
+/// Hide the standard library's frames that sit directly above the
+/// application's code in a panic stack, so the first visible frame is the
+/// application's line that called into the standard library.
+///
+/// A panic raised by `Option::unwrap`, `Result::expect`, an out-of-range index
+/// or slice, `RefCell::borrow_mut`, `Vec::remove` and the like is reported by
+/// the standard library from inside the function the application called:
+/// `core::option::unwrap_failed`, then `Option::unwrap`, then the application.
+/// Those frames sit in the leading run of the stack once the panic machinery is
+/// hidden (see [`is_internal_frame`]). They name no application code, and which
+/// ones appear (and under which names) differs between compiler versions, so
+/// left visible they make unrelated panics look alike and their file paths and
+/// lines change from one compiler to the next.
+///
+/// Only the contiguous run of standard-library frames that ends at the first
+/// application frame is hidden. Standard-library frames further down, between
+/// application frames (`sort_by`, an iterator adapter, a thread's entry point,
+/// a `join` that is not itself the failing call) are never touched, and a panic
+/// raised inside an application closure is already led by that closure. When no
+/// application frame follows the run (a stack of standard-library and foreign
+/// frames only), nothing is hidden: a report never loses all of its frames.
+///
+/// `frames` is a stack with the innermost frame first and `hidden` already set
+/// by [`is_internal_frame`]; each frame's name is its `data.member`.
+pub fn hide_panic_origin_frames(frames: &mut [Frame]) {
+    let Some(start) = frames.iter().position(|f| !f.hidden) else {
+        return;
+    };
+    let hashbrown_is_std = hashbrown_sits_under_std_map(&frames[start..]);
+    let mut run = Vec::new();
+    for (i, frame) in frames.iter().enumerate().skip(start) {
+        let Some(name) = frame.data.member.as_deref() else {
+            return;
+        };
+        if frame.hidden {
+            // The runtime's own shims between the helpers (a call trampoline)
+            // are skipped. The SDK's frame means the failing call was the SDK's,
+            // not the application's: leave the stack as it is.
+            if is_toolchain_frame(name) {
+                continue;
+            }
+            return;
+        }
+        if is_std_owned_frame(name)
+            || (in_toolchain_source(frame.data.source.as_deref())
+                // A plain application path (`app::checkout::pay`) is the
+                // application's whatever the line table says: an inlined
+                // library call can leave the library's file on it.
+                && !is_application_owned_name(name))
+            || (hashbrown_is_std && is_hashbrown_frame(name))
+        {
+            run.push(i);
+        } else if is_application_frame(name, frame.data.source.as_deref()) {
+            for i in run {
+                frames[i].hidden = true;
+            }
+            return;
+        } else {
+            // A foreign frame (libc, an FFI host) before any application frame.
+            return;
+        }
+    }
+}
+
+/// `hashbrown::raw::RawTable<..>::reserve_rehash`, `<hashbrown::map::HashMap<..>>::get`:
+/// the table the standard library's `HashMap` and `HashSet` are built on.
+fn is_hashbrown_frame(name: &str) -> bool {
+    first_segment(path_root(name)) == "hashbrown"
+}
+
+/// Whether the leading frames of a stack are `hashbrown`'s with the standard
+/// library's `HashMap`/`HashSet` as their caller: then they are the library's
+/// (a failed capacity reservation, `get_disjoint_mut` with a repeated key). An
+/// application that depends on `hashbrown` itself has no such frame between.
+fn hashbrown_sits_under_std_map(frames: &[Frame]) -> bool {
+    let mut seen_hashbrown = false;
+    for frame in frames {
+        let Some(name) = frame.data.member.as_deref() else {
+            return false;
+        };
+        if frame.hidden {
+            continue;
+        }
+        if is_hashbrown_frame(name) {
+            seen_hashbrown = true;
+        } else if is_std_owned_frame(name) {
+            if seen_hashbrown && strip_crate_hashes(name).contains("std::collections::hash::") {
+                return true;
+            }
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
+/// A name only the application can have written: a path in its crate, an
+/// inherent method of its type, or an impl of a trait that is not the library's
+/// for its type. An impl of a library trait over an application type
+/// (`Into`, `Index`, a provided method) is not: the library's code can carry
+/// that name, so there the source file decides.
+fn is_application_owned_name(name: &str) -> bool {
+    let name = strip_crate_hashes(name);
+    match split_impl(&name) {
+        None => is_application_path(path_root(&name)),
+        Some((self_ty, None)) => is_application_path(look_through_box(path_root(self_ty))),
+        Some((self_ty, Some(tr))) => {
+            !is_std_family(path_root(tr))
+                && is_application_path(look_through_box(path_root(self_ty)))
+        }
+    }
+}
+
+/// Whether a frame's source file is the standard library's own. Whatever its
+/// name says (a trait's provided method on an application type, an impl whose
+/// name carries an application key type), the code in it is the library's.
+fn in_toolchain_source(source: Option<&str>) -> bool {
+    source.is_some_and(|f| {
+        let f = f.replace('\\', "/");
+        // The prebuilt library's files are remapped to `/rustc/<commit>/library/`;
+        // a `rust-src` or `build-std` build reads them from the sysroot.
+        let remapped = f.strip_prefix("/rustc/").or_else(|| {
+            // `C:\rustc\...` and the like: a drive or a prefix before `rustc/`.
+            f.find("/rustc/").map(|at| &f[at + "/rustc/".len()..])
+        });
+        let in_remapped = remapped.is_some_and(|rest| {
+            rest.split_once('/').is_some_and(|(commit, tail)| {
+                commit.len() >= 7
+                    && commit.bytes().all(|b| b.is_ascii_hexdigit())
+                    && ["library/core/", "library/alloc/", "library/std/"]
+                        .iter()
+                        .any(|d| tail.starts_with(d))
+            })
+        });
+        in_remapped
+            || ["core", "alloc", "std"]
+                .iter()
+                .any(|c| f.contains(&format!("/lib/rustlib/src/rust/library/{c}/")))
+    })
+}
+
+/// A Rust frame that belongs to neither the toolchain nor the SDK.
+fn is_application_frame(name: &str, source: Option<&str>) -> bool {
+    // A name with no module path still counts when it comes from a Rust file
+    // that is not the toolchain's own (an inlined `unwrap` names its function
+    // only, and its file is under the toolchain's `library` directory).
+    let rust_file = source.is_some_and(|f| f.ends_with(".rs")) && !in_toolchain_source(source);
+    (name.contains("::") || rust_file) && !is_std_owned_frame(name) && !is_internal_frame(name)
+}
+
+/// Whether the implementation behind a frame is the standard library's: a
+/// function of `std`, `core` or `alloc`, an inherent method or trait impl of
+/// one of their types, or of a primitive type (`<[T]>::swap`,
+/// `<usize as SliceIndex<[T]>>::index`, `<char>::from_digit`). A trait impl
+/// is the application's when its trait names an application type
+/// (`<Vec<i32> as Index<app::Slot>>`), whatever the implementing type is.
+fn is_std_owned_frame(name: &str) -> bool {
+    let name = strip_crate_hashes(name);
+    match split_impl(&name) {
+        Some((self_ty, Some(tr))) => {
+            let (self_ty, tr) = (path_root(self_ty), path_root(tr));
+            is_std_family(tr)
+                && !could_be_the_applications_impl(self_ty, tr)
+                && (is_primitive_type(self_ty)
+                    || (is_std_family(look_through_box(self_ty))
+                        && !is_application_path(look_through_box(self_ty))))
+        }
+        Some((self_ty, None)) => {
+            let self_ty = path_root(self_ty);
+            is_primitive_type(self_ty) || is_std_family(self_ty)
+        }
+        // Slices, arrays and tuples are primitives: only std has methods on them.
+        None if ["slice2$<", "array$<", "tuple$<"]
+            .iter()
+            .any(|w| name.starts_with(w))
+            && windows_self_type(&name).is_some() =>
+        {
+            true
+        }
+        None => match windows_self_type(&name) {
+            // `enum2$<core::option::Option<u32> >::unwrap`: a method of a type
+            // that MSVC-style names wrap in a marker.
+            Some(inner) => {
+                let inner = path_root(inner);
+                is_primitive_type(inner) || (is_std_family(inner) && !is_application_path(inner))
+            }
+            None => is_std_family(path_root(&name)) && !trampoline_wraps_application(&name),
+        },
+    }
+}
+
+/// The type inside a Windows-style `enum2$<T>::method`, `slice2$<T>::method`,
+/// `array$<T, N>::method`, `ref$<T>::method` and the like.
+fn windows_self_type(name: &str) -> Option<&str> {
+    const WRAPPERS: [&str; 8] = [
+        "enum2$<",
+        "slice2$<",
+        "array$<",
+        "ref$<",
+        "ref_mut$<",
+        "ptr_const$<",
+        "ptr_mut$<",
+        "tuple$<",
+    ];
+    let rest = WRAPPERS.iter().find_map(|w| name.strip_prefix(w))?;
+    let mut depth = 1;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    // Only the wrapper's own `>::method`, not a longer path.
+                    return rest[i + 1..].starts_with("::").then(|| rest[..i].trim());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether the application could have written `impl Trait<..> for Type` for a
+/// trait of the toolchain: by the orphan rule, only when one of the types is
+/// the application's own and not merely inside another type. `[app::Order]`,
+/// `Vec<app::Order>` and `Range<app::Order>` are the standard library's types
+/// (so `<usize as SliceIndex<[app::Order]>>::index` is std's code); `app::Order`,
+/// `&app::Order`, `Box<app::Order>` and `dyn app::Plugin` are the application's.
+fn could_be_the_applications_impl(self_ty: &str, tr: &str) -> bool {
+    if is_local_type(self_ty) {
+        return true;
+    }
+    let Some((_, args)) = tr.split_once('<') else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, b) in args.bytes().enumerate() {
+        match b {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' | b')' | b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                if is_local_type(&args[start..i]) {
+                    return true;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    is_local_type(args[start..].trim_end_matches('>'))
+}
+
+/// A type the application defines, seen through the references and the
+/// fundamental wrappers the orphan rule looks through.
+fn is_local_type(ty: &str) -> bool {
+    let mut ty = ty.trim();
+    loop {
+        let stripped = ty
+            .strip_prefix('&')
+            .map(|t| t.strip_prefix("mut ").unwrap_or(t).trim_start())
+            .or_else(|| ty.strip_prefix("dyn "))
+            .map(|t| t.trim_start());
+        let Some(inner) = stripped else { break };
+        ty = inner;
+    }
+    let ty = look_through_box(ty);
+    if ty.starts_with(['[', '(']) {
+        return false;
+    }
+    is_application_path(path_root(ty))
+}
+
+/// `usize`, `str`, `[T]`, `[T; N]`, `(A, B)`, `fn(..)` and the like: types an
+/// application cannot add inherent methods to.
+fn is_primitive_type(ty: &str) -> bool {
+    const PRIMITIVES: [&str; 19] = [
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+        "f16", "f32", "f64", "f128", "bool", "char", "str",
+    ];
+    if ty.starts_with(['[', '(']) || ty.starts_with("fn(") {
+        return true;
+    }
+    let word: String = ty
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    PRIMITIVES.contains(&word.as_str()) && !ty[word.len()..].starts_with("::")
+}
+
 /// Whether a frame is the toolchain's own (std, core, alloc and compiler shims,
 /// not the SDK's), by the same ownership rules as [`is_internal_frame`]. Used to
 /// tell the SDK's frames from the runtime's.
@@ -317,7 +644,10 @@ pub(crate) fn is_toolchain_frame(name: &str) -> bool {
                 && (is_call_trampoline(self_ty, tr)
                     || (is_root(self_ty)
                         && !is_application_path(look_through_box(self_ty))
-                        && is_std_family(tr)))
+                        && is_std_family(tr)
+                        // `<&std::backtrace::Backtrace as From<app::Trace>>`: the
+                        // application's impl, as in `is_internal_frame`.
+                        && !(mentions_application(tr) && !mentions_application(self_ty))))
         }
         Some((self_ty, None)) => is_root(path_root(self_ty)),
         None => {
@@ -752,6 +1082,503 @@ pub(crate) mod tests {
         }
         assert!(names.len() >= 11, "workspace members not read: {names:?}");
         Some(names)
+    }
+
+    fn frame(name: &str, hidden: bool, source: Option<&str>) -> Frame {
+        Frame {
+            trace: name.to_string(),
+            hidden,
+            data: FrameData {
+                source: source.map(str::to_string),
+                member_class: None,
+                member: Some(name.to_string()),
+                line: 1,
+            },
+        }
+    }
+
+    /// A stack as the observer builds it (innermost first, `hidden` from
+    /// `is_internal_frame`), after `hide_panic_origin_frames`: the names that
+    /// are still visible.
+    fn visible_after(names: &[&str]) -> Vec<String> {
+        let mut frames: Vec<Frame> = names
+            .iter()
+            .map(|n| frame(n, is_internal_frame(n), None))
+            .collect();
+        hide_panic_origin_frames(&mut frames);
+        frames
+            .iter()
+            .filter(|f| !f.hidden)
+            .map(|f| f.trace.clone())
+            .collect()
+    }
+
+    #[test]
+    fn std_frames_above_the_applications_call_are_hidden() {
+        let machinery = [
+            "std[1]::panicking::panic_with_hook",
+            "__rustc[2]::rust_begin_unwind",
+            "core[3]::panicking::panic_fmt",
+        ];
+        let chains: &[&[&str]] = &[
+            // v0, 1.97 and later.
+            &[
+                "core::option::unwrap_failed",
+                "<core::option::Option<u32>>::unwrap",
+            ],
+            &[
+                "<usize as core::slice::index::SliceIndex<[i32]>>::index",
+                "<[i32] as core::ops::index::Index<usize>>::index",
+                "<alloc::vec::Vec<i32> as core::ops::index::Index<usize>>::index",
+            ],
+            &[
+                "<alloc::vec::Vec<_, _>>::remove::assert_failed",
+                "<alloc::vec::Vec<i32>>::remove",
+            ],
+            &[
+                "core::cell::panic_already_borrowed",
+                "<core::cell::RefCell<app::Cache>>::borrow_mut",
+            ],
+            &["<char>::from_digit"],
+            // Legacy names, 1.89.
+            &[
+                "core::result::unwrap_failed",
+                "core::result::Result<T,E>::expect",
+            ],
+            &[
+                "core::fmt::rt::<impl core::fmt::Arguments>::new_v1",
+                "alloc::vec::Vec<T,A>::remove::assert_failed",
+                "alloc::vec::Vec<T,A>::remove",
+            ],
+            &["core::slice::<impl [T]>::swap"],
+            &["core::str::<impl str>::split_at"],
+            // Windows names.
+            &[
+                "core::result::unwrap_failed",
+                "core::result::impl$0::unwrap<u32,alloc::string::String>",
+            ],
+            &[
+                "core::slice::index::impl$4::index<i32>",
+                "alloc::vec::impl$14::index<i32,usize,alloc::alloc::Global>",
+            ],
+        ];
+        for chain in chains {
+            let mut stack: Vec<&str> = machinery.to_vec();
+            stack.extend_from_slice(chain);
+            stack.extend(["app[9]::checkout::pay", "app[9]::main"]);
+            assert_eq!(
+                visible_after(&stack),
+                ["app[9]::checkout::pay", "app[9]::main"],
+                "{chain:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn frames_that_are_not_the_standard_librarys_are_kept() {
+        let top = ["__rustc::rust_begin_unwind", "core::panicking::panic_fmt"];
+        // An application's own implementation is the application's frame.
+        let app_impls = [
+            "<app::Slots as core::ops::index::Index<usize>>::index",
+            "<alloc::vec::Vec<i32> as core::ops::index::Index<app::Slot>>::index",
+            "<[i32] as core::ops::index::Index<app::Slot>>::index",
+            "<app::Money as core::ops::arith::Add>::add",
+        ];
+        for imp in app_impls {
+            let mut stack = top.to_vec();
+            stack.extend([
+                "core::option::unwrap_failed",
+                "<core::option::Option<u32>>::unwrap",
+                imp,
+                "app::main",
+            ]);
+            assert_eq!(visible_after(&stack), [imp, "app::main"], "{imp}");
+        }
+        // The application's closure leads: nothing to hide, and the library
+        // function that called it, below, stays.
+        let mut stack = top.to_vec();
+        stack.extend([
+            "app::sort::{closure#0}",
+            "core::slice::sort::shared::smallsort::insertion_sort_shift_left",
+            "<[i32]>::sort_by",
+            "app::sort",
+        ]);
+        assert_eq!(visible_after(&stack).len(), 4);
+        // A std function called for real work between application frames.
+        let mut stack = top.to_vec();
+        stack.extend([
+            "core::option::unwrap_failed",
+            "<core::option::Option<i32>>::unwrap",
+            "app::parse::{closure#0}",
+            "<core::iter::adapters::map::Map<I,F> as core::iter::traits::iterator::Iterator>::fold",
+            "app::parse",
+        ]);
+        assert_eq!(visible_after(&stack).len(), 3);
+    }
+
+    #[test]
+    fn windows_method_names_of_std_types_are_std_and_the_applications_are_not() {
+        let top = [
+            "std::panicking::panic_handler",
+            "core::panicking::panic_fmt",
+        ];
+        for chain in [
+            &[
+                "core::option::unwrap_failed",
+                "enum2$<core::option::Option<u32> >::unwrap",
+            ][..],
+            &[
+                "core::result::unwrap_failed",
+                "enum2$<core::result::Result<u32,alloc::string::String> >::expect<u32,alloc::string::String>",
+            ][..],
+            &[
+                "core::option::expect_failed",
+                "enum2$<core::option::Option<ref$<slice2$<i32> > > >::expect<ref$<slice2$<i32> > >",
+                "core::time::impl$3::sub",
+            ][..],
+            &[
+                "core::result::unwrap_failed",
+                "enum2$<core::result::Result<array$<u8,4>,alloc::vec::Vec<u8,alloc::alloc::Global> > >::unwrap",
+            ][..],
+        ] {
+            let mut stack = top.to_vec();
+            stack.extend_from_slice(chain);
+            stack.extend(["app::pay", "app::main"]);
+            assert_eq!(visible_after(&stack), ["app::pay", "app::main"], "{chain:?}");
+        }
+        // An application's own enum and its methods stay.
+        let own = "enum2$<app::Order>::total";
+        let mut stack = top.to_vec();
+        stack.extend([
+            "core::option::unwrap_failed",
+            "enum2$<core::option::Option<u32> >::unwrap",
+            own,
+            "app::main",
+        ]);
+        assert_eq!(visible_after(&stack), [own, "app::main"]);
+    }
+
+    #[test]
+    fn std_impls_over_application_element_types_are_std() {
+        let top = ["__rustc::rust_begin_unwind", "core::panicking::panic_fmt"];
+        for chain in [
+            &[
+                "<usize as core::slice::index::SliceIndex<[app::Order]>>::index",
+                "<[app::Order] as core::ops::index::Index<usize>>::index",
+                "<alloc::vec::Vec<app::Order> as core::ops::index::Index<usize>>::index",
+            ][..],
+            &[
+                "core::slice::index::slice_index_fail",
+                "<core::ops::range::Range<usize> as core::slice::index::SliceIndex<[app::Order]>>::index",
+                "<alloc::vec::Vec<app::Order> as core::ops::index::Index<core::ops::range::Range<usize>>>::index",
+            ][..],
+        ] {
+            let mut stack = top.to_vec();
+            stack.extend_from_slice(chain);
+            stack.extend(["app::pay", "app::main"]);
+            assert_eq!(visible_after(&stack), ["app::pay", "app::main"], "{chain:?}");
+        }
+        // The application's own impls over its types, the orphan rule's way.
+        for own in [
+            "<alloc::vec::Vec<i32> as core::ops::index::Index<app::Slot>>::index",
+            "<alloc::vec::Vec<i32> as core::ops::index::Index<&app::Slot>>::index",
+            "<app::Grid as core::ops::index::Index<usize>>::index",
+            "<alloc::boxed::Box<app::Grid> as core::ops::index::Index<usize>>::index",
+            "<dyn app::Plugin as core::fmt::Debug>::fmt",
+        ] {
+            let mut stack = top.to_vec();
+            stack.extend(["core::slice::index::slice_index_fail", own, "app::main"]);
+            assert_eq!(visible_after(&stack), [own, "app::main"], "{own}");
+        }
+    }
+
+    #[test]
+    fn a_toolchain_source_file_makes_a_frame_the_librarys() {
+        let lib = "/rustc/0123abcdef0123abcdef0123abcdef0123abcdef/library/std/src/collections/hash/map.rs";
+        let mut frames = vec![
+            frame("core::option::expect_failed", false, Some(lib)),
+            frame(
+                "<std::collections::hash::map::HashMap<app::Order, i32> as core::ops::index::Index<&app::Order>>::index",
+                false,
+                Some(lib),
+            ),
+            frame("app::pay", false, Some("/work/app/src/pay.rs")),
+        ];
+        hide_panic_origin_frames(&mut frames);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| !f.hidden)
+                .map(|f| f.trace.as_str())
+                .collect::<Vec<_>>(),
+            ["app::pay"]
+        );
+        // The same name from the application's own file is the application's.
+        let mut frames = vec![
+            frame("core::option::expect_failed", false, None),
+            frame(
+                "<app::Grid as core::ops::index::Index<&app::Cell>>::index",
+                false,
+                Some("/work/app/src/grid.rs"),
+            ),
+            frame("app::pay", false, Some("/work/app/src/pay.rs")),
+        ];
+        hide_panic_origin_frames(&mut frames);
+        assert_eq!(frames.iter().filter(|f| !f.hidden).count(), 2);
+    }
+
+    #[test]
+    fn windows_slice_array_and_tuple_methods_are_std() {
+        let stack = [
+            "core::panicking::panic_fmt",
+            "core::slice::impl$0::swap",
+            "slice2$<app::Order>::swap<app::Order>",
+            "app::pay",
+        ];
+        assert_eq!(visible_after(&stack), ["app::pay"]);
+    }
+
+    #[test]
+    fn an_application_directory_named_library_is_not_the_toolchains() {
+        for src in [
+            "/work/proj/library/core/src/parse.rs",
+            "C:\\work\\proj\\library\\std\\src\\parse.rs",
+            "/rustc/notacommit/library/core/src/parse.rs",
+        ] {
+            let mut frames = vec![
+                frame("core::option::unwrap_failed", false, None),
+                frame("<core::option::Option<u32>>::unwrap", false, None),
+                frame("mylib::parse::read", false, Some(src)),
+                frame("app::main", false, Some("/work/proj/app/src/main.rs")),
+            ];
+            hide_panic_origin_frames(&mut frames);
+            assert_eq!(
+                frames
+                    .iter()
+                    .filter(|f| !f.hidden)
+                    .map(|f| f.trace.as_str())
+                    .collect::<Vec<_>>(),
+                ["mylib::parse::read", "app::main"],
+                "{src}"
+            );
+        }
+        let sysroot =
+            "/home/u/.rustup/toolchains/nightly/lib/rustlib/src/rust/library/core/src/option.rs";
+        assert!(in_toolchain_source(Some(sysroot)));
+    }
+
+    #[test]
+    fn hashbrown_frames_under_a_std_map_are_the_librarys() {
+        let top = ["core::panicking::panic_fmt"];
+        let mut stack = top.to_vec();
+        stack.extend([
+            "<hashbrown::raw::Fallibility>::capacity_overflow",
+            "<hashbrown::raw::RawTable<(u32, u32)>>::reserve_rehash",
+            "<std::collections::hash::map::HashMap<u32, u32>>::reserve",
+            "app::pay",
+        ]);
+        assert_eq!(visible_after(&stack), ["app::pay"]);
+        // An application that uses hashbrown itself: its frames are not std's.
+        let mut stack = top.to_vec();
+        stack.extend([
+            "<hashbrown::raw::Fallibility>::capacity_overflow",
+            "<hashbrown::map::HashMap<u32, u32>>::reserve",
+            "app::pay",
+        ]);
+        assert_eq!(visible_after(&stack).len(), 3);
+    }
+
+    #[test]
+    fn rare_application_impls_stay_visible() {
+        for own in [
+            "<std::backtrace::Backtrace as tracing_subscriber::layer::Layer<app::Subscriber>>::on_event",
+            "<alloc::vec::Vec<app::Value> as bugsee::api::ResultExt<app::Value,app::Error>>::capture",
+            "<&std::backtrace::Backtrace as core::convert::From<app::Trace>>::from",
+        ] {
+            assert!(!is_internal_frame(own), "{own}");
+            assert!(!is_toolchain_frame(own), "{own}");
+        }
+        // The SDK's own impls stay hidden, boxed or not.
+        for ours in [
+            "<alloc::boxed::Box<bugsee_tracing::BugseeLayer> as tracing_subscriber::layer::Layer<tracing_subscriber::registry::sharded::Registry>>::on_event",
+            "<alloc::boxed::Box<bugsee_log::BugseeLogger> as log::Log>::log",
+            "<alloc::boxed::Box<bugsee_reqwest::BugseeMiddleware> as reqwest_middleware::Middleware>::handle",
+            "<alloc::boxed::Box<bugsee_core::Foo> as serde::ser::Serialize>::serialize",
+            "<core::result::Result<app::Value,app::Error> as bugsee::api::ResultExt<app::Value,app::Error>>::capture",
+            "<bugsee_tracing::BugseeLayer as tracing_subscriber::layer::Layer<app::Subscriber>>::on_event",
+        ] {
+            assert!(is_internal_frame(ours), "{ours}");
+        }
+        // Function pointers and argument tuples are not the callable's owner.
+        for shim in [
+            "core::ops::function::FnOnce::call_once<void (*)(ref$<app::Arg>),tuple$<ref$<app::Arg> > >",
+            "core::ops::function::FnOnce::call_once<void (*)(),tuple$<app::Arg> >",
+        ] {
+            assert!(is_internal_frame(shim), "{shim}");
+        }
+        // An application closure behind the shim still is.
+        assert!(!is_internal_frame(
+            "core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >"
+        ));
+    }
+
+    #[test]
+    fn boxed_sdk_layers_over_std_wrappers_stay_hidden() {
+        for ours in [
+            "<alloc::boxed::Box<core::option::Option<bugsee_tracing::BugseeLayer>> as tracing_subscriber::layer::Layer<tracing_subscriber::registry::sharded::Registry>>::on_event",
+            "<alloc::boxed::Box<alloc::vec::Vec<bugsee_tracing::BugseeLayer>> as tracing_subscriber::layer::Layer<app::Subscriber>>::on_event",
+            "<alloc::boxed::Box<alloc::sync::Arc<bugsee_log::BugseeLogger>> as log::Log>::log",
+        ] {
+            assert!(is_internal_frame(ours), "{ours}");
+        }
+    }
+
+    #[test]
+    fn a_plain_application_path_is_not_hidden_by_its_source_file() {
+        let lib = "/rustc/0123abcdef0123abcdef0123abcdef0123abcdef/library/core/src/option.rs";
+        let mut frames = vec![
+            frame("core::option::unwrap_failed", false, Some(lib)),
+            frame("app::checkout::pay", false, Some(lib)),
+            frame("app::main", false, Some("/work/app/src/main.rs")),
+        ];
+        hide_panic_origin_frames(&mut frames);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| !f.hidden)
+                .map(|f| f.trace.as_str())
+                .collect::<Vec<_>>(),
+            ["app::checkout::pay", "app::main"]
+        );
+    }
+
+    #[test]
+    fn application_names_in_impl_form_are_not_hidden_by_their_source_file() {
+        let lib = "/rustc/0123abcdef0123abcdef0123abcdef0123abcdef/library/core/src/option.rs";
+        for own in [
+            "<app::Grid>::cell",
+            "<app::Grid<u32>>::cell",
+            "<&app::Grid>::cell",
+            "<app::Grid as app::Lookup>::find",
+            "app::Grid::cell",
+        ] {
+            let mut frames = vec![
+                frame("core::option::unwrap_failed", false, Some(lib)),
+                frame(own, false, Some(lib)),
+                frame("app::main", false, Some("/work/app/src/main.rs")),
+            ];
+            hide_panic_origin_frames(&mut frames);
+            assert_eq!(frames.iter().filter(|f| !f.hidden).count(), 2, "{own}");
+        }
+        // A library trait over an application type: the source decides.
+        let mut frames = vec![
+            frame("core::option::unwrap_failed", false, Some(lib)),
+            frame(
+                "<app::Grid as core::ops::index::Index<usize>>::index",
+                false,
+                Some(lib),
+            ),
+            frame("app::main", false, Some("/work/app/src/main.rs")),
+        ];
+        hide_panic_origin_frames(&mut frames);
+        assert_eq!(frames.iter().filter(|f| !f.hidden).count(), 1);
+    }
+
+    #[test]
+    fn call_shims_of_application_code_are_kept() {
+        let top = ["__rustc::rust_begin_unwind", "core::panicking::panic_fmt"];
+        for shim in [
+            "<fn() {app::worker} as core::ops::function::FnOnce<()>>::call_once",
+            "<fn(&str) -> u32 {app::parse_one} as core::ops::function::FnMut<(&str,)>>::call_mut",
+            "<app::main::{closure#0} as core::ops::function::FnOnce<()>>::call_once",
+            "core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >",
+            "core::ops::function::FnMut::call_mut<ref_mut$<app::parse::closure$0>,tuple$<ref$<str$> > >",
+        ] {
+            let mut stack = top.to_vec();
+            stack.extend(["core::option::unwrap_failed", "<core::option::Option<u32>>::unwrap", shim, "app::run"]);
+            assert_eq!(visible_after(&stack), [shim, "app::run"], "{shim}");
+        }
+    }
+
+    #[test]
+    fn a_failing_call_made_by_the_sdk_is_left_as_it_is() {
+        let stack = [
+            "core::panicking::panic_fmt",
+            "core::option::unwrap_failed",
+            "<core::option::Option<u32>>::unwrap",
+            "bugsee_core::capture::emit",
+            "app::main",
+        ];
+        assert_eq!(
+            visible_after(&stack),
+            [
+                "core::option::unwrap_failed",
+                "<core::option::Option<u32>>::unwrap",
+                "app::main"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unqualified_name_from_a_toolchain_source_is_the_librarys() {
+        for src in [
+            "/rustc/0123abcdef0123abcdef0123abcdef0123abcdef/library/core/src/option.rs",
+            "C:\\rustc\\0123abcdef0123abcdef0123abcdef0123abcdef\\library\\alloc\\src\\vec\\mod.rs",
+        ] {
+            let mut frames = vec![
+                frame("unwrap", false, Some(src)),
+                frame("remove", false, Some(src)),
+                frame("pay", false, Some("/work/app/src/pay.rs")),
+            ];
+            hide_panic_origin_frames(&mut frames);
+            // A short name from the toolchain's own file is the library's: the
+            // two helpers go, the application's `pay` stays.
+            assert_eq!(frames.iter().filter(|f| !f.hidden).count(), 1, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_stack_is_never_emptied() {
+        // Nothing but the standard library: leave it as it is.
+        let stack = [
+            "core::panicking::panic_fmt",
+            "core::option::unwrap_failed",
+            "<core::option::Option<u32>>::unwrap",
+            "std::io::stdio::_print",
+        ];
+        assert_eq!(visible_after(&stack).len(), 3);
+        // A foreign frame (libc, an FFI host) before any application frame.
+        let stack = [
+            "core::panicking::panic_fmt",
+            "core::result::unwrap_failed",
+            "<core::result::Result<u32, E>>::unwrap",
+            "_pthread_start",
+            "app::main",
+        ];
+        assert_eq!(visible_after(&stack).len(), 4);
+        // No frames at all, and only hidden ones.
+        assert!(visible_after(&[]).is_empty());
+        assert!(visible_after(&["core::panicking::panic_fmt"]).is_empty());
+    }
+
+    #[test]
+    fn an_unqualified_application_frame_with_a_rust_source_counts() {
+        // A `line-tables-only` build names no module path.
+        let mut frames = vec![
+            frame(
+                "core::option::unwrap_failed",
+                false,
+                Some("/rustc/x/library/core/src/option.rs"),
+            ),
+            frame(
+                "<core::option::Option<u32>>::unwrap",
+                false,
+                Some("/rustc/x/library/core/src/option.rs"),
+            ),
+            frame("pay", false, Some("/work/app/src/pay.rs")),
+        ];
+        hide_panic_origin_frames(&mut frames);
+        assert_eq!(frames.iter().filter(|f| !f.hidden).count(), 1);
     }
 
     #[test]
