@@ -107,7 +107,7 @@ to a crash report, never replace what the in-process handler writes.
 |---|---|
 | `bugsee` | Public facade, default HTTP transport, APM. Start here. |
 | `bugsee-core` | Capture, persistence and export engine. |
-| `bugsee-evidence` | On-disk crash evidence contract: file names, readers, renderers, signal vocabulary. |
+| `bugsee-evidence` | On-disk crash evidence contract: file names, formats, readers, renderers, signal vocabulary. |
 | `bugsee-panic` | Panic observer and `catch_unwind` boundary guards. |
 | `bugsee-native`, `bugsee-native-api` | Native fatal-crash handler and its backend contract. |
 | `bugsee-monitor` | Out-of-process crash monitor (opt-in `out-of-process` feature of `bugsee`; no dump engine yet, see above). |
