@@ -799,15 +799,25 @@ fn a_stress_of_launches_against_stops_and_shutdowns_never_leaves_a_session_behin
     let running = Arc::new(AtomicBool::new(true));
     let launches_ok = Arc::new(AtomicUsize::new(0));
     let early_ok = Arc::new(AtomicUsize::new(0));
+    // While set, nothing is stopped, so that a launch can get through.
+    let calm = Arc::new(AtomicBool::new(false));
     let mut threads = Vec::new();
     for kind in 0..4 {
-        let (running, launches_ok, early_ok) =
-            (running.clone(), launches_ok.clone(), early_ok.clone());
+        let (running, launches_ok, early_ok, calm) = (
+            running.clone(),
+            launches_ok.clone(),
+            early_ok.clone(),
+            calm.clone(),
+        );
         let dir = fx.dir.clone();
         threads.push(spawn(move || {
             let mut i = 0u32;
             while running.load(Ordering::SeqCst) {
                 i += 1;
+                if kind >= 2 && calm.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
                 match (kind, i % 5) {
                     (0 | 1, _) => match Bugsee::launch_with(options(&dir)) {
                         Ok(guard) => {
@@ -842,7 +852,17 @@ fn a_stress_of_launches_against_stops_and_shutdowns_never_leaves_a_session_behin
             }
         }));
     }
-    std::thread::sleep(Duration::from_secs(4));
+    std::thread::sleep(Duration::from_secs(2));
+    // A launch that a stop overlaps fails, as documented. Where a launch takes longer
+    // than the gaps between the stops, every one may be overlapped: hold the stops back
+    // until one launch is through, and go on with sessions that did start.
+    calm.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while launches_ok.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    calm.store(false, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_secs(2));
     running.store(false, Ordering::SeqCst);
     threads.into_iter().for_each(join);
     assert!(
