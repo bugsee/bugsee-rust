@@ -33,7 +33,7 @@
 //! work.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bugsee_core::fork::{ForkMutex, ForkMutexGuard};
@@ -124,8 +124,6 @@ struct Record {
     number: u64,
     /// The process the changes above belong to.
     epoch: u64,
-    /// The number of the change the early scope file holds.
-    early_number: u64,
 }
 
 impl Record {
@@ -137,7 +135,6 @@ impl Record {
             armed: None,
             number: 0,
             epoch: 0,
-            early_number: 0,
         }
     }
 
@@ -146,12 +143,17 @@ impl Record {
         self.number
     }
 
-    /// In a forked child what the record holds is the parent's.
+    /// In a forked child: where the parent had a directory armed, writing its
+    /// changes into it is the parent's business. Where it had none, nothing is
+    /// written yet, and the child's launch writes them as its own.
     fn inherit(&mut self, epoch: u64) {
         if self.epoch == epoch {
             return;
         }
         self.epoch = epoch;
+        if self.armed.as_ref().and_then(|a| a.dir.as_ref()).is_none() {
+            return;
+        }
         if let Some(user) = &mut self.user {
             user.inherit();
         }
@@ -229,6 +231,20 @@ impl Record {
         self.attributes
             .iter_mut()
             .for_each(|(_, c)| c.pending = c.own);
+    }
+
+    /// There is no file to write (memory mode): nothing waits.
+    fn nothing_to_write(&mut self) {
+        if let Some(user) = &mut self.user {
+            user.pending = false;
+        }
+        if let Some(cleared) = &mut self.cleared {
+            cleared.pending = false;
+        }
+        self.attributes
+            .iter_mut()
+            .for_each(|(_, c)| c.pending = false);
+        self.bound_removals();
     }
 
     /// Apply the record to what a data directory had saved, and drop the oldest
@@ -436,24 +452,75 @@ fn load(dir: &Path) -> Saved {
     (user, attributes)
 }
 
-/// The lock file of `dir`, held until dropped. `None` if another process holds it
-/// too long; where the file system has no locks the file is given unlocked.
-struct DirLock(std::fs::File, bool);
+/// One writer at a time in this process. A forked child takes it over from a
+/// thread that did not survive: the holder is written with the fork it belongs to.
+static WRITER: AtomicU64 = AtomicU64::new(0);
+
+struct Gate;
+
+impl Gate {
+    fn take(deadline: Instant) -> Option<Gate> {
+        let mine = bugsee_core::fork::fork_epoch() + 1;
+        loop {
+            let holder = WRITER.load(Ordering::SeqCst);
+            if holder != mine
+                && WRITER
+                    .compare_exchange(holder, mine, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                return Some(Gate);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        WRITER.store(0, Ordering::SeqCst);
+    }
+}
+
+/// The right to write a data directory's file, held until dropped: this
+/// process's gate and the directory's lock file. Where the lock file cannot be
+/// opened or the file system has no locks, the gate alone.
+struct DirLock {
+    locked: Option<std::fs::File>,
+    _gate: Gate,
+}
 
 impl DirLock {
+    /// `None` if another writer holds it for longer than the wait.
     fn take(dir: &Path) -> Option<DirLock> {
-        let name = format!("{}.lock", bugsee_core::layout::HOST_SCOPE_NAME);
+        let deadline = Instant::now() + LOCK_WAIT;
+        let gate = Gate::take(deadline)?;
+        let path = dir.join(format!("{}.lock", bugsee_core::layout::HOST_SCOPE_NAME));
+        // A lock file another user made may only be readable, which is enough to
+        // lock it on Unix.
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join(name))
-            .ok()?;
-        let deadline = Instant::now() + LOCK_WAIT;
+            .open(&path)
+            .or_else(|_| std::fs::File::open(&path))
+            .ok();
+        let mut lock = DirLock {
+            locked: None,
+            _gate: gate,
+        };
+        let Some(file) = file else {
+            return Some(lock);
+        };
         loop {
             match file.try_lock() {
-                Ok(()) => return Some(DirLock(file, true)),
-                Err(std::fs::TryLockError::Error(_)) => return Some(DirLock(file, false)),
+                Ok(()) => {
+                    lock.locked = Some(file);
+                    return Some(lock);
+                }
+                Err(std::fs::TryLockError::Error(_)) => return Some(lock),
                 Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -466,8 +533,8 @@ impl DirLock {
 impl Drop for DirLock {
     fn drop(&mut self) {
         // By name, not by closing: a child forked meanwhile holds the file too.
-        if self.1 {
-            let _ = self.0.unlock();
+        if let Some(file) = &self.locked {
+            let _ = file.unlock();
         }
     }
 }
@@ -508,28 +575,49 @@ fn write(dir: &Path, pending: &Pending) -> bool {
 
 /// Write what is pending into the data directory.
 fn save_file() {
-    let Some(dir) = record().armed.as_ref().and_then(|a| a.dir.clone()) else {
-        return;
+    let dir = {
+        let mut record = record();
+        let Some(armed) = &record.armed else {
+            return;
+        };
+        match armed.dir.clone() {
+            Some(dir) => dir,
+            None => {
+                record.nothing_to_write();
+                return;
+            }
+        }
     };
     if record().pending().is_none() {
         return;
     }
-    let Some(_lock) = DirLock::take(&dir) else {
-        return;
-    };
+    let lock = DirLock::take(&dir);
     // Looked at under the lock, so that of two writers the later one has the
     // later changes.
     let Some(pending) = record().pending() else {
         return;
     };
-    if pending.dir == dir && write(&dir, &pending) {
+    if pending.dir != dir {
+        return;
+    }
+    if lock.is_none() {
+        // Another writer does not let go. The changes stay pending; what they
+        // replace or remove must not outlast this run meanwhile.
+        let (user, attributes) = load(&dir);
+        if pending.supersedes(&user, &attributes) {
+            let _ = std::fs::remove_file(dir.join(bugsee_core::layout::HOST_SCOPE_NAME));
+        }
+        return;
+    }
+    if write(&dir, &pending) {
         record().written(&pending);
     }
 }
 
-/// A store was armed: read what `dir` saved, apply the record to it, and write
-/// what this process changed. `early_generation` is an early start's session;
-/// `recorder` the recorder of a launch.
+/// A store was armed: read what `dir` saved and apply the record to it.
+/// `early_generation` is an early start's session; `recorder` the recorder of a
+/// launch. The directory's file is not written here: an early start holds its
+/// lock across this and writes with [`retry`] once it has let go.
 pub(crate) fn arm(
     dir: Option<&Path>,
     early_generation: Option<bugsee_core::layout::GenerationId>,
@@ -557,6 +645,25 @@ pub(crate) fn arm(
             number,
         });
         record.pend_own();
+    }
+    publish_memory(recorder.cloned());
+    save_early_scope();
+}
+
+/// A forked child has a session of its own: it takes the scope it inherited, not
+/// what the directory holds by now, which may be another process's.
+pub(crate) fn revived(dir: Option<&Path>, recorder: Option<&RecorderHandle>) {
+    if !enabled() {
+        return;
+    }
+    {
+        let mut record = record();
+        let number = record.next();
+        if let Some(armed) = &mut record.armed {
+            armed.dir = dir.map(Path::to_path_buf);
+            armed.early_scope = None;
+            armed.number = number;
+        }
     }
     publish(recorder.cloned());
 }
@@ -633,9 +740,8 @@ pub(crate) fn retry() {
     }
 }
 
-/// Write what is in effect to wherever it is kept now: the recorder's session, the
-/// early start's session, and the data directory.
-fn publish(recorder: Option<RecorderHandle>) {
+/// Give the recorder what is in effect now.
+fn publish_memory(recorder: Option<RecorderHandle>) {
     if let Some(recorder) = recorder {
         // Read inside the recorder's scope lock, so that of two writers the later
         // one always applies the newer record.
@@ -648,6 +754,12 @@ fn publish(recorder: Option<RecorderHandle>) {
                 .collect::<Map<_, _>>();
         });
     }
+}
+
+/// Write what is in effect to wherever it is kept now: the recorder's session, the
+/// early start's session, and the data directory.
+fn publish(recorder: Option<RecorderHandle>) {
+    publish_memory(recorder);
     save();
 }
 
@@ -663,33 +775,43 @@ fn save() {
 }
 
 fn save_early_scope() {
-    let (number, path, scope) = {
+    if record()
+        .armed
+        .as_ref()
+        .and_then(|a| a.early_scope.as_ref())
+        .is_none()
+    {
+        return;
+    }
+    let Some(_gate) = Gate::take(Instant::now() + LOCK_WAIT) else {
+        return;
+    };
+    let (path, number, scope) = {
         let record = record();
         let Some(path) = record.armed.as_ref().and_then(|a| a.early_scope.clone()) else {
             return;
         };
-        let scope = Scope {
-            email: record.user().map(str::to_owned),
-            attributes: record
+        let scope = json!({
+            "v": record.number,
+            "email": record.user(),
+            "labels": [],
+            "attributes": record
                 .effective()
                 .map(|(k, v)| (k.to_owned(), v.clone()))
-                .collect(),
-            ..Scope::default()
-        };
-        (record.number, path, scope)
+                .collect::<Map<_, _>>(),
+        });
+        (path, record.number, scope)
     };
-    let staged = scope.stage(&path, number);
-    let mut record = record();
+    // A name of its own: after a takeover the recorder writes the same file.
+    let temporary = path.with_extension(format!("host{number}.tmp"));
+    let written = std::fs::write(&temporary, scope.to_string()).is_ok();
+    let record = record();
     // Not if a launch has taken the session over meanwhile: it is the recorder's.
     let current = record.armed.as_ref().and_then(|a| a.early_scope.as_ref()) == Some(&path);
-    if current && number > record.early_number {
-        record.early_number = number;
-        // A rename; a failure leaves the complete temporary file, which recovery
-        // reads.
-        let _ = staged.commit(&path, number, false);
-    } else {
+    // A rename, under the record's lock; if it fails the older file stays.
+    if !(current && written && std::fs::rename(&temporary, &path).is_ok()) {
         drop(record);
-        staged.discard();
+        let _ = std::fs::remove_file(&temporary);
     }
 }
 
@@ -910,6 +1032,20 @@ mod tests {
         let (user, attributes) = load(&dir);
         assert_eq!(user, None);
         assert_eq!(keys(&attributes), ["b"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_forked_child_writes_what_its_parent_had_nowhere_to_write() {
+        let dir = temp("daemon");
+        let mut r = Record::new();
+        r.user = Some(Change::new(None, 1));
+        r.set("a", Some("1".into()));
+        r.inherit(r.epoch + 1);
+        arm_with(&mut r, &dir);
+        let pending = r.pending().expect("the child's to write");
+        assert!(pending.user.is_some());
+        assert_eq!(pending.attributes.len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

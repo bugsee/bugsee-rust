@@ -140,7 +140,10 @@ fn wait_for(pid: libc::pid_t) {
     let mut status = 0;
     // SAFETY: our own child.
     assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "the child ended with wait status {status:#x}"
+    );
 }
 
 #[cfg(unix)]
@@ -301,6 +304,77 @@ fn run_child(scenario: &str) {
             assert_eq!(saved_keys(&dir), ["own"]);
             Bugsee::stop();
         }
+        // A daemon: what is set before the fork is the launching child's.
+        #[cfg(unix)]
+        "fork_before_launch" => {
+            host::set_user_identifier(None);
+            set("daemon", json!("1"));
+            in_child(|| {
+                // No system telemetry: Apple platforms do not allow it after a fork.
+                let options = options(&dir, &mock).system_telemetry(false);
+                std::mem::forget(Bugsee::launch_with(options).expect("launch"));
+                Bugsee::shutdown(Duration::from_secs(5));
+            });
+        }
+        // A worker takes the scope it inherited, not what a sibling set since.
+        #[cfg(unix)]
+        "fork_sibling" => {
+            launch(&dir, &mock);
+            let mut pipe = [0; 2];
+            // SAFETY: room for the two descriptors.
+            assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+            // SAFETY: the child reads, revives and leaves with `_exit`.
+            let waiting = unsafe { libc::fork() };
+            if waiting == 0 {
+                let mut byte = 0u8;
+                // SAFETY: one byte into a local.
+                unsafe { libc::read(pipe[0], std::ptr::addr_of_mut!(byte).cast(), 1) };
+                Bugsee::flush(Duration::from_millis(100));
+                let own = host::user_identifier();
+                // SAFETY: ends the child.
+                unsafe { libc::_exit(i32::from(own.is_some())) };
+            }
+            in_child(|| {
+                Bugsee::flush(Duration::from_millis(100));
+                host::set_user_identifier(Some("sibling".into()));
+            });
+            // SAFETY: one byte from a local.
+            unsafe { libc::write(pipe[1], [1u8].as_ptr().cast(), 1) };
+            wait_for(waiting);
+            Bugsee::stop();
+        }
+        // A lock file another user made, readable only.
+        #[cfg(unix)]
+        "read_only_lock" => {
+            use std::os::unix::fs::PermissionsExt;
+            host::set_user_identifier(Some("alice".into()));
+            launch(&dir, &mock);
+            std::fs::set_permissions(
+                dir.join("host_scope.bgsfile.lock"),
+                std::fs::Permissions::from_mode(0o444),
+            )
+            .expect("mode");
+            host::set_user_identifier(None);
+            assert_eq!(saved(&dir)["user"], Value::Null);
+            Bugsee::stop();
+        }
+        // Another process holds the lock while the host clears, and lets go
+        // before the exit call.
+        "held_lock" => {
+            host::set_user_identifier(Some("alice".into()));
+            set("a", json!("1"));
+            launch(&dir, &mock);
+            let other = std::fs::File::open(dir.join("host_scope.bgsfile.lock")).expect("lock");
+            other.lock().expect("held");
+            host::set_user_identifier(None);
+            assert_eq!(saved(&dir)["user"], Value::Null, "not left meanwhile");
+            other.unlock().expect("let go");
+            Bugsee::shutdown(Duration::from_secs(5));
+            assert_eq!(saved(&dir)["user"], Value::Null);
+            assert_eq!(saved_keys(&dir), Vec::<String>::new());
+            set("b", json!("2"));
+            assert_eq!(saved_keys(&dir), ["b"]);
+        }
         other => panic!("unknown scenario {other}"),
     }
     std::process::exit(0);
@@ -325,10 +399,14 @@ children! {
     child_overfill => "overfill",
     child_unclean_end => "unclean_end",
     child_wrapper => "wrapper",
+    child_held_lock => "held_lock",
 }
 
 #[cfg(unix)]
 children! {
+    child_fork_before_launch => "fork_before_launch",
+    child_fork_sibling => "fork_sibling",
+    child_read_only_lock => "read_only_lock",
     child_fork_early => "fork_early",
     child_fork_launched => "fork_launched",
 }
@@ -468,6 +546,48 @@ fn an_abnormal_exit_is_not_reported_where_that_is_off() {
     assert!(host_run("unclean_end", &dir));
     assert_eq!(next_run(&dir, |o| o).len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_clear_made_while_another_process_writes_is_not_lost() {
+    if !is_parent() {
+        return;
+    }
+    let dir = temp("held");
+    assert!(host_run("held_lock", &dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Apple platforms do not let a child launch after a fork without an exec.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[test]
+fn what_was_set_before_a_fork_is_saved_by_the_child_that_launches() {
+    if !is_parent() {
+        return;
+    }
+    let dir = temp("daemon");
+    std::fs::write(
+        dir.join("host_scope.bgsfile"),
+        r#"{"v":1,"user":"alice","attributes":[]}"#,
+    )
+    .expect("saved");
+    assert!(host_run("fork_before_launch", &dir));
+    assert_eq!(saved(&dir)["user"], Value::Null);
+    assert_eq!(saved_keys(&dir), ["daemon"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_worker_keeps_its_own_identity_and_a_read_only_lock_file_still_works() {
+    if !is_parent() {
+        return;
+    }
+    for scenario in ["fork_sibling", "read_only_lock"] {
+        let dir = temp(scenario);
+        assert!(host_run(scenario, &dir), "{scenario}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]

@@ -342,6 +342,9 @@ pub unsafe extern "C" fn bugsee_get_info(
         if out_len.is_null() {
             return Err(Fail::invalid("out_len must not be NULL"));
         }
+        if buf.is_null() && cap > 0 {
+            return Err(Fail::invalid("buf is NULL and cap is not 0"));
+        }
         match info(what) {
             // SAFETY: the caller's promises.
             Ok(text) => unsafe { text::copy_out(&text, buf, cap, out_len) },

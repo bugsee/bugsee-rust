@@ -645,15 +645,10 @@ impl Bugsee {
         PAUSED.store(false, Ordering::SeqCst);
         // Before `LAUNCHED` and before the recovery pass: a crash from here on
         // carries the host's identity and attributes.
-        hostscope::arm(
-            RESOLUTION
-                .lock()
-                .as_ref()
-                .and_then(|r| r.dir.clone())
-                .as_deref(),
-            None,
-            Some(&recovery_handle),
-        );
+        // Bound first: no lock is held while the directory is read and written.
+        let armed_dir = RESOLUTION.lock().as_ref().and_then(|r| r.dir.clone());
+        hostscope::arm(armed_dir.as_deref(), None, Some(&recovery_handle));
+        hostscope::retry();
         // `LAUNCHING` to `LAUNCHED`, before the first callback of the launch. A stop
         // noted meanwhile is acted on by the caller (`settle_launch`).
         // What the launch sets for the whole process goes in before the transition,
@@ -746,6 +741,8 @@ impl Bugsee {
             return Ok(EarlyGuard { session: None });
         };
         let result = Self::start_early_run(options, &mut ticket);
+        // The early lock is free now: what the host set is saved.
+        hostscope::retry();
         settle_early(ticket, result)
     }
 
@@ -2068,6 +2065,8 @@ fn settle_early(
 /// What a shutdown takes down: the session (an early one or the recorder), and the
 /// monitor, which says goodbye with it. The crash handlers stay.
 fn end_session(_from: LifecycleState) {
+    // Before anything is locked: a change that could not be written yet.
+    hostscope::retry();
     let (early_session, recorder) = {
         let mut early = EARLY.lock();
         let session = match std::mem::replace(&mut *early, EarlySlot::Idle) {
@@ -2656,7 +2655,8 @@ fn revive_after_fork(epoch: u64) {
     // The child's own session carries the host's scope, its own changes included.
     let dir = RESOLUTION.lock().as_ref().and_then(|r| r.dir.clone());
     let handle = RECORDER.lock().as_ref().map(|r| r.handle());
-    hostscope::arm(dir.as_deref(), None, handle.as_ref());
+    PARENT_RECORDER.store(false, Ordering::SeqCst);
+    hostscope::revived(dir.as_deref(), handle.as_ref());
 }
 
 /// Submit a populated deferred report (called by `Report::upload`).
