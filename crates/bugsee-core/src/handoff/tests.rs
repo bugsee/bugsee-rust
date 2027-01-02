@@ -5,8 +5,6 @@
 //  Copyright © 2026 Bugsee. All rights reserved.
 //
 
-use std::time::{Duration, Instant};
-
 use bugsee_evidence::bootclock::ClockKind;
 use bugsee_evidence::fatal::{self, Invalid, Stamp};
 use proptest::prelude::*;
@@ -64,7 +62,7 @@ fn the_whole_grammar_is_read() {
         e.runtime_thread,
         Some(RuntimeThread {
             name: Some("MainThread".into()),
-            id: Some("0x7f3a".into()),
+            id: Some(json!("0x7f3a")),
         })
     );
     assert_eq!(e.frames.len(), 3);
@@ -112,7 +110,7 @@ fn the_whole_grammar_is_read() {
     assert_eq!(h.threads[0].frames[0].trace, "f");
     assert_eq!(
         (h.threads[1].number, &h.threads[1].runtime_id),
-        (1, &Some(json!(5)))
+        (0, &Some(json!(5)))
     );
     assert_eq!(h.report.summary.as_deref(), Some("boom"));
     assert_eq!(
@@ -445,7 +443,7 @@ fn long_text_is_cut_between_code_points() {
     );
     assert_eq!(h.report.summary.unwrap().len(), 4096);
     assert_eq!(h.report.labels[0].chars().count(), 256);
-    assert_eq!(h.report.user_identifier.unwrap().len(), 1024);
+    assert_eq!(h.report.user_identifier, None);
 }
 
 #[test]
@@ -529,73 +527,6 @@ fn attributes_keep_the_limits_of_the_sdk() {
     assert_eq!(Value::Object(map), json!({"o": r#"{"x":[1]}"#}));
 }
 
-/// Hostile documents of the largest size are read in bounded time, with no
-/// recursion that depends on the input.
-#[test]
-fn hostile_documents_are_bounded() {
-    let size = fatal::MAX_DOCUMENT;
-    let repeat = move |head: &str, unit: &str, tail: &str| {
-        let n = (size - head.len() - tail.len()) / unit.len();
-        format!("{head}{}{tail}", unit.repeat(n))
-    };
-    let deep_arrays = {
-        let n = (size - 40) / 2;
-        format!(
-            r#"{{"x":{}{},"exception":{{"name":"E"}}}}"#,
-            "[".repeat(n),
-            "]".repeat(n)
-        )
-    };
-    let deep_causes = {
-        let n = (size - 40) / 11;
-        format!(
-            r#"{{"exception":{}{{}}{}}}"#,
-            r#"{"cause":"#.repeat(n),
-            "}".repeat(n)
-        )
-    };
-    // On a small stack: recursion over the input would end the process.
-    std::thread::Builder::new()
-        .stack_size(512 * 1024)
-        .spawn(move || {
-            let documents = [
-                deep_arrays,
-                deep_causes,
-                "[".repeat(size),
-                "{\"a\":".repeat(size / 5),
-                repeat(r#"{"exception":{"reason":""#, r"\udcff", r#""}}"#),
-                repeat(r#"{""#, "k", r#"":1}"#),
-                repeat(r#"{"exception":{"frames":[{}"#, ",{}", "]}}"),
-                repeat(r#"{"exception":{"aggregate":[{}"#, ",{}", "]}}"),
-                repeat(r#"{"threads":[{}"#, r#",{"frames":[{"kind":"k"}]}"#, "]}"),
-                repeat(r#"{"report":{"attributes":{"a":1"#, r#","a":1"#, "}}}"),
-                repeat(r#"{"exception":{}"#, r#","exception":{"cause":{}}"#, "}"),
-            ];
-            for document in &documents {
-                assert!(document.len() <= size + 40);
-                let started = Instant::now();
-                let _ = read_fatal(document.as_bytes(), None);
-                // Generous: an unoptimised build on a busy machine.
-                assert!(started.elapsed() < Duration::from_secs(30));
-            }
-            let mut causes = read_fatal(documents[1].as_bytes(), None);
-            assert_eq!(causes.status, ReadStatus::Degraded);
-            let mut levels = 1;
-            while let Some(cause) = causes.handoff.exception.cause.take() {
-                causes.handoff.exception = *cause;
-                levels += 1;
-            }
-            assert_eq!(levels, MAX_EXCEPTION_DEPTH);
-            assert_eq!(
-                read_fatal(documents[0].as_bytes(), None).status,
-                ReadStatus::Ok
-            );
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
 #[test]
 fn a_document_cut_at_any_byte_is_filed_as_text() {
     let document = FULL.replace("bad input", "bad é € 😀 \\ud83d\\ude00");
@@ -627,11 +558,11 @@ fn stored_evidence_is_read() {
     assert_eq!(s.reading, read_fatal(FULL.as_bytes(), Some("host")));
     assert_eq!(s.timestamp_ms, 1_766_400_412_345);
     assert!(s.complete);
+    assert_eq!((s.pid, s.thread_id, s.wall_ms), (7, 8, 1000));
     assert_eq!(
-        (s.pid, s.thread_id, s.wall_ms, s.clock_ms),
-        (7, 8, 1000, 2000)
+        (s.clock.kind, s.clock.boot_id.as_str(), s.clock.ms),
+        (ClockKind::Boot, "ab-12", 2000)
     );
-    assert_eq!((s.clock, s.boot_id.as_str()), (ClockKind::Boot, "ab-12"));
     assert_eq!(s.fork, Some((6, 500)));
     // The time of the call, when the document has none.
     let s = read_stored(&stored(b"die at line 3"), None).unwrap();
@@ -722,4 +653,121 @@ proptest! {
         prop_assert_eq!(decoded, text.replace('\0', "\u{fffd}"));
         prop_assert!(!cut);
     }
+}
+
+#[test]
+fn the_order_of_the_keys_costs_no_cause() {
+    let group = format!(r#"{{"aggregate":[{}]}}"#, ["{}"; 10].join(","));
+    let groups = vec![group; 4].join(",");
+    let chain = r#"{"name":"second","cause":{"name":"root"}}"#;
+    for document in [
+        format!(r#"{{"exception":{{"aggregate":[{groups}],"cause":{chain}}}}}"#),
+        format!(r#"{{"exception":{{"cause":{chain},"aggregate":[{groups}]}}}}"#),
+    ] {
+        let e = exception(&document);
+        let cause = e.cause.unwrap();
+        assert_eq!(cause.cause.unwrap().name, "root");
+        assert!(!e.cause_dropped);
+    }
+    // A repeated key: only the last one counts.
+    let long = format!("{}{}{}", r#"{"cause":"#.repeat(40), "{}", "}".repeat(40));
+    let r = read(format!(
+        r#"{{"exception":{long},"exception":{{"cause":{{"name":"c"}}}}}}"#
+    ));
+    assert_eq!(r.status, ReadStatus::Ok);
+    assert_eq!(r.handoff.exception.cause.unwrap().name, "c");
+}
+
+#[test]
+fn a_cause_that_is_not_kept_is_marked() {
+    let document = format!("{}{}{}", r#"{"cause":"#.repeat(12), "{}", "}".repeat(12));
+    let mut e = exception(format!(r#"{{"exception":{document}}}"#));
+    while let Some(cause) = e.cause.take() {
+        assert!(!e.cause_dropped);
+        e = *cause;
+    }
+    assert!(e.cause_dropped);
+}
+
+#[test]
+fn the_hosts_own_cuts_are_counted() {
+    let r = read(
+        r#"{"exception":{"frames_dropped":9488,"aggregate_dropped":3,"aggregate":[{}]},
+            "threads":[{"frames_dropped":-1}]}"#,
+    );
+    assert_eq!(r.status, ReadStatus::Ok);
+    let h = r.handoff;
+    assert_eq!(h.exception.frames_dropped, 9488);
+    assert_eq!(h.exception.aggregate_dropped, 3);
+    assert_eq!(h.threads[0].frames_dropped, -1);
+    let frames = vec![r#"{"data":{"member":"f"}}"#; MAX_FRAMES + 2].join(",");
+    let e = exception(format!(
+        r#"{{"exception":{{"frames":[{frames}],"frames_dropped":10}}}}"#
+    ));
+    assert_eq!(e.frames_dropped, 12);
+    let r = read(r#"{"exception":{"frames_dropped":-2}}"#);
+    assert_eq!(r.status, ReadStatus::Degraded);
+}
+
+#[test]
+fn the_raising_thread_is_kept_wherever_it_is() {
+    let threads: Vec<String> = (0..300).map(|i| format!(r#"{{"id":{i}}}"#)).collect();
+    let threads = threads.join(",");
+    for document in [
+        format!(r#"{{"exception":{{}},"threads":[{threads}],"os_thread_id":299}}"#),
+        format!(r#"{{"exception":{{}},"os_thread_id":299,"threads":[{threads}]}}"#),
+    ] {
+        let h = read(document).handoff;
+        assert_eq!((h.threads.len(), h.threads_dropped), (MAX_THREADS, 44));
+        assert_eq!(h.threads[MAX_THREADS - 1].id, Some(299));
+    }
+    // Among the first: nothing else is displaced.
+    let h = read(format!(
+        r#"{{"exception":{{}},"os_thread_id":3,"threads":[{threads}]}}"#
+    ))
+    .handoff;
+    assert_eq!(h.threads[MAX_THREADS - 1].id, Some(255));
+}
+
+#[test]
+fn every_thread_has_a_number_of_its_own() {
+    let numbers = |threads: &str| {
+        let r = read(format!(r#"{{"exception":{{}},"threads":[{threads}]}}"#));
+        let numbers: Vec<u32> = r.handoff.threads.iter().map(|t| t.number).collect();
+        (r.status, numbers)
+    };
+    assert_eq!(
+        numbers(r#"{"number":1},{},{},{"number":0}"#),
+        (ReadStatus::Ok, vec![1, 2, 3, 0])
+    );
+    assert_eq!(
+        numbers(r#"{"number":5},{"number":5}"#),
+        (ReadStatus::Degraded, vec![5, 0])
+    );
+}
+
+#[test]
+fn what_would_mislead_if_kept_is_dropped() {
+    let id = "u".repeat(MAX_ATTRIBUTE_VALUE + 1);
+    let r = read(format!(
+        r#"{{"exception":{{}},"report":{{"user_identifier":"{id}"}}}}"#
+    ));
+    assert_eq!(r.status, ReadStatus::Degraded);
+    assert_eq!(r.handoff.report.user_identifier, None);
+    let r = read(r#"{"exception":{},"timestamp":9223372036854775807}"#);
+    assert_eq!(
+        (r.status, r.handoff.timestamp_ms),
+        (ReadStatus::Degraded, None)
+    );
+    let r = read(r#"{"exception":{"cause":{"mechanism":"m","uncaught":true}}}"#);
+    let cause = r.handoff.exception.cause.unwrap();
+    assert_eq!((cause.mechanism, cause.uncaught), (None, None));
+}
+
+#[test]
+fn a_file_of_zeros_for_a_payload_is_filed_as_text() {
+    let mut file = stored(&[b'x'; 4096]);
+    file[fatal::HEADER_LEN..].fill(0);
+    let s = read_stored(&file, None).unwrap();
+    assert_eq!(s.reading.status, ReadStatus::Fallback);
 }

@@ -7,6 +7,8 @@
 
 //! The tolerant reader.
 
+use std::collections::BTreeSet;
+
 use bugsee_evidence::fatal;
 use serde_json::{Number, Value};
 
@@ -21,6 +23,9 @@ const SUMMARY: Cap = Cap::Bytes(4096);
 
 /// The name of an exception that has none.
 const DEFAULT_NAME: &str = "Error";
+/// The last millisecond of the year 9999: a later time is not one.
+const MAX_TIME_MS: i64 = 253_402_300_799_999;
+const OVERSIZE: &str = "over the size limit: filed as text";
 
 /// Read the document of an error the host caught. `language` is the host's, for
 /// a document that names none.
@@ -39,9 +44,16 @@ pub fn read_error(document: &[u8], language: Option<&str>) -> Result<Reading, Re
 /// refused: a document over [`fatal::MAX_DOCUMENT`] is filed as text.
 pub fn read_fatal(document: &[u8], language: Option<&str>) -> Reading {
     if document.len() > fatal::MAX_DOCUMENT {
-        return fallback(&document[..fatal::MAX_CUT_TEXT], true, language);
+        return oversize(&document[..fatal::MAX_CUT_TEXT], language);
     }
     read_document(document, language).0
+}
+
+/// The report of a document too large to parse, from its head.
+pub(super) fn oversize(head: &[u8], language: Option<&str>) -> Reading {
+    let mut reading = fallback(head, true, language);
+    reading.note = Some(OVERSIZE);
+    reading
 }
 
 /// The report of a document that cannot be read: its text. `cut_short` says
@@ -149,9 +161,13 @@ impl Reader {
 
     fn document(&mut self, document: &[u8]) -> (Handoff, Option<bool>) {
         let mut structured = false;
+        let mut os_thread_id = None;
         Cursor::new(document).object(|c, key| {
             structured |= key == "exception" && c.kind() != Kind::Null;
-            c.skip();
+            match key {
+                "os_thread_id" => os_thread_id = thread_id(c),
+                _ => c.skip(),
+            }
         });
 
         let mut handoff = Handoff::default();
@@ -160,10 +176,13 @@ impl Reader {
         let mut flat = Exception::default();
         let mut causes = Vec::new();
         let mut is_flat = false;
+        let mut exception = None;
         Cursor::new(document).object(|c, key| match key {
             "exception" => {
+                exception = None;
                 if self.open(c, Kind::Object, "`exception` is not an object") {
-                    handoff.exception = self.exception(c, 1);
+                    exception = Some(c.clone());
+                    c.skip();
                 }
             }
             "handled" => match c.kind() {
@@ -176,7 +195,10 @@ impl Reader {
             "timestamp" => {
                 let what = "`timestamp` is not a time";
                 handoff.timestamp_ms = self.int::<i64>(c, what);
-                if handoff.timestamp_ms.is_some_and(|t| t <= 0) {
+                if handoff
+                    .timestamp_ms
+                    .is_some_and(|t| !(1..=MAX_TIME_MS).contains(&t))
+                {
                     handoff.timestamp_ms = None;
                     self.lose(what);
                 }
@@ -185,7 +207,7 @@ impl Reader {
             "os_thread_id" => {
                 handoff.os_thread_id = self.int(c, "`os_thread_id` is not a thread id")
             }
-            "threads" => handoff.threads = self.threads(c),
+            "threads" => (handoff.threads, handoff.threads_dropped) = self.threads(c, os_thread_id),
             "report" => handoff.report = self.report(c),
             "name" if !structured => {
                 is_flat = true;
@@ -201,7 +223,8 @@ impl Reader {
             }
             "frames" if !structured => {
                 is_flat = true;
-                (flat.frames, flat.frames_dropped) = self.frames(c, Shape::Flat);
+                let (frames, dropped) = self.frames(c, Shape::Flat);
+                (flat.frames, flat.frames_dropped) = (frames, dropped as i64);
             }
             "causes" if !structured => {
                 is_flat = true;
@@ -210,6 +233,9 @@ impl Reader {
             _ => c.skip(),
         });
 
+        if let Some(mut c) = exception {
+            handoff.exception = self.exception(&mut c, 1);
+        }
         if is_flat {
             // Outermost first: nest from the innermost out.
             let mut cause = None;
@@ -240,8 +266,13 @@ impl Reader {
         fits
     }
 
+    /// The cause chain is read before any sibling, so that neither the order of
+    /// the keys nor a large aggregate costs a cause.
     fn exception(&mut self, c: &mut Cursor<'_>, depth: usize) -> Exception {
         let mut e = Exception::default();
+        let mut cause = None;
+        let mut aggregate = None;
+        let (mut frames_dropped, mut said_dropped, mut said_siblings) = (0, None, 0);
         c.object(|c, key| match key {
             "language" => e.language = self.ident(c, "`language` is not a short string"),
             "runtime" => e.runtime = self.ident(c, "`runtime` is not a short string"),
@@ -255,50 +286,78 @@ impl Reader {
                     .text(c, REASON, "`reason` is not a string")
                     .unwrap_or_default()
             }
-            "mechanism" => e.mechanism = self.ident(c, "`mechanism` is not a short string"),
+            "mechanism" if depth == 1 => {
+                e.mechanism = self.ident(c, "`mechanism` is not a short string")
+            }
             "uncaught" if depth == 1 => e.uncaught = self.flag(c, "`uncaught` is not a boolean"),
             "relation" if depth > 1 => {
                 e.relation = self.ident(c, "`relation` is not a short string")
             }
             "runtime_thread" => e.runtime_thread = self.runtime_thread(c),
-            "frames" => (e.frames, e.frames_dropped) = self.frames(c, Shape::Structured),
+            "frames" => (e.frames, frames_dropped) = self.frames(c, Shape::Structured),
+            "frames_dropped" => said_dropped = self.dropped(c),
+            "aggregate_dropped" => {
+                said_siblings = self
+                    .int(c, "`aggregate_dropped` is not a count")
+                    .unwrap_or(0)
+            }
             "cause" => {
-                e.cause = None;
+                cause = None;
                 if self.open(c, Kind::Object, "`cause` is not an object") {
-                    if self.take_node(depth + 1) {
-                        e.cause = Some(Box::new(self.exception(c, depth + 1)));
-                    } else {
-                        c.skip();
-                    }
+                    cause = Some(c.clone());
+                    c.skip();
                 }
             }
             "aggregate" => {
-                e.aggregate.clear();
-                e.aggregate_dropped = 0;
+                aggregate = None;
                 if self.open(c, Kind::Array, "`aggregate` is not an array") {
-                    c.array(|c| {
-                        if !self.open(c, Kind::Object, "an `aggregate` element is not an object") {
-                            return;
-                        }
-                        let room = e.aggregate.len() < MAX_AGGREGATE;
-                        if !room {
-                            self.lose("more aggregate elements than are kept");
-                        }
-                        if room && self.take_node(depth + 1) {
-                            e.aggregate.push(self.exception(c, depth + 1));
-                        } else {
-                            e.aggregate_dropped += 1;
-                            c.skip();
-                        }
-                    });
+                    aggregate = Some(c.clone());
+                    c.skip();
                 }
             }
             _ => c.skip(),
         });
+        e.frames_dropped = add_dropped(said_dropped, frames_dropped);
+        e.aggregate_dropped = said_siblings;
+        if let Some(mut c) = cause {
+            if self.take_node(depth + 1) {
+                e.cause = Some(Box::new(self.exception(&mut c, depth + 1)));
+            } else {
+                e.cause_dropped = true;
+            }
+        }
+        if let Some(mut c) = aggregate {
+            c.array(|c| {
+                if !self.open(c, Kind::Object, "an `aggregate` element is not an object") {
+                    return;
+                }
+                let room = e.aggregate.len() < MAX_AGGREGATE;
+                if !room {
+                    self.lose("more aggregate elements than are kept");
+                }
+                if room && self.take_node(depth + 1) {
+                    e.aggregate.push(self.exception(c, depth + 1));
+                } else {
+                    e.aggregate_dropped = e.aggregate_dropped.saturating_add(1);
+                    c.skip();
+                }
+            });
+        }
         if e.name.is_empty() {
             e.name = DEFAULT_NAME.to_owned();
         }
         e
+    }
+
+    /// The host's own count of cut frames.
+    fn dropped(&mut self, c: &mut Cursor<'_>) -> Option<i64> {
+        let what = "`frames_dropped` is not a count";
+        let n = self.int::<i64>(c, what)?;
+        if n < -1 {
+            self.lose(what);
+            return None;
+        }
+        Some(n)
     }
 
     /// A short optional string; an empty one says nothing.
@@ -325,14 +384,7 @@ impl Reader {
         let mut thread = RuntimeThread::default();
         c.object(|c, key| match key {
             "name" => thread.name = self.ident(c, "`runtime_thread.name` is not a short string"),
-            "id" => {
-                thread.id = self
-                    .id(c, "`runtime_thread.id` is not an id")
-                    .map(|id| match id {
-                        Value::String(s) => s,
-                        other => other.to_string(),
-                    })
-            }
+            "id" => thread.id = self.id(c, "`runtime_thread.id` is not an id"),
             _ => c.skip(),
         });
         Some(thread)
@@ -470,39 +522,77 @@ impl Reader {
         causes
     }
 
-    fn threads(&mut self, c: &mut Cursor<'_>) -> Vec<Thread> {
-        let mut threads = Vec::new();
+    /// The first [`MAX_THREADS`], and the raising one wherever it is. Also the
+    /// number of those left out.
+    fn threads(&mut self, c: &mut Cursor<'_>, raising: Option<u64>) -> (Vec<Thread>, usize) {
+        let mut threads: Vec<Thread> = Vec::new();
+        // The number each thread gave itself, if it did.
+        let mut numbers: Vec<Option<u32>> = Vec::new();
+        let mut dropped = 0;
         if !self.open(c, Kind::Array, "`threads` is not an array") {
-            return threads;
+            return (threads, dropped);
         }
+        let mut found = false;
         c.array(|c| {
-            if threads.len() == MAX_THREADS {
+            let full = threads.len() == MAX_THREADS;
+            if full {
+                let wanted = !found && raising.is_some() && own_id(c.clone()) == raising;
                 self.lose("more threads than are kept");
-                return c.skip();
+                dropped += 1;
+                if !wanted {
+                    return c.skip();
+                }
+                threads.pop();
+                numbers.pop();
             }
             if !self.open(c, Kind::Object, "a thread is not an object") {
                 return;
             }
-            let mut t = Thread {
-                number: threads.len() as u32,
-                ..Thread::default()
-            };
+            let mut t = Thread::default();
+            let mut number = None;
+            let (mut cut, mut said) = (0, None);
             c.object(|c, key| match key {
-                "number" => {
-                    if let Some(n) = self.int(c, "a thread `number` is not a number") {
-                        t.number = n;
-                    }
-                }
+                "number" => number = self.int(c, "a thread `number` is not a number"),
                 "id" => t.id = self.int(c, "a thread `id` is not a thread id"),
                 "runtime_id" => t.runtime_id = self.id(c, "`runtime_id` is not an id"),
                 "name" => t.name = self.ident(c, "a thread `name` is not a short string"),
                 "state" => t.state = self.ident(c, "a thread `state` is not a short string"),
-                "frames" => (t.frames, t.frames_dropped) = self.frames(c, Shape::Structured),
+                "frames" => (t.frames, cut) = self.frames(c, Shape::Structured),
+                "frames_dropped" => said = self.dropped(c),
                 _ => c.skip(),
             });
+            t.frames_dropped = add_dropped(said, cut);
+            found |= raising.is_some() && t.id == raising;
             threads.push(t);
+            numbers.push(number);
         });
-        threads
+        self.number(&mut threads, &numbers);
+        (threads, dropped)
+    }
+
+    /// Give every thread a number of its own: the one it gave, unless another
+    /// came first with it.
+    fn number(&mut self, threads: &mut [Thread], numbers: &[Option<u32>]) {
+        let mut taken = BTreeSet::new();
+        let mut unnumbered = Vec::new();
+        for (t, number) in threads.iter_mut().zip(numbers) {
+            match number {
+                Some(n) if taken.insert(*n) => t.number = *n,
+                other => {
+                    if other.is_some() {
+                        self.lose("two threads with one number");
+                    }
+                    unnumbered.push(t);
+                }
+            }
+        }
+        let mut next = 0;
+        for t in unnumbered {
+            while !taken.insert(next) {
+                next += 1;
+            }
+            t.number = next;
+        }
     }
 
     fn report(&mut self, c: &mut Cursor<'_>) -> ReportSettings {
@@ -513,11 +603,17 @@ impl Reader {
         c.object(|c, key| match key {
             "summary" => report.summary = self.text(c, SUMMARY, "`summary` is not a short string"),
             "user_identifier" => {
-                report.user_identifier = self.text(
-                    c,
-                    Cap::Bytes(MAX_ATTRIBUTE_VALUE),
-                    "`user_identifier` is not a short string",
-                )
+                // Cut, it could name somebody else.
+                let what = "`user_identifier` is not a short string";
+                report.user_identifier = None;
+                if self.open(c, Kind::String, what) {
+                    let (id, cut) = c.string(Cap::Bytes(MAX_ATTRIBUTE_VALUE));
+                    if cut {
+                        self.lose(what);
+                    } else {
+                        report.user_identifier = Some(id);
+                    }
+                }
             }
             "severity" => {
                 let what = "`severity` is not 1 to 5";
@@ -597,6 +693,37 @@ impl Reader {
                 _ => self.lose("an attribute over the limits"),
             }
         });
+    }
+}
+
+/// The thread id that starts here, if it is one.
+fn thread_id(c: &mut Cursor<'_>) -> Option<u64> {
+    match c.kind() {
+        Kind::Number => std::str::from_utf8(c.raw()).ok()?.parse().ok(),
+        _ => {
+            c.skip();
+            None
+        }
+    }
+}
+
+/// The `id` of the thread object that starts here.
+fn own_id(mut c: Cursor<'_>) -> Option<u64> {
+    let mut id = None;
+    if c.kind() == Kind::Object {
+        c.object(|c, key| match key {
+            "id" => id = thread_id(c),
+            _ => c.skip(),
+        });
+    }
+    id
+}
+
+/// The host's count of cut frames and the reader's.
+fn add_dropped(host: Option<i64>, here: usize) -> i64 {
+    match host {
+        Some(-1) => -1,
+        host => host.unwrap_or(0).saturating_add(here as i64),
     }
 }
 

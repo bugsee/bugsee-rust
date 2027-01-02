@@ -8,13 +8,14 @@
 //! The reader of stored fatal evidence, run off the dying thread: by the
 //! process that stored it if it lived on, else by a later launch.
 
-use bugsee_evidence::bootclock::ClockKind;
+use bugsee_evidence::bootclock::Stamp;
 use bugsee_evidence::fatal::{self, Invalid};
 
 use super::{read, ReadStatus, Reading};
 
 /// A stored fatal report, read.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct StoredFatal {
     pub reading: Reading,
     /// The document's time, else the time of the call.
@@ -27,9 +28,8 @@ pub struct StoredFatal {
     /// The thread that made the call.
     pub thread_id: u64,
     pub wall_ms: i64,
-    pub clock: ClockKind,
-    pub boot_id: String,
-    pub clock_ms: u64,
+    /// The time of the call on the clock windows are measured with.
+    pub clock: Stamp,
     /// In a fork child: the parent's pid and the wall-clock time of the fork.
     pub fork: Option<(u32, i64)>,
 }
@@ -40,7 +40,7 @@ pub struct StoredFatal {
 pub fn read_stored(file: &[u8], language: Option<&str>) -> Result<StoredFatal, Invalid> {
     let record = fatal::parse(file)?;
     let mut reading = if record.cut {
-        read::fallback(record.payload, true, language)
+        read::oversize(record.payload, language)
     } else {
         read::read_fatal(record.payload, language)
     };
@@ -60,9 +60,11 @@ pub fn read_stored(file: &[u8], language: Option<&str>) -> Result<StoredFatal, I
         pid: stamp.pid,
         thread_id: stamp.thread_id,
         wall_ms: stamp.wall_ms,
-        clock: stamp.clock,
-        boot_id: String::from_utf8_lossy(stamp.boot_id).into_owned(),
-        clock_ms: stamp.clock_ms,
+        clock: Stamp {
+            kind: stamp.clock,
+            boot_id: String::from_utf8_lossy(stamp.boot_id).into_owned(),
+            ms: stamp.clock_ms,
+        },
         fork: stamp.fork,
     })
 }

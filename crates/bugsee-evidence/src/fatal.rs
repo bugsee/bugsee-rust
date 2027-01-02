@@ -26,6 +26,13 @@
 //! | 80 | 64 | boot id, zero padded |
 //! | 144 | 16 | zero |
 //!
+//! The magic, the two fields at 8 and 10 and the checksum keep their places in
+//! every version, so that damage is told from a newer format.
+//!
+//! The payload has no checksum and the file is not synced: it survives the death
+//! of the process, not of the machine. After a power loss a whole-looking file
+//! may hold zeros, which the reader files as text.
+//!
 //! A write cut off at any byte is visible: before the end of the header there is
 //! no evidence ([`Invalid::Incomplete`]), after it [`Record::complete`] is
 //! `false`. Fields may be appended to the header within one version: a reader
@@ -150,6 +157,7 @@ pub fn looks_like_object(document: &[u8]) -> bool {
 
 /// Why bytes are not an evidence file this reader can read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Invalid {
     /// Cut off before the end of the header.
     Incomplete,
@@ -161,6 +169,7 @@ pub enum Invalid {
 
 /// A parsed evidence file.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Record<'a> {
     pub stamp: Stamp<'a>,
     /// What is stored of the document.
@@ -181,15 +190,18 @@ pub fn parse(file: &[u8]) -> Result<Record<'_>, Invalid> {
         return Err(Invalid::NotEvidence);
     }
     let version = u16::from_le_bytes(take(file, 8)?);
-    if version != VERSION {
-        return Err(Invalid::UnknownVersion(version));
-    }
     let header_len = usize::from(u16::from_le_bytes(take(file, 10)?));
-    if !(HEADER_LEN..=MAX_HEADER_LEN).contains(&header_len) {
+    if !(CHECKSUM_AT + 4..=MAX_HEADER_LEN).contains(&header_len) {
         return Err(Invalid::NotEvidence);
     }
     let header = file.get(..header_len).ok_or(Invalid::Incomplete)?;
     if u32::from_le_bytes(take(header, CHECKSUM_AT)?) != checksum(header) {
+        return Err(Invalid::NotEvidence);
+    }
+    if version != VERSION {
+        return Err(Invalid::UnknownVersion(version));
+    }
+    if header_len < HEADER_LEN {
         return Err(Invalid::NotEvidence);
     }
     let flags = u32::from_le_bytes(take(header, 16)?);
@@ -286,14 +298,29 @@ mod tests {
     /// The layout is a contract between two runs of possibly different builds.
     #[test]
     fn layout_is_fixed() {
-        let (h, _) = encode_header(&stamp(), b"{}");
-        assert_eq!(&h[..12], b"BGSFATAL\x01\x00\xa0\x00");
-        assert_eq!(h[20], 42);
-        assert_eq!(h[48], 1);
-        assert_eq!(h[49], 9);
-        assert_eq!(h[64], 2);
-        assert_eq!(h[72], 2);
-        assert_eq!(&h[80..89], b"0a1b-2c3d");
+        let mut s = stamp();
+        s.fork = Some((0x0a0b_0c0d, 0x1112_1314_1516_1718));
+        s.thread_id = 0x2122_2324_2526_2728;
+        s.wall_ms = 0x3132_3334_3536_3738;
+        s.clock_ms = 0x4142_4344_4546_4748;
+        let (h, _) = encode_header(&s, b"{}");
+        let mut expected = [0u8; HEADER_LEN];
+        expected[..12].copy_from_slice(b"BGSFATAL\x01\x00\xa0\x00");
+        expected[16] = 2;
+        expected[20] = 42;
+        expected[24..32].copy_from_slice(&[0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21]);
+        expected[32..40].copy_from_slice(&[0x38, 0x37, 0x36, 0x35, 0x34, 0x33, 0x32, 0x31]);
+        expected[40..48].copy_from_slice(&[0x48, 0x47, 0x46, 0x45, 0x44, 0x43, 0x42, 0x41]);
+        expected[48] = 1;
+        expected[49] = 9;
+        expected[52..56].copy_from_slice(&[0x0d, 0x0c, 0x0b, 0x0a]);
+        expected[56..64].copy_from_slice(&[0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11]);
+        expected[64] = 2;
+        expected[72] = 2;
+        expected[80..89].copy_from_slice(b"0a1b-2c3d");
+        let sum = checksum(&expected);
+        expected[12..16].copy_from_slice(&sum.to_le_bytes());
+        assert_eq!(h, expected);
     }
 
     #[test]
@@ -324,8 +351,13 @@ mod tests {
             assert!(parse(&bad).is_err(), "byte {at}");
         }
         assert_eq!(parse(b"{}").unwrap_err(), Invalid::NotEvidence);
-        let mut newer = good.clone();
-        newer[8] = 2;
+        // A version byte damaged, not a newer format.
+        let mut damaged = good.clone();
+        damaged[8] = 2;
+        assert_eq!(parse(&damaged).unwrap_err(), Invalid::NotEvidence);
+        let mut newer = damaged;
+        let sum = checksum(&newer[..HEADER_LEN]);
+        newer[CHECKSUM_AT..CHECKSUM_AT + 4].copy_from_slice(&sum.to_le_bytes());
         assert_eq!(parse(&newer).unwrap_err(), Invalid::UnknownVersion(2));
     }
 

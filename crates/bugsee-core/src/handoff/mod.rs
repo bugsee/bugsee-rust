@@ -20,7 +20,10 @@
 //! input and the limits below.
 //!
 //! Keys the model has no field for are ignored, so the reader can learn new
-//! ones without refusing a document written for a newer SDK.
+//! ones without refusing a document written for a newer SDK. Among those not
+//! read yet are `modules` and the frames' references into it, `signature`,
+//! `exit_code`, and an exception's `location`, `user_info`, `suppressed` and
+//! `original_stack_trace`.
 
 use serde_json::{Map, Value};
 
@@ -65,6 +68,7 @@ pub enum ReadStatus {
 }
 
 /// Why [`read_error`] gave no report.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
     /// Over [`MAX_ERROR_DOCUMENT`] bytes.
@@ -74,6 +78,7 @@ pub enum Refused {
 }
 
 /// A document, read.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reading {
     pub status: ReadStatus,
@@ -83,6 +88,7 @@ pub struct Reading {
 }
 
 /// What a document says.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Handoff {
     pub exception: Exception,
@@ -92,11 +98,14 @@ pub struct Handoff {
     /// The OS id of the thread the runtime raised it on.
     pub os_thread_id: Option<u64>,
     pub threads: Vec<Thread>,
+    /// Threads that were not kept. The one `os_thread_id` names is always kept.
+    pub threads_dropped: usize,
     /// Settings of this one report.
     pub report: ReportSettings,
 }
 
 /// One exception and those chained to it.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Exception {
     /// `None` on a cause or a sibling means its parent's.
@@ -114,23 +123,29 @@ pub struct Exception {
     pub runtime_thread: Option<RuntimeThread>,
     /// Innermost first.
     pub frames: Vec<Frame>,
-    /// Frames over [`MAX_FRAMES`].
-    pub frames_dropped: usize,
+    /// Frames cut from `frames`, by the host or over [`MAX_FRAMES`]; `-1` when
+    /// the host does not know how many.
+    pub frames_dropped: i64,
     pub cause: Option<Box<Exception>>,
+    /// There is a cause that was not kept.
+    pub cause_dropped: bool,
     /// The siblings an aggregate holds.
     pub aggregate: Vec<Exception>,
-    /// Siblings that were not kept.
+    /// Siblings that were not kept, by the host or by the limits.
     pub aggregate_dropped: usize,
 }
 
 /// A thread as the runtime knows it.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeThread {
     pub name: Option<String>,
-    pub id: Option<String>,
+    /// A number or a string.
+    pub id: Option<Value>,
 }
 
 /// One stack frame.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
     /// The frame as one line: as given, else built from the fields. Empty only
@@ -155,6 +170,7 @@ pub struct Frame {
 }
 
 /// A thread the runtime listed.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Thread {
     /// The number by which the document refers to it.
@@ -166,10 +182,12 @@ pub struct Thread {
     pub name: Option<String>,
     pub state: Option<String>,
     pub frames: Vec<Frame>,
-    pub frames_dropped: usize,
+    /// As for an exception.
+    pub frames_dropped: i64,
 }
 
 /// The `report` object: what the host set for this one report.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReportSettings {
     pub summary: Option<String>,

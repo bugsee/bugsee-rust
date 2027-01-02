@@ -113,6 +113,7 @@ pub(super) enum Kind {
 /// A position in a document. Every method consumes what it names and stays in
 /// bounds on any input, but gives meaningful results only for one that passed
 /// [`is_object`].
+#[derive(Clone)]
 pub(super) struct Cursor<'a> {
     bytes: &'a [u8],
     at: usize,
