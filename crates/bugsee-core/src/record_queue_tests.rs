@@ -35,7 +35,7 @@ fn open(slots: usize) -> (RecordQueue, u64) {
 fn drain(queue: &RecordQueue, owner: u64, patience: Option<Duration>) -> Vec<CaptureEntry> {
     let mut out = Vec::new();
     assert!(queue.drain(owner, patience, |r| {
-        out.extend(queue.decode(&r, WINDOW_MS).map(|(e, _)| e));
+        out.extend(queue.decode(&r, WINDOW_MS));
     }));
     out
 }
@@ -322,9 +322,7 @@ fn peeking_reads_without_consuming() {
     queue.record(&log(b"b"));
     for _ in 0..2 {
         let mut seen = Vec::new();
-        queue.peek(owner, |r| {
-            seen.extend(queue.decode(&r, WINDOW_MS).map(|(e, _)| e))
-        });
+        queue.peek(owner, |r| seen.extend(queue.decode(&r, WINDOW_MS)));
         assert_eq!(messages(&seen), ["a", "b"]);
     }
     assert_eq!(drain(&queue, owner, None).len(), 2);
@@ -376,13 +374,13 @@ fn a_host_clock_far_ahead_is_replaced() {
     let mut record = log(b"a");
     record.timestamp_ms = i64::MAX;
     queue.record(&record);
-    // Seconds for milliseconds, older than the window, and minutes ahead: each
-    // would evict.
+    // Seconds for milliseconds, older than the window, and ahead, even by a
+    // little.
     record.timestamp_ms = epoch_ms() / 1000;
     queue.record(&record);
     record.timestamp_ms = epoch_ms() - 2 * WINDOW_MS;
     queue.record(&record);
-    record.timestamp_ms = epoch_ms() + 60_000;
+    record.timestamp_ms = epoch_ms() + 500;
     queue.record(&record);
     let recent = epoch_ms() - 5_000;
     record.timestamp_ms = recent;

@@ -1323,7 +1323,7 @@ impl Bugsee {
     /// one bounded copy into a queue the capture worker reads. For the foreign
     /// interface; it needs a launch with
     /// [`LaunchOptions::record_queue`](crate::LaunchOptions::record_queue).
-    /// The host filters nothing here unless the record asks for it.
+    /// Records are taken as already filtered: no filter hook runs for them.
     ///
     /// The first call in a fork child brings the SDK back to life there, which
     /// does allocate and lock, as for every call.

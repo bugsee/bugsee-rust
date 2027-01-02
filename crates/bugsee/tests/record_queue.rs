@@ -59,15 +59,14 @@ fn log(message: &str) -> RecordOutcome {
     }))
 }
 
-fn crumb(message: &str, filter: bool) -> RecordOutcome {
-    let mut record = Record::now(RecordData::Breadcrumb {
+fn crumb(message: &str) -> RecordOutcome {
+    let record = Record::now(RecordData::Breadcrumb {
         level: BreadcrumbLevel::Info,
         message: Some(message.as_bytes()),
         category: None,
         crumb_type: None,
         data: None,
     });
-    record.filter = filter;
     Bugsee::record(&record)
 }
 
@@ -137,7 +136,7 @@ fn records_of_every_kind_reach_the_report_and_are_scrubbed() {
     ] {
         assert_eq!(Bugsee::record(&Record::now(data)), RecordOutcome::Queued);
     }
-    assert_eq!(crumb("raw_crumb", false), RecordOutcome::Queued);
+    assert_eq!(crumb("raw_crumb"), RecordOutcome::Queued);
 
     let bundle = report(&mock);
     let (logs, _) = channel(&bundle, "log");
@@ -202,47 +201,26 @@ fn pause_stop_and_relaunch() {
     }
 }
 
+/// Records are taken as already filtered: no host code runs for one, on either
+/// thread.
 #[test]
-fn the_filter_runs_on_the_worker_and_only_when_asked() {
+fn a_record_runs_no_host_filter() {
     let _serial = serial();
     let dir = Dir::new();
     let mock = Arc::new(MockTransport::default());
-    let caller = std::thread::current().id();
-    let on_caller = Arc::new(AtomicBool::new(false));
-    let flag = on_caller.clone();
+    let ran = Arc::new(AtomicBool::new(false));
+    let flag = ran.clone();
     let guard = Bugsee::launch_with(options(&dir, &mock).record_queue(true).before_breadcrumb(
-        move |mut c| {
-            if std::thread::current().id() == caller {
-                flag.store(true, Ordering::SeqCst);
-            }
-            match c.message.as_deref() {
-                Some("drop me") => None,
-                Some("panic") => panic!("filter"),
-                _ => {
-                    c.category = Some("filtered".into());
-                    Some(c)
-                }
-            }
+        move |c| {
+            flag.store(true, Ordering::SeqCst);
+            Some(c)
         },
     ))
     .expect("launch");
-    crumb("as it is", false);
-    crumb("drop me", true);
-    crumb("panic", true);
-    crumb("pass me", true);
+    crumb("as it is");
     let (crumbs, _) = channel(&report(&mock), "breadcrumbs");
-    let seen: Vec<_> = crumbs
-        .iter()
-        .map(|c| (c["message"].as_str(), c["category"].as_str()))
-        .collect();
-    assert_eq!(
-        seen,
-        [
-            (Some("as it is"), None),
-            (Some("pass me"), Some("filtered"))
-        ]
-    );
-    assert!(!on_caller.load(Ordering::SeqCst));
+    assert_eq!(crumbs[0]["message"], "as it is");
+    assert!(!ran.load(Ordering::SeqCst));
     drop(guard);
 }
 
@@ -286,23 +264,15 @@ fn a_record_wakes_the_idle_worker() {
     let _serial = serial();
     let dir = Dir::new();
     let mock = Arc::new(MockTransport::default());
-    let guard = Bugsee::launch_with(options(&dir, &mock).record_queue(true).before_breadcrumb(
-        move |c| {
-            if c.message.as_deref() == Some("ring") {
-                RANG.store(true, Ordering::SeqCst);
-            }
-            Some(c)
-        },
-    ))
-    .expect("launch");
+    let guard = Bugsee::launch_with(options(&dir, &mock).record_queue(true)).expect("launch");
     let mut slow = 0;
-    for _ in 0..10 {
+    for i in 0..10 {
         // Past the launch and any earlier record: the worker is parked.
         std::thread::sleep(Duration::from_millis(50));
-        RANG.store(false, Ordering::SeqCst);
+        let mark = format!("ring {i};");
         let at = std::time::Instant::now();
-        crumb("ring", true);
-        while !RANG.load(Ordering::SeqCst) && at.elapsed() < Duration::from_secs(5) {
+        log(&mark);
+        while !on_disk(&dir.0, &mark) && at.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(1));
         }
         // The worker's ticks are a second apart: without the wake, half of the
@@ -313,4 +283,12 @@ fn a_record_wakes_the_idle_worker() {
     drop(guard);
 }
 
-static RANG: AtomicBool = AtomicBool::new(false);
+/// Whether any file under `path` holds `text`.
+fn on_disk(path: &std::path::Path, text: &str) -> bool {
+    match std::fs::read_dir(path) {
+        Ok(entries) => entries.flatten().any(|e| on_disk(&e.path(), text)),
+        Err(_) => {
+            std::fs::read(path).is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(text))
+        }
+    }
+}

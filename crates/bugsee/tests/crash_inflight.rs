@@ -36,8 +36,6 @@
 //!
 //! * `recorded_then_segv`, `recorded_behind_a_fault_on_the_worker` — the same
 //!   as the first and the last for events recorded through the record queue.
-//! * `recorded_behind_a_blocked_filter` — a host filter on the capture worker
-//!   never returns when the crash comes; what was recorded after is reported.
 //! * `fault_in_a_record` — the fault is inside a record call, while it copies:
 //!   what was recorded before it is in the report.
 //!
@@ -51,7 +49,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bugsee::core::model::enums::{BreadcrumbLevel, LogSource};
+use bugsee::core::model::enums::LogSource;
 use bugsee::core::{MockTransport, Record, RecordData, RecordOutcome};
 use bugsee::{Bugsee, LaunchOptions, LogLevel};
 use serde_json::{Map, Value};
@@ -202,13 +200,6 @@ fn run_child(kind: &str, dir: &str) -> ! {
             .data_dir(dir)
             .crash_signals(bugsee::CrashSignals::DEFAULT)
             .record_queue(true)
-            // Runs on the capture worker for a record that asks for it.
-            .before_breadcrumb(|_| {
-                WORKER_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
-                loop {
-                    std::thread::sleep(Duration::from_secs(60));
-                }
-            })
             // Runs on the capture worker: wedging it stands in for a worker blocked
             // on a dead disk or a host callback that never returns.
             .before_send(move |_| {
@@ -242,22 +233,6 @@ fn run_child(kind: &str, dir: &str) -> ! {
         "recorded_then_segv" => {
             bugsee_native::set_inflight_flush_budget_for_test(LONG_BUDGET);
             record_burst("recorded", BURST);
-        }
-        "recorded_behind_a_blocked_filter" => {
-            bugsee_native::set_inflight_flush_budget_for_test(LONG_BUDGET);
-            let mut crumb = Record::now(RecordData::Breadcrumb {
-                level: BreadcrumbLevel::Info,
-                message: Some(b"blocks"),
-                category: None,
-                crumb_type: None,
-                data: None,
-            });
-            crumb.filter = true;
-            let _ = Bugsee::record(&crumb);
-            while !WORKER_ENTERED.load(std::sync::atomic::Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            record_burst("recorded", SMALL_BURST);
         }
         "fault_in_a_record" => {
             bugsee_native::set_inflight_flush_budget_for_test(LONG_BUDGET);
@@ -561,10 +536,6 @@ fn recorded_then_segv() -> Result<(), String> {
     recorded_events_survive("recorded_then_segv", BURST)
 }
 
-fn recorded_behind_a_blocked_filter() -> Result<(), String> {
-    recorded_events_survive("recorded_behind_a_blocked_filter", SMALL_BURST)
-}
-
 fn fault_in_a_record() -> Result<(), String> {
     recorded_events_survive("fault_in_a_record", SMALL_BURST)
 }
@@ -634,17 +605,13 @@ fn main() {
         run_child(&kind, &std::env::var(DIR_ENV).expect("dir"));
     }
     let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
-    let cases: [(&str, Case); 8] = [
+    let cases: [(&str, Case); 7] = [
         ("burst_then_segv", burst_then_segv),
         ("small_burst_real_budget", small_burst_real_budget),
         ("wedged_worker_then_segv", wedged_worker_then_segv),
         ("fault_on_the_worker", fault_on_the_worker),
         ("recorded_then_segv", recorded_then_segv),
         ("fault_in_a_record", fault_in_a_record),
-        (
-            "recorded_behind_a_blocked_filter",
-            recorded_behind_a_blocked_filter,
-        ),
         (
             "recorded_behind_a_fault_on_the_worker",
             recorded_behind_a_fault_on_the_worker,

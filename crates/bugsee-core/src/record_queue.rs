@@ -57,10 +57,6 @@ pub const MAX_RECORD_BYTES: usize = 256 * 1024;
 /// The largest network body kept. A longer one is not copied at all; the entry
 /// says why it has none.
 pub const MAX_BODY_BYTES: usize = 20 * 1024;
-/// A record stamped further ahead of this host's clock than this is stamped on
-/// arrival instead: the capture window is evicted by its newest timestamp. So
-/// is one older than the window, which would take what is beside it along.
-const MAX_CLOCK_LEAD_MS: i64 = 1000;
 
 /// In `tail`: no further claim succeeds.
 const CLOSED: u64 = 1 << 63;
@@ -78,9 +74,8 @@ const KIND_BREADCRUMB: u8 = 4;
 const KIND_NETWORK: u8 = 5;
 const KIND_TRANSACTION: u8 = 6;
 
-const FLAG_FILTER: u8 = 1;
-const FLAG_BODY_TOO_LARGE: u8 = 2;
-const FLAG_JSON: u8 = 4;
+const FLAG_BODY_TOO_LARGE: u8 = 1;
+const FLAG_JSON: u8 = 2;
 
 /// What to record. Every slice is borrowed and copied once; nothing is read as
 /// text or JSON before the capture worker has it.
@@ -128,18 +123,14 @@ pub struct Record<'a> {
     pub data: RecordData<'a>,
     /// When it happened, epoch milliseconds; `0` (or less): now.
     pub timestamp_ms: i64,
-    /// The host has not filtered this record: run the filters on it, on the
-    /// capture worker.
-    pub filter: bool,
 }
 
 impl<'a> Record<'a> {
-    /// `data`, happening now and already filtered.
+    /// `data`, happening now.
     pub fn now(data: RecordData<'a>) -> Self {
         Record {
             data,
             timestamp_ms: 0,
-            filter: false,
         }
     }
 }
@@ -301,7 +292,7 @@ impl RecordQueue {
         if !self.is_open() {
             return RecordOutcome::Closed;
         }
-        let mut flags = if record.filter { FLAG_FILTER } else { 0 };
+        let mut flags = 0;
         let (mut level, mut source) = (0, 0);
         let (kind, fields): (u8, [Option<&[u8]>; FIELDS]) = match record.data {
             RecordData::Log {
@@ -350,7 +341,9 @@ impl RecordQueue {
             return RecordOutcome::TooLarge;
         }
         // A host's time that the window cannot hold is replaced here, by the
-        // time of the call: a report made right after it must still have it.
+        // time of the call. The window is evicted by its newest timestamp, so
+        // nothing ahead of this clock is kept; and a report made right after
+        // the call must have the record.
         let now = epoch_ms();
         let clock = Clock {
             now,
@@ -742,20 +735,15 @@ impl RecordQueue {
         self.malformed.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The capture entry a record stands for, and whether it asks for the
-    /// filters. `None` when it is not one. A time inside its JSON that the
-    /// capture window (`window_ms` long) cannot hold is replaced by the
-    /// record's.
-    pub(crate) fn decode(
-        &self,
-        record: &Taken<'_>,
-        window_ms: i64,
-    ) -> Option<(CaptureEntry, bool)> {
+    /// The capture entry a record stands for; `None` when it is not one. A
+    /// time inside its JSON is held to the record's: one later than that, or
+    /// older than the capture window (`window_ms` long) before it, is replaced.
+    pub(crate) fn decode(&self, record: &Taken<'_>, window_ms: i64) -> Option<CaptureEntry> {
+        let timestamp = record.timestamp_ms;
         let clock = Clock {
-            now: epoch_ms(),
+            now: timestamp,
             window_ms,
         };
-        let timestamp = record.timestamp_ms;
         let [a, b, c, d] = record.fields;
         let entry = match record.kind {
             KIND_LOG => CaptureEntry::Log(LogEntry {
@@ -823,7 +811,7 @@ impl RecordQueue {
             },
             _ => return None,
         };
-        Some((entry, record.flags & FLAG_FILTER != 0))
+        Some(entry)
     }
 
     /// `bytes` as a JSON object; `None` (counted) when it is something else.
@@ -950,7 +938,7 @@ fn breadcrumb_level(level: u8) -> BreadcrumbLevel {
     }
 }
 
-/// The times the capture window can hold, as of now.
+/// The times the capture window can hold, as of `now`.
 #[derive(Clone, Copy)]
 struct Clock {
     now: i64,
@@ -959,8 +947,7 @@ struct Clock {
 
 impl Clock {
     fn holds(self, timestamp: i64) -> bool {
-        timestamp >= self.now.saturating_sub(self.window_ms)
-            && timestamp <= self.now.saturating_add(MAX_CLOCK_LEAD_MS)
+        timestamp >= self.now.saturating_sub(self.window_ms) && timestamp <= self.now
     }
 }
 
