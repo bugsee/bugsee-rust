@@ -391,7 +391,12 @@ pub fn hide_frames_above_panic_entry(frames: &mut [Frame]) {
 /// only. The first other frame is the application's (or an adapter's host) and
 /// ends the search, whatever the functions are called, so an application's own
 /// `trace` keeps its frame, and so do SDK frames further down the stack (a
-/// capture inside [`guard`](https://docs.rs/bugsee), say).
+/// capture inside [`guard`](https://docs.rs/bugsee), say). The standard
+/// library's call shims directly below the cut go with it: they stand between
+/// the SDK and the code that calls a capture function passed as a callback.
+///
+/// When nothing below the SDK is visible (a host whose frames have no names),
+/// the outermost SDK frame stays visible and everything above it is hidden.
 ///
 /// With no frame from the first file (no debuginfo, so no source files: only
 /// [`is_internal_frame`]'s name checks apply then) nothing changes, and a stack
@@ -422,12 +427,33 @@ pub fn hide_frames_above_capture(frames: &mut [Frame], sdk_sources: &[&str]) {
             break;
         }
     }
-    // `cut` is a valid index, so `cut + 1` is at most the length.
-    if frames[cut + 1..].iter().any(|f| !f.hidden) {
-        for f in &mut frames[..=cut] {
+    // The first frame left as it is. `cut` is a valid index, so this and every
+    // slice below are in bounds.
+    let mut end = cut + 1;
+    while frames.get(end).is_some_and(is_call_shim) {
+        end += 1;
+    }
+    if !frames[end..].iter().any(|f| !f.hidden) {
+        end = cut;
+    }
+    // A stack is never emptied.
+    if frames[end..].iter().any(|f| !f.hidden) {
+        for f in &mut frames[..end] {
             f.hidden = true;
         }
     }
+}
+
+/// A frame in the standard library's `FnOnce`/`Fn`/`FnMut` or `Box` call shims,
+/// judged by its file: line tables leave no trait path in its name.
+fn is_call_shim(frame: &Frame) -> bool {
+    let source = frame.data.source.as_deref();
+    in_toolchain_source(source)
+        && source.is_some_and(|f| {
+            let f = f.replace('\\', "/");
+            f.ends_with("/library/core/src/ops/function.rs")
+                || f.ends_with("/library/alloc/src/boxed.rs")
+        })
 }
 
 /// `__rust_try`, the compiler's `catch_unwind` shim, which has no source file.
@@ -1888,15 +1914,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn call_shims_below_the_cut_are_hidden_with_it() {
+        let function = "/rustc/0123abcdef/library/core/src/ops/function.rs";
+        let boxed =
+            r"C:\Users\u\.rustup\toolchains\t\lib\rustlib\src\rust\library\alloc\src\boxed.rs";
+        let stack = [
+            ("capture", "/w/crates/bugsee/src/frames.rs"),
+            ("capture_error", "/w/crates/bugsee/src/api.rs"),
+            ("call_once", function),
+            ("call", boxed),
+            ("callback", "/w/app/src/main.rs"),
+            ("call_once", function),
+        ];
+        assert_eq!(visible_after_capture(&stack), ["callback", "call_once"]);
+        // An application's file of the same name is not the library's.
+        let stack = [
+            ("capture", "/w/crates/bugsee/src/frames.rs"),
+            ("apply", "/w/app/src/ops/function.rs"),
+        ];
+        assert_eq!(visible_after_capture(&stack), ["apply"]);
+    }
+
+    #[test]
     fn a_handled_error_stack_keeps_a_visible_frame() {
-        // Nothing below the SDK's frames, no SDK frame, no source at all.
+        // Nothing below the SDK's frames: the outermost of them stays.
+        let stack = [
+            ("trace", "/c/backtrace.rs"),
+            ("capture", "/w/crates/bugsee/src/frames.rs"),
+            (
+                "bugsee_capture_exception",
+                "/w/crates/bugsee-ffi/src/lib.rs",
+            ),
+        ];
+        assert_eq!(visible_after_capture(&stack), ["bugsee_capture_exception"]);
+        // One SDK frame only, no SDK frame, no source at all.
         for stack in [
             &[("capture", "/w/crates/bugsee/src/frames.rs")][..],
-            &[
-                ("trace", "/c/backtrace.rs"),
-                ("capture", "/w/crates/bugsee/src/frames.rs"),
-                ("capture_error", "/w/crates/bugsee/src/api.rs"),
-            ],
             &[
                 ("capture_error", "/w/crates/bugsee/src/api.rs"),
                 ("main", ""),

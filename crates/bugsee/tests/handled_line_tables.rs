@@ -114,6 +114,9 @@ fn a_handled_error_leads_with_the_applications_frame_with_line_tables_only() {
             ("case-capi", "from_c"),
             // SDK frames further down the stack do not move the cut.
             ("case-guard", "guarded_work"),
+            // The library's call shims between the SDK and the caller.
+            ("case-callback", "call_back"),
+            ("case-boxed", "call_boxed"),
         ] {
             let (member, source) = visible(&out, case).remove(0);
             assert!(

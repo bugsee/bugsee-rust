@@ -58,6 +58,19 @@ fn guarded_work() {
     std::hint::black_box(());
 }
 
+/// The capture function passed as a callback, called by the application.
+#[inline(never)]
+fn call_back(report: &dyn Fn(&Failed), error: &Failed) {
+    report(error);
+    std::hint::black_box(());
+}
+
+#[inline(never)]
+fn call_boxed(report: Box<dyn Fn(&Failed)>, error: &Failed) {
+    report(error);
+    std::hint::black_box(());
+}
+
 #[inline(never)]
 fn log_problem() {
     log::error!("case-log");
@@ -97,6 +110,11 @@ fn main() {
     trace();
     report_all(&[Failed("case-for-each")]);
     bugsee::guard(guarded_work).expect("no panic");
+    call_back(&Bugsee::capture_error, &Failed("case-callback"));
+    call_boxed(
+        std::hint::black_box(Box::new(Bugsee::capture_error)),
+        &Failed("case-boxed"),
+    );
     log_problem();
     tracing::subscriber::with_default(subscriber, tracing_problem);
     from_c();
@@ -119,7 +137,11 @@ fn main() {
         for f in crash["exception"]["frames"].as_array().expect("frames") {
             println!(
                 "FRAME {case} | {} | {} | {}",
-                if f["hidden"] == true { "hidden" } else { "visible" },
+                if f["hidden"] == true {
+                    "hidden"
+                } else {
+                    "visible"
+                },
                 f["data"]["member"].as_str().unwrap_or("<none>"),
                 f["data"]["source"].as_str().unwrap_or("<none>"),
             );
