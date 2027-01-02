@@ -17,7 +17,8 @@ Built so far:
 - the options (`bugsee_options_new`, `_free`, the keyed setters, `_set_json`, `_get`);
 - the lifecycle (`bugsee_start_early`, `_launch`, `_stop`, `_shutdown`, `_state`,
   `_pause`, `_resume`, `_flush`);
-- the user identifier and attributes, kept from one run to the next;
+- the user identifier (its first 1024 bytes) and attributes, kept from one run
+  to the next;
 - the queries (`bugsee_get_info`, `bugsee_storage_status`, `bugsee_has_capability`,
   `bugsee_last_error`, `bugsee_now_ms` and the version and status calls).
 
@@ -37,7 +38,7 @@ Some options can be set and read back but do not change anything yet:
   `performance.sample-rate` wait for the recording calls.
 
 A forked child is handled as the Rust SDK handles it: it gets a session of its own
-at its first lifecycle call. The two levels of the header's fork rules are not
+at its first lifecycle call other than `bugsee_state`. The two levels of the header's fork rules are not
 built yet.
 
 The first call of a function that does something keeps the library loaded for the

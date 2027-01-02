@@ -1496,7 +1496,7 @@ impl RecorderHandle {
     /// How many reports wait to be delivered, on disk and in memory.
     pub fn queued_reports(&self) -> usize {
         let on_disk = match self.shared.data_dir.as_os_str().is_empty() {
-            false => queue::list_pending(&self.shared.data_dir).len(),
+            false => pending_reports(&self.shared, &self.shared.data_dir).len(),
             true => 0,
         };
         on_disk + self.shared.mem_queue.lock().len()

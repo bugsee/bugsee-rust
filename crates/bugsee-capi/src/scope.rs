@@ -11,6 +11,20 @@ use crate::status::{Fail, DEGRADED, LIMIT_EXCEEDED, NOOP, OK};
 use crate::text;
 use crate::types::*;
 
+/// The most of a user identifier that is kept, in bytes. The session's saved
+/// scope has a size limit of its own, and an identifier that outgrew it would
+/// take the attributes with it. The call only answers `OK`, so the rest is cut.
+const MAX_IDENTIFIER: usize = 1024;
+
+/// `text`, cut to at most `limit` bytes between two characters.
+fn cut(mut text: String, limit: usize) -> String {
+    if text.len() > limit {
+        let end = (0..=limit).rev().find(|&i| text.is_char_boundary(i));
+        text.truncate(end.unwrap_or(0));
+    }
+    text
+}
+
 const VALUE_TEXT: i32 = 1;
 const VALUE_JSON: i32 = 2;
 /// The deepest JSON kept as JSON. The files a value is saved in add their own
@@ -103,7 +117,11 @@ pub unsafe extern "C" fn bugsee_set_user_identifier(
         let bytes = unsafe { text::optional(identifier, identifier_len, "identifier") }?;
         // An empty identifier names nobody, as NULL does.
         let user = match bytes {
-            Some(bytes) if !bytes.is_empty() => Some(text::lossy(bytes)?),
+            Some(bytes) if !bytes.is_empty() => {
+                // Whatever is beyond this cannot be kept, so is not converted.
+                let bytes = &bytes[..bytes.len().min(MAX_IDENTIFIER + 4)];
+                Some(cut(text::lossy(bytes)?, MAX_IDENTIFIER))
+            }
             _ => None,
         };
         __host::set_user_identifier(user);
@@ -220,6 +238,13 @@ mod tests {
         let nested = |n: usize| "[".repeat(n) + &"]".repeat(n);
         assert!(!stored(nested(MAX_DEPTH).as_bytes(), VALUE_JSON).1);
         assert!(stored(nested(MAX_DEPTH + 1).as_bytes(), VALUE_JSON).1);
+    }
+
+    #[test]
+    fn a_long_identifier_is_cut_between_characters() {
+        assert_eq!(cut("abc".into(), 3), "abc");
+        assert_eq!(cut("abé".into(), 3), "ab");
+        assert_eq!(cut("x".repeat(5000), MAX_IDENTIFIER).len(), MAX_IDENTIFIER);
     }
 
     #[test]

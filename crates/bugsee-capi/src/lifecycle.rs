@@ -1,6 +1,7 @@
 //! Starting, stopping and asking about the SDK.
 
 use core::ffi::c_char;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bugsee::{__host, Bugsee, LifecycleError, LifecycleState, ShutdownOutcome, StopOutcome};
@@ -29,8 +30,20 @@ const STORAGE_DEGRADED: u32 = 2;
 const STORAGE_CRASH_RECOVERY: u32 = 4;
 const STORAGE_MAY_BE_EPHEMERAL: u32 = 8;
 
-/// The host of the last start that took effect, for `BUGSEE_INFO_HOST`.
-static HOST: ForkMutex<StartedHost> = ForkMutex::new(StartedHost::default);
+/// The host of the latest start that took effect, for `BUGSEE_INFO_HOST`, with
+/// the turn of that start.
+static HOST: ForkMutex<(u64, StartedHost)> = ForkMutex::new(Default::default);
+
+/// Numbers the starts as they are called, so that one that is slow to get here
+/// does not replace the host of a later one.
+static STARTS: AtomicU64 = AtomicU64::new(0);
+
+fn started(turn: u64, host: StartedHost) {
+    let mut current = HOST.lock();
+    if turn >= current.0 {
+        *current = (turn, host);
+    }
+}
 
 /// The body of a lifecycle call: [`crate::exports::call`], with the host's scope
 /// switched on first.
@@ -80,11 +93,12 @@ pub unsafe extern "C" fn bugsee_launch(options: *const BugseeOptions) -> BugseeS
         let options = unsafe { given(options) }?;
         options.require_token()?;
         let host = options.host();
+        let turn = STARTS.fetch_add(1, Ordering::Relaxed) + 1;
         match Bugsee::launch_with(options.launch_options()) {
             Ok(guard) => {
                 // `bugsee_stop` ends it, not the guard.
                 std::mem::forget(guard);
-                *HOST.lock() = host;
+                started(turn, host);
                 Ok(OK)
             }
             Err(error) => start_failed(error),
@@ -104,6 +118,7 @@ pub unsafe extern "C" fn bugsee_start_early(options: *const BugseeOptions) -> Bu
         let options = unsafe { given(options) }?;
         options.require_token()?;
         let host = options.host();
+        let turn = STARTS.fetch_add(1, Ordering::Relaxed) + 1;
         match Bugsee::start_early(&options.launch_options()) {
             Ok(guard) => {
                 let owns = guard.owns_early_start();
@@ -111,7 +126,7 @@ pub unsafe extern "C" fn bugsee_start_early(options: *const BugseeOptions) -> Bu
                 if !owns {
                     return Ok(NOOP);
                 }
-                *HOST.lock() = host;
+                started(turn, host);
                 Ok(OK)
             }
             Err(error) => start_failed(error),
@@ -309,7 +324,7 @@ fn info(what: i32) -> Result<String, BugseeStatus> {
             .unwrap_or_default(),
         INFO_HOST => {
             __host::storage().ok_or(NOT_LAUNCHED)?;
-            host_json(&HOST.lock())
+            host_json(&HOST.lock().1)
         }
         _ => return Err(UNSUPPORTED),
     })

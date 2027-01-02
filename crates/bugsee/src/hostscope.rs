@@ -29,8 +29,8 @@
 //! and is tried again at the next one. What a forked child inherits is the
 //! parent's: the child reports it, and never writes it.
 //!
-//! The one lock in memory is a leaf of the fork protocol, never held across file
-//! work.
+//! The one lock in memory is a leaf of the fork protocol. No file is written or
+//! waited for under it; the early session's file is renamed into place under it.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -105,9 +105,6 @@ struct Armed {
     saved: Vec<(String, Value)>,
     /// The number of this arming: a write that outlives it marks nothing.
     number: u64,
-    /// What the file should have held when a failed write had to remove it: the
-    /// next write starts from this if there is still no file.
-    lost: Option<Saved>,
 }
 
 struct Record {
@@ -125,6 +122,9 @@ struct Record {
     /// In a forked child: the changes up to `inherited.0` were made by a parent
     /// that had the directory `inherited.1` armed, and writes them there itself.
     inherited: Option<(u64, PathBuf)>,
+    /// What a directory's file should hold, when a failed write had to remove
+    /// it: the next write or start there goes on from this. It outlives a stop.
+    lost: Option<(PathBuf, Saved)>,
 }
 
 impl Record {
@@ -137,6 +137,7 @@ impl Record {
             number: 0,
             epoch: 0,
             inherited: None,
+            lost: None,
         }
     }
 
@@ -157,6 +158,7 @@ impl Record {
             return;
         };
         self.inherited = Some((self.number, dir));
+        self.lost = None;
         if let Some(user) = &mut self.user {
             user.pending = false;
         }
@@ -302,7 +304,7 @@ impl Record {
             user,
             cleared,
             attributes,
-            lost: armed.lost.clone(),
+            lost: self.lost_in(armed.dir.as_ref()?),
             memory: (
                 self.user().map(str::to_owned),
                 self.effective()
@@ -320,11 +322,12 @@ impl Record {
 
     /// The file had to be removed; `lost` is what it should hold.
     fn lose(&mut self, pending: &Pending, lost: Saved) {
-        if let Some(armed) = &mut self.armed {
-            if armed.number == pending.arming {
-                armed.lost = Some(lost);
-            }
-        }
+        self.lost = Some((pending.dir.clone(), lost));
+    }
+
+    fn lost_in(&self, dir: &Path) -> Option<Saved> {
+        let (at, saved) = self.lost.as_ref()?;
+        (at == dir).then(|| saved.clone())
     }
 
     /// `done` is in the file.
@@ -339,8 +342,8 @@ impl Record {
                 }
             }
         }
-        if let Some(armed) = &mut self.armed {
-            armed.lost = None;
+        if self.lost_in(&done.dir).is_some() {
+            self.lost = None;
         }
         mark(&mut self.user, &done.user);
         mark(&mut self.cleared, &done.cleared);
@@ -424,8 +427,19 @@ impl Pending {
                 attributes.push((key.clone(), value.clone()));
             }
         }
-        // Another process's may have to make way, oldest first.
+        // Another process's may have to make way, oldest first, and so may what
+        // it saved under a key the host holds here.
         let size = |(k, v): &(String, Value)| k.len() + stored_len(v);
+        if attributes.iter().map(size).sum::<usize>() > MAX_TOTAL {
+            for (key, value) in attributes.iter_mut() {
+                if !self.host.contains(key) {
+                    continue;
+                }
+                if let Some((_, own)) = self.memory.1.iter().find(|(k, _)| k == key) {
+                    value.clone_from(own);
+                }
+            }
+        }
         let mut total: usize = attributes.iter().map(size).sum();
         attributes.retain(|entry| {
             let keep = total <= MAX_TOTAL || self.host.contains(&entry.0);
@@ -704,7 +718,12 @@ pub(crate) fn arm(
     if let Some(dir) = dir {
         remove_stale_temporaries(dir);
     }
-    let (user, saved) = dir.map(load).unwrap_or_default();
+    let (mut user, mut saved) = dir.map(load).unwrap_or_default();
+    if user.is_none() && saved.is_empty() {
+        if let Some(lost) = dir.and_then(|dir| record().lost_in(dir)) {
+            (user, saved) = lost;
+        }
+    }
     let early_scope = dir.zip(early_generation).map(|(dir, generation)| {
         bugsee_core::layout::generation_dir(dir, generation).join(SCOPE_FILE)
     });
@@ -718,7 +737,6 @@ pub(crate) fn arm(
             saved_user,
             saved,
             number,
-            lost: None,
         });
         record.pend();
     }
@@ -867,27 +885,31 @@ fn save_early_scope() {
         let Some(path) = record.armed.as_ref().and_then(|a| a.early_scope.clone()) else {
             return;
         };
-        let scope = json!({
-            "v": record.number,
-            "email": record.user(),
-            "labels": [],
-            "attributes": record
+        let scope = Scope {
+            email: record.user().map(str::to_owned),
+            attributes: record
                 .effective()
                 .map(|(k, v)| (k.to_owned(), v.clone()))
-                .collect::<Map<_, _>>(),
-        });
+                .collect(),
+            ..Scope::default()
+        };
         (path, record.number, scope)
     };
-    // A name of its own: after a takeover the recorder writes the same file.
-    let temporary = path.with_extension(format!("host{number}.tmp"));
-    let written = std::fs::write(&temporary, scope.to_string()).is_ok();
+    // The way the recorder writes this file, so that recovery reads a write that
+    // a crash cut short. Version 0 is below every version a recorder that takes
+    // the session over gives its own.
+    let staged = scope.stage(&path, 0);
     let record = record();
-    // Not if a launch has taken the session over meanwhile: it is the recorder's.
-    let current = record.armed.as_ref().and_then(|a| a.early_scope.as_ref()) == Some(&path);
-    // A rename, under the record's lock; if it fails the older file stays.
-    if !(current && written && std::fs::rename(&temporary, &path).is_ok()) {
+    // Not if a launch has taken the session over, or the values have changed,
+    // meanwhile: whoever did that writes the file.
+    let current = record.number == number
+        && record.armed.as_ref().and_then(|a| a.early_scope.as_ref()) == Some(&path);
+    if current {
+        // A rename, under the record's lock.
+        let _ = staged.commit(&path, 0, false);
+    } else {
         drop(record);
-        let _ = std::fs::remove_file(&temporary);
+        staged.discard();
     }
 }
 
@@ -988,7 +1010,6 @@ mod tests {
             saved_user: None,
             saved: Vec::new(),
             number,
-            lost: None,
         });
         record.pend();
     }
@@ -1161,6 +1182,34 @@ mod tests {
             assert!(!flush(&mut add), "a logout is not taken for done");
             assert!(!path.exists(), "and the identity does not stay");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bigger_value_saved_by_another_process_does_not_take_the_file_over_the_limit() {
+        let dir = temp("over");
+        let value = |n: usize| Some(Value::from("x".repeat(n)));
+        let mut r = Record::new();
+        arm_with(&mut r, &dir);
+        for i in 0..25 {
+            r.set(&format!("k{i:02}"), value(1000));
+        }
+        assert!(flush(&mut r));
+        let mut other = Record::new();
+        arm_with(&mut other, &dir);
+        other.set("k00", value(1024));
+        other.set("k01", value(1024));
+        assert!(flush(&mut other));
+        // 25 600 bytes in all for this process, so its next key is what it refuses
+        // or accepts by what it holds itself.
+        r.set("y", value(1));
+        assert!(flush(&mut r));
+        let total: usize = load(&dir)
+            .1
+            .iter()
+            .map(|(k, v)| k.len() + stored_len(v))
+            .sum();
+        assert!(total <= MAX_TOTAL, "{total}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
