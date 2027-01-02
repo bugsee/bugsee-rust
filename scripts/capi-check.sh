@@ -230,7 +230,11 @@ check_artifacts() {
     run_prog "smoke: runs, and resolves every export by name" 'smoke: ok' "${runenv[@]}" "$work/smoke" "$names" "$lib"
     # A host that loads the library at run time, uses it from threads and unloads it.
     run "load: builds (a program that is not linked against the library)" $CC "${cflags[@]}" -o "$work/load" "$crate/tests/c/load.c" $cdl -pthread
-    expect=""; case "$target" in *-linux-gnu*) expect=expect-unload ;; esac
+    # Before glibc 2.18 the library keeps itself loaded (src/old_glibc.rs), as it has to.
+    expect=""; case "$target" in *-linux-gnu*)
+      glibc="$(getconf GNU_LIBC_VERSION | awk '{print $2}')"
+      [ "$(printf '2.18\n%s\n' "$glibc" | sort -V | head -1)" != 2.18 ] || expect=expect-unload ;;
+    esac
     [ -x "$work/load" ] && run_prog "load: used from threads, unloaded while a thread is still running" 'load: ok' "${runenv[@]}" "$work/load" "$lib" $expect
     if [ "$kind" = elf ] && [ "${target#*-android}" = "$target" ]; then
       if $READELF -V "$work/smoke" | grep -q 'Name: BUGSEE_1.0'; then pass "smoke: the program records the need of BUGSEE_1.0"; else fail "smoke: the program records the need of BUGSEE_1.0"; fi
