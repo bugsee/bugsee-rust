@@ -367,13 +367,13 @@ fn run_child(scenario: &str) {
             let other = std::fs::File::open(dir.join("host_scope.bgsfile.lock")).expect("lock");
             other.lock().expect("held");
             host::set_user_identifier(None);
-            assert_eq!(saved(&dir)["user"], Value::Null, "not left meanwhile");
+            assert_eq!(saved(&dir)["user"], json!("alice"), "not touched unlocked");
             other.unlock().expect("let go");
             Bugsee::shutdown(Duration::from_secs(5));
             assert_eq!(saved(&dir)["user"], Value::Null);
-            assert_eq!(saved_keys(&dir), Vec::<String>::new());
+            assert_eq!(saved_keys(&dir), ["a"]);
             set("b", json!("2"));
-            assert_eq!(saved_keys(&dir), ["b"]);
+            assert_eq!(saved_keys(&dir), ["a", "b"]);
         }
         other => panic!("unknown scenario {other}"),
     }

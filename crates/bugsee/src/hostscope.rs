@@ -73,8 +73,6 @@ pub struct OverLimit;
 #[derive(Clone)]
 struct Change<T> {
     value: T,
-    /// Made by this process, not inherited across a fork.
-    own: bool,
     /// Not in the armed directory's file yet.
     pending: bool,
     number: u64,
@@ -84,15 +82,9 @@ impl<T> Change<T> {
     fn new(value: T, number: u64) -> Change<T> {
         Change {
             value,
-            own: true,
             pending: true,
             number,
         }
-    }
-
-    fn inherit(&mut self) {
-        self.own = false;
-        self.pending = false;
     }
 }
 
@@ -122,8 +114,11 @@ struct Record {
     armed: Option<Armed>,
     /// The number of the latest change.
     number: u64,
-    /// The process the changes above belong to.
+    /// The process this record was last used in.
     epoch: u64,
+    /// In a forked child: the changes up to `inherited.0` were made by a parent
+    /// that had the directory `inherited.1` armed, and writes them there itself.
+    inherited: Option<(u64, PathBuf)>,
 }
 
 impl Record {
@@ -135,6 +130,7 @@ impl Record {
             armed: None,
             number: 0,
             epoch: 0,
+            inherited: None,
         }
     }
 
@@ -143,24 +139,27 @@ impl Record {
         self.number
     }
 
-    /// In a forked child: where the parent had a directory armed, writing its
-    /// changes into it is the parent's business. Where it had none, nothing is
-    /// written yet, and the child's launch writes them as its own.
+    /// Notice a fork. Where the parent had a directory armed, writing its changes
+    /// into that directory is the parent's business. Anywhere else, and where it
+    /// had none, the child's start writes them.
     fn inherit(&mut self, epoch: u64) {
         if self.epoch == epoch {
             return;
         }
         self.epoch = epoch;
-        if self.armed.as_ref().and_then(|a| a.dir.as_ref()).is_none() {
+        let Some(dir) = self.armed.as_ref().and_then(|a| a.dir.clone()) else {
             return;
-        }
+        };
+        self.inherited = Some((self.number, dir));
         if let Some(user) = &mut self.user {
-            user.inherit();
+            user.pending = false;
         }
         if let Some(cleared) = &mut self.cleared {
-            cleared.inherit();
+            cleared.pending = false;
         }
-        self.attributes.iter_mut().for_each(|(_, c)| c.inherit());
+        self.attributes
+            .iter_mut()
+            .for_each(|(_, c)| c.pending = false);
     }
 
     fn user(&self) -> Option<&str> {
@@ -219,18 +218,23 @@ impl Record {
         }
     }
 
-    /// A store is armed anew: everything this process did is to be written into
-    /// its directory.
-    fn pend_own(&mut self) {
+    /// The armed directory has none of what this process has to put there: when
+    /// a store is armed anew, and when its file had to be removed.
+    fn pend(&mut self) {
+        let dir = self.armed.as_ref().and_then(|a| a.dir.as_ref());
+        let parents = match &self.inherited {
+            Some((number, parents)) if Some(parents) == dir => *number,
+            _ => 0,
+        };
         if let Some(user) = &mut self.user {
-            user.pending = user.own;
+            user.pending = user.number > parents;
         }
         if let Some(cleared) = &mut self.cleared {
-            cleared.pending = cleared.own;
+            cleared.pending = cleared.number > parents;
         }
         self.attributes
             .iter_mut()
-            .for_each(|(_, c)| c.pending = c.own);
+            .for_each(|(_, c)| c.pending = c.number > parents);
     }
 
     /// There is no file to write (memory mode): nothing waits.
@@ -362,14 +366,14 @@ struct Pending {
 
 impl Pending {
     /// Whether leaving the file as it is would keep something the host replaced
-    /// or removed.
+    /// or removed: the file holds a value that the changes do not leave in place.
     fn supersedes(&self, user: &Option<String>, attributes: &[(String, Value)]) -> bool {
-        (self.user.is_some() && user.is_some())
-            || (self.cleared.is_some() && !attributes.is_empty())
-            || self
-                .attributes
+        let (mut new_user, mut new_attributes) = (user.clone(), attributes.to_vec());
+        self.apply(&mut new_user, &mut new_attributes);
+        (user.is_some() && new_user != *user)
+            || attributes
                 .iter()
-                .any(|(key, _)| attributes.iter().any(|(k, _)| k == key))
+                .any(|entry| !new_attributes.contains(entry))
     }
 
     fn apply(&self, user: &mut Option<String>, attributes: &mut Vec<(String, Value)>) {
@@ -539,12 +543,28 @@ impl Drop for DirLock {
     }
 }
 
-/// Replace the file with the two together; `false` if it could not be done.
-fn write(dir: &Path, pending: &Pending) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum Written {
+    Done,
+    /// Not written; the file is as it was.
+    Failed,
+    /// Not written, and the file is gone: it held what the host had replaced.
+    Removed,
+}
+
+/// Replace the file with the two together. Call with the directory's lock.
+fn write(dir: &Path, pending: &Pending) -> Written {
     let (mut user, mut attributes) = load(dir);
     let path = dir.join(bugsee_core::layout::HOST_SCOPE_NAME);
     let stale = pending.supersedes(&user, &attributes);
+    let before = (user.clone(), attributes.clone());
     pending.apply(&mut user, &mut attributes);
+    // A host that sets what is there already costs no write.
+    if before == (user.clone(), attributes.clone())
+        && (path.exists() || before == Default::default())
+    {
+        return Written::Done;
+    }
     let done = if user.is_none() && attributes.is_empty() {
         match std::fs::remove_file(&path) {
             Ok(()) => true,
@@ -567,10 +587,13 @@ fn write(dir: &Path, pending: &Pending) -> bool {
     };
     // A disk that takes no new file may still let one go: an identity or a value
     // that the host replaced must not be the one a later run reports.
-    if !done && stale {
-        let _ = std::fs::remove_file(&path);
+    if done {
+        Written::Done
+    } else if stale && std::fs::remove_file(&path).is_ok() {
+        Written::Removed
+    } else {
+        Written::Failed
     }
-    done
 }
 
 /// Write what is pending into the data directory.
@@ -591,7 +614,11 @@ fn save_file() {
     if record().pending().is_none() {
         return;
     }
-    let lock = DirLock::take(&dir);
+    // Another writer that does not let go: the changes stay pending, for the next
+    // change, the stop or the shutdown. The file is not touched without the lock.
+    let Some(_lock) = DirLock::take(&dir) else {
+        return;
+    };
     // Looked at under the lock, so that of two writers the later one has the
     // later changes.
     let Some(pending) = record().pending() else {
@@ -600,17 +627,16 @@ fn save_file() {
     if pending.dir != dir {
         return;
     }
-    if lock.is_none() {
-        // Another writer does not let go. The changes stay pending; what they
-        // replace or remove must not outlast this run meanwhile.
-        let (user, attributes) = load(&dir);
-        if pending.supersedes(&user, &attributes) {
-            let _ = std::fs::remove_file(dir.join(bugsee_core::layout::HOST_SCOPE_NAME));
+    match write(&dir, &pending) {
+        Written::Done => record().written(&pending),
+        Written::Failed => {}
+        Written::Removed => {
+            // What was written before is gone with the file.
+            let mut record = record();
+            if record.armed.as_ref().map(|a| a.number) == Some(pending.arming) {
+                record.pend();
+            }
         }
-        return;
-    }
-    if write(&dir, &pending) {
-        record().written(&pending);
     }
 }
 
@@ -644,7 +670,7 @@ pub(crate) fn arm(
             saved,
             number,
         });
-        record.pend_own();
+        record.pend();
     }
     publish_memory(recorder.cloned());
     save_early_scope();
@@ -913,7 +939,7 @@ mod tests {
             saved: Vec::new(),
             number,
         });
-        record.pend_own();
+        record.pend();
     }
 
     fn temp(name: &str) -> PathBuf {
@@ -930,11 +956,15 @@ mod tests {
             return true;
         };
         let _lock = DirLock::take(&pending.dir).unwrap();
-        let done = write(&pending.dir, &pending);
-        if done {
-            record.written(&pending);
+        match write(&pending.dir, &pending) {
+            Written::Done => record.written(&pending),
+            Written::Failed => return false,
+            Written::Removed => {
+                record.pend();
+                return false;
+            }
         }
-        done
+        true
     }
 
     #[test]
@@ -1046,6 +1076,16 @@ mod tests {
         let pending = r.pending().expect("the child's to write");
         assert!(pending.user.is_some());
         assert_eq!(pending.attributes.len(), 1);
+        // The same where the parent had another directory armed, and not where
+        // it had this one.
+        let other = temp("other");
+        arm_with(&mut r, &other);
+        r.inherit(r.epoch + 1);
+        arm_with(&mut r, &other);
+        assert!(r.pending().is_none());
+        arm_with(&mut r, &dir);
+        assert_eq!(r.pending().expect("another directory").attributes.len(), 1);
+        std::fs::remove_dir_all(&other).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1054,6 +1094,7 @@ mod tests {
         let dir = temp("retry");
         let mut r = Record::new();
         r.user = Some(Change::new(Some("alice".into()), 1));
+        r.set("kept", Some("1".into()));
         arm_with(&mut r, &dir);
         assert!(flush(&mut r));
         // The temporary file cannot be made: a directory is in the way.
@@ -1070,7 +1111,19 @@ mod tests {
         std::fs::remove_dir(&temporary).unwrap();
         assert!(flush(&mut r));
         assert_eq!(load(&dir).0.as_deref(), Some("bob"));
+        assert_eq!(
+            keys(&load(&dir).1),
+            ["kept"],
+            "what was saved before comes back"
+        );
         assert!(r.pending().is_none());
+        // Set again as it is: nothing to lose and nothing to write.
+        std::fs::create_dir(&temporary).unwrap();
+        let number = r.next();
+        r.user = Some(Change::new(Some("bob".into()), number));
+        assert!(flush(&mut r));
+        assert_eq!(load(&dir).0.as_deref(), Some("bob"));
+        std::fs::remove_dir(&temporary).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
