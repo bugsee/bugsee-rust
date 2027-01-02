@@ -271,8 +271,9 @@ impl LaunchOptions {
     /// report that panic again, unless it cannot be sure the stored report
     /// covers the death (another end is on record, a memory dump is left to
     /// attach, the capture window is missing from it, or the process died before
-    /// noting that it was stored). A duplicate is possible; a loss is not traded
-    /// for it. A report that was not stored is made by the next launch.
+    /// noting that it was stored). A report that was not stored is made by the
+    /// next launch. The one report holds what was captured up to the panic;
+    /// what is captured after it, during the unwind say, is not delivered.
     pub fn report_panics_from_hook(mut self, enabled: bool) -> Self {
         self.report_panics_from_hook = enabled;
         self

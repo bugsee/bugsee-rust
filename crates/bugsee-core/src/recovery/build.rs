@@ -112,8 +112,9 @@ pub fn build_report_with(
 /// already reported by the session that died of it, whose report is stored in the
 /// upload queue ([`crate::panic_info::PANIC_REPORTED_NAME`] names it).
 ///
-/// `true` only when the recovered report would say nothing the stored one does
-/// not: the snapshot is the very panic named, no memory dump would be attached,
+/// `true` only when the recovered report would describe nothing the stored one
+/// does not (its capture window runs further: what was captured after the panic
+/// goes with the skipped copy): the snapshot is the very panic named, no memory dump would be attached,
 /// and the death is that panic's (a fresh `SIGABRT` or no native fault at all,
 /// a session that did not keep running), and no evidence names another end.
 /// Every doubt answers `false`: a duplicate is better than a lost report.
