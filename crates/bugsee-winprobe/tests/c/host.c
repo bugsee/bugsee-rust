@@ -100,6 +100,38 @@ static LONG WINAPI report_fault(EXCEPTION_POINTERS *e) {
   return EXCEPTION_CONTINUE_SEARCH;
 }
 
+/* Wait until the one thread that starts in `module` has run and then stopped
+   running, which is its wait: its cycle count is not zero and stands still.
+   Nonzero if it got there. */
+static int parked(HMODULE module) {
+  THREADENTRY32 entry;
+  HANDLE thread = NULL;
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+  ULONG64 before = 0, now = 0;
+  int tries;
+  entry.dwSize = sizeof entry;
+  if (snap == INVALID_HANDLE_VALUE) return 0;
+  if (Thread32First(snap, &entry)) {
+    do {
+      if (entry.th32OwnerProcessID == GetCurrentProcessId() &&
+          starts_in(entry.th32ThreadID, module))
+        thread = OpenThread(THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
+    } while (!thread && Thread32Next(snap, &entry));
+  }
+  CloseHandle(snap);
+  for (tries = 0; thread && tries < 100; tries++) {
+    if (!QueryThreadCycleTime(thread, &now)) break;
+    if (now != 0 && now == before) {
+      CloseHandle(thread);
+      return 1;
+    }
+    before = now;
+    Sleep(100);
+  }
+  if (thread) CloseHandle(thread);
+  return 0;
+}
+
 static FARPROC need(HMODULE dll, const char *name) {
   FARPROC p = GetProcAddress(dll, name);
   if (!p) {
@@ -163,8 +195,11 @@ int wmain(int argc, wchar_t **argv) {
     ULONG_PTR cookie = 0;
     dll = load(path);
     if (!lock || !unlock || lock(0, NULL, &cookie) < 0) return 2;
+    printf("locked ");
     start(dll, dir);
+    printf("started ");
     ((VoidFn)need(dll, "wp_stop"))();
+    printf("stopped ");
     remember_image(dll);
     AddVectoredExceptionHandler(0, report_fault);
     FreeLibrary(dll);
@@ -205,7 +240,10 @@ int wmain(int argc, wchar_t **argv) {
     ((VoidFn)need(dll, "wp_stop"))();
     /* The SDK's thread has to have reached its wait inside the DLL: see
        "unstarted_free" for one that has not. */
-    Sleep(1000);
+    if (!parked(dll)) {
+      printf("the SDK's thread did not come to a wait\n");
+      return 2;
+    }
     remember_image(dll);
     AddVectoredExceptionHandler(0, report_fault);
     FreeLibrary(dll);
