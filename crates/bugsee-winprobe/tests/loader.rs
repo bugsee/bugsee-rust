@@ -122,7 +122,8 @@ impl Dll {
 }
 
 /// Times an early start. With `hold`, another thread holds the loader lock for
-/// `HOLD` meanwhile, as a slow `DllMain` would.
+/// `HOLD` meanwhile. That is the lock a `DllMain` runs under, not all of what a
+/// real one does: no load is in progress here.
 fn timed_early_start(data: &Path, hold: bool) {
     // Loaded before the lock is taken: loading needs it.
     let dll = Dll::load();

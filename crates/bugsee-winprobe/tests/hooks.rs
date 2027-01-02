@@ -27,7 +27,7 @@ fn an_early_start_covers_faults_of_any_thread() {
 }
 
 #[test]
-fn a_host_that_replaces_the_filter_takes_the_coverage_with_it() {
+fn a_host_that_replaces_the_filter_loses_the_access_violation() {
     let dir = Scratch::new("hooks-replaced");
     let host = build_host(&dir.0, Crt::Dynamic);
     let (outcome, marker) = host_case(&host, "replaced_filter");
