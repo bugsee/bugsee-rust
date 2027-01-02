@@ -717,6 +717,11 @@ mod imp {
         #[cfg(unix)]
         pub(super) static REINSTALL_TAP: core::sync::atomic::AtomicUsize =
             core::sync::atomic::AtomicUsize::new(0);
+        /// Overrides the pause that breaks a run of identical faults, in ms (0 = the
+        /// real one).
+        #[cfg(unix)]
+        pub(super) static REPEAT_GAP_MS: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
         /// Overrides how long the gate holds a second thread, in ms (0 = the real one).
         #[cfg(unix)]
         pub(super) static GATE_WAIT_MS: core::sync::atomic::AtomicU32 =
@@ -880,6 +885,14 @@ mod imp {
     #[doc(hidden)]
     pub fn tap_reinstalled_for_test(f: fn()) {
         test_seams::REINSTALL_TAP.store(f as usize, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The pause that breaks a run of identical faults, in milliseconds (0 puts the
+    /// real one back). Tests only.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn set_repeat_gap_for_test(ms: u32) {
+        test_seams::REPEAT_GAP_MS.store(ms, core::sync::atomic::Ordering::SeqCst);
     }
 
     /// How long the first-wins gate holds a second thread, in milliseconds (0 puts
@@ -4938,7 +4951,12 @@ mod imp {
             pc: AtomicUsize,
             addr: AtomicUsize,
             run: AtomicUsize,
+            /// When the handler last returned from a fault of this run, with our
+            /// handler the installed one (`LEFT` set, the monotonic milliseconds
+            /// in the low half); 0 when that is not known.
+            left: AtomicU64,
         }
+        const LEFT: u64 = 1 << 32;
         const NOOP_SLOTS: usize = 16;
         static NOOP: [NoopSlot; NOOP_SLOTS] = [const {
             NoopSlot {
@@ -4946,15 +4964,39 @@ mod imp {
                 pc: AtomicUsize::new(0),
                 addr: AtomicUsize::new(0),
                 run: AtomicUsize::new(0),
+                left: AtomicU64::new(0),
             }
         }; NOOP_SLOTS];
         /// Consecutive identical faults (same thread, PC and address) after which the
         /// process is ended: when the host demonstrably did nothing...
         const NOOP_LIMIT: usize = 3;
         /// ...and when it may have fixed a permission (a mapped page that stays
-        /// readable), which a write-barrier GC does at one PC across many pages —
-        /// but never at one address, dozens of times in a row.
+        /// readable), which a write-barrier GC does at one PC across many pages, and
+        /// at one address again and again, but with its program running between
+        /// (see `REPEAT_GAP_MS`).
         const RETRY_LIMIT: usize = 16;
+        /// A run is broken by a pause: an identical fault that enters the handler
+        /// more than this long after the handler last returned from one starts the
+        /// count again. A host that repairs such a fault and meets it again later
+        /// (a write barrier that protects the page in every cycle) is then not
+        /// taken for a loop. The retry of a loop follows the return within
+        /// microseconds, however long its host took: the time in the handler is not
+        /// part of the gap. On Linux and Android the clock does not count a
+        /// suspend; on Apple it does, and one then restarts the count once.
+        const REPEAT_GAP_MS: u32 = 1000;
+        fn repeat_gap_ms() -> u32 {
+            match test_seams::REPEAT_GAP_MS.load(Ordering::Relaxed) {
+                0 => REPEAT_GAP_MS,
+                ms => ms,
+            }
+        }
+
+        /// Was there a pause between the return recorded in `left` and this entry?
+        /// Not known (no record, no clock) is no pause, so that a loop is ended even
+        /// then.
+        fn run_is_broken(left: u64, entered: Option<u32>, gap: u32) -> bool {
+            left != 0 && entered.is_some_and(|now| now.wrapping_sub(left as u32) > gap)
+        }
 
         /// A fault on a readable page that its host returned from with the default
         /// action put back (see `HostOutcome::RetryGivenUp`), per thread: the same
@@ -4983,7 +5025,8 @@ mod imp {
         /// at the very start of the next). A repeat that is later than this (a
         /// debugger stopping on each fault, a machine that does not schedule the
         /// thread) is not recognised, and the run of identical faults is bounded
-        /// by `RETRY_LIMIT` instead.
+        /// by `RETRY_LIMIT` instead (unless it is later than `REPEAT_GAP_MS` too,
+        /// which starts that run again).
         const GIVEN_UP_WINDOW_MS: u32 = 100;
         fn given_up_window_ms() -> u32 {
             match test_seams::GIVEN_UP_WINDOW_MS.load(Ordering::Relaxed) {
@@ -5940,9 +5983,17 @@ mod imp {
 
         /// Record whether the host did nothing about this fault; `true` once the same
         /// fault on this thread has come back `NOOP_LIMIT` times with the host doing
-        /// nothing. (Two threads whose ids collide in the table only restart each
-        /// other's count, which delays the end of a loop, never causes one.)
-        fn is_noop_loop(tid: i32, pc: usize, addr: usize, outcome: HostOutcome) -> bool {
+        /// nothing (`RETRY_LIMIT` times where it may have repaired a permission),
+        /// without a pause between them (see `REPEAT_GAP_MS`). (Two threads whose
+        /// ids collide in the table only restart each other's count, which delays
+        /// the end of a loop, never causes one.)
+        fn is_noop_loop(
+            tid: i32,
+            pc: usize,
+            addr: usize,
+            outcome: HostOutcome,
+            entered: Option<u32>,
+        ) -> bool {
             let limit = match outcome {
                 HostOutcome::DidNothing => NOOP_LIMIT,
                 HostOutcome::Retry | HostOutcome::RetryOneShot | HostOutcome::RetryGivenUp => {
@@ -5962,6 +6013,7 @@ mod imp {
                 && slot.pc.load(Ordering::Acquire) == pc
                 && slot.addr.load(Ordering::Acquire) == addr
                 && slot.run.load(Ordering::Acquire) > 0
+                && !run_is_broken(slot.left.load(Ordering::Acquire), entered, repeat_gap_ms())
             {
                 slot.run.fetch_add(1, Ordering::AcqRel) + 1 >= limit
             } else {
@@ -5969,8 +6021,35 @@ mod imp {
                 slot.pc.store(pc, Ordering::Release);
                 slot.addr.store(addr, Ordering::Release);
                 slot.run.store(1, Ordering::Release);
+                slot.left.store(0, Ordering::Release);
                 false
             }
+        }
+
+        /// The handler is about to return: date this thread's run, so that the next
+        /// entry can tell how long the process ran in between. Only while our handler
+        /// is the installed one, as far as `sigaction` says. With another above it
+        /// (installed after the SDK, and passing faults down to us) that time holds
+        /// that handler's work too, which may take any length of time in a real loop:
+        /// no date, and the count has no age. (A runtime that interposes `sigaction`
+        /// can be above us and not be seen.)
+        #[inline(never)]
+        fn noop_left(tid: i32, sig: libc::c_int) {
+            let slot = &NOOP[(tid as usize) % NOOP_SLOTS];
+            if slot.tid.load(Ordering::Acquire) != tid {
+                return;
+            }
+            // SAFETY: sigaction with a zeroed struct, query only.
+            let ours = unsafe {
+                let mut cur: libc::sigaction = core::mem::zeroed();
+                libc::sigaction(sig, core::ptr::null(), &mut cur) == 0
+                    && cur.sa_sigaction == handler as *const () as usize
+            };
+            let left = match writer::monotonic_ms() {
+                Some(now) if ours => LEFT | u64::from(now),
+                _ => 0,
+            };
+            slot.left.store(left, Ordering::Release);
         }
 
         /// The marker state machine and the in-process writer that drives it.
@@ -7329,6 +7408,9 @@ mod imp {
                 }
                 return;
             }
+            // When this fault arrived, before anything that can take time (see
+            // `REPEAT_GAP_MS`).
+            let entered = writer::monotonic_ms();
             // The retry of a fault whose host gave it up a moment ago: the host has
             // said no to this one and is not asked again (see `RetryGivenUp`). Asked
             // before anything can take time (the gate below may hold this thread for
@@ -7440,8 +7522,14 @@ mod imp {
             } else {
                 outcome
             };
-            let did_nothing =
-                repeat || is_noop_loop(tid, regs.pc, unsafe { fault_address(info, sig) }, outcome);
+            let did_nothing = repeat
+                || is_noop_loop(
+                    tid,
+                    regs.pc,
+                    unsafe { fault_address(info, sig) },
+                    outcome,
+                    entered,
+                );
             // Judge THIS fault by what its own host did. The disposition is shared
             // by every thread: another thread's host (or `die_of`) may have put the
             // default back while this one's host was fixing its page.
@@ -7559,6 +7647,30 @@ mod imp {
             // pins the one set this fault entered (a bounded, documented limit; the
             // design note allows at most one retained endpoint per such fault).
             sinks.leave();
+            // Dated last: the time this handler took is not part of the pause.
+            noop_left(tid, sig);
+        }
+
+        #[cfg(test)]
+        mod run_tests {
+            use super::*;
+
+            #[test]
+            fn what_breaks_a_run_of_identical_faults() {
+                let left = LEFT | 5000;
+                assert!(!run_is_broken(left, Some(5000), 1000));
+                assert!(!run_is_broken(left, Some(6000), 1000), "at the edge");
+                assert!(run_is_broken(left, Some(6001), 1000));
+                // Across the wrap of the millisecond clock.
+                let left = LEFT | u64::from(u32::MAX - 100);
+                assert!(!run_is_broken(left, Some(100), 1000));
+                assert!(run_is_broken(left, Some(2000), 1000));
+                // A time of zero is a time.
+                assert!(run_is_broken(LEFT, Some(1001), 1000));
+                // Not known: the run goes on, and a loop is still ended.
+                assert!(!run_is_broken(0, Some(u32::MAX), 1000), "no record");
+                assert!(!run_is_broken(LEFT | 5000, None, 1000), "no clock");
+            }
         }
 
         #[cfg(test)]

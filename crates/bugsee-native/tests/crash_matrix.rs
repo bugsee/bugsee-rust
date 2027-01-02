@@ -112,6 +112,17 @@ fn run_as_child_if_requested() {
     {
         install_fixing_host(kind != "ro_write_barrier");
     }
+    // A write barrier: the host fixes the page each time and keeps its handler.
+    if kind == "barrier_paced" {
+        install_fixing_host(false);
+    }
+    // A host that takes longer than the pause that breaks a run, and does nothing.
+    if kind == "loop_slow_host" {
+        install_idle_host(600);
+    }
+    if kind == "loop_ro" || kind == "loop_slow_handler_above" {
+        install_idle_host(0);
+    }
     match kind.as_str() {
         // A one-shot host that fixes the page, and one that gives the fault up.
         "ro_one_shot_fixes" | "ro_one_shot_second_fault" | "ro_one_shot_after_restart" => {
@@ -185,6 +196,18 @@ fn run_as_child_if_requested() {
             extern "C" fn swallow(_: libc::c_int) {}
             // SAFETY: a plain handler that does nothing, installed before the SDK's.
             unsafe { libc::signal(libc::SIGABRT, swallow as *const () as usize) };
+        }
+        if kind == "barrier_paced" {
+            bugsee_native::set_repeat_gap_for_test(50);
+        }
+        // (Wide, so that a loaded machine does not make a pause of its own between
+        // the return and the retry.)
+        if kind == "loop_slow_host" || kind == "loop_slow_handler_above" {
+            bugsee_native::set_repeat_gap_for_test(500);
+        }
+        // A run that never ends stops the child with a status of its own.
+        if kind.starts_with("loop_") {
+            counting_begin_sink();
         }
         if kind == "ro_slow_host_called_once" {
             bugsee_native::set_given_up_window_for_test(200);
@@ -268,6 +291,9 @@ fn run_as_child_if_requested() {
     .expect("install handler");
     if let Some(f) = crash_fn(&kind) {
         println!("CRASH_FN={f:#x}");
+    }
+    if kind == "loop_slow_handler_above" {
+        install_slow_handler_above(600);
     }
     match kind.as_str() {
         "segv" => fault_null(),
@@ -660,6 +686,26 @@ fn run_as_child_if_requested() {
             }
             report_after_survived();
         }
+        // A write barrier that protects the page again and again: the same
+        // instruction writes the same address, with a pause between that is longer
+        // than the one that breaks a run, far more often than the bound of a run.
+        "barrier_paced" => {
+            // SAFETY: a mapped page the host makes writable, then protects again.
+            unsafe {
+                let size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+                let p = read_only_page();
+                for _ in 0..40 {
+                    write_the_page(p);
+                    libc::mprotect(p.cast(), size, libc::PROT_READ);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+            report_after_survived();
+        }
+        // Real loops: the host does nothing and keeps the handler, so the same
+        // instruction faults again as soon as the handler returns.
+        "loop_ro" | "loop_slow_host" => fault_read_only(),
+        "loop_slow_handler_above" => fault_null(),
         // A host that fixes the page and also leaves the default action in place.
         "ro_fixed_leaves_default" => {
             // SAFETY: a mapped page the host makes writable.
@@ -1570,6 +1616,67 @@ fn install_counting_giving_up_host(slow_ms: u32, raise_again: bool) {
             libc::sigaction(sig, &sa, std::ptr::null_mut());
         }
     }
+}
+
+/// A host (installed before the SDK's) that does nothing about a fault and keeps
+/// its place, after `slow_ms` milliseconds.
+fn install_idle_host(slow_ms: u32) {
+    static SLOW_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    SLOW_MS.store(slow_ms, std::sync::atomic::Ordering::Release);
+    extern "C" fn host(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        sleep_ms(SLOW_MS.load(std::sync::atomic::Ordering::Acquire));
+    }
+    for sig in [libc::SIGSEGV, libc::SIGBUS] {
+        // SAFETY: installing a handler with a zeroed, then filled-in, sigaction.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = host as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+/// A handler installed AFTER the SDK's, which takes `slow_ms` milliseconds (a
+/// logger) and then passes the fault down to it.
+fn install_slow_handler_above(slow_ms: u32) {
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    static SLOW_MS: AtomicU32 = AtomicU32::new(0);
+    static BELOW: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    SLOW_MS.store(slow_ms, Ordering::Release);
+    extern "C" fn above(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
+        // SAFETY: the handler below is the SDK's, of this kind.
+        unsafe {
+            sleep_ms(SLOW_MS.load(Ordering::Acquire));
+            let below = BELOW[usize::from(sig == libc::SIGBUS)].load(Ordering::Acquire);
+            let f: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+                std::mem::transmute(below);
+            f(sig, info, uc);
+        }
+    }
+    for sig in [libc::SIGSEGV, libc::SIGBUS] {
+        // SAFETY: installing a handler with a zeroed, then filled-in, sigaction.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = above as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut sa.sa_mask);
+            let mut old: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(sig, &sa, &mut old), 0);
+            BELOW[usize::from(sig == libc::SIGBUS)].store(old.sa_sigaction, Ordering::Release);
+        }
+    }
+}
+
+/// `nanosleep`, which a signal handler may call.
+fn sleep_ms(ms: u32) {
+    let ts = libc::timespec {
+        tv_sec: (ms / 1000) as _,
+        tv_nsec: ((ms % 1000) * 1_000_000) as _,
+    };
+    // SAFETY: a valid timespec.
+    unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
 }
 
 /// After faults the process lived through: say what the marker holds, then die of
@@ -3109,6 +3216,43 @@ mod read_only_write {
             "{:?}",
             c.marker
         );
+    }
+
+    /// A write barrier whose page is protected again with a pause between is no
+    /// loop, however often the same instruction writes the same address.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn identical_faults_with_pauses_between_them_are_not_a_loop() {
+        let c = crash("barrier_paced");
+        assert!(c.stdout.contains("SURVIVED_WRITES"), "{:?}", c.stdout);
+        assert!(c.stdout.contains("MARKER_BYTES=0"), "{:?}", c.stdout);
+        assert_eq!(c.status.signal(), Some(libc::SIGILL), "{:?}", c.status);
+    }
+
+    /// The same fault coming straight back, which nothing repairs, still ends the
+    /// process with a report: also when the host takes longer than the pause that
+    /// breaks a run (the time in the handler is no pause), and when a slow handler
+    /// installed after the SDK passes it down (then the time between two entries
+    /// is not the process's own, and the count has no age).
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn an_endless_loop_is_still_ended_with_a_report() {
+        for kind in ["loop_ro", "loop_slow_host", "loop_slow_handler_above"] {
+            let c = crash(kind);
+            assert_ne!(c.status.code(), Some(42), "{kind} looped: {:?}", c.status);
+            assert!(
+                death_signals().contains(&c.status.signal().unwrap_or(0)),
+                "{kind}: {:?}",
+                c.status
+            );
+            assert_eq!(
+                recorded_signal(&c.marker),
+                Some(libc::SIGSEGV),
+                "{kind}: {:?}",
+                c.marker
+            );
+            assert!(frames(&c.marker).len() > 1, "{kind}: {:?}", c.marker);
+        }
     }
 
     /// A host that puts the default back and raises the signal again: it is asked
