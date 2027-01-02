@@ -28,5 +28,6 @@ x86_64 with MSVC and Rust 1.97.1. Nothing here changes the SDK.
 ## Not tried
 
 An early start inside a `DllMain`, a PHP host (the C host stands in for its load
-and free rounds), a host on `msvcrt.dll` or built with MinGW, ARM64, the clock and thread-id reads of the
+and free rounds), a host on `msvcrt.dll` or built with MinGW, ARM64, the crash-time write on anything but a
+local NTFS directory or over a file another process holds open, the clock and thread-id reads of the
 crash-time write, the watchdog actually ending a handler that hangs.

@@ -6,6 +6,7 @@
 mod common;
 
 use common::*;
+use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
@@ -75,9 +76,56 @@ unsafe extern "system" {
     fn LdrUnlockLoaderLock(flags: u32, cookie: usize) -> i32;
 }
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
+}
+
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+/// The exports of the probe DLL, loaded as a host loads it (not the copy of the
+/// code linked into this executable).
+struct Dll {
+    start_early: unsafe extern "C" fn(*const u16) -> i32,
+    pin: extern "C" fn() -> i32,
+    stop: extern "C" fn(),
+}
+
+impl Dll {
+    fn load() -> Dll {
+        let path = wide(&probe_dll());
+        // SAFETY: a NUL-terminated path, NUL-terminated names, and the types the
+        // exports are declared with.
+        unsafe {
+            let module = LoadLibraryW(path.as_ptr());
+            assert!(!module.is_null(), "LoadLibrary");
+            let export = |name: &std::ffi::CStr| {
+                let address = GetProcAddress(module, name.as_ptr().cast());
+                assert!(!address.is_null(), "no export {name:?}");
+                address
+            };
+            Dll {
+                start_early: std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "C" fn(*const u16) -> i32,
+                >(export(c"wp_start_early")),
+                pin: std::mem::transmute::<*const c_void, extern "C" fn() -> i32>(export(
+                    c"wp_pin",
+                )),
+                stop: std::mem::transmute::<*const c_void, extern "C" fn()>(export(c"wp_stop")),
+            }
+        }
+    }
+}
+
 /// Times an early start. With `hold`, another thread holds the loader lock for
 /// `HOLD` meanwhile, as a slow `DllMain` would.
 fn timed_early_start(data: &Path, hold: bool) {
+    // Loaded before the lock is taken: loading needs it.
+    let dll = Dll::load();
     let (held, is_held) = std::sync::mpsc::channel();
     let holder = hold.then(|| {
         std::thread::spawn(move || {
@@ -96,27 +144,26 @@ fn timed_early_start(data: &Path, hold: bool) {
     if hold {
         is_held.recv().unwrap();
     }
-    let wide: Vec<u16> = data.as_os_str().encode_wide().chain(Some(0)).collect();
+    let data = wide(data);
     let started = Instant::now();
     // SAFETY: NUL-terminated.
-    let ok = unsafe { bugsee_winprobe::wp_start_early(wide.as_ptr()) };
+    let ok = unsafe { (dll.start_early)(data.as_ptr()) };
     let done = Instant::now();
     println!("early_start_ms={}", (done - started).as_millis());
     assert_eq!(ok, 1);
     if let Some(holder) = holder {
         // Pinning goes through the loader: does it wait?
-        assert_ne!(bugsee_winprobe::wp_pin(), 0);
+        assert_ne!((dll.pin)(), 0);
         let pinned = Instant::now();
         // The control that the lock is really held: a new thread cannot start
         // under it.
-        std::thread::spawn(|| {}).join().unwrap();
-        let started_a_thread = Instant::now();
+        let started_a_thread = std::thread::spawn(Instant::now).join().unwrap();
         let released = holder.join().unwrap();
         println!("early_start_waited={}", done >= released);
         println!("pin_waited={}", pinned >= released);
         println!("new_thread_waited={}", started_a_thread >= released);
     }
-    bugsee_winprobe::wp_stop();
+    (dll.stop)();
 }
 
 #[test]

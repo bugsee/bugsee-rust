@@ -342,7 +342,7 @@ fn trace(dir: &Path, variant: &str) -> Vec<&'static str> {
                         }
                     }
                     // A breakpoint: one of ours, or the loader's first one.
-                    0x8000_0003 if original.contains_key(&address) => {
+                    0x8000_0003 | 0x4000_001F if original.contains_key(&address) => {
                         if traced == Some(event.thread) {
                             let entry = entries.iter().find(|e| e.0 == address).unwrap();
                             seen.push(entry.1);
@@ -351,9 +351,11 @@ fn trace(dir: &Path, variant: &str) -> Vec<&'static str> {
                         step(event.thread, address);
                         stepping.insert(event.thread, address);
                     }
-                    0x8000_0003 if first_breakpoint => first_breakpoint = false,
+                    // The second spelling is what a 64-bit debugger sees of a 32-bit
+                    // child; accepted in case.
+                    0x8000_0003 | 0x4000_001F if first_breakpoint => first_breakpoint = false,
                     // The single step over a breakpoint's instruction is done.
-                    0x8000_0004 => match stepping.remove(&event.thread) {
+                    0x8000_0004 | 0x4000_001E => match stepping.remove(&event.thread) {
                         Some(at) if traced.is_some() => process.set_byte(at, 0xCC),
                         Some(_) => {}
                         None => status = NOT_HANDLED,

@@ -133,12 +133,28 @@ pub fn run(command: Command) -> Outcome {
     run_within(command, LIMIT)
 }
 
-/// The probe DLL cargo built next to this test binary.
+/// The probe DLL cargo built along with this test binary. Where it is depends on
+/// the cargo version's layout of the target directory: beside the binary, in the
+/// profile directory, or in the library's own `build/bugsee-winprobe/*/out`.
+/// The newest of those found is the one just built.
 pub fn probe_dll() -> PathBuf {
+    const NAME: &str = "bugsee_winprobe.dll";
     let exe = std::env::current_exe().expect("current exe");
-    let dll = exe.with_file_name("bugsee_winprobe.dll");
-    assert!(dll.is_file(), "no probe DLL at {}", dll.display());
-    dll
+    let mut found = Vec::new();
+    for dir in exe.ancestors().skip(1).take(5) {
+        found.push(dir.join(NAME));
+        // `dir` is the directory of the crate's build units.
+        if dir.file_name().is_some_and(|n| n == "bugsee-winprobe") {
+            let units = std::fs::read_dir(dir).expect("build units");
+            found.extend(units.flatten().map(|u| u.path().join("out").join(NAME)));
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
+        .max()
+        .map(|(_, path)| path)
+        .unwrap_or_else(|| panic!("no {NAME} near {}", exe.display()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
