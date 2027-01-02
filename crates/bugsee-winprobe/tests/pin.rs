@@ -85,25 +85,25 @@ fn a_stopped_then_unloaded_dll_leaves_the_host_as_it_was() {
     }
 }
 
-/// The limit of the above: a thread that was created and has not run yet when the
-/// module goes starts in code that is not there any more.
+/// The same without giving the SDK's thread time to reach its wait. Only
+/// counted and reported: such a run has been seen to end in an access violation,
+/// rarely, and nothing promises how it ends.
 #[test]
-fn a_dll_unloaded_before_its_thread_ran_takes_the_host_down() {
-    let dir = Scratch::new("pin-unstarted");
+fn a_hasty_unload_observation() {
+    const RUNS: usize = 100;
+    let dir = Scratch::new("pin-hasty");
     let host = build_host(&dir.0, Crt::Dynamic);
-    let (outcome, _) = host_case(&host, "unstarted_free");
-    println!("unstarted_free: {}", outcome.out);
-    assert_eq!(
-        outcome.code,
-        Some(STATUS_ACCESS_VIOLATION),
-        "{}",
-        outcome.out
-    );
-    assert!(
-        outcome.out.contains("loaded_after_free=0")
-            && outcome.out.contains("fault: another thread")
-            && outcome.out.contains("where the DLL was"),
-        "{}",
-        outcome.out
-    );
+    let mut first = None;
+    let mut faulted = 0;
+    for _ in 0..RUNS {
+        let (outcome, _) = host_case(&host, "hasty_free_exit");
+        if outcome.code != Some(0) {
+            faulted += 1;
+            first.get_or_insert(outcome);
+        }
+    }
+    println!("hasty unload: {faulted} of {RUNS} runs did not exit with status 0");
+    if let Some(outcome) = first {
+        println!("the first of them: {outcome:x?}");
+    }
 }

@@ -3,7 +3,9 @@
 What the C interface expects of Windows, tried in this tree before the code that
 relies on it is written. The probes are the tests of this crate; they print what
 they saw (`cargo test -p bugsee-winprobe -- --nocapture`). Run on Windows 11
-x86_64 with MSVC and Rust 1.97.1. Nothing here changes the SDK.
+x86_64 with MSVC (Rust 1.97.1 and 1.101.0), and in CI also as a 32-bit (x86)
+build, where every row but the interpreter's held too (no 32-bit Python there).
+Nothing here changes the SDK.
 
 | Question | Result | What was seen |
 |---|---|---|
@@ -20,14 +22,18 @@ x86_64 with MSVC and Rust 1.97.1. Nothing here changes the SDK.
 - A DLL that is unloaded while armed and not pinned takes the crash capture with
   it: the next fault ends the process unrecorded. An early start on its own does
   not pin the module today.
-- A stop followed by `FreeLibrary` leaves the parked thread without code. It does
-  not wake, and in a host that had installed no handler over the SDK's the process
-  exits or faults as it would without the SDK. A host that had chained to the
-  SDK's handlers would be left calling code that is gone; that was not tried.
+- A stop does not end the SDK's thread: it stays parked inside the DLL. Once it
+  is parked, a stop followed by `FreeLibrary` was harmless: the host, which had
+  installed no handler over the SDK's, then exited or faulted as it would
+  without the SDK. Unloading at once is not safe to promise: one 32-bit run
+  ended in an access violation after the unload, and none of 200 further ones
+  did. The likely cause, a thread that had not yet run its way to the wait, is
+  not proven. A host that had chained to the SDK's handlers would be left
+  calling code that is gone; that was not tried.
 
 ## Not tried
 
-An early start inside a `DllMain`, a PHP host (the C host stands in for its load
+A 32-bit interpreter host, an early start inside a `DllMain`, a PHP host (the C host stands in for its load
 and free rounds), a host on `msvcrt.dll` or built with MinGW, ARM64, the crash-time write on anything but a
 local NTFS directory or over a file another process holds open, the clock and thread-id reads of the
 crash-time write, the watchdog actually ending a handler that hangs.

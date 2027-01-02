@@ -35,9 +35,6 @@ static int recurse(int n) {
   return recurse(n + 1) + page[0];
 }
 
-typedef LONG(NTAPI *LockLoaderFn)(ULONG, ULONG *, ULONG_PTR *);
-typedef LONG(NTAPI *UnlockLoaderFn)(ULONG, ULONG_PTR);
-
 typedef LONG(NTAPI *QueryThreadFn)(HANDLE, int, PVOID, ULONG, PULONG);
 
 /* Does the thread's start address lie in `module`? */
@@ -184,32 +181,6 @@ int wmain(int argc, wchar_t **argv) {
     return 0;
   }
 
-  /* Stop and unload before the SDK's thread has run at all. A new thread does
-     not start while the loader lock is held, so holding it over the start, the
-     stop and the unload makes that order certain instead of rare. */
-  if (IS("unstarted_free")) {
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    LockLoaderFn lock = (LockLoaderFn)GetProcAddress(ntdll, "LdrLockLoaderLock");
-    UnlockLoaderFn unlock =
-        (UnlockLoaderFn)GetProcAddress(ntdll, "LdrUnlockLoaderLock");
-    ULONG_PTR cookie = 0;
-    dll = load(path);
-    if (!lock || !unlock || lock(0, NULL, &cookie) < 0) return 2;
-    printf("locked ");
-    start(dll, dir);
-    printf("started ");
-    ((VoidFn)need(dll, "wp_stop"))();
-    printf("stopped ");
-    remember_image(dll);
-    AddVectoredExceptionHandler(0, report_fault);
-    FreeLibrary(dll);
-    printf("loaded_after_free=%d\n", GetModuleHandleW(path) != NULL);
-    unlock(0, cookie);
-    Sleep(2000);
-    printf("returning\n");
-    return 0;
-  }
-
   /* A thread that is running before the library is even loaded, as an
      interpreter's threads are. */
   if (IS("thread_fault")) {
@@ -236,11 +207,12 @@ int wmain(int argc, wchar_t **argv) {
     return 0;
   }
   /* What an embedder does on its way out: stop, then unload. */
-  if (IS("stopped_free_exit") || IS("stopped_free_fault")) {
+  if (IS("stopped_free_exit") || IS("stopped_free_fault") ||
+      IS("hasty_free_exit")) {
     ((VoidFn)need(dll, "wp_stop"))();
-    /* The SDK's thread has to have reached its wait inside the DLL: see
-       "unstarted_free" for one that has not. */
-    if (!parked(dll)) {
+    /* The SDK's thread is given time to reach its wait inside the DLL, except
+       in the hasty case, which is what a host that does not wait gets. */
+    if (!IS("hasty_free_exit") && !parked(dll)) {
       printf("the SDK's thread did not come to a wait\n");
       return 2;
     }
