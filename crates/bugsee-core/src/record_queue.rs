@@ -536,6 +536,45 @@ impl RecordQueue {
         state & !TAKEN == head + 1
     }
 
+    /// A queue to use in this one's place, when this one is closed and still
+    /// holds claims: a producer that never finished its record (its thread was
+    /// killed, or left it from a signal handler) or a consumer stuck in a host
+    /// callback. Neither can be taken over, so the next recorder gets a queue of
+    /// its own, carrying the counts. The old one must stay allocated: both may
+    /// still come back to it.
+    #[doc(hidden)]
+    pub fn successor(&self) -> Option<RecordQueue> {
+        if self.is_open() || self.head.0.load(Ordering::SeqCst) == self.claimed() {
+            return None;
+        }
+        let next = RecordQueue::with_slots(self.states.len());
+        let stats = self.stats();
+        next.dropped_full
+            .store(stats.dropped_full, Ordering::Relaxed);
+        next.dropped_too_large
+            .store(stats.dropped_too_large, Ordering::Relaxed);
+        next.malformed.store(stats.malformed, Ordering::Relaxed);
+        Some(next)
+    }
+
+    /// Unpark the consumer whether or not it says it sleeps. For what is not
+    /// sent often and must not wait: a producer stopped between taking the
+    /// announcement and unparking would otherwise delay it.
+    pub(crate) fn unpark(&self) {
+        let waker = self.waker.load(Ordering::Acquire);
+        // SAFETY: a waker, once set, is never freed.
+        if let Some(thread) = unsafe { waker.as_ref() } {
+            thread.unpark();
+        }
+    }
+
+    /// Claim the blocks of an empty record and never publish it, as a thread
+    /// killed in the middle of recording does.
+    #[cfg(test)]
+    pub(crate) fn abandon_claim(&self) {
+        let _ = self.claim(1);
+    }
+
     /// The position after the last claim.
     fn claimed(&self) -> u64 {
         self.tail.0.load(Ordering::SeqCst) & !CLOSED
@@ -722,7 +761,7 @@ impl RecordQueue {
             KIND_TRACE => {
                 let bytes = b.unwrap_or_default();
                 let value = if record.flags & FLAG_JSON != 0 {
-                    serde_json::from_slice(bytes).unwrap_or_else(|_| {
+                    parse_json(bytes).unwrap_or_else(|| {
                         self.malformed();
                         Value::from(text(bytes))
                     })
@@ -756,20 +795,18 @@ impl RecordQueue {
                     }
                 }
             }
-            KIND_TRANSACTION => {
-                match serde_json::from_slice::<Transaction>(a.unwrap_or_default()) {
-                    Ok(mut transaction) => {
-                        if !clock.holds(transaction.timestamp) {
-                            transaction.timestamp = timestamp;
-                        }
-                        CaptureEntry::Performance(Box::new(transaction))
+            KIND_TRANSACTION => match parse_json::<Transaction>(a.unwrap_or_default()) {
+                Some(mut transaction) => {
+                    if !clock.holds(transaction.timestamp) {
+                        transaction.timestamp = timestamp;
                     }
-                    Err(_) => {
-                        self.malformed();
-                        return None;
-                    }
+                    CaptureEntry::Performance(Box::new(transaction))
                 }
-            }
+                None => {
+                    self.malformed();
+                    return None;
+                }
+            },
             _ => return None,
         };
         Some((entry, record.flags & FLAG_FILTER != 0))
@@ -778,14 +815,54 @@ impl RecordQueue {
     /// `bytes` as a JSON object; `None` (counted) when it is something else.
     fn object(&self, bytes: Option<&[u8]>) -> Option<Map<String, Value>> {
         let bytes = bytes.filter(|b| !b.is_empty())?;
-        match serde_json::from_slice(bytes) {
-            Ok(Value::Object(map)) => Some(map),
+        match parse_json(bytes) {
+            Some(Value::Object(map)) => Some(map),
             _ => {
                 self.malformed();
                 None
             }
         }
     }
+}
+
+/// `bytes` as JSON. What a host makes of a string cut in the middle of a
+/// character, or of bytes in another encoding, is repaired rather than costing
+/// the whole value.
+fn parse_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    serde_json::from_slice(bytes)
+        .ok()
+        .or_else(|| serde_json::from_str(&repaired(bytes)).ok())
+}
+
+/// `bytes` as UTF-8, with `\u` escapes of unpaired surrogates replaced.
+fn repaired(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let code = |at: usize| {
+        let hex = text.get(at..at + 6)?.strip_prefix("\\u")?;
+        u16::from_str_radix(hex, 16).ok()
+    };
+    let mut out = String::with_capacity(text.len());
+    let (mut copied, mut at) = (0, 0);
+    while let Some(found) = text[at..].find('\\') {
+        at += found;
+        match code(at) {
+            Some(0xD800..=0xDBFF) if matches!(code(at + 6), Some(0xDC00..=0xDFFF)) => at += 12,
+            Some(0xD800..=0xDFFF) => {
+                out.push_str(&text[copied..at]);
+                out.push_str("\\ufffd");
+                at += 6;
+                copied = at;
+            }
+            // Any other escape: its two characters, so that an escaped
+            // backslash does not start another.
+            _ => {
+                at += 1;
+                at += text[at..].chars().next().map_or(0, char::len_utf8);
+            }
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 fn blocks_for(payload: usize) -> usize {
@@ -882,7 +959,7 @@ fn network(
     timestamp: i64,
     clock: Clock,
 ) -> Option<NetworkEntry> {
-    let Ok(Value::Object(mut event)) = serde_json::from_slice(event) else {
+    let Some(Value::Object(mut event)) = parse_json(event) else {
         return None;
     };
     let mut take = |key: &str| event.remove(key).filter(|v| !v.is_null());

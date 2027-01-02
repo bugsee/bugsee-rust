@@ -460,6 +460,13 @@ fn patience_takes_a_record_published_after_the_close() {
 
 /// Many producers and one consumer: every accepted record arrives exactly once,
 /// whole, and each producer's in the order it made them.
+/// A payload of its own length and letter, so that mixed bytes show.
+fn filler(t: usize, i: usize) -> String {
+    char::from(b'a' + ((t * 7 + i) % 26) as u8)
+        .to_string()
+        .repeat((i * 13 + t) % 300)
+}
+
 #[test]
 fn contention_from_many_threads_loses_and_tears_nothing() {
     const THREADS: usize = 8;
@@ -472,7 +479,7 @@ fn contention_from_many_threads_loses_and_tears_nothing() {
             spawn(move || {
                 let mut queued = 0u64;
                 for i in 0..EACH {
-                    let text = format!("{t}:{i}:{}", "y".repeat((i * 13 + t) % 300));
+                    let text = format!("{t}:{i}:{}", filler(t, i));
                     match queue.record(&log(text.as_bytes())) {
                         RecordOutcome::Queued => queued += 1,
                         RecordOutcome::Full => std::thread::yield_now(),
@@ -501,8 +508,59 @@ fn contention_from_many_threads_loses_and_tears_nothing() {
         let mut parts = message.splitn(3, ':');
         let t: usize = parts.next().unwrap().parse().unwrap();
         let i: usize = parts.next().unwrap().parse().unwrap();
-        assert_eq!(parts.next().unwrap().len(), (i * 13 + t) % 300, "torn");
+        assert_eq!(parts.next().unwrap(), filler(t, i), "torn");
         assert!(last[t].is_none_or(|l| l < i), "out of order");
         last[t] = Some(i);
     }
+}
+
+#[test]
+fn a_queue_left_holding_a_claim_is_succeeded_and_a_drained_one_is_not() {
+    let (queue, owner) = open(16);
+    queue.record(&log(b"kept"));
+    queue.abandon_claim();
+    assert!(queue.successor().is_none(), "still open");
+    for _ in 0..40 {
+        queue.record(&log(b"more"));
+    }
+    let full = queue.stats().dropped_full;
+    assert!(full > 0);
+    queue.close(owner);
+    drain(&queue, owner, Some(Duration::ZERO));
+    let next = queue.successor().expect("the claim is never published");
+    assert_eq!(next.stats().dropped_full, full);
+    let owner = next.attach();
+    assert_eq!(next.record(&log(b"after")), RecordOutcome::Queued);
+    assert_eq!(messages(&drain(&next, owner, None)), ["after"]);
+    next.close(owner);
+    assert!(next.successor().is_none(), "nothing is left in it");
+}
+
+#[test]
+fn peeking_leaves_out_what_is_released_during_it() {
+    let (queue, owner) = open(16);
+    for message in [b"one", b"two"] {
+        queue.record(&log(message));
+    }
+    let mut seen = 0;
+    queue.peek(owner, |_| {
+        seen += 1;
+        drain(&queue, owner, None);
+    });
+    assert_eq!(seen, 1);
+}
+
+#[test]
+fn json_a_host_cut_or_encoded_badly_is_repaired() {
+    let (queue, entries) = one(RecordData::Event {
+        name: b"e",
+        params: Some(b"{\"cut\":\"a\\ud83d\",\"low\":\"\\udc00b\",\"pair\":\"\\ud83d\\ude00\",\"plain\":\"\\\\ud83d\",\"latin\":\"caf\xe9\"}"),
+    });
+    let params = json(&entries[0])["params"].clone();
+    assert_eq!(params["cut"], "a\u{fffd}");
+    assert_eq!(params["low"], "\u{fffd}b");
+    assert_eq!(params["pair"], "\u{1f600}");
+    assert_eq!(params["plain"], "\\ud83d");
+    assert_eq!(params["latin"], "caf\u{fffd}");
+    assert_eq!(queue.stats().malformed, 0);
 }

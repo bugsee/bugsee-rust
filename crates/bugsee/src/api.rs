@@ -77,19 +77,21 @@ fn record_queue() -> Option<&'static Arc<RecordQueue>> {
     unsafe { RECORD_QUEUE.load(Ordering::Acquire).as_ref() }
 }
 
-/// The queue, made now if there is none.
+/// The queue for a new recorder: the one there is, made now if there is none,
+/// or another in its place when it cannot be used again.
 fn make_record_queue() -> Arc<RecordQueue> {
-    if let Some(queue) = record_queue() {
-        return Arc::clone(queue);
-    }
-    let made = Box::into_raw(Box::new(Arc::new(RecordQueue::new())));
+    let old = RECORD_QUEUE.load(Ordering::Acquire);
+    let made = match record_queue() {
+        Some(queue) => match queue.successor() {
+            Some(next) => next,
+            None => return Arc::clone(queue),
+        },
+        None => RecordQueue::new(),
+    };
+    let made = Box::into_raw(Box::new(Arc::new(made)));
+    // A queue that is replaced stays leaked: a late producer may still be in it.
     if RECORD_QUEUE
-        .compare_exchange(
-            std::ptr::null_mut(),
-            made,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
+        .compare_exchange(old, made, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         // SAFETY: never published, so still only ours.

@@ -491,26 +491,30 @@ impl Shared {
         }
     }
 
-    /// The records still queued, for a process whose capture worker can no
-    /// longer run. Runs no host code.
-    fn records_left(&self) -> Vec<CaptureEntry> {
-        let mut entries = Vec::new();
+    /// Give `f` the records still queued, one at a time, for a process whose
+    /// capture worker can no longer run. Those reached after `until` are
+    /// dropped. Runs no host code.
+    fn records_left(&self, until: Option<Instant>, mut f: impl FnMut(CaptureEntry)) {
         let Some(queue) = &self.record_queue else {
-            return entries;
+            return;
         };
         let owner = self.record_owner.load(Ordering::SeqCst);
         let mut take = |record: Taken<'_>| {
+            if until.is_some_and(|until| Instant::now() > until) {
+                return;
+            }
             let entry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.entry_of_record(queue, &record, false)
             }));
-            entries.extend(entry.ok().flatten());
+            if let Some(entry) = entry.ok().flatten() {
+                f(entry);
+            }
         };
         // A worker that stopped in the middle of taking records still holds the
         // queue: read them where they are.
         if !queue.drain(owner, Some(Duration::ZERO), &mut take) {
             queue.peek(owner, &mut take);
         }
-        entries
     }
 
     /// Mutate the scope and persist it into the session directory, so a crash of
@@ -730,7 +734,7 @@ impl WorkerTx {
     fn send(&self, msg: Msg) -> Result<(), ()> {
         self.tx.send(msg).map_err(|_| ())?;
         if let Some(queue) = &self.queue {
-            queue.wake();
+            queue.unpark();
         }
         Ok(())
     }
@@ -1402,7 +1406,9 @@ impl Recorder {
             None => (Vec::new(), false),
         };
         self.shared.close_record_queue();
-        entries.extend(self.shared.records_left());
+        // Reading stops half way through the budget, to leave time to write.
+        self.shared
+            .records_left(Some(start + BUDGET / 2), |entry| entries.push(entry));
         if entries.is_empty() {
             return tail_taken;
         }
@@ -2082,22 +2088,22 @@ fn install_crash_flush(
             // A tail that cannot be had does not keep the queued records, which
             // need no lock, from being written.
             let tail_taken = tail.is_some();
-            let mut entries: Vec<CaptureEntry> = tail.map(Into::into).unwrap_or_default();
-            shared.queued.fetch_sub(entries.len(), Ordering::Relaxed);
-            entries.extend(shared.records_left());
-            if entries.is_empty() {
-                return tail_taken;
-            }
-            let Ok(mut out) = crate::capture::store::Salvage::open(&parts_root) else {
-                return false;
-            };
+            let tail = tail.unwrap_or_default();
+            shared.queued.fetch_sub(tail.len(), Ordering::Relaxed);
+            let mut out = None;
             let (mut wrote, mut failed) = (0usize, 0usize);
-            for entry in entries {
+            let mut write = |entry: CaptureEntry| {
                 // Per entry, like the worker: a panic on one must not abandon
                 // the rest of the drain.
                 let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    capture_record(&entry)
-                        .is_some_and(|(channel, ts, bytes)| out.append(channel, ts, &bytes).is_ok())
+                    if out.is_none() {
+                        out = crate::capture::store::Salvage::open(&parts_root).ok();
+                    }
+                    out.as_mut().is_some_and(|out| {
+                        capture_record(&entry).is_some_and(|(channel, ts, bytes)| {
+                            out.append(channel, ts, &bytes).is_ok()
+                        })
+                    })
                 }))
                 .unwrap_or(false);
                 if ok {
@@ -2105,7 +2111,11 @@ fn install_crash_flush(
                 } else {
                     failed += 1;
                 }
-            }
+            };
+            // Each written as it is had: the handler's budget can run out while
+            // a full queue is still being read.
+            tail.into_iter().for_each(&mut write);
+            shared.records_left(None, &mut write);
             // Best effort per entry: one that cannot be encoded or written must
             // not keep the handler waiting out its budget for the rest.
             tail_taken && (wrote > 0 || failed == 0)
@@ -2588,6 +2598,9 @@ fn write_entry(
     }));
 }
 
+/// How often the worker looks behind a record that is still being copied.
+const RECORD_SWEEP_EVERY: Duration = Duration::from_secs(1);
+
 /// The worker's wait for its next message, when it also has records to take: it
 /// parks, and a send or a record unparks it. `take` is `false` while the queue
 /// cannot be consumed, so that it is not waited on in a spin.
@@ -2647,6 +2660,7 @@ fn worker_loop(
     let mut next_heartbeat = Instant::now() + HEARTBEAT_EVERY;
     let mut next_writer_rescan = Instant::now();
     let mut waker_set = false;
+    let mut next_sweep = Instant::now() + RECORD_SWEEP_EVERY;
     let mut take_records = true;
     loop {
         let mut timeout = next_rotate
@@ -2672,6 +2686,12 @@ fn worker_loop(
         // report, a flush, a stop) is written before it is handled.
         let patience = match &received {
             Ok(Msg::Stop(_)) => Some(STOP_RECORD_PATIENCE),
+            // Now and then, what is queued behind a record that is not being
+            // finished is taken too, so that it reaches the disk.
+            Err(_) if Instant::now() >= next_sweep => {
+                next_sweep = Instant::now() + RECORD_SWEEP_EVERY;
+                Some(Duration::ZERO)
+            }
             Ok(Msg::Wake) | Err(_) => None,
             Ok(_) => Some(RECORD_PATIENCE),
         };
@@ -4010,6 +4030,44 @@ mod tests {
         }
         assert!(written.contains("kept-marker"), "{written}");
         drop(tail);
+        drop(recorder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn records_behind_one_never_finished_still_reach_the_disk() {
+        use crate::record_queue::{Record, RecordData, RecordQueue};
+        let _serial = crate::fork::test_serial();
+        let dir = tmp_dir();
+        let queue = Arc::new(RecordQueue::new());
+        let mut config = RecorderConfig::new(&dir, "T");
+        config.rotate_interval = Duration::from_secs(3600);
+        config.record_queue = Some(Arc::clone(&queue));
+        let recorder = Recorder::launch(config, Arc::new(MockTransport::default())).unwrap();
+        queue.abandon_claim();
+        queue.record(&Record::now(RecordData::Event {
+            name: b"behind-marker",
+            params: None,
+        }));
+        let session = recorder.session.as_ref().unwrap();
+        let written = || {
+            let mut all = String::new();
+            for part in std::fs::read_dir(layout::parts_dir(&session.generation_dir()))
+                .unwrap()
+                .flatten()
+            {
+                let file = part
+                    .path()
+                    .join(format!("events.user{}", layout::PART_SUFFIX));
+                all += &String::from_utf8_lossy(&std::fs::read(file).unwrap_or_default());
+            }
+            all
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !written().contains("behind-marker") {
+            assert!(Instant::now() < deadline, "never written");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         drop(recorder);
         let _ = std::fs::remove_dir_all(&dir);
     }
