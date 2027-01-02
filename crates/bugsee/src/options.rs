@@ -267,10 +267,12 @@ impl LaunchOptions {
     /// `flush` in your own hook/shutdown path if you need delivery guaranteed
     /// before the process dies.
     ///
-    /// A report stored in the on-disk queue before the process dies is the only
-    /// one: the next launch does not report that panic again. If it was not
-    /// stored, the next launch reports it. A duplicate is still possible when
-    /// the death came between storing the report and noting that it was stored.
+    /// Once the report is stored in the on-disk queue the next launch does not
+    /// report that panic again, unless it cannot be sure the stored report
+    /// covers the death (another end is on record, a memory dump is left to
+    /// attach, the capture window is missing from it, or the process died before
+    /// noting that it was stored). A duplicate is possible; a loss is not traded
+    /// for it. A report that was not stored is made by the next launch.
     pub fn report_panics_from_hook(mut self, enabled: bool) -> Self {
         self.report_panics_from_hook = enabled;
         self

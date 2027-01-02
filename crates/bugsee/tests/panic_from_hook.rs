@@ -99,12 +99,13 @@ fn run_child(kind: &str, dir: &str) -> ! {
         "worker_abort" => {
             let _ = std::thread::spawn(|| panic!("first-panic")).join();
         }
-        // The app went on for longer than a dying process does.
+        // The app went on for longer than a dying process does. The abort
+        // comes well inside the time recovery still ties a `SIGABRT` to it.
         "caught_then_abort_later" => {
             let _ = std::panic::catch_unwind(|| panic!("first-panic"));
             std::thread::sleep(Duration::from_secs(6));
             Bugsee::event("still running");
-            settle();
+            std::thread::sleep(Duration::from_millis(500));
             std::process::abort();
         }
         "caught_then_fault" => {
@@ -174,6 +175,14 @@ type Expected = &'static [(bool, &'static str, &'static str)];
 
 const FIRST: (bool, &str, &str) = (false, "panic", "first-panic");
 
+/// Recovery reports a caught panic and a later abort as it always has: on Unix
+/// as the panic whose snapshot is left, on Windows, where no handler sees the
+/// fast fail of `abort()`, as an abnormal exit.
+#[cfg(unix)]
+const LATER_ABORT: Expected = &[FIRST, FIRST];
+#[cfg(windows)]
+const LATER_ABORT: Expected = &[FIRST, (true, "AppExit", "")];
+
 fn cases() -> Vec<(&'static str, Expected)> {
     vec![
         ("unwind", &[FIRST]),
@@ -185,9 +194,8 @@ fn cases() -> Vec<(&'static str, Expected)> {
         ("dies_before_stored", &[FIRST]),
         // A later fault is its own crash.
         ("caught_then_fault", &[FIRST, (false, "native", "")]),
-        // A later abort of a process that went on is still reported, as
-        // recovery has always reported it: as the panic whose snapshot is left.
-        ("caught_then_abort_later", &[FIRST, FIRST]),
+        // A later abort of a process that went on is still reported.
+        ("caught_then_abort_later", LATER_ABORT),
         // Pinned, not this option's doing: a worker's panic is reported as an
         // error as it happens, and the death it causes under abort as a crash.
         ("worker_abort", &[(true, "panic", "first-panic"), FIRST]),
@@ -210,8 +218,15 @@ fn check(
             .ok_or_else(|| format!("no {name}/{text} (handled={handled}) in {got}"))?;
         reports.remove(at);
     }
-    if !health.contains(&SessionStatus::Crashed) {
-        return Err(format!("the session is not counted as crashed: {health:?}"));
+    let want = if expected.iter().any(|(_, name, _)| *name == "AppExit") {
+        SessionStatus::Abnormal
+    } else {
+        SessionStatus::Crashed
+    };
+    if !health.contains(&want) {
+        return Err(format!(
+            "the session is not counted as {want:?}: {health:?}"
+        ));
     }
     Ok(())
 }

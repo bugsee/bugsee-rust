@@ -21,6 +21,7 @@ use bugsee_evidence::cxx::msvc_type_name;
 use bugsee_evidence::format::DumpLevel;
 use bugsee_evidence::parse::{
     parse_crash_info, read_exit, read_modules, ExitClass, ExitRecord, ModuleEntry, SignalInfo,
+    STATUS_HEAP_CORRUPTION,
 };
 use bugsee_evidence::signal::{
     crash_cause, signal_code_name, signal_name, windows_exception_name, FaultFacts,
@@ -160,12 +161,14 @@ pub(crate) fn panic_already_reported(evidence: &ResolvedEvidence, options: &Buil
 }
 
 /// Whether the way an exit observer saw the process end is one a Rust panic ends
-/// in: an exit code, a fast fail or `SIGABRT`. A kill for memory, a hang or by
-/// request, or another signal, is some other death.
+/// in: an exit code, `SIGABRT` or (Windows) the fast fail of `abort()`. A kill for
+/// memory, a hang or by request, another signal, heap corruption or an unhandled
+/// Windows exception (which has no signal) is some other death.
 fn exit_may_be_a_panic(exit: &ExitRecord) -> bool {
     match exit.class() {
-        ExitClass::Unknown | ExitClass::ExitCode | ExitClass::FastFail => true,
-        ExitClass::Signaled => exit.signal.is_none_or(|s| s == SIGABRT),
+        ExitClass::Unknown | ExitClass::ExitCode => true,
+        ExitClass::FastFail => exit.exit_code != Some(STATUS_HEAP_CORRUPTION),
+        ExitClass::Signaled => exit.signal == Some(SIGABRT),
         _ => false,
     }
 }
@@ -780,15 +783,23 @@ mod tests {
 
         // What an exit observer saw, with no native marker.
         let exit = crash.join(bugsee_evidence::layout::CRASH_EXIT_NAME);
+        // In the forms an observer writes (a Windows one gives the exit code
+        // only), and with an explicit class.
         for (record, want) in [
-            ("class=ExitCode\ncode=101\n", true),
-            ("class=FastFail\n", true),
-            ("class=Signaled\nsignal=6\n", true),
-            ("class=Signaled\nsignal=9\n", false),
+            ("exit_code=101\n", true),
+            // abort() on Windows, then heap corruption.
+            ("exit_code=3221226505\n", true),
+            ("exit_code=3221226356\n", false),
+            ("signal=6\n", true),
+            ("signal=9\n", false),
+            ("class=Signaled\n", false),
             ("class=LowMemory\n", false),
             ("class=UserRequested\n", false),
             ("class=NotResponding\n", false),
-            ("class=Terminated\n", false),
+            ("signal=15\n", false),
+            // An access violation: a Windows exception status, and on Unix just
+            // a number a program can exit with.
+            ("exit_code=3221225477\n", !cfg!(windows)),
         ] {
             std::fs::write(&exit, record).unwrap();
             assert!(resolve(&pending(false, false)).exit.is_some(), "not read");
