@@ -132,6 +132,9 @@ mod tests {
         assert_eq!(calls, ATTEMPTS);
     }
 
+    // On ELF the loader does not find a test program by the name it was run as; there
+    // the load test and the PHP check pin the real shared library.
+    #[cfg(any(target_vendor = "apple", windows))]
     #[test]
     fn the_module_can_be_pinned() {
         assert!(platform::pin(
