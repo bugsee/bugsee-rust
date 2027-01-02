@@ -51,6 +51,19 @@ def dll(path):
     return cstr(name_rva).lower(), sorted(names)
 
 
+def import_name(symbol, flags):
+    """The name a short import member asks the DLL for, from the linker's symbol.
+
+    A 32-bit __cdecl symbol is `_name`, imported as `name` (name type "no prefix").
+    """
+    name_type = (flags >> 2) & 7
+    if name_type >= 2 and symbol[:1] in ("?", "@", "_"):
+        symbol = symbol[1:]
+    if name_type == 3:
+        symbol = symbol.split("@")[0]
+    return symbol
+
+
 def implib(path):
     data = open(path, "rb").read()
     if data[:8] != b"!<arch>\n":
@@ -63,7 +76,7 @@ def implib(path):
         # A short import member: sig1 0, sig2 0xFFFF, then symbol name and DLL name.
         if len(body) > 20 and body[:2] == b"\0\0" and body[2:4] == b"\xff\xff":
             parts = body[20:].split(b"\0")
-            names.add(parts[0].decode())
+            names.add(import_name(parts[0].decode(), struct.unpack_from("<H", body, 18)[0]))
             dlls.add(parts[1].decode().lower())
         pos += 60 + size + (size & 1)
     return ",".join(sorted(dlls)), sorted(names)

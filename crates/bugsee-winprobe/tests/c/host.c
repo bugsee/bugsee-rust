@@ -1,0 +1,155 @@
+/* A C host of the probe DLL: loads it, makes the SDK's early start, then does
+   what the case says. Usage: host DLL DATA_DIR CASE */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+#include <signal.h>
+#include <io.h>
+
+#include <windows.h>
+#include <tlhelp32.h>
+
+int __cdecl _purecall(void);
+
+typedef int(__cdecl *IntFn)(void);
+typedef void(__cdecl *VoidFn)(void);
+typedef int(__cdecl *StartFn)(const wchar_t *);
+
+static volatile int *nowhere = NULL;
+static HANDLE go;
+
+static void fault(void) { *nowhere = 1; }
+
+static DWORD WINAPI waiting_thread(LPVOID unused) {
+  (void)unused;
+  WaitForSingleObject(go, INFINITE);
+  fault();
+  return 0;
+}
+
+#pragma warning(disable : 4717) /* recursive on all control paths: on purpose */
+static int recurse(int n) {
+  volatile char page[4096];
+  page[0] = (char)n;
+  return recurse(n + 1) + page[0];
+}
+
+static int threads(void) {
+  THREADENTRY32 entry;
+  int n = 0;
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+  entry.dwSize = sizeof entry;
+  if (snap == INVALID_HANDLE_VALUE) return -1;
+  if (Thread32First(snap, &entry)) {
+    do {
+      if (entry.th32OwnerProcessID == GetCurrentProcessId()) n++;
+    } while (Thread32Next(snap, &entry));
+  }
+  CloseHandle(snap);
+  return n;
+}
+
+static FARPROC need(HMODULE dll, const char *name) {
+  FARPROC p = GetProcAddress(dll, name);
+  if (!p) {
+    printf("no export %s\n", name);
+    exit(2);
+  }
+  return p;
+}
+
+static HMODULE load(const wchar_t *path) {
+  HMODULE dll = LoadLibraryW(path);
+  if (!dll) {
+    printf("LoadLibrary: %lu\n", GetLastError());
+    exit(2);
+  }
+  return dll;
+}
+
+static void start(HMODULE dll, const wchar_t *dir) {
+  if (((StartFn)need(dll, "wp_start_early"))(dir) != 1) {
+    printf("early start failed\n");
+    exit(2);
+  }
+}
+
+#define IS(name) (wcscmp(what, L##name) == 0)
+
+int wmain(int argc, wchar_t **argv) {
+  const wchar_t *path, *dir, *what;
+  HMODULE dll;
+  HANDLE thread = NULL;
+  if (argc != 4) return 2;
+  path = argv[1];
+  dir = argv[2];
+  what = argv[3];
+  SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+  _set_abort_behavior(0, _WRITE_ABORT_MSG);
+  setvbuf(stdout, NULL, _IONBF, 0);
+
+  /* A host that loads and unloads the library around each request. */
+  if (IS("requests_pinned") || IS("requests_unpinned")) {
+    int request;
+    for (request = 1; request <= 3; request++) {
+      dll = load(path);
+      if (IS("requests_pinned") && ((IntFn)need(dll, "wp_pin"))() == 0) return 2;
+      printf("count=%d ", ((IntFn)need(dll, "wp_count"))());
+      FreeLibrary(dll);
+      printf("loaded_after_free=%d\n", GetModuleHandleW(path) != NULL);
+    }
+    return 0;
+  }
+
+  dll = load(path);
+  if (IS("thread_fault")) {
+    go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    thread = CreateThread(NULL, 0, waiting_thread, NULL, 0, NULL);
+  }
+  if (IS("threads")) printf("before=%d ", threads());
+  start(dll, dir);
+
+  if (IS("threads")) {
+    printf("early=%d ", threads());
+    start(dll, dir);
+    printf("again=%d ", threads());
+    ((VoidFn)need(dll, "wp_stop"))();
+    Sleep(200);
+    printf("stopped=%d\n", threads());
+    return 0;
+  }
+  if (IS("clean")) {
+    ((VoidFn)need(dll, "wp_stop"))();
+    return 0;
+  }
+  if (IS("armed_free_pinned") || IS("armed_free_unpinned")) {
+    if (IS("armed_free_pinned") && ((IntFn)need(dll, "wp_pin"))() == 0) return 2;
+    FreeLibrary(dll);
+    printf("loaded_after_free=%d\n", GetModuleHandleW(path) != NULL);
+    Sleep(200); /* the SDK's parked thread, if its code is gone, faults here */
+    fault();
+  }
+  if (IS("fault")) fault();
+  if (IS("thread_fault")) {
+    SetEvent(go);
+    WaitForSingleObject(thread, INFINITE);
+  }
+  if (IS("replaced_filter")) {
+    SetUnhandledExceptionFilter(NULL);
+    fault();
+  }
+  if (IS("stack_overflow")) printf("%d\n", recurse(0));
+  if (IS("heap_corruption")) {
+    HANDLE heap = GetProcessHeap();
+    void *p = HeapAlloc(heap, 0, 64);
+    HeapFree(heap, 0, p);
+    HeapFree(heap, 0, p);
+  }
+  if (IS("abort")) abort();
+  if (IS("raise")) raise(SIGABRT);
+  if (IS("invalid_parameter")) _close(-1);
+  if (IS("purecall")) _purecall();
+  printf("the case did not end the process\n");
+  return 3;
+}
