@@ -183,7 +183,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "ureq",
- "zip 9.9.0",
+ "zip 9.10.1",
 ]
 
 [[package]]
@@ -203,7 +203,7 @@ dependencies = [
  "serde_json",
  "serde_repr",
  "sha1",
- "zip 9.9.0",
+ "zip 9.10.1",
 ]
 
 [[package]]
@@ -231,7 +231,7 @@ dependencies = [
  "bugsee",
  "log",
  "serde_json",
- "zip 9.9.0",
+ "zip 9.10.1",
 ]
 
 [[package]]
@@ -247,7 +247,7 @@ dependencies = [
  "libc",
  "serde_json",
  "windows-sys 0.101.0",
- "zip 9.9.0",
+ "zip 9.10.1",
 ]
 
 [[package]]
@@ -286,7 +286,7 @@ dependencies = [
  "reqwest-middleware",
  "serde_json",
  "tokio",
- "zip 9.9.0",
+ "zip 9.10.1",
 ]
 
 [[package]]
@@ -298,7 +298,7 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-subscriber",
- "zip 9.9.0",
+ "zip 9.10.1",
 ]
 
 [[package]]
@@ -1889,9 +1889,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.55.0"
+version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
+checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
 dependencies = [
  "libc",
  "mio",
@@ -2061,9 +2061,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "ureq"
-version = "3.6.0"
+version = "3.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d14ef2a0a9a4a8ae4425f87bf7e33a29dcbb7ccfa382d5becaae62dca7e588a4"
+checksum = "b019e091c7f0b7d69ff216293c10bfaffc2073516b55ee4bb38e897fbed17559"
 dependencies = [
  "base64",
  "cookie_store",
@@ -2081,9 +2081,9 @@ dependencies = [
 
 [[package]]
 name = "ureq-proto"
-version = "0.7.2"
+version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cab9375d563e483ef4fa1268fbd7c0fefc0e39598920872e1e7eff4f05210b57"
+checksum = "c52bf72dd94070b2931265ffa590a5a6db92a6878e1795ce0c5591196edb0704"
 dependencies = [
  "base64",
  "http",
@@ -2574,9 +2574,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.9.0"
+version = "9.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
+checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
 dependencies = [
  "constant_time_eq",
  "crc32fast",
@@ -2586,7 +2586,7 @@ dependencies = [
  "memchr",
  "nix",
  "typed-path 0.13.0",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zeroize",
  "zstd 0.14.5",
 ]
