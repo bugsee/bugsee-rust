@@ -1829,6 +1829,7 @@ pub unsafe extern "C" fn bugsee_storage_status(out_flags: *mut u32) -> BugseeSta
 
 /// Largest `bugsee_report_error` document accepted, in bytes.
 const MAX_ERROR_JSON: usize = 1 << 20;
+
 /// Report a **handled** error caught by the host language, with the host's own
 /// stack, as a non-fatal `error` issue. Unlike `bugsee_capture_exception`, no
 /// Rust backtrace of the binding's glue is attached.

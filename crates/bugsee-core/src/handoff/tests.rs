@@ -881,3 +881,34 @@ fn an_empty_string_says_nothing() {
     assert_eq!(r.handoff.domain, None);
     assert_eq!(r.handoff.report, ReportSettings::default());
 }
+
+#[test]
+fn repeated_ids_do_not_pass_the_thread_limit() {
+    let threads = |id: u32, n: usize| vec![format!(r#"{{"id":{id}}}"#); n].join(",");
+    let document = format!(
+        r#"{{"exception":{{}},"os_thread_id":1,"threads":[{},{},{}]}}"#,
+        threads(1, MAX_THREADS),
+        threads(2, 1),
+        threads(3, 1000)
+    );
+    let h = read_fatal(document.as_bytes(), ReadContext::new(None, Some(2))).handoff;
+    assert_eq!((h.threads.len(), h.threads_dropped), (MAX_THREADS, 1001));
+    assert_eq!(h.threads[0].id, Some(1));
+    assert_eq!(h.threads[MAX_THREADS - 1].id, Some(2));
+}
+
+#[test]
+fn the_first_sibling_is_not_crowded_out_by_the_causes() {
+    let group = |item: &str| format!(r#"{{"aggregate":[{}]}}"#, [item; 10].join(","));
+    let large = group(&group("{}"));
+    let e = exception(format!(
+        r#"{{"exception":{{"cause":{large},"aggregate":[{{"name":"first"}}]}}}}"#
+    ));
+    assert_eq!(e.aggregate[0].name, "first");
+    assert!(e.cause.is_some());
+    // Nor by a large first sibling's own.
+    let e = exception(format!(
+        r#"{{"exception":{{"aggregate":[{{"name":"first"}},{large}],"cause":{large}}}}}"#
+    ));
+    assert_eq!(e.aggregate[0].name, "first");
+}

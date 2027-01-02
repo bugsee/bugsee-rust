@@ -36,8 +36,10 @@
 //! A write cut off at any byte is visible: before the end of the header there is
 //! no evidence ([`Invalid::Incomplete`]), after it [`Record::complete`] is
 //! `false`. A header length damaged to point past the end of the file cannot be
-//! told from such a cut, and reads as one. Fields may be appended to the header within one version: a reader
-//! skips to the payload by the stored header length.
+//! told from such a cut, and reads as one.
+//!
+//! Fields may be appended to the header within one version: a reader skips to the
+//! payload by the stored header length.
 //!
 //! [`encode_header`] and [`looks_like_object`] are for the dying thread: `core`
 //! only, no allocation, no lock, no thread-local storage, no panic.

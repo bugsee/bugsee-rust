@@ -333,6 +333,9 @@ impl Reader {
         });
         e.frames_dropped = add_dropped(said_dropped, frames_dropped);
         e.aggregate_dropped = said_siblings;
+        // A place for the first sibling, which stands for the aggregate when
+        // reports are grouped, before the causes can take the last one.
+        let mut reserved = aggregate.clone().is_some_and(has_object) && self.take_node(depth + 1);
         if let Some(mut c) = cause {
             if self.take_node(depth + 1) {
                 e.cause = Some(Box::new(self.exception(&mut c, depth + 1)));
@@ -349,7 +352,7 @@ impl Reader {
                 if !room {
                     self.lose("more aggregate elements than are kept");
                 }
-                if room && self.take_node(depth + 1) {
+                if room && (std::mem::take(&mut reserved) || self.take_node(depth + 1)) {
                     e.aggregate.push(self.exception(c, depth + 1));
                 } else {
                     e.aggregate_dropped = e.aggregate_dropped.saturating_add(1);
@@ -574,7 +577,7 @@ impl Reader {
         let calling = self.calling_thread;
         let special = |id: Option<u64>| id.is_some() && (id == raising || id == calling);
         c.array(|c| {
-            let full = threads.len() == MAX_THREADS;
+            let full = threads.len() >= MAX_THREADS;
             if full {
                 let id = own_id(c.clone());
                 let wanted = special(id) && threads.iter().all(|t| t.id != id);
@@ -583,8 +586,14 @@ impl Reader {
                 if !wanted {
                     return c.skip();
                 }
-                // The last of the others makes room.
-                if let Some(at) = threads.iter().rposition(|t| !special(t.id)) {
+                // The last of the others makes room, or else a repeat of one
+                // of the two: there are only two ids to be special.
+                let spare = threads.iter().rposition(|t| !special(t.id)).or_else(|| {
+                    (1..threads.len())
+                        .rev()
+                        .find(|&i| threads[..i].iter().any(|t| t.id == threads[i].id))
+                });
+                if let Some(at) = spare {
                     threads.remove(at);
                     numbers.remove(at);
                 }
@@ -778,6 +787,16 @@ fn add_dropped(host: Option<i64>, here: usize) -> i64 {
         Some(-1) => -1,
         host => host.unwrap_or(0).saturating_add(here as i64),
     }
+}
+
+/// Whether the array that starts here holds an object.
+fn has_object(mut c: Cursor<'_>) -> bool {
+    let mut found = false;
+    c.array(|c| {
+        found |= c.kind() == Kind::Object;
+        c.skip();
+    });
+    found
 }
 
 fn is_empty_array(raw: &[u8]) -> bool {

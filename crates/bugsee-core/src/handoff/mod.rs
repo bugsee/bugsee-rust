@@ -47,7 +47,9 @@ pub const MAX_ERROR_DOCUMENT: usize = 1 << 20;
 pub const MAX_FRAMES: usize = 512;
 /// Levels of exceptions, the root included.
 pub const MAX_EXCEPTION_DEPTH: usize = 10;
-/// Exceptions in one document, the root included.
+/// Exceptions in one document, the root included. They are taken in this order:
+/// an exception's first aggregate sibling is set aside, then its cause chain is
+/// read, then the sibling and the others.
 pub const MAX_EXCEPTIONS: usize = 32;
 /// Siblings of one aggregate.
 pub const MAX_AGGREGATE: usize = 10;
