@@ -3109,9 +3109,10 @@ mod imp {
 
     /// One walk of the Mach-O load commands at `header`, returning
     /// `(vm_extent, code_id)`:
-    /// - **vm_extent** — the span from the lowest to the highest `LC_SEGMENT_64` vm
-    ///   address. `base + extent` bounds the module, so recovery can tell whether a
-    ///   crash PC actually belongs to it.
+    /// - **vm_extent** — the span from `__TEXT`'s vm address, which is what the
+    ///   header is loaded at, to the highest `LC_SEGMENT_64` vm end (`0` without
+    ///   a `__TEXT`). `base + extent` bounds the module, so recovery can tell
+    ///   whether a crash PC actually belongs to it.
     /// - **code_id** — the `LC_UUID` as lowercase hex (empty when the image has no
     ///   `LC_UUID`). This is the identity symbols are matched on; `symbolic`
     ///   reads the same value out of an uploaded dSYM/Mach-O.
@@ -3125,7 +3126,7 @@ mod imp {
         unsafe {
             let mh = &*(header as *const MachHeader64);
             let mut lc = header + core::mem::size_of::<MachHeader64>();
-            let mut min_vmaddr = u64::MAX;
+            let mut text_vmaddr = None;
             let mut max_vmend: u64 = 0;
             let mut code_id = String::new();
             for _ in 0..mh.ncmds {
@@ -3135,7 +3136,12 @@ mod imp {
                 }
                 if cmd.cmd == LC_SEGMENT_64 {
                     let seg = &*(lc as *const SegmentCommand64);
-                    min_vmaddr = min_vmaddr.min(seg.vmaddr);
+                    // Not from the lowest address: an executable's `__PAGEZERO`
+                    // is 4 GiB from address 0, and some linkers (Go's) leave an
+                    // empty segment at 0.
+                    if seg.segname.starts_with(b"__TEXT\0") {
+                        text_vmaddr = Some(seg.vmaddr);
+                    }
                     max_vmend = max_vmend.max(seg.vmaddr.saturating_add(seg.vmsize));
                 } else if cmd.cmd == LC_UUID
                     && cmd.cmdsize as usize >= core::mem::size_of::<UuidCommand>()
@@ -3145,12 +3151,76 @@ mod imp {
                 }
                 lc += cmd.cmdsize as usize;
             }
-            let extent = if max_vmend > min_vmaddr {
-                (max_vmend - min_vmaddr) as usize
-            } else {
-                0
-            };
+            let extent = text_vmaddr.map_or(0, |text| max_vmend.saturating_sub(text) as usize);
             (extent, code_id)
+        }
+    }
+
+    #[cfg(all(test, target_vendor = "apple"))]
+    mod image_info_tests {
+        use super::*;
+
+        #[repr(C)]
+        struct Image<const N: usize> {
+            header: MachHeader64,
+            segments: [SegmentCommand64; N],
+        }
+
+        /// The extent `image_info` gives an image with these segments, each a
+        /// `(name, vmaddr, vmsize)`.
+        fn extent<const N: usize>(segments: [(&str, u64, u64); N]) -> usize {
+            let cmdsize = core::mem::size_of::<SegmentCommand64>() as u32;
+            let image = Image {
+                header: MachHeader64 {
+                    magic: 0xfeed_facf,
+                    cputype: 0,
+                    cpusubtype: 0,
+                    filetype: 0,
+                    ncmds: N as u32,
+                    sizeofcmds: N as u32 * cmdsize,
+                    flags: 0,
+                    reserved: 0,
+                },
+                segments: segments.map(|(name, vmaddr, vmsize)| {
+                    let mut segname = [0u8; 16];
+                    segname[..name.len()].copy_from_slice(name.as_bytes());
+                    SegmentCommand64 {
+                        cmd: LC_SEGMENT_64,
+                        cmdsize,
+                        segname,
+                        vmaddr,
+                        vmsize,
+                        fileoff: 0,
+                        filesize: 0,
+                        maxprot: 0,
+                        initprot: 0,
+                        nsects: 0,
+                        flags: 0,
+                    }
+                }),
+            };
+            image_info(core::ptr::addr_of!(image) as usize).0
+        }
+
+        #[test]
+        fn the_extent_runs_from_text_to_the_last_segment_end() {
+            let executable = [
+                ("__PAGEZERO", 0, 0x1_0000_0000),
+                ("__TEXT", 0x1_0000_0000, 0x4000),
+                ("__LINKEDIT", 0x1_0000_4000, 0x8000),
+            ];
+            assert_eq!(extent(executable), 0xc000);
+            // Go's external link adds an empty `__DWARF` at address 0.
+            let go = [
+                ("__PAGEZERO", 0, 0x1_0000_0000),
+                ("__TEXT", 0x1_0000_0000, 0x4000),
+                ("__LINKEDIT", 0x1_0000_4000, 0x8000),
+                ("__DWARF", 0, 0),
+            ];
+            assert_eq!(extent(go), 0xc000);
+            let library = [("__TEXT", 0, 0x4000), ("__LINKEDIT", 0x4000, 0x4000)];
+            assert_eq!(extent(library), 0x8000);
+            assert_eq!(extent([("__DATA", 0x4000, 0x4000)]), 0);
         }
     }
 
