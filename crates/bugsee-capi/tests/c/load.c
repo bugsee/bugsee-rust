@@ -130,7 +130,8 @@ int main(int argc, char **argv) {
     *(void **)(&options_new) = lib_sym(lib, "bugsee_options_new");
     *(void **)(&options_free) = lib_sym(lib, "bugsee_options_free");
     CHECK(options_new != NULL && options_free != NULL);
-    CHECK(options_new(0x00010000u, &options) == 0 && options != NULL);
+    /* A call that fails counts too: refused for another ABI major. */
+    CHECK(options_new(0x00020000u, &options) == -4 && options == NULL);
     options_free(options);
     CHECK(lib_close(lib));
     CHECK(lib_loaded(argv[1]));

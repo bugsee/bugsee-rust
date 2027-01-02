@@ -1,13 +1,11 @@
 //! The options handle: values by key, and what a launch makes of them.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use bugsee::{CrashSignals, DumpLevel, LaunchOptions};
-use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
-use serde_json::value::RawValue;
+use serde::de::IgnoredAny;
 use serde_json::Value as Json;
 
 use crate::registry::{find, Initial, Key, Spec, Type, KEYS};
@@ -146,13 +144,11 @@ impl Options {
 
     /// Applies one member of a JSON object as the matching setter would; `null`
     /// resets its key.
-    fn set_member(&mut self, key: &str, value: &RawValue) -> Result<(), Fail> {
+    fn set_member(&mut self, key: &str, value: &str) -> Result<(), Fail> {
         let spec = lookup(key.as_bytes())?;
         // Read one member at a time: a number no type holds, or nesting past the
-        // parser's limit, costs that member and not the whole object. (The one
-        // exception is an object that imitates the parser's private marker for raw
-        // text, which the parser refuses as a whole.)
-        let mut value: Json = serde_json::from_str(value.get())
+        // parser's limit, costs that member and not the whole object.
+        let mut value: Json = serde_json::from_str(value)
             .map_err(|_| Fail::invalid(format!("{}: not a value the key takes", spec.name)))?;
         if let Json::String(s) = &mut value {
             if s.contains('\0') {
@@ -186,23 +182,17 @@ impl Options {
     /// text is not a JSON object.
     pub(crate) fn set_json(&mut self, bytes: &[u8]) -> Result<(u32, Option<Fail>), Fail> {
         let text = repair_surrogates(text::lossy(bytes)?)?;
-        // The parser's own message quotes the input, which may hold the token.
-        let members: Members = serde_json::from_str(&text).map_err(|e| {
-            Fail::invalid(format!(
-                "not a JSON object (line {}, column {})",
-                e.line(),
-                e.column()
-            ))
-        })?;
+        let members = members(&text)?;
         let mut skipped = 0u32;
         let mut first = None;
-        for (key, value) in members.0 {
+        for (key, value) in members {
             let key = key.replace('\0', "\u{fffd}");
             if let Err(mut fail) = self.set_member(&key, &value) {
                 skipped = skipped.saturating_add(1);
                 // Named as the document writes it (a key may have another name).
-                if !fail.message.contains(&key) {
-                    fail.message = format!("{}: {}", shown(key.as_bytes()), fail.message);
+                let written = shown(key.as_bytes());
+                if !fail.message.contains(&written) {
+                    fail.message = format!("{written}: {}", fail.message);
                 }
                 first.get_or_insert(fail);
             }
@@ -303,27 +293,65 @@ fn whole(n: &serde_json::Number) -> Option<i64> {
     })
 }
 
-/// The members of a JSON object in the order they are written.
-struct Members(Vec<(String, Box<RawValue>)>);
-
-impl<'de> Deserialize<'de> for Members {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = Members;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an object")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Members, A::Error> {
-                let mut members = Vec::new();
-                while let Some(member) = map.next_entry()? {
-                    members.push(member);
-                }
-                Ok(Members(members))
-            }
-        }
-        deserializer.deserialize_map(V)
+/// The members of a JSON object, in the order they are written, each value still as
+/// its text. The parser checks the syntax of the whole document first, without
+/// building any value, so that the split below can rely on it.
+fn members(text: &str) -> Result<Vec<(String, &str)>, Fail> {
+    // The parser's own message quotes the input, which may hold the token.
+    let not_an_object = |e: Option<serde_json::Error>| {
+        let place = e.map_or_else(String::new, |e| {
+            format!(" (line {}, column {})", e.line(), e.column())
+        });
+        Fail::invalid(format!("not a JSON object{place}"))
+    };
+    serde_json::from_str::<IgnoredAny>(text).map_err(|e| not_an_object(Some(e)))?;
+    let space = [' ', '\t', '\n', '\r'];
+    let mut rest = text
+        .trim_matches(space)
+        .strip_prefix('{')
+        .and_then(|t| t.strip_suffix('}'))
+        .ok_or_else(|| not_an_object(None))?
+        .trim_start_matches(space);
+    let mut members = Vec::new();
+    while !rest.is_empty() {
+        let colon = end_of_value(rest, b':');
+        let key = rest[..colon].trim_end_matches(space);
+        let key = serde_json::from_str(key).map_err(|e| not_an_object(Some(e)))?;
+        rest = rest.get(colon + 1..).unwrap_or_default();
+        let comma = end_of_value(rest, b',');
+        members.try_reserve(1).map_err(|_| Fail::out_of_memory())?;
+        members.push((key, rest[..comma].trim_matches(space)));
+        rest = rest
+            .get(comma + 1..)
+            .unwrap_or_default()
+            .trim_start_matches(space);
     }
+    Ok(members)
+}
+
+/// Where the first `end` outside every string, array and object is in `text`, which
+/// is part of a well-formed document; its length when there is none.
+fn end_of_value(text: &str, end: u8) -> usize {
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for (i, byte) in text.bytes().enumerate() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ if byte == end && depth == 0 => return i,
+            _ => {}
+        }
+    }
+    text.len()
 }
 
 /// The code unit of a `\uXXXX` escape starting at `at`.
@@ -715,6 +743,41 @@ mod tests {
             message.contains("com.bugsee.option.$$ENDPOINT"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_long_or_odd_key_is_named_once() {
+        for key in ["k".repeat(300), "a\\u0001b".to_owned()] {
+            let document = format!(r#"{{"{key}": 1}}"#);
+            let (_, first) = Options::default().set_json(document.as_bytes()).unwrap();
+            let message = first.unwrap().message;
+            assert!(message.starts_with("unknown option key"), "{message}");
+        }
+    }
+
+    /// The split into members, where strings and nesting hold the separators.
+    #[test]
+    fn members_are_split_where_the_parser_would() {
+        let text = r#" { "a,:}\"" : {"b": [1, "]}", {}]} , "c\\" :"\\\"," , "d":-1.5e3 } "#;
+        assert_eq!(
+            members(text).unwrap(),
+            [
+                ("a,:}\"".to_owned(), r#"{"b": [1, "]}", {}]}"#),
+                ("c\\".to_owned(), r#""\\\",""#),
+                ("d".to_owned(), "-1.5e3"),
+            ]
+        );
+        assert_eq!(members("{ }").unwrap(), []);
+        // No name a member's value may use is special.
+        let mut o = Options::default();
+        let (skipped, _) = o
+            .set_json(
+                br#"{"com.bugsee.option.config.app-token": "t",
+                     "later": {"$serde_json::private::RawValue": 5}}"#,
+            )
+            .unwrap();
+        assert_eq!(skipped, 1);
+        assert_eq!(get(&o, "config.app-token"), "t");
     }
 
     /// In JSON a path is text, so the text rule holds for it, NUL included.

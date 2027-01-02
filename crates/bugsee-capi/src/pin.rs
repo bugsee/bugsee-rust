@@ -41,10 +41,15 @@ mod platform {
         // SAFETY: a NUL-terminated name from the loader. The handle is kept for
         // the life of the process on purpose.
         unsafe {
-            libc::dlopen(
+            let handle = libc::dlopen(
                 info.dli_fname,
                 libc::RTLD_LAZY | libc::RTLD_NOLOAD | libc::RTLD_NODELETE,
             );
+            if handle.is_null() {
+                // Reading it clears it: a host that asks `dlerror` later must not
+                // be told of this.
+                libc::dlerror();
+            }
         }
     }
 }

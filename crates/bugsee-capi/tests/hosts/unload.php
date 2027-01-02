@@ -16,7 +16,7 @@ $library = realpath($library);
 
 function mapped(string $library): bool
 {
-    return str_contains(file_get_contents('/proc/self/maps'), $library);
+    return strpos(file_get_contents('/proc/self/maps'), $library) !== false;
 }
 
 function use_it(string $library, string $cdef, bool $status): void
