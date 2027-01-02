@@ -9,7 +9,7 @@ use serde::de::IgnoredAny;
 use serde_json::Value as Json;
 
 use crate::registry::{find, Initial, Key, Spec, Type, KEYS};
-use crate::status::{Fail, TYPE_MISMATCH, UNKNOWN_KEY, UNSUPPORTED};
+use crate::status::{Fail, INTERNAL, TYPE_MISMATCH, UNKNOWN_KEY, UNSUPPORTED};
 use crate::text;
 
 /// A value a handle holds.
@@ -188,6 +188,11 @@ impl Options {
         for (key, value) in members {
             let key = key.replace('\0', "\u{fffd}");
             if let Err(mut fail) = self.set_member(&key, value) {
+                // Out of memory is the call's failure, as with the typed setters,
+                // and not something about the member.
+                if fail.status == INTERNAL {
+                    return Err(fail);
+                }
                 skipped = skipped.saturating_add(1);
                 // Named as the document writes it (a key may have another name).
                 let written = shown(key.as_bytes());
