@@ -7,13 +7,13 @@ x86_64 with MSVC and Rust 1.97.1. Nothing here changes the SDK.
 
 | Question | Result | What was seen |
 |---|---|---|
-| Can the crash-time write be done relative to a directory handle, with no heap allocation and no lock? | Yes | The writing thread enters `NtQueryInformationFile`, `NtQueryVolumeInformationFile` (the check that the handle still names the same directory), `NtCreateFile`, `NtWriteFile`, `NtSetInformationFile` and `NtClose`, and none of the watched heap or lock functions. It finishes while another thread holds the process heap lock and the loader lock. |
-| Do the Win32 calls do the same? | No | `CreateFileW` and `MoveFileExW` allocate and free on the process heap and try its critical sections; with the heap lock held they never return. |
+| Can the crash-time write be done relative to a directory handle, with no heap allocation and no lock? | Yes | The writing thread enters `NtQueryInformationFile`, `NtQueryVolumeInformationFile` (the check that the handle still names the same directory), `NtCreateFile`, `NtWriteFile`, `NtSetInformationFile` and `NtClose`, and none of the watched heap or lock functions. It finishes while another thread holds the process heap lock and the loader lock (`LdrLockLoaderLock`). |
+| Do the Win32 calls do the same? | No | A `CreateFileW`, write, `MoveFileExW` sequence allocates and frees on the process heap and tries its critical sections; with the heap lock held it never returns. |
 | Does a DLL that pins itself survive `FreeLibrary`? | Yes | With `GET_MODULE_HANDLE_EX_FLAG_PIN` it stays loaded and keeps its state across three load and free rounds of a C host; without it, it is unloaded each time. Crash capture armed by an early start still works after `FreeLibrary`. |
 | What do the abort, invalid-parameter and pure-call hooks cover? | Hosts that share the DLL's C runtime | A `/MD` host: `abort`, `raise(SIGABRT)`, an invalid parameter and a pure virtual call are all captured. A `/MT` host: none of the four is; an access violation is. |
-| Do the exception filter, the vectored handler and the watchdog thread of an early start work under a C host? | Yes | Captured: an access violation on the main thread and on a thread that existed before the SDK, a stack overflow on the main thread, a heap corruption (double free). Not captured once the host replaces the unhandled-exception filter. The early start adds one thread running the DLL's code; a second early start adds none; the thread stays after a stop. |
+| Do the exception filter, the vectored handler and the watchdog thread of an early start work under a C host? | Yes | Captured: an access violation on the main thread and on a thread that was running before the DLL was loaded, a stack overflow on the main thread, a heap corruption (double free). Not captured once the host replaces the unhandled-exception filter. The early start adds one thread running the DLL's code; a second early start adds none; the thread stays after a stop. |
 | Does the library load and unload under an interpreter host? | Yes | Python 3.12: 100 load and free rounds before any SDK call leave nothing loaded; pinned and armed, the interpreter exits with status 0; `os.abort()` is captured; a fault `ctypes` turns into `OSError` is not recorded. |
-| What must stay out of `DllMain`? | See below | An early start does not wait for a loader lock another thread holds, but no new thread starts until it is released, so nothing that waits for an SDK thread may run under it. |
+| What waits for the loader lock, which `DllMain` runs under? | New threads | An early start and a pin do not wait for a loader lock another thread holds, but no new thread starts until it is released, so nothing that waits for an SDK thread may run under it. No call was made from a real `DllMain`. |
 
 ## Limits seen on the way
 
@@ -21,10 +21,12 @@ x86_64 with MSVC and Rust 1.97.1. Nothing here changes the SDK.
   it: the next fault ends the process unrecorded. An early start on its own does
   not pin the module today.
 - A stop followed by `FreeLibrary` leaves the parked thread without code. It does
-  not wake, and the process exits or faults as it would without the SDK.
+  not wake, and in a host that had installed no handler over the SDK's the process
+  exits or faults as it would without the SDK. A host that had chained to the
+  SDK's handlers would be left calling code that is gone; that was not tried.
 
 ## Not tried
 
-A PHP host (the C host stands in for its load and free rounds), a host on
-`msvcrt.dll` or built with MinGW, ARM64, the clock and thread-id reads of the
+An early start inside a `DllMain`, a PHP host (the C host stands in for its load
+and free rounds), a host on `msvcrt.dll` or built with MinGW, ARM64, the clock and thread-id reads of the
 crash-time write, the watchdog actually ending a handler that hangs.

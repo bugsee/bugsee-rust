@@ -21,8 +21,8 @@ static HANDLE go;
 
 static void fault(void) { *nowhere = 1; }
 
-static DWORD WINAPI waiting_thread(LPVOID unused) {
-  (void)unused;
+static DWORD WINAPI waiting_thread(LPVOID running) {
+  SetEvent((HANDLE)running);
   WaitForSingleObject(go, INFINITE);
   fault();
   return 0;
@@ -123,11 +123,15 @@ int wmain(int argc, wchar_t **argv) {
     return 0;
   }
 
-  dll = load(path);
+  /* A thread that is running before the library is even loaded, as an
+     interpreter's threads are. */
   if (IS("thread_fault")) {
+    HANDLE running = CreateEventW(NULL, TRUE, FALSE, NULL);
     go = CreateEventW(NULL, TRUE, FALSE, NULL);
-    thread = CreateThread(NULL, 0, waiting_thread, NULL, 0, NULL);
+    thread = CreateThread(NULL, 0, waiting_thread, running, 0, NULL);
+    if (WaitForSingleObject(running, 10000) != WAIT_OBJECT_0) return 2;
   }
+  dll = load(path);
   if (IS("threads")) printf("before=%d ", threads(dll));
   start(dll, dir);
 
@@ -154,16 +158,7 @@ int wmain(int argc, wchar_t **argv) {
     return 0;
   }
   if (IS("armed_free_pinned") || IS("armed_free_unpinned")) {
-    /* What an embedder does on its way out: stop, then unload. */
-  if (IS("stopped_free_exit") || IS("stopped_free_fault")) {
-    ((VoidFn)need(dll, "wp_stop"))();
-    FreeLibrary(dll);
-    printf("loaded_after_free=%d\n", GetModuleHandleW(path) != NULL);
-    Sleep(200);
-    if (IS("stopped_free_fault")) fault();
-    return 0;
-  }
-  if (IS("armed_free_pinned") && ((IntFn)need(dll, "wp_pin"))() == 0) return 2;
+    if (IS("armed_free_pinned") && ((IntFn)need(dll, "wp_pin"))() == 0) return 2;
     FreeLibrary(dll);
     printf("loaded_after_free=%d\n", GetModuleHandleW(path) != NULL);
     fault();

@@ -63,19 +63,24 @@ fn an_unpinned_armed_dll_observation() {
     );
 }
 
-/// Stop, then unload, then go on living. Only reported, as above: the SDK's
-/// parked thread and whatever else it left behind have no code any more.
+/// Stop, then unload, then go on living, in a host that installed no handler of
+/// its own over the SDK's: the SDK's parked thread has no code any more and does
+/// not wake.
 #[test]
-fn a_stopped_then_unloaded_dll_observation() {
+fn a_stopped_then_unloaded_dll_leaves_the_host_as_it_was() {
     let dir = Scratch::new("pin-stopped");
     let host = build_host(&dir.0, Crt::Dynamic);
-    for name in ["stopped_free_exit", "stopped_free_fault"] {
+    for (name, code) in [
+        ("stopped_free_exit", 0),
+        ("stopped_free_fault", STATUS_ACCESS_VIOLATION),
+    ] {
         let (outcome, marker) = host_case(&host, name);
-        println!("{name}: {outcome:x?}, marker {marker}");
+        assert_eq!(outcome.code, Some(code), "{name}: {}", outcome.out);
         assert!(
-            outcome.out.contains("loaded_after_free="),
+            outcome.out.contains("loaded_after_free=0"),
             "{}",
             outcome.out
         );
+        assert!(!marker, "{name}: {}", outcome.out);
     }
 }

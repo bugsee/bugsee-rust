@@ -115,8 +115,12 @@ fn child(dir: &Path) {
         _ => Variant::Correct,
     };
     let armed = Armed::new(dir).expect("arm");
-    if std::env::var_os(HOLD_LOCKS).is_some() {
-        hold_heap_and_loader_locks();
+    if let Ok(locks) = std::env::var(HOLD_LOCKS) {
+        hold_locks(locks == "both");
+        if variant != Variant::Correct {
+            // Shows the parent that the child got as far as writing.
+            assert_eq!(armed.write(PAYLOAD, Variant::Correct), 0);
+        }
         let status = armed.write(PAYLOAD, variant);
         // Leaving through `ExitProcess` would wait for the locks the other
         // thread never lets go of, so end the process from outside them.
@@ -144,15 +148,17 @@ fn child(dir: &Path) {
     std::fs::write(dir.with_extension("report"), report).expect("report");
 }
 
-/// Another thread takes the process heap's lock and the loader lock, and keeps
-/// them.
-fn hold_heap_and_loader_locks() {
+/// Another thread takes the process heap's lock, and the loader lock if asked,
+/// and keeps them.
+fn hold_locks(loader_too: bool) {
     static HELD: AtomicU32 = AtomicU32::new(0);
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         let mut cookie = 0;
         // SAFETY: never released, on purpose; the process ends with them held.
         unsafe {
-            assert!(LdrLockLoaderLock(0, std::ptr::null_mut(), &mut cookie) >= 0);
+            if loader_too {
+                assert!(LdrLockLoaderLock(0, std::ptr::null_mut(), &mut cookie) >= 0);
+            }
             assert!(HeapLock(GetProcessHeap()) != 0);
             HELD.store(1, Ordering::SeqCst);
             // The parent kills a child that outlives its limit.
@@ -455,28 +461,27 @@ fn the_write() {
     assert_eq!(report, "allocations=0 locks=0");
 }
 
-/// The write under a held process heap lock and loader lock: how it ends.
-fn under_held_locks(variant: &str, limit: Duration) -> Outcome {
+/// The write while another thread holds `locks` ("heap", or "both" for the
+/// loader lock as well): how it ends.
+fn under_held_locks(variant: &str, locks: &str, limit: Duration) -> Outcome {
     let scratch = Scratch::new(variant);
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", "the_write", "--nocapture", "--test-threads=1"])
         .env(DIR, &scratch.0)
         .env(VARIANT, variant)
-        .env(HOLD_LOCKS, "1");
+        .env(HOLD_LOCKS, locks);
     let outcome = run_within(command, limit);
-    if variant == "correct" {
-        let written = std::fs::read(scratch.0.join(FINAL_NAME)).unwrap_or_default();
-        assert_eq!(written, PAYLOAD, "{}", outcome.out);
-    }
+    let written = std::fs::read(scratch.0.join(FINAL_NAME)).unwrap_or_default();
+    assert_eq!(written, PAYLOAD, "{variant}: {}", outcome.out);
     outcome
 }
 
 #[test]
 fn the_write_finishes_with_the_heap_and_loader_locks_held() {
-    let correct = under_held_locks("correct", LIMIT);
+    let correct = under_held_locks("correct", "both", LIMIT);
     assert_eq!(correct.code, Some(0), "{}", correct.out);
-    // The control: the Win32 calls never come back.
-    let win32 = under_held_locks("win32", Duration::from_secs(10));
+    // The control: with the heap lock alone, the Win32 calls never come back.
+    let win32 = under_held_locks("win32", "heap", Duration::from_secs(10));
     assert_eq!(win32.code, None, "{}", win32.out);
 }

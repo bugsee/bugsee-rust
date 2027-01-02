@@ -67,7 +67,7 @@ fn an_interpreter_loads_and_unloads_the_library() {
 }
 
 const CHILD: &str = "BUGSEE_WINPROBE_LOADER";
-const HOLD: Duration = Duration::from_secs(3);
+const HOLD: Duration = Duration::from_secs(5);
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -151,5 +151,6 @@ fn an_early_start_does_not_wait_for_the_loader_lock() {
     println!("early start: {free} ms; with the loader lock held for {HOLD:?}: {held} ms");
     println!("{out}");
     assert!(out.contains("early_start_waited=false"), "{out}");
+    assert!(out.contains("pin_waited=false"), "{out}");
     assert!(out.contains("new_thread_waited=true"), "{out}");
 }
