@@ -107,7 +107,7 @@ Behaviour (verified in `crates/bugsee/src/api.rs`) vs. what the header says
 | Any function, any thread | safe (global mutex, blocking calls run off-lock) | document |
 | Capture call **before launch** / **after stop** | silently does nothing and returns `OK` | `bugsee_flush` returns `NOT_LAUNCHED`, the rest do not — inconsistent. Decide: either all return `NOT_LAUNCHED`, or none do and it is documented as "no-op when not launched" |
 | `launch` while already launched | refused with `ALREADY_LAUNCHED`; nothing changes and the options are not applied | done |
-| After `fork()` in the child | rebuilt lazily on the next call (#5) | document; `bugsee_stop` in a forked child is not covered by the fork-safety tests today — verify before promising it |
+| After `fork()` in the child | rebuilt lazily on the next call (#5) | document; the fork-safety tests cover `Bugsee::stop` in a revived child, not the `bugsee_stop` entry point |
 | Calling the SDK from a host callback (future) | undefined | must be specified when callbacks land (§2.7) |
 | `bugsee_stop` | joins worker threads, can block | document; interacts with #8 (shutdown/flush) |
 | Host built with `panic = "abort"` | n/a (the cdylib sets its own profile) | document that the library is built `panic = "unwind"` |

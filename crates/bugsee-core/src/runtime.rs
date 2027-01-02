@@ -992,6 +992,10 @@ impl Recorder {
     ///
     /// `sampler` replaces the telemetry sampler, which died with the worker.
     ///
+    /// On `Err` the recorder is cut off from the parent's threads and has none of
+    /// its own: what is sent to it fails at once, nothing of the attempt is left
+    /// on disk, and the call may be made again.
+    ///
     /// **Contract** (not enforced by the type): call it only in a fork child, never
     /// concurrently with another revival, and before any thread of the child uses
     /// the claim registry. It resets that registry once per fork epoch.
@@ -1064,7 +1068,7 @@ impl Recorder {
         // The child is a session of its own: the parent's record stays the
         // parent's (never finished or counted from here), and a child that fell
         // back to memory tracks nothing.
-        {
+        let tracked = {
             let mut health = self.shared.health.lock();
             self.shared.health_errors.store(0, Ordering::SeqCst);
             let enabled = health.is_some() | std::mem::take(&mut self.health_owed);
@@ -1076,7 +1080,8 @@ impl Recorder {
                 ),
                 _ => None,
             };
-        }
+            enabled
+        };
         // Until the child's own session file is bound below, scope changes must
         // not touch the parent's (a failed revive keeps running with this recorder).
         self.shared.bind_scope_file(None);
@@ -1105,8 +1110,8 @@ impl Recorder {
                 // counted. A later attempt starts over.
                 if let Some(tracker) = self.shared.health.lock().take() {
                     tracker.discard();
-                    self.health_owed = true;
                 }
+                self.health_owed = tracked;
                 if let Some(session) = &session {
                     session.end();
                 }

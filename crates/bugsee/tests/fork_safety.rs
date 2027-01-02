@@ -151,6 +151,15 @@ fn bundles_containing(dir: &Path, text: &str) -> usize {
         .count()
 }
 
+/// How many sessions under `data` have a live health record.
+fn live_health_records(data: &Path) -> usize {
+    std::fs::read_dir(data.join("health"))
+        .expect("health directory")
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "live"))
+        .count()
+}
+
 /// Fork; run `child_body` in the child (which must not return); return the pid.
 fn fork_child(child_body: impl FnOnce() -> i32) -> libc::pid_t {
     // SAFETY: the child runs `child_body` and `_exit`s; it never returns into the
@@ -619,25 +628,39 @@ fn a_child_forked_from_a_thread_that_has_waited_can_flush_report_and_stop() {
     // also held to less than that bound (2 s for a stop, 5 s for a snapshot).
     // `stop` goes first, and ends its session: the children after it `_exit`
     // without doing so, and recovering them would count against its bound.
-    type Call = fn() -> bool;
+    /// 0: done. 2: it failed. 3: it took as long as a lost wake-up would.
+    type Call = fn() -> i32;
+    fn verdict(done: bool, took: Duration, bound: Duration) -> i32 {
+        match (done, took < bound) {
+            (true, true) => 0,
+            (false, _) => 2,
+            (true, false) => 3,
+        }
+    }
     let calls: [(&str, Call); 3] = [
         ("stop", || {
             let started = Instant::now();
             Bugsee::stop();
-            started.elapsed() < Duration::from_millis(1900) && !Bugsee::is_launched()
+            let took = started.elapsed();
+            verdict(!Bugsee::is_launched(), took, Duration::from_millis(1900))
         }),
         ("create_report", || {
             let started = Instant::now();
             let mut report = Bugsee::create_report();
-            let prompt = started.elapsed() < Duration::from_millis(4500);
+            let took = started.elapsed();
             report.set_summary("report-from-the-waited-thread");
             report.upload();
-            prompt && Bugsee::flush(Duration::from_secs(10))
+            let done = Bugsee::flush(Duration::from_secs(10));
+            verdict(done, took, Duration::from_millis(4500))
         }),
-        ("flush", || Bugsee::flush(Duration::from_secs(10))),
+        ("flush", || {
+            let started = Instant::now();
+            let done = Bugsee::flush(Duration::from_secs(10));
+            verdict(done, started.elapsed(), Duration::from_secs(9))
+        }),
     ];
     for (name, call) in calls {
-        let child = fork_child(|| i32::from(!(Bugsee::is_launched() && call())));
+        let child = fork_child(|| if Bugsee::is_launched() { call() } else { 4 });
         let status = wait_with_deadline(child, Duration::from_secs(60));
         assert!(
             exited_with(status, 0),
@@ -705,6 +728,7 @@ fn a_child_whose_revival_failed_once_fails_fast_and_then_recovers() {
         LaunchOptions::new("APP_TOKEN")
             .data_dir(&data)
             .crash_signals(bugsee::CrashSignals::NONE)
+            .release_health(true)
             .with_transport(FileTransport::new(&out)),
     )
     .expect("launch");
@@ -725,12 +749,63 @@ fn a_child_whose_revival_failed_once_fails_fast_and_then_recovers() {
         if !Bugsee::flush(Duration::from_secs(10)) {
             return 4;
         }
+        // The session that did start is tracked.
+        if Bugsee::__session_health().is_none() {
+            return 5;
+        }
         0
     });
     let status = wait_with_deadline(child, Duration::from_secs(60));
     assert!(exited_with(status, 0), "wait status {status}");
     // Nothing died, so nothing is reported: not the session the failed attempt
     // opened either.
+    let reports = delivered(&out);
+    assert!(reports.is_empty(), "{}", summarize(&reports));
+    // One live record for the parent and one for the child, none for the failed
+    // attempt.
+    assert_eq!(live_health_records(&data), 2, "live health records");
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// A child that never manages to start its pipeline gives up and runs without
+/// one: its calls return at once and its parent's session is left alone.
+#[test]
+fn a_child_that_cannot_revive_gives_up_without_blocking_or_touching_its_parent() {
+    let _serial = serial();
+    let data = scratch("data");
+    let out = scratch("out");
+    let _guard = Bugsee::launch_with(
+        LaunchOptions::new("APP_TOKEN")
+            .data_dir(&data)
+            .crash_signals(bugsee::CrashSignals::NONE)
+            .with_transport(FileTransport::new(&out)),
+    )
+    .expect("launch");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let child = fork_child(|| {
+        let started = Instant::now();
+        // One injected failure per attempt, until the SDK stops trying.
+        for _ in 0..3 {
+            bugsee::core::runtime::fail_next_launch_on_this_thread();
+            if Bugsee::flush(Duration::from_secs(10)) {
+                return 2;
+            }
+        }
+        if Bugsee::flush(Duration::from_secs(10)) {
+            return 3;
+        }
+        Bugsee::stop();
+        if started.elapsed() > Duration::from_secs(5) {
+            return 4;
+        }
+        0
+    });
+    let status = wait_with_deadline(child, Duration::from_secs(60));
+    assert!(exited_with(status, 0), "wait status {status}");
+    // The parent is as it was.
+    assert!(Bugsee::flush(Duration::from_secs(10)));
     let reports = delivered(&out);
     assert!(reports.is_empty(), "{}", summarize(&reports));
     let _ = std::fs::remove_dir_all(&data);
