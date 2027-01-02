@@ -1,0 +1,20 @@
+# A stand-alone application the `handled_line_tables` test builds with different
+# debuginfo settings. Not a workspace member: it needs its own profile and target.
+[package]
+name = "handled-app"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+bugsee = { path = "../../.." }
+bugsee-ffi = { path = "../../../../bugsee-ffi" }
+bugsee-log = { path = "../../../../bugsee-log" }
+bugsee-tracing = { path = "../../../../bugsee-tracing" }
+log = "0.4"
+serde_json = "1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
+zip = { version = "9.8", default-features = false, features = ["zstd"] }
+
+[workspace]

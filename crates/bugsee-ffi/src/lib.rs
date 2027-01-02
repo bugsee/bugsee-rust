@@ -1618,7 +1618,8 @@ pub unsafe extern "C" fn bugsee_capture_exception(
         };
         let name = name.unwrap_or_else(|| "Exception".to_string());
         let reason = reason.unwrap_or_default();
-        Bugsee::capture_message(LogLevel::Error, format!("{name}: {reason}"));
+        let message = format!("{name}: {reason}");
+        Bugsee::capture_message_from_adapter(LogLevel::Error, message, file!());
         BugseeStatus::Ok
     })
 }

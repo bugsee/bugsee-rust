@@ -32,6 +32,10 @@ use crate::options::{DataDirResolution, DataDirSource, LaunchOptions, StorageSta
 use crate::report::Report;
 use bugsee_core::runtime::StorageMode;
 
+/// This file, as the frames of a build with line tables name it (see
+/// `frames::capture`).
+pub(crate) const SOURCE_FILE: &str = file!();
+
 // A `Mutex` (not `RwLock`) because `mpsc::Sender` inside `Recorder` is `Send`
 // but not `Sync`; the lock is held only long enough to enqueue.
 //
@@ -1418,7 +1422,7 @@ impl Bugsee {
             });
             source = s.source();
         }
-        let frames = crate::frames::capture();
+        let frames = crate::frames::capture(None);
         let built = errors::build_handled_error(&name, &reason, &causes, frames, epoch_ms());
         Self::with_recorder(|r| r.report(built.meta, Some(built.crash_json)));
     }
@@ -1442,8 +1446,20 @@ impl Bugsee {
 
     /// Report a message as a non-fatal `error` issue with a backtrace.
     pub fn capture_message(level: LogLevel, message: impl Into<String>) {
-        let frames = crate::frames::capture();
-        let mut built = errors::build_message(&message.into(), frames, epoch_ms());
+        Self::message_report(level, message.into(), None);
+    }
+
+    /// [`Bugsee::capture_message`] for the SDK's own adapters, which pass their
+    /// `file!()` so that their frames are not taken for the application's. Not
+    /// part of the public API.
+    #[doc(hidden)]
+    pub fn capture_message_from_adapter(level: LogLevel, message: String, adapter: &str) {
+        Self::message_report(level, message, Some(adapter));
+    }
+
+    fn message_report(level: LogLevel, message: String, adapter: Option<&str>) {
+        let frames = crate::frames::capture(adapter);
+        let mut built = errors::build_message(&message, frames, epoch_ms());
         built.meta.severity = match level {
             LogLevel::Error => Severity::High,
             LogLevel::Warning => Severity::Medium,

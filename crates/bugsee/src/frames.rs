@@ -8,10 +8,16 @@
 //! Backtrace capture → `crash.json` frames. Leading SDK-internal frames are
 //! marked `hidden` so they don't pollute grouping.
 
-use bugsee_core::model::crash::{is_internal_frame, symbol_display, Frame, FrameData};
+use bugsee_core::model::crash::{
+    hide_frames_above_capture, is_internal_frame, symbol_display, Frame, FrameData,
+};
 
 /// Capture the current call stack as `crash.json` frames, resolving symbols.
-pub fn capture() -> Vec<Frame> {
+///
+/// `adapter` is the `file!()` of the SDK adapter that asked for the report
+/// (the `log` and `tracing` adapters, the C interface), so that its frames are
+/// hidden with the facade's own.
+pub fn capture(adapter: Option<&str>) -> Vec<Frame> {
     let mut frames = Vec::new();
     // So a concurrent fork() waits this walk out instead of handing the child
     // a locked `backtrace` mutex (see `bugsee_core::fork::lock_backtrace`).
@@ -45,6 +51,14 @@ pub fn capture() -> Vec<Frame> {
             });
         }
     }
+    // Hide our own frames by source file as well as by name: a line-tables-only
+    // build names them without a module path. This file comes first.
+    let mut sdk = vec![file!(), crate::api::SOURCE_FILE];
+    sdk.extend(adapter);
+    // The C interface reports from inside `bugsee::guard`.
+    #[cfg(feature = "panic")]
+    sdk.push(bugsee_panic::SOURCE_FILE);
+    hide_frames_above_capture(&mut frames, &sdk);
     frames
 }
 
@@ -92,7 +106,7 @@ mod tests {
     /// mangling of whichever toolchain runs the test.
     #[test]
     fn captured_frames_lead_with_hidden_sdk_frames_and_carry_no_hash() {
-        let frames = capture();
+        let frames = capture(None);
         assert!(frames.len() > 3, "frames: {frames:?}");
         let leading = frames.iter().take_while(|f| f.hidden).count();
         assert!(leading >= 3, "leading hidden frames: {leading}: {frames:?}");

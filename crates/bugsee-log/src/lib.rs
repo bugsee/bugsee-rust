@@ -141,7 +141,7 @@ fn report_error(message: String) {
         return;
     }
     let _guard = ReportingGuard;
-    Bugsee::capture_message(LogLevel::Error, message);
+    Bugsee::capture_message_from_adapter(LogLevel::Error, message, file!());
 }
 
 fn map_level(level: Level) -> LogLevel {
