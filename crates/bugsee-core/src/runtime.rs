@@ -350,6 +350,9 @@ struct Shared {
     /// The length of the capture window, which bounds the times a record may
     /// give.
     window_ms: i64,
+    /// Odd while the capture worker is inside a host filter, and different for
+    /// each call, so that a crash flush can tell one that does not return.
+    in_filter: AtomicU64,
     /// In-flight report messages queued to the worker (heavier than captures, so
     /// bounded separately; drop-newest non-crash reports over the cap).
     report_queued: AtomicUsize,
@@ -456,6 +459,7 @@ impl Shared {
     /// Start taking records, now that a worker is there to take them.
     fn attach_record_queue(&self, worker: &WorkerTx) {
         if let Some(queue) = &self.record_queue {
+            queue.set_window(self.window_ms);
             self.record_owner.store(queue.attach(), Ordering::SeqCst);
             // The worker may be waiting already, as one with nothing to take.
             let _ = worker.send(Msg::Wake);
@@ -483,9 +487,10 @@ impl Shared {
                 if !host_code {
                     return None;
                 }
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(crumb)))
-                    .unwrap_or(None)
-                    .map(CaptureEntry::Breadcrumb)
+                self.in_filter.fetch_add(1, Ordering::SeqCst);
+                let kept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(crumb)));
+                self.in_filter.fetch_add(1, Ordering::SeqCst);
+                kept.unwrap_or(None).map(CaptureEntry::Breadcrumb)
             }
             (entry, _) => Some(entry),
         }
@@ -928,6 +933,7 @@ impl Recorder {
             record_queue: config.record_queue.clone(),
             record_owner: AtomicU64::new(0),
             window_ms: config.caps.max_window_ms,
+            in_filter: AtomicU64::new(0),
             report_queued: AtomicUsize::new(0),
             max_report_queued: DEFAULT_MAX_REPORT_QUEUED,
             reports_in_flight: AtomicUsize::new(0),
@@ -2047,6 +2053,7 @@ fn install_crash_flush(
     // Weak: the registration is process-wide and must not keep a retired
     // recorder's state alive.
     let shared = Arc::downgrade(shared);
+    let (flush_shared, flush_parts) = (shared.clone(), parts_root.clone());
     CrashFlush::install_with_salvage(
         move || {
             let (ack, done) = channel();
@@ -2055,6 +2062,9 @@ fn install_crash_flush(
             }
             // Poll, so a worker that faults while this waits turns it into a
             // prompt failure and the helper moves on to the salvage request.
+            // A host filter that does not return (it may need a lock the dying
+            // thread holds) is not waited for either: salvage from here.
+            let mut stuck: Option<(u64, Instant)> = None;
             let deadline = Instant::now() + CRASH_FLUSH_ACK_TIMEOUT;
             loop {
                 match done.recv_timeout(Duration::from_millis(5)) {
@@ -2064,64 +2074,83 @@ fn install_crash_flush(
                         if crate::crash_flush::worker_faulted() || Instant::now() >= deadline {
                             return false;
                         }
+                        let Some(shared) = flush_shared.upgrade() else {
+                            continue;
+                        };
+                        let call = shared.in_filter.load(Ordering::SeqCst);
+                        if call % 2 == 0 || !crate::crash_flush::is_dying() {
+                            continue;
+                        }
+                        match stuck {
+                            Some((seen, since)) if seen == call => {
+                                if since.elapsed() >= FILTER_PATIENCE {
+                                    return salvage(&shared, &flush_parts);
+                                }
+                            }
+                            _ => stuck = Some((call, Instant::now())),
+                        }
                     }
                 }
             }
         },
         move || {
-            let Some(shared) = shared.upgrade() else {
-                return false;
-            };
-            // Never wait on the worker: one that faulted inside the tail lock
-            // leaves it held for good. Producers on other threads hold it for an
-            // instant, so a short bounded retry tells the two apart.
-            let deadline = Instant::now() + Duration::from_millis(5);
-            let tail = loop {
-                if let Some(mut tail) = shared.tail.try_lock() {
-                    break Some(std::mem::take(&mut *tail));
-                }
-                if Instant::now() >= deadline {
-                    break None;
-                }
-                std::thread::yield_now();
-            };
-            // A tail that cannot be had does not keep the queued records, which
-            // need no lock, from being written.
-            let tail_taken = tail.is_some();
-            let tail = tail.unwrap_or_default();
-            shared.queued.fetch_sub(tail.len(), Ordering::Relaxed);
-            let mut out = None;
-            let (mut wrote, mut failed) = (0usize, 0usize);
-            let mut write = |entry: CaptureEntry| {
-                // Per entry, like the worker: a panic on one must not abandon
-                // the rest of the drain.
-                let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if out.is_none() {
-                        out = crate::capture::store::Salvage::open(&parts_root).ok();
-                    }
-                    out.as_mut().is_some_and(|out| {
-                        capture_record(&entry).is_some_and(|(channel, ts, bytes)| {
-                            out.append(channel, ts, &bytes).is_ok()
-                        })
-                    })
-                }))
-                .unwrap_or(false);
-                if ok {
-                    wrote += 1;
-                } else {
-                    failed += 1;
-                }
-            };
-            // Each written as it is had: the handler's budget can run out while
-            // a full queue is still being read.
-            tail.into_iter().for_each(&mut write);
-            shared.records_left(None, &mut write);
-            // Best effort per entry: one that cannot be encoded or written must
-            // not keep the handler waiting out its budget for the rest.
-            tail_taken && (wrote > 0 || failed == 0)
+            shared
+                .upgrade()
+                .is_some_and(|shared| salvage(&shared, &parts_root))
         },
     )
     .ok()
+}
+
+/// Write the entries the capture worker can no longer write, from another
+/// thread. Runs no host code.
+fn salvage(shared: &Shared, parts_root: &Path) -> bool {
+    // Never wait on the worker: one that faulted inside the tail lock
+    // leaves it held for good. Producers on other threads hold it for an
+    // instant, so a short bounded retry tells the two apart.
+    let deadline = Instant::now() + Duration::from_millis(5);
+    let tail = loop {
+        if let Some(mut tail) = shared.tail.try_lock() {
+            break Some(std::mem::take(&mut *tail));
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::yield_now();
+    };
+    // A tail that cannot be had does not keep the queued records, which
+    // need no lock, from being written.
+    let tail_taken = tail.is_some();
+    let tail = tail.unwrap_or_default();
+    shared.queued.fetch_sub(tail.len(), Ordering::Relaxed);
+    let mut out = None;
+    let (mut wrote, mut failed) = (0usize, 0usize);
+    let mut write = |entry: CaptureEntry| {
+        // Per entry, like the worker: a panic on one must not abandon
+        // the rest of the drain.
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if out.is_none() {
+                out = crate::capture::store::Salvage::open(parts_root).ok();
+            }
+            out.as_mut().is_some_and(|out| {
+                capture_record(&entry)
+                    .is_some_and(|(channel, ts, bytes)| out.append(channel, ts, &bytes).is_ok())
+            })
+        }))
+        .unwrap_or(false);
+        if ok {
+            wrote += 1;
+        } else {
+            failed += 1;
+        }
+    };
+    // Each written as it is had: the handler's budget can run out while
+    // a full queue is still being read.
+    tail.into_iter().for_each(&mut write);
+    shared.records_left(None, &mut write);
+    // Best effort per entry: one that cannot be encoded or written must
+    // not keep the handler waiting out its budget for the rest.
+    tail_taken && (wrote > 0 || failed == 0)
 }
 
 /// Recover any prior generation that ended abnormally, queueing it for delivery.
@@ -2561,6 +2590,7 @@ fn write_tail(
     mut store: Option<&mut PartStore>,
     shared: &Shared,
     patience: Option<Duration>,
+    beat: &mut dyn FnMut(),
 ) -> bool {
     let entries = std::mem::take(&mut *shared.tail.lock());
     for entry in entries {
@@ -2575,6 +2605,7 @@ fn write_tail(
         write_entry(store.as_deref_mut(), shared, || {
             shared.entry_of_record(queue, &record, true)
         });
+        beat();
     })
 }
 
@@ -2597,6 +2628,10 @@ fn write_entry(
         }
     }));
 }
+
+/// How long a crash flush gives one host filter call before it stops waiting
+/// for the worker.
+const FILTER_PATIENCE: Duration = Duration::from_millis(10);
 
 /// How often the worker looks behind a record that is still being copied.
 const RECORD_SWEEP_EVERY: Duration = Duration::from_secs(1);
@@ -2688,14 +2723,23 @@ fn worker_loop(
             Ok(Msg::Stop(_)) => Some(STOP_RECORD_PATIENCE),
             // Now and then, what is queued behind a record that is not being
             // finished is taken too, so that it reaches the disk.
-            Err(_) if Instant::now() >= next_sweep => {
+            Ok(Msg::Wake) | Err(_) if Instant::now() >= next_sweep => {
                 next_sweep = Instant::now() + RECORD_SWEEP_EVERY;
                 Some(Duration::ZERO)
             }
             Ok(Msg::Wake) | Err(_) => None,
             Ok(_) => Some(RECORD_PATIENCE),
         };
-        take_records = write_tail(store.as_mut(), &shared, patience);
+        // A drain can run many host filters: the heartbeat is kept between them.
+        let mut beat = || {
+            if Instant::now() >= next_heartbeat {
+                if let Some(marker) = &marker {
+                    touch_heartbeat(marker);
+                }
+                next_heartbeat = Instant::now() + HEARTBEAT_EVERY;
+            }
+        };
+        take_records = write_tail(store.as_mut(), &shared, patience, &mut beat);
         match received {
             Ok(Msg::Wake) => {}
             Ok(Msg::Report {
@@ -4064,9 +4108,11 @@ mod tests {
             all
         };
         let deadline = Instant::now() + Duration::from_secs(10);
+        // Under steady Rust traffic too, which only ever wakes the worker.
         while !written().contains("behind-marker") {
             assert!(Instant::now() < deadline, "never written");
-            std::thread::sleep(Duration::from_millis(10));
+            recorder.capture(CaptureEntry::Breadcrumb(crumb("traffic")));
+            std::thread::sleep(Duration::from_millis(1));
         }
         drop(recorder);
         let _ = std::fs::remove_dir_all(&dir);

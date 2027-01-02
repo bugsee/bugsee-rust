@@ -371,23 +371,30 @@ fn a_fork_reset_is_not_fooled_by_blocks_published_past_the_tail_it_sees() {
 #[test]
 fn a_host_clock_far_ahead_is_replaced() {
     let (queue, owner) = open(8);
+    queue.set_window(WINDOW_MS);
+    let before = epoch_ms();
     let mut record = log(b"a");
     record.timestamp_ms = i64::MAX;
     queue.record(&record);
-    // Seconds for milliseconds, and older than the window: both would evict.
+    // Seconds for milliseconds, older than the window, and minutes ahead: each
+    // would evict.
     record.timestamp_ms = epoch_ms() / 1000;
     queue.record(&record);
     record.timestamp_ms = epoch_ms() - 2 * WINDOW_MS;
     queue.record(&record);
+    record.timestamp_ms = epoch_ms() + 60_000;
+    queue.record(&record);
     let recent = epoch_ms() - 5_000;
     record.timestamp_ms = recent;
     queue.record(&record);
-    let before = epoch_ms() - 1_000;
+    // Replaced by the time of the call, not of reading.
+    let after = epoch_ms();
+    std::thread::sleep(Duration::from_millis(5));
     let out = drain(&queue, owner, None);
-    for replaced in &out[..3] {
-        assert!((before..=epoch_ms()).contains(&replaced.timestamp()));
+    for replaced in &out[..4] {
+        assert!((before..=after).contains(&replaced.timestamp()));
     }
-    assert_eq!(out[3].timestamp(), recent);
+    assert_eq!(out[4].timestamp(), recent);
 
     // The times inside the JSON are held to the same.
     let (_, out) = one(RecordData::Network {

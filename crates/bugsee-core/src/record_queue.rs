@@ -33,7 +33,7 @@
 //! to the final `tail` has seen every record that was accepted.
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicPtr, AtomicU64, Ordering};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
@@ -60,7 +60,7 @@ pub const MAX_BODY_BYTES: usize = 20 * 1024;
 /// A record stamped further ahead of this host's clock than this is stamped on
 /// arrival instead: the capture window is evicted by its newest timestamp. So
 /// is one older than the window, which would take what is beside it along.
-const MAX_CLOCK_LEAD_MS: i64 = 5 * 60 * 1000;
+const MAX_CLOCK_LEAD_MS: i64 = 1000;
 
 /// In `tail`: no further claim succeeds.
 const CLOSED: u64 = 1 << 63;
@@ -81,8 +81,6 @@ const KIND_TRANSACTION: u8 = 6;
 const FLAG_FILTER: u8 = 1;
 const FLAG_BODY_TOO_LARGE: u8 = 2;
 const FLAG_JSON: u8 = 4;
-/// The timestamp is the host's own, and is checked when the record is read.
-const FLAG_HOST_TIME: u8 = 8;
 
 /// What to record. Every slice is borrowed and copied once; nothing is read as
 /// text or JSON before the capture worker has it.
@@ -196,6 +194,8 @@ pub struct RecordQueue {
     owner: AtomicU64,
     /// Records claimed before this position belong to an earlier recorder.
     start: AtomicU64,
+    /// The capture window, which a host's time must fall in.
+    window_ms: AtomicI64,
     /// Held by whoever is consuming.
     consuming: AtomicBool,
     states: Box<[AtomicU64]>,
@@ -265,6 +265,7 @@ impl RecordQueue {
             waker: AtomicPtr::new(std::ptr::null_mut()),
             owner: AtomicU64::new(0),
             start: AtomicU64::new(0),
+            window_ms: AtomicI64::new(i64::MAX),
             consuming: AtomicBool::new(false),
             states: (0..slots).map(|_| AtomicU64::new(0)).collect(),
             data: (0..slots * SLOT_BYTES)
@@ -348,11 +349,17 @@ impl RecordQueue {
             self.dropped_too_large.fetch_add(1, Ordering::Relaxed);
             return RecordOutcome::TooLarge;
         }
-        let timestamp_ms = if record.timestamp_ms > 0 {
-            flags |= FLAG_HOST_TIME;
+        // A host's time that the window cannot hold is replaced here, by the
+        // time of the call: a report made right after it must still have it.
+        let now = epoch_ms();
+        let clock = Clock {
+            now,
+            window_ms: self.window_ms.load(Ordering::Relaxed),
+        };
+        let timestamp_ms = if record.timestamp_ms > 0 && clock.holds(record.timestamp_ms) {
             record.timestamp_ms
         } else {
-            epoch_ms()
+            now
         };
 
         let mut head_bytes = [0u8; HEAD_BYTES];
@@ -485,6 +492,11 @@ impl RecordQueue {
         owner
     }
 
+    /// The capture window of the recorder attaching.
+    pub(crate) fn set_window(&self, window_ms: i64) {
+        self.window_ms.store(window_ms, Ordering::Relaxed);
+    }
+
     /// Accept nothing more, if `owner` is still the consumer.
     pub(crate) fn close(&self, owner: u64) {
         if self.owner.load(Ordering::SeqCst) == owner {
@@ -544,7 +556,11 @@ impl RecordQueue {
     /// still come back to it.
     #[doc(hidden)]
     pub fn successor(&self) -> Option<RecordQueue> {
-        if self.is_open() || self.head.0.load(Ordering::SeqCst) == self.claimed() {
+        // A consumer killed between releasing a record and letting go of the
+        // queue leaves it empty and held.
+        let empty = self.head.0.load(Ordering::SeqCst) == self.claimed()
+            && !self.consuming.load(Ordering::SeqCst);
+        if self.is_open() || empty {
             return None;
         }
         let next = RecordQueue::with_slots(self.states.len());
@@ -554,6 +570,7 @@ impl RecordQueue {
         next.dropped_too_large
             .store(stats.dropped_too_large, Ordering::Relaxed);
         next.malformed.store(stats.malformed, Ordering::Relaxed);
+        next.set_window(self.window_ms.load(Ordering::Relaxed));
         Some(next)
     }
 
@@ -726,8 +743,9 @@ impl RecordQueue {
     }
 
     /// The capture entry a record stands for, and whether it asks for the
-    /// filters. `None` when it is not one. A time the host gave that the
-    /// capture window (`window_ms` long) cannot hold is replaced.
+    /// filters. `None` when it is not one. A time inside its JSON that the
+    /// capture window (`window_ms` long) cannot hold is replaced by the
+    /// record's.
     pub(crate) fn decode(
         &self,
         record: &Taken<'_>,
@@ -737,11 +755,7 @@ impl RecordQueue {
             now: epoch_ms(),
             window_ms,
         };
-        let timestamp = if record.flags & FLAG_HOST_TIME != 0 && !clock.holds(record.timestamp_ms) {
-            clock.now
-        } else {
-            record.timestamp_ms
-        };
+        let timestamp = record.timestamp_ms;
         let [a, b, c, d] = record.fields;
         let entry = match record.kind {
             KIND_LOG => CaptureEntry::Log(LogEntry {
