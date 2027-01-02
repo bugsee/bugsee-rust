@@ -35,6 +35,9 @@ static int recurse(int n) {
   return recurse(n + 1) + page[0];
 }
 
+typedef LONG(NTAPI *LockLoaderFn)(ULONG, ULONG *, ULONG_PTR *);
+typedef LONG(NTAPI *UnlockLoaderFn)(ULONG, ULONG_PTR);
+
 typedef LONG(NTAPI *QueryThreadFn)(HANDLE, int, PVOID, ULONG, PULONG);
 
 /* Does the thread's start address lie in `module`? */
@@ -149,6 +152,29 @@ int wmain(int argc, wchar_t **argv) {
     return 0;
   }
 
+  /* Stop and unload before the SDK's thread has run at all. A new thread does
+     not start while the loader lock is held, so holding it over the start, the
+     stop and the unload makes that order certain instead of rare. */
+  if (IS("unstarted_free")) {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    LockLoaderFn lock = (LockLoaderFn)GetProcAddress(ntdll, "LdrLockLoaderLock");
+    UnlockLoaderFn unlock =
+        (UnlockLoaderFn)GetProcAddress(ntdll, "LdrUnlockLoaderLock");
+    ULONG_PTR cookie = 0;
+    dll = load(path);
+    if (!lock || !unlock || lock(0, NULL, &cookie) < 0) return 2;
+    start(dll, dir);
+    ((VoidFn)need(dll, "wp_stop"))();
+    remember_image(dll);
+    AddVectoredExceptionHandler(0, report_fault);
+    FreeLibrary(dll);
+    printf("loaded_after_free=%d\n", GetModuleHandleW(path) != NULL);
+    unlock(0, cookie);
+    Sleep(2000);
+    printf("returning\n");
+    return 0;
+  }
+
   /* A thread that is running before the library is even loaded, as an
      interpreter's threads are. */
   if (IS("thread_fault")) {
@@ -175,11 +201,11 @@ int wmain(int argc, wchar_t **argv) {
     return 0;
   }
   /* What an embedder does on its way out: stop, then unload. */
-  if (IS("stopped_free_exit") || IS("stopped_free_fault") ||
-      IS("settled_free_exit")) {
+  if (IS("stopped_free_exit") || IS("stopped_free_fault")) {
     ((VoidFn)need(dll, "wp_stop"))();
-    /* Time for a thread that has not reached its wait yet to get there. */
-    if (IS("settled_free_exit")) Sleep(1000);
+    /* The SDK's thread has to have reached its wait inside the DLL: see
+       "unstarted_free" for one that has not. */
+    Sleep(1000);
     remember_image(dll);
     AddVectoredExceptionHandler(0, report_fault);
     FreeLibrary(dll);

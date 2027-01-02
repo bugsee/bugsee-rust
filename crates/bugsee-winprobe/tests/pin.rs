@@ -63,9 +63,6 @@ fn an_unpinned_armed_dll_observation() {
     );
 }
 
-/// Runs of each unload case: one run in some does not show how the others end.
-const UNLOADS: usize = 200;
-
 /// Stop, then unload, then go on living, in a host that installed no handler of
 /// its own over the SDK's: the SDK's parked thread has no code any more and does
 /// not wake.
@@ -73,31 +70,40 @@ const UNLOADS: usize = 200;
 fn a_stopped_then_unloaded_dll_leaves_the_host_as_it_was() {
     let dir = Scratch::new("pin-stopped");
     let host = build_host(&dir.0, Crt::Dynamic);
-    // Every run is made and tallied before any is judged.
-    let mut wrong = Vec::new();
     for (name, code) in [
-        ("settled_free_exit", 0),
         ("stopped_free_exit", 0),
         ("stopped_free_fault", STATUS_ACCESS_VIOLATION),
     ] {
-        // A settled run sleeps for a second: fewer of them.
-        let runs = if name == "settled_free_exit" {
-            20
-        } else {
-            UNLOADS
-        };
-        let mut unexpected = 0;
-        for _ in 0..runs {
-            let (outcome, marker) = host_case(&host, name);
-            if outcome.code != Some(code) || !outcome.out.contains("loaded_after_free=0") || marker
-            {
-                if unexpected == 0 {
-                    wrong.push(format!("{name}: {outcome:x?}, marker {marker}"));
-                }
-                unexpected += 1;
-            }
-        }
-        println!("{name}: {unexpected} unexpected of {runs}");
+        let (outcome, marker) = host_case(&host, name);
+        assert_eq!(outcome.code, Some(code), "{name}: {}", outcome.out);
+        assert!(
+            outcome.out.contains("loaded_after_free=0"),
+            "{}",
+            outcome.out
+        );
+        assert!(!marker, "{name}: {}", outcome.out);
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The limit of the above: a thread that was created and has not run yet when the
+/// module goes starts in code that is not there any more.
+#[test]
+fn a_dll_unloaded_before_its_thread_ran_takes_the_host_down() {
+    let dir = Scratch::new("pin-unstarted");
+    let host = build_host(&dir.0, Crt::Dynamic);
+    let (outcome, _) = host_case(&host, "unstarted_free");
+    println!("unstarted_free: {}", outcome.out);
+    assert_eq!(
+        outcome.code,
+        Some(STATUS_ACCESS_VIOLATION),
+        "{}",
+        outcome.out
+    );
+    assert!(
+        outcome.out.contains("loaded_after_free=0")
+            && outcome.out.contains("fault: another thread")
+            && outcome.out.contains("where the DLL was"),
+        "{}",
+        outcome.out
+    );
 }
