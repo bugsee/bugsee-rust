@@ -239,7 +239,9 @@ fn a_report_holds_every_record_that_had_returned() {
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     log("noise");
-                    std::thread::sleep(Duration::from_micros(200));
+                    // Not faster: every report holds all of it, and a debug
+                    // build takes seconds to put tens of thousands together.
+                    std::thread::sleep(Duration::from_millis(5));
                 }
             })
         })
