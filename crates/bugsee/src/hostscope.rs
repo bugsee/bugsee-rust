@@ -22,16 +22,21 @@
 //!   when a store is armed and forgotten when it is disarmed.
 //!
 //! What reports carry is the two together, the host's values over the saved ones.
-//! That is also what is written back to the data directory, oldest first.
+//! The data directory's file holds the two together, oldest first. Processes may
+//! share the directory, so the file is never rewritten from memory: under a lock
+//! file it is read, **this process's own changes** that are not in it yet are
+//! applied, and it is replaced. A change that could not be written stays pending
+//! and is tried again at the next one. What a forked child inherits is the
+//! parent's: the child reports it, and never writes it.
 //!
-//! The one lock here is a leaf of the fork protocol, never held across a file
-//! write: files are written to a temporary name outside it and renamed under it,
-//! and only when nothing newer has been renamed meanwhile.
+//! The one lock in memory is a leaf of the fork protocol, never held across file
+//! work.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use bugsee_core::fork::ForkMutex;
+use bugsee_core::fork::{ForkMutex, ForkMutexGuard};
 use bugsee_core::model::scope::{Scope, SCOPE_FILE};
 use bugsee_core::RecorderHandle;
 use serde_json::{json, Map, Value};
@@ -40,13 +45,16 @@ use serde_json::{json, Map, Value};
 pub const MAX_VALUE: usize = 1024;
 /// The most bytes the keys and values of all attributes may take together.
 pub const MAX_TOTAL: usize = 25 * 1024;
-/// How many removals are remembered for a later start. A host that sets and
-/// removes ever new keys would otherwise grow the record without end.
-const MAX_REMOVALS: usize = 1024;
+/// How many removals that are already in the file are remembered for a later start
+/// into another directory. A host that sets and removes ever new keys would
+/// otherwise grow the record without end. Removals not written yet all stay.
+const MAX_WRITTEN_REMOVALS: usize = 1024;
 /// A saved file larger than this is not one this module wrote.
 const MAX_FILE: u64 = 16 << 20;
+/// How long a write waits for another process to finish its own.
+const LOCK_WAIT: Duration = Duration::from_millis(500);
 /// A temporary file this old was left by a process that died while writing it.
-const STALE_TEMPORARY: std::time::Duration = std::time::Duration::from_secs(60);
+const STALE_TEMPORARY: Duration = Duration::from_secs(60);
 
 /// The bytes a value counts as: those of a string, or of the compact JSON of
 /// anything else.
@@ -61,6 +69,36 @@ pub fn stored_len(value: &Value) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverLimit;
 
+/// One thing the host did, and whether the armed directory's file has it.
+#[derive(Clone)]
+struct Change<T> {
+    value: T,
+    /// Made by this process, not inherited across a fork.
+    own: bool,
+    /// Not in the armed directory's file yet.
+    pending: bool,
+    number: u64,
+}
+
+impl<T> Change<T> {
+    fn new(value: T, number: u64) -> Change<T> {
+        Change {
+            value,
+            own: true,
+            pending: true,
+            number,
+        }
+    }
+
+    fn inherit(&mut self) {
+        self.own = false;
+        self.pending = false;
+    }
+}
+
+/// A key and what became of it; `None` is a removal.
+type Attribute = (String, Change<Option<Value>>);
+
 /// A store that is armed: where what the host sets is written at once.
 struct Armed {
     /// The data directory; `None` in memory mode.
@@ -70,21 +108,24 @@ struct Armed {
     saved_user: Option<String>,
     /// Saved by earlier runs and not replaced or removed since, oldest first.
     saved: Vec<(String, Value)>,
+    /// The number of this arming: a write that outlives it marks nothing.
+    number: u64,
 }
 
 struct Record {
     /// `None` while the host has neither set nor cleared the identifier.
-    user: Option<Option<String>>,
-    /// What the host set, oldest first; `None` is a removal.
-    attributes: Vec<(String, Option<Value>)>,
+    user: Option<Change<Option<String>>>,
+    /// What the host set or removed, oldest first.
+    attributes: Vec<Attribute>,
     /// A clear of all attributes was made: saved ones are not taken up again.
-    cleared: bool,
+    cleared: Option<Change<()>>,
     armed: Option<Armed>,
     /// The number of the latest change.
-    version: u64,
-    /// The number of the change the saved file holds, and the early scope file.
-    saved_version: u64,
-    early_version: u64,
+    number: u64,
+    /// The process the changes above belong to.
+    epoch: u64,
+    /// The number of the change the early scope file holds.
+    early_number: u64,
 }
 
 impl Record {
@@ -92,17 +133,37 @@ impl Record {
         Record {
             user: None,
             attributes: Vec::new(),
-            cleared: false,
+            cleared: None,
             armed: None,
-            version: 0,
-            saved_version: 0,
-            early_version: 0,
+            number: 0,
+            epoch: 0,
+            early_number: 0,
         }
+    }
+
+    fn next(&mut self) -> u64 {
+        self.number += 1;
+        self.number
+    }
+
+    /// In a forked child what the record holds is the parent's.
+    fn inherit(&mut self, epoch: u64) {
+        if self.epoch == epoch {
+            return;
+        }
+        self.epoch = epoch;
+        if let Some(user) = &mut self.user {
+            user.inherit();
+        }
+        if let Some(cleared) = &mut self.cleared {
+            cleared.inherit();
+        }
+        self.attributes.iter_mut().for_each(|(_, c)| c.inherit());
     }
 
     fn user(&self) -> Option<&str> {
         match &self.user {
-            Some(user) => user.as_deref(),
+            Some(user) => user.value.as_deref(),
             None => self.armed.as_ref().and_then(|a| a.saved_user.as_deref()),
         }
     }
@@ -113,7 +174,7 @@ impl Record {
         saved.iter().map(|(k, v)| (k.as_str(), v)).chain(
             self.attributes
                 .iter()
-                .filter_map(|(k, v)| v.as_ref().map(|v| (k.as_str(), v))),
+                .filter_map(|(k, c)| c.value.as_ref().map(|v| (k.as_str(), v))),
         )
     }
 
@@ -131,14 +192,43 @@ impl Record {
         }
     }
 
-    fn remove(&mut self, key: &str) {
+    fn set(&mut self, key: &str, value: Option<Value>) {
         self.forget(key);
-        self.attributes.push((key.to_owned(), None));
-        if self.attributes.iter().filter(|(_, v)| v.is_none()).count() > MAX_REMOVALS {
-            if let Some(oldest) = self.attributes.iter().position(|(_, v)| v.is_none()) {
-                self.attributes.remove(oldest);
-            }
+        let number = self.next();
+        self.attributes
+            .push((key.to_owned(), Change::new(value, number)));
+        self.bound_removals();
+    }
+
+    fn bound_removals(&mut self) {
+        let written = |c: &Change<Option<Value>>| c.value.is_none() && !c.pending;
+        let mut excess = self
+            .attributes
+            .iter()
+            .filter(|(_, c)| written(c))
+            .count()
+            .saturating_sub(MAX_WRITTEN_REMOVALS);
+        if excess > 0 {
+            self.attributes.retain(|(_, c)| {
+                let drop = excess > 0 && written(c);
+                excess -= usize::from(drop);
+                !drop
+            });
         }
+    }
+
+    /// A store is armed anew: everything this process did is to be written into
+    /// its directory.
+    fn pend_own(&mut self) {
+        if let Some(user) = &mut self.user {
+            user.pending = user.own;
+        }
+        if let Some(cleared) = &mut self.cleared {
+            cleared.pending = cleared.own;
+        }
+        self.attributes
+            .iter_mut()
+            .for_each(|(_, c)| c.pending = c.own);
     }
 
     /// Apply the record to what a data directory had saved, and drop the oldest
@@ -153,36 +243,153 @@ impl Record {
         } else {
             saved_user
         };
-        let mut kept: Vec<(String, Value)> = Vec::new();
-        if !self.cleared {
-            let mut total: usize = self
+        let mut kept = Vec::new();
+        if self.cleared.is_none() {
+            kept = saved;
+            kept.retain(|(key, _)| !self.attributes.iter().any(|(k, _)| k == key));
+            let host: usize = self
                 .attributes
                 .iter()
-                .filter_map(|(k, v)| v.as_ref().map(|v| k.len() + stored_len(v)))
+                .filter_map(|(k, c)| c.value.as_ref().map(|v| k.len() + stored_len(v)))
                 .sum();
-            // Newest first, so that what is dropped is the oldest.
-            for (key, value) in saved.into_iter().rev() {
-                if self.attributes.iter().any(|(k, _)| *k == key)
-                    || kept.iter().any(|(k, _)| *k == key)
-                    || stored_len(&value) > MAX_VALUE
-                {
-                    continue;
-                }
-                let size = key.len() + stored_len(&value);
-                if total.saturating_add(size) > MAX_TOTAL {
-                    break;
-                }
-                total += size;
-                kept.push((key, value));
-            }
-            kept.reverse();
+            fit(&mut kept, MAX_TOTAL.saturating_sub(host));
         }
         (user, kept)
+    }
+
+    /// What is not in the file yet, if anything is not.
+    fn pending(&self) -> Option<Pending> {
+        let armed = self.armed.as_ref()?;
+        let user = self.user.as_ref().filter(|u| u.pending).cloned();
+        let cleared = self.cleared.as_ref().filter(|c| c.pending).cloned();
+        let attributes: Vec<Attribute> = self
+            .attributes
+            .iter()
+            .filter(|(_, c)| c.pending)
+            .cloned()
+            .collect();
+        if user.is_none() && cleared.is_none() && attributes.is_empty() {
+            return None;
+        }
+        Some(Pending {
+            dir: armed.dir.clone()?,
+            arming: armed.number,
+            user,
+            cleared,
+            attributes,
+            host: self
+                .attributes
+                .iter()
+                .filter(|(_, c)| c.value.is_some())
+                .map(|(k, _)| k.clone())
+                .collect(),
+        })
+    }
+
+    /// `done` is in the file.
+    fn written(&mut self, done: &Pending) {
+        if self.armed.as_ref().map(|a| a.number) != Some(done.arming) {
+            return;
+        }
+        fn mark<T>(change: &mut Option<Change<T>>, done: &Option<Change<T>>) {
+            if let (Some(change), Some(done)) = (change, done) {
+                if change.number == done.number {
+                    change.pending = false;
+                }
+            }
+        }
+        mark(&mut self.user, &done.user);
+        mark(&mut self.cleared, &done.cleared);
+        for (key, change) in &mut self.attributes {
+            if done
+                .attributes
+                .iter()
+                .any(|(k, d)| k == key && d.number == change.number)
+            {
+                change.pending = false;
+            }
+        }
+        self.bound_removals();
+    }
+}
+
+/// Drop the oldest of `entries`, and any value that is too long by itself, until
+/// the rest take at most `room` bytes.
+fn fit(entries: &mut Vec<(String, Value)>, room: usize) {
+    let mut total = 0usize;
+    let mut kept = Vec::with_capacity(entries.len());
+    // Newest first, so that what is dropped is the oldest.
+    for (key, value) in std::mem::take(entries).into_iter().rev() {
+        if stored_len(&value) > MAX_VALUE {
+            continue;
+        }
+        total = total.saturating_add(key.len() + stored_len(&value));
+        if total > room {
+            break;
+        }
+        kept.push((key, value));
+    }
+    kept.reverse();
+    *entries = kept;
+}
+
+/// The changes one write takes into the file.
+struct Pending {
+    dir: PathBuf,
+    arming: u64,
+    user: Option<Change<Option<String>>>,
+    cleared: Option<Change<()>>,
+    attributes: Vec<Attribute>,
+    /// The keys the host holds a value for: they are not what makes way.
+    host: Vec<String>,
+}
+
+impl Pending {
+    /// Whether leaving the file as it is would keep something the host replaced
+    /// or removed.
+    fn supersedes(&self, user: &Option<String>, attributes: &[(String, Value)]) -> bool {
+        (self.user.is_some() && user.is_some())
+            || (self.cleared.is_some() && !attributes.is_empty())
+            || self
+                .attributes
+                .iter()
+                .any(|(key, _)| attributes.iter().any(|(k, _)| k == key))
+    }
+
+    fn apply(&self, user: &mut Option<String>, attributes: &mut Vec<(String, Value)>) {
+        if let Some(change) = &self.user {
+            user.clone_from(&change.value);
+        }
+        if self.cleared.is_some() {
+            attributes.clear();
+        }
+        for (key, change) in &self.attributes {
+            attributes.retain(|(k, _)| k != key);
+            if let Some(value) = &change.value {
+                attributes.push((key.clone(), value.clone()));
+            }
+        }
+        // Another process's may have to make way, oldest first.
+        let size = |(k, v): &(String, Value)| k.len() + stored_len(v);
+        let mut total: usize = attributes.iter().map(size).sum();
+        attributes.retain(|entry| {
+            let keep = total <= MAX_TOTAL || self.host.contains(&entry.0);
+            if !keep {
+                total -= size(entry);
+            }
+            keep
+        });
     }
 }
 
 static RECORD: ForkMutex<Record> = ForkMutex::new(Record::new);
 static ENABLED: AtomicBool = AtomicBool::new(false);
+
+fn record() -> ForkMutexGuard<Record> {
+    let mut record = RECORD.lock();
+    record.inherit(bugsee_core::fork::fork_epoch());
+    record
+}
 
 pub(crate) fn register() {
     RECORD.ensure_registered();
@@ -190,6 +397,7 @@ pub(crate) fn register() {
 
 /// From now on a start that arms a store reads and applies the host's scope.
 pub fn enable() {
+    bugsee_core::fork::install_fork_hook();
     register();
     ENABLED.store(true, Ordering::SeqCst);
 }
@@ -198,7 +406,9 @@ fn enabled() -> bool {
     ENABLED.load(Ordering::SeqCst)
 }
 
-fn load(dir: &Path) -> (Option<String>, Vec<(String, Value)>) {
+type Saved = (Option<String>, Vec<(String, Value)>);
+
+fn load(dir: &Path) -> Saved {
     let path = dir.join(bugsee_core::layout::HOST_SCOPE_NAME);
     let read = || -> Option<Value> {
         if std::fs::metadata(&path).ok()?.len() > MAX_FILE {
@@ -226,6 +436,160 @@ fn load(dir: &Path) -> (Option<String>, Vec<(String, Value)>) {
     (user, attributes)
 }
 
+/// The lock file of `dir`, held until dropped. `None` if another process holds it
+/// too long; where the file system has no locks the file is given unlocked.
+struct DirLock(std::fs::File, bool);
+
+impl DirLock {
+    fn take(dir: &Path) -> Option<DirLock> {
+        let name = format!("{}.lock", bugsee_core::layout::HOST_SCOPE_NAME);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(name))
+            .ok()?;
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(DirLock(file, true)),
+                Err(std::fs::TryLockError::Error(_)) => return Some(DirLock(file, false)),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return None,
+            }
+        }
+    }
+}
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        // By name, not by closing: a child forked meanwhile holds the file too.
+        if self.1 {
+            let _ = self.0.unlock();
+        }
+    }
+}
+
+/// Replace the file with the two together; `false` if it could not be done.
+fn write(dir: &Path, pending: &Pending) -> bool {
+    let (mut user, mut attributes) = load(dir);
+    let path = dir.join(bugsee_core::layout::HOST_SCOPE_NAME);
+    let stale = pending.supersedes(&user, &attributes);
+    pending.apply(&mut user, &mut attributes);
+    let done = if user.is_none() && attributes.is_empty() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    } else {
+        let temporary = dir.join(format!(
+            "{}.{}.tmp",
+            bugsee_core::layout::HOST_SCOPE_NAME,
+            std::process::id()
+        ));
+        let bytes = json!({ "v": 1, "user": user, "attributes": attributes }).to_string();
+        let done = std::fs::write(&temporary, bytes)
+            .and_then(|()| std::fs::rename(&temporary, &path))
+            .is_ok();
+        if !done {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        done
+    };
+    // A disk that takes no new file may still let one go: an identity or a value
+    // that the host replaced must not be the one a later run reports.
+    if !done && stale {
+        let _ = std::fs::remove_file(&path);
+    }
+    done
+}
+
+/// Write what is pending into the data directory.
+fn save_file() {
+    let Some(dir) = record().armed.as_ref().and_then(|a| a.dir.clone()) else {
+        return;
+    };
+    if record().pending().is_none() {
+        return;
+    }
+    let Some(_lock) = DirLock::take(&dir) else {
+        return;
+    };
+    // Looked at under the lock, so that of two writers the later one has the
+    // later changes.
+    let Some(pending) = record().pending() else {
+        return;
+    };
+    if pending.dir == dir && write(&dir, &pending) {
+        record().written(&pending);
+    }
+}
+
+/// A store was armed: read what `dir` saved, apply the record to it, and write
+/// what this process changed. `early_generation` is an early start's session;
+/// `recorder` the recorder of a launch.
+pub(crate) fn arm(
+    dir: Option<&Path>,
+    early_generation: Option<bugsee_core::layout::GenerationId>,
+    recorder: Option<&RecorderHandle>,
+) {
+    if !enabled() {
+        return;
+    }
+    if let Some(dir) = dir {
+        remove_stale_temporaries(dir);
+    }
+    let (user, saved) = dir.map(load).unwrap_or_default();
+    let early_scope = dir.zip(early_generation).map(|(dir, generation)| {
+        bugsee_core::layout::generation_dir(dir, generation).join(SCOPE_FILE)
+    });
+    {
+        let mut record = record();
+        let (saved_user, saved) = record.merge(user, saved);
+        let number = record.next();
+        record.armed = Some(Armed {
+            dir: dir.map(Path::to_path_buf),
+            early_scope,
+            saved_user,
+            saved,
+            number,
+        });
+        record.pend_own();
+    }
+    publish(recorder.cloned());
+}
+
+/// What a recorder that is about to be launched over `dir` starts with, so that
+/// there is no moment at which a crash finds its session without it.
+pub(crate) fn preview(dir: Option<&Path>) -> Scope {
+    if !enabled() {
+        return Scope::default();
+    }
+    let (user, saved) = dir.map(load).unwrap_or_default();
+    let record = record();
+    let (saved_user, saved) = record.merge(user, saved);
+    let user = match &record.user {
+        Some(user) => user.value.clone(),
+        None => saved_user,
+    };
+    let attributes = saved
+        .into_iter()
+        .chain(
+            record
+                .attributes
+                .iter()
+                .filter_map(|(k, c)| c.value.clone().map(|v| (k.clone(), v))),
+        )
+        .collect();
+    Scope {
+        email: user,
+        attributes,
+        ..Scope::default()
+    }
+}
+
 fn remove_stale_temporaries(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -244,43 +608,11 @@ fn remove_stale_temporaries(dir: &Path) {
     }
 }
 
-/// A store was armed: read what `dir` saved, apply the record to it, and write the
-/// result. `early_scope` is the scope file of an early start's session; `recorder`
-/// the recorder of a launch.
-pub(crate) fn arm(
-    dir: Option<&Path>,
-    early_generation: Option<bugsee_core::layout::GenerationId>,
-    recorder: Option<&RecorderHandle>,
-) {
-    if !enabled() {
-        return;
-    }
-    if let Some(dir) = dir {
-        remove_stale_temporaries(dir);
-    }
-    let (user, saved) = dir.map(load).unwrap_or_default();
-    let early_scope = dir.zip(early_generation).map(|(dir, generation)| {
-        bugsee_core::layout::generation_dir(dir, generation).join(SCOPE_FILE)
-    });
-    {
-        let mut record = RECORD.lock();
-        let (saved_user, saved) = record.merge(user, saved);
-        record.armed = Some(Armed {
-            dir: dir.map(Path::to_path_buf),
-            early_scope,
-            saved_user,
-            saved,
-        });
-        record.version += 1;
-    }
-    publish(recorder.cloned());
-}
-
 /// The early start's session ended and the store stays armed: its scope file is
 /// no longer written.
 pub(crate) fn end_early_session() {
     if enabled() {
-        if let Some(armed) = &mut RECORD.lock().armed {
+        if let Some(armed) = &mut record().armed {
             armed.early_scope = None;
         }
     }
@@ -290,7 +622,14 @@ pub(crate) fn end_early_session() {
 /// changes wait in memory for the next start.
 pub(crate) fn disarm() {
     if enabled() {
-        RECORD.lock().armed = None;
+        record().armed = None;
+    }
+}
+
+/// Try once more to write what a failed write left pending.
+pub(crate) fn retry() {
+    if enabled() {
+        save();
     }
 }
 
@@ -301,7 +640,7 @@ fn publish(recorder: Option<RecorderHandle>) {
         // Read inside the recorder's scope lock, so that of two writers the later
         // one always applies the newer record.
         recorder.with_scope(|scope| {
-            let record = RECORD.lock();
+            let record = record();
             scope.email = record.user().map(str::to_owned);
             scope.attributes = record
                 .effective()
@@ -319,81 +658,47 @@ fn save() {
     if crate::api::unrevived_child() {
         return;
     }
-    let (version, dir, early, user, attributes) = {
-        let record = RECORD.lock();
-        let Some(armed) = &record.armed else {
+    save_early_scope();
+    save_file();
+}
+
+fn save_early_scope() {
+    let (number, path, scope) = {
+        let record = record();
+        let Some(path) = record.armed.as_ref().and_then(|a| a.early_scope.clone()) else {
             return;
         };
-        (
-            record.version,
-            armed.dir.clone(),
-            armed.early_scope.clone(),
-            record.user().map(str::to_owned),
-            record
+        let scope = Scope {
+            email: record.user().map(str::to_owned),
+            attributes: record
                 .effective()
                 .map(|(k, v)| (k.to_owned(), v.clone()))
-                .collect::<Vec<_>>(),
-        )
-    };
-    if let Some(path) = early {
-        let scope = Scope {
-            email: user.clone(),
-            attributes: attributes.iter().cloned().collect(),
+                .collect(),
             ..Scope::default()
         };
-        let staged = scope.stage(&path, version);
-        let mut record = RECORD.lock();
-        if version > record.early_version {
-            record.early_version = version;
-            // A rename; a failure leaves the complete temporary file, which
-            // recovery reads.
-            let _ = staged.commit(&path, version, false);
-        } else {
-            drop(record);
-            staged.discard();
-        }
-    }
-    let Some(dir) = dir else {
-        return;
+        (record.number, path, scope)
     };
-    let path = dir.join(bugsee_core::layout::HOST_SCOPE_NAME);
-    let empty = user.is_none() && attributes.is_empty();
-    let temporary = dir.join(format!(
-        "{}.{}.{version}.tmp",
-        bugsee_core::layout::HOST_SCOPE_NAME,
-        std::process::id()
-    ));
-    if !empty {
-        let bytes = json!({ "v": 1, "user": user, "attributes": attributes }).to_string();
-        if std::fs::write(&temporary, bytes).is_err() {
-            // Nothing stale is left to come back: an identity or a value that the
-            // host replaced must not be the one a later run reports.
-            let _ = std::fs::remove_file(&temporary);
-            let _ = std::fs::remove_file(&path);
-            return;
-        }
-    }
-    let mut record = RECORD.lock();
-    if version > record.saved_version {
-        record.saved_version = version;
-        if empty {
-            let _ = std::fs::remove_file(&path);
-        } else if std::fs::rename(&temporary, &path).is_err() {
-            let _ = std::fs::remove_file(&temporary);
-            let _ = std::fs::remove_file(&path);
-        }
+    let staged = scope.stage(&path, number);
+    let mut record = record();
+    // Not if a launch has taken the session over meanwhile: it is the recorder's.
+    let current = record.armed.as_ref().and_then(|a| a.early_scope.as_ref()) == Some(&path);
+    if current && number > record.early_number {
+        record.early_number = number;
+        // A rename; a failure leaves the complete temporary file, which recovery
+        // reads.
+        let _ = staged.commit(&path, number, false);
     } else {
         drop(record);
-        let _ = std::fs::remove_file(&temporary);
+        staged.discard();
     }
 }
 
 /// Set or clear the user identifier.
 pub(crate) fn set_user(user: Option<String>) {
     {
-        let mut record = RECORD.lock();
-        record.user = Some(user);
-        record.version += 1;
+        let mut record = record();
+        let number = record.next();
+        record.user = Some(Change::new(user, number));
     }
     // The recorder is looked up after the change is recorded: a launch that
     // publishes its recorder meanwhile then carries the change either way.
@@ -402,12 +707,12 @@ pub(crate) fn set_user(user: Option<String>) {
 
 /// The user identifier in effect.
 pub(crate) fn user() -> Option<String> {
-    RECORD.lock().user().map(str::to_owned)
+    record().user().map(str::to_owned)
 }
 
 pub(crate) fn set_attribute(key: &str, value: Value) -> Result<(), OverLimit> {
     {
-        let mut record = RECORD.lock();
+        let mut record = record();
         let size = stored_len(&value);
         if size > MAX_VALUE
             || record
@@ -418,9 +723,7 @@ pub(crate) fn set_attribute(key: &str, value: Value) -> Result<(), OverLimit> {
         {
             return Err(OverLimit);
         }
-        record.forget(key);
-        record.attributes.push((key.to_owned(), Some(value)));
-        record.version += 1;
+        record.set(key, Some(value));
     }
     publish(crate::__host::recorder());
     Ok(())
@@ -431,13 +734,12 @@ pub(crate) fn clear_attribute(key: &str) -> bool {
     // Longer than anything that can have been set or saved: there is nothing to
     // remove, now or at a later start.
     if key.len() > MAX_TOTAL {
-        return RECORD.lock().armed.is_some();
+        return record().armed.is_some();
     }
     let missing = {
-        let mut record = RECORD.lock();
+        let mut record = record();
         let missing = record.armed.is_some() && !record.effective().any(|(k, _)| k == key);
-        record.remove(key);
-        record.version += 1;
+        record.set(key, None);
         missing
     };
     publish(crate::__host::recorder());
@@ -446,13 +748,13 @@ pub(crate) fn clear_attribute(key: &str) -> bool {
 
 pub(crate) fn clear_attributes() {
     {
-        let mut record = RECORD.lock();
+        let mut record = record();
         record.attributes.clear();
-        record.cleared = true;
+        let number = record.next();
+        record.cleared = Some(Change::new((), number));
         if let Some(armed) = &mut record.armed {
             armed.saved.clear();
         }
-        record.version += 1;
     }
     publish(crate::__host::recorder());
 }
@@ -461,12 +763,11 @@ pub(crate) fn clear_attributes() {
 mod tests {
     use super::*;
 
-    fn record(attributes: &[(&str, Option<&str>)]) -> Record {
+    fn record_of(attributes: &[(&str, Option<&str>)]) -> Record {
         let mut r = Record::new();
-        r.attributes = attributes
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.map(Value::from)))
-            .collect();
+        for (key, value) in attributes {
+            r.set(key, value.map(Value::from));
+        }
         r
     }
 
@@ -479,6 +780,39 @@ mod tests {
 
     fn keys(entries: &[(String, Value)]) -> Vec<&str> {
         entries.iter().map(|(k, _)| k.as_str()).collect()
+    }
+
+    fn arm_with(record: &mut Record, dir: &Path) {
+        let number = record.next();
+        record.armed = Some(Armed {
+            dir: Some(dir.to_owned()),
+            early_scope: None,
+            saved_user: None,
+            saved: Vec::new(),
+            number,
+        });
+        record.pend_own();
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("bugsee-hostscope-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// One write of `record`'s pending changes, as `save_file` makes it.
+    fn flush(record: &mut Record) -> bool {
+        let Some(pending) = record.pending() else {
+            return true;
+        };
+        let _lock = DirLock::take(&pending.dir).unwrap();
+        let done = write(&pending.dir, &pending);
+        if done {
+            record.written(&pending);
+        }
+        done
     }
 
     #[test]
@@ -495,19 +829,19 @@ mod tests {
         let entries: Vec<(String, usize)> = (10..35).map(|i| (i.to_string(), 1000)).collect();
         let entries: Vec<(&str, usize)> = entries.iter().map(|(k, n)| (k.as_str(), *n)).collect();
         let value = "y".repeat(1000);
-        let r = record(&[("hh", Some(&value))]);
+        let r = record_of(&[("hh", Some(&value))]);
         let (_, kept) = r.merge(None, saved(&entries));
         assert_eq!(kept.len(), 24);
         assert_eq!(kept[0].0, "11", "the oldest went");
         assert_eq!(kept[23].0, "34");
         // With room for all of them none is dropped.
-        let (_, kept) = record(&[]).merge(None, saved(&entries));
+        let (_, kept) = record_of(&[]).merge(None, saved(&entries));
         assert_eq!(kept.len(), 25);
     }
 
     #[test]
     fn what_the_host_did_wins_over_what_was_saved() {
-        let r = record(&[("set", Some("new")), ("removed", None)]);
+        let r = record_of(&[("set", Some("new")), ("removed", None)]);
         let (user, kept) = r.merge(
             Some("old".into()),
             saved(&[("set", 1), ("removed", 1), ("other", 1), ("big", 1025)]),
@@ -515,20 +849,92 @@ mod tests {
         assert_eq!(user.as_deref(), Some("old"));
         assert_eq!(keys(&kept), ["other"]);
 
-        let mut r = record(&[]);
-        r.cleared = true;
-        r.user = Some(None);
+        let mut r = record_of(&[]);
+        r.cleared = Some(Change::new((), 1));
+        r.user = Some(Change::new(None, 2));
         let (user, kept) = r.merge(Some("old".into()), saved(&[("a", 1)]));
         assert_eq!((user, kept.len()), (None, 0));
     }
 
     #[test]
-    fn removals_are_bounded() {
+    fn only_removals_that_are_written_are_forgotten() {
         let mut r = Record::new();
-        for i in 0..MAX_REMOVALS + 10 {
-            r.remove(&i.to_string());
+        for i in 0..MAX_WRITTEN_REMOVALS + 10 {
+            r.set(&i.to_string(), None);
         }
-        assert_eq!(r.attributes.len(), MAX_REMOVALS);
+        assert_eq!(r.attributes.len(), MAX_WRITTEN_REMOVALS + 10);
+        r.attributes.iter_mut().for_each(|(_, c)| c.pending = false);
+        r.bound_removals();
+        assert_eq!(r.attributes.len(), MAX_WRITTEN_REMOVALS);
         assert_eq!(r.attributes[0].0, "10");
+    }
+
+    #[test]
+    fn a_write_does_not_bring_back_what_another_process_removed() {
+        let dir = temp("two");
+        let mut a = Record::new();
+        a.user = Some(Change::new(Some("alice".into()), 1));
+        a.set("shared", Some("1".into()));
+        arm_with(&mut a, &dir);
+        assert!(flush(&mut a));
+
+        // Another process loads what is there, and the first then clears it.
+        let mut b = Record::new();
+        arm_with(&mut b, &dir);
+        let number = a.next();
+        a.user = Some(Change::new(None, number));
+        a.set("shared", None);
+        assert!(flush(&mut a));
+
+        b.set("own", Some("2".into()));
+        assert!(flush(&mut b));
+        let (user, attributes) = load(&dir);
+        assert_eq!(user, None);
+        assert_eq!(keys(&attributes), ["own"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_forked_child_does_not_write_what_it_inherited() {
+        let dir = temp("fork");
+        let mut r = Record::new();
+        r.user = Some(Change::new(Some("parent".into()), 1));
+        r.set("a", Some("1".into()));
+        arm_with(&mut r, &dir);
+        r.inherit(r.epoch + 1);
+        // The child arms the same directory and changes one thing of its own.
+        arm_with(&mut r, &dir);
+        assert!(r.pending().is_none());
+        r.set("b", Some("2".into()));
+        assert!(flush(&mut r));
+        let (user, attributes) = load(&dir);
+        assert_eq!(user, None);
+        assert_eq!(keys(&attributes), ["b"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_write_that_failed_stays_pending_and_is_made_later() {
+        let dir = temp("retry");
+        let mut r = Record::new();
+        r.user = Some(Change::new(Some("alice".into()), 1));
+        arm_with(&mut r, &dir);
+        assert!(flush(&mut r));
+        // The temporary file cannot be made: a directory is in the way.
+        let temporary = dir.join(format!(
+            "{}.{}.tmp",
+            bugsee_core::layout::HOST_SCOPE_NAME,
+            std::process::id()
+        ));
+        std::fs::create_dir(&temporary).unwrap();
+        let number = r.next();
+        r.user = Some(Change::new(Some("bob".into()), number));
+        assert!(!flush(&mut r));
+        assert_eq!(load(&dir).0, None, "the identity that was replaced is gone");
+        std::fs::remove_dir(&temporary).unwrap();
+        assert!(flush(&mut r));
+        assert_eq!(load(&dir).0.as_deref(), Some("bob"));
+        assert!(r.pending().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

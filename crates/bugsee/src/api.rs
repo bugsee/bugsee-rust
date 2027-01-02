@@ -418,6 +418,9 @@ impl Bugsee {
         config.sdk_options = sdk_options;
         config.skip_abnormal_exits = !options.report_abnormal_exits;
         config.sdk_wrapper = options.sdk_wrapper.clone();
+        config.initial_scope = hostscope::preview(
+            Some(config.data_dir.as_path()).filter(|d| !d.as_os_str().is_empty()),
+        );
 
         // Environment facts are gathered regardless of `system_telemetry`: that
         // flag governs periodic SAMPLING (traces.system), whereas these are
@@ -637,6 +640,7 @@ impl Bugsee {
         // The new recorder and handlers are in: an early session this launch did
         // not adopt (another directory) is retired only now, so that nothing had to
         // go before the launch could no longer fail.
+        PARENT_RECORDER.store(false, Ordering::SeqCst);
         launching.retire_old_early();
         PAUSED.store(false, Ordering::SeqCst);
         // Before `LAUNCHED` and before the recovery pass: a crash from here on
@@ -1082,6 +1086,7 @@ impl Bugsee {
         };
         #[cfg(feature = "native")]
         let (handler, recorder) = recorder;
+        hostscope::retry();
         hostscope::disarm();
         if let Some(recorder) = &recorder {
             SUPPRESSED_BEFORE.fetch_add(recorder.suppressed_reports(), Ordering::SeqCst);
@@ -1571,7 +1576,7 @@ pub(crate) fn unrevived_child() -> bool {
 /// The recorder, unless this is a forked child that has not revived it: what is
 /// in the slot there is the parent's.
 pub(crate) fn with_live_recorder<R>(f: impl FnOnce(&Recorder) -> R) -> Option<R> {
-    if unrevived_child() {
+    if unrevived_child() || PARENT_RECORDER.load(Ordering::SeqCst) {
         return None;
     }
     RECORDER.lock().as_ref().map(f)
@@ -1589,6 +1594,9 @@ pub(crate) fn set_paused(paused: bool) -> Option<bool> {
     recorder.set_paused(paused);
     Some(changed)
 }
+
+/// A child that could not revive the recorder still holds its parent's.
+static PARENT_RECORDER: AtomicBool = AtomicBool::new(false);
 
 /// Suppressed reports of the recorders that are gone.
 static SUPPRESSED_BEFORE: AtomicU64 = AtomicU64::new(0);
@@ -2509,6 +2517,7 @@ fn revive_after_fork(epoch: u64) {
                     }
                     #[cfg(feature = "panic")]
                     bugsee_panic::clear_snapshot_path();
+                    hostscope::disarm();
                     mark_fork_handled(epoch, false);
                     return;
                 }
@@ -2550,6 +2559,10 @@ fn revive_after_fork(epoch: u64) {
         // try again; after a few failures stop trying for this child.
         *failures += 1;
         if *failures >= MAX_REVIVE_ATTEMPTS {
+            // The recorder that stays is the parent's: the host's changes do not
+            // go into its session.
+            hostscope::disarm();
+            PARENT_RECORDER.store(true, Ordering::SeqCst);
             mark_fork_handled(epoch, true);
             *failures = 0;
             // The parent's early-start state is not this child's: leave the slot

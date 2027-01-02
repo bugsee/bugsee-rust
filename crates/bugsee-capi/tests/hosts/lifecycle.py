@@ -8,6 +8,7 @@ Usage: python3 lifecycle.py LIBRARY DATA_DIR
 """
 import ctypes
 import json
+import os
 import sys
 import threading
 import time
@@ -240,10 +241,24 @@ def race(transition, before, during, call):
     return now == during, got, result[0]
 
 
+raced = []
+
+
 def scope():
     storage_(ctypes.byref(u32()))
     info(HOST)
-    return set_attribute(b"raced", b"x")
+    raced.append(f"raced{len(raced)}")
+    return set_attribute(raced[-1].encode(), b"x")
+
+
+def kept():
+    """A change made during a transition is not lost: a launch has it."""
+    check("launch", launch(), OK)
+    with open(os.path.join(data_dir, "host_scope.bgsfile"), "rb") as file:
+        keys = [key for key, _ in json.load(file)["attributes"]]
+    check("the raced change is kept", raced[-1] in keys, True)
+    check("clear all", clear_attributes(), OK)
+    check("stop", stop(), OK)
 
 
 CALLS = {
@@ -292,6 +307,8 @@ def during_launching():
                 check("after", after, LAUNCHED)
             stop()
             check("stopped", state(), STOPPED)
+            if name == "scope":
+                kept()
         print(f"python lifecycle: {name} during LAUNCHING: seen {seen}, noted {noted}")
         check(f"{name}: LAUNCHING was seen", seen > 0, True)
         if name == "stop":
@@ -321,6 +338,8 @@ def during_stopping():
                 check("after", after, STOPPED)
             stop()
             check("stopped", state(), STOPPED)
+            if name == "scope":
+                kept()
         print(f"python lifecycle: {name} during STOPPING: seen {seen}")
         check(f"{name}: STOPPING was seen", seen > 0, True)
 

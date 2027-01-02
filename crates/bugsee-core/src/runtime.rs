@@ -229,6 +229,8 @@ pub struct RecorderConfig {
     pub skip_abnormal_exits: bool,
     /// `environment.sdk.wrapper`: the integration layered on the SDK.
     pub sdk_wrapper: Option<Value>,
+    /// The scope the session has from its first moment.
+    pub initial_scope: Scope,
     /// A session started before the launch (see [`crate::early`]): the recorder
     /// takes it over instead of starting its own, so the crash evidence an early
     /// handler may already be writing stays under the session that continues.
@@ -269,6 +271,7 @@ impl RecorderConfig {
             dump_level: recovery::DumpLevel::default(),
             skip_abnormal_exits: false,
             sdk_wrapper: None,
+            initial_scope: Scope::default(),
             adopt_session: None,
         }
     }
@@ -811,7 +814,7 @@ impl Recorder {
             environment_json = clean;
         }
         let shared = Arc::new(Shared {
-            scope: ForkLock::new(Scope::default()),
+            scope: ForkLock::new(config.initial_scope.clone()),
             scope_file: ForkLock::new(None),
             scope_version: AtomicU64::new(0),
             scope_written: ForkLock::new(ScopeWritten::default()),
@@ -1227,15 +1230,6 @@ impl Recorder {
         self.storage
     }
 
-    /// How many reports wait to be delivered, on disk and in memory.
-    pub fn queued_reports(&self) -> usize {
-        let on_disk = match self.storage_mode() {
-            StorageMode::Disk => queue::list_pending(self.data_dir()).len(),
-            StorageMode::Memory => 0,
-        };
-        on_disk + self.shared.mem_queue.lock().len()
-    }
-
     /// Reports suppressed by the rate limiter since launch.
     pub fn suppressed_reports(&self) -> u64 {
         self.shared.limiter.suppressed_total()
@@ -1499,6 +1493,15 @@ pub struct RecorderHandle {
 }
 
 impl RecorderHandle {
+    /// How many reports wait to be delivered, on disk and in memory.
+    pub fn queued_reports(&self) -> usize {
+        let on_disk = match self.shared.data_dir.as_os_str().is_empty() {
+            false => queue::list_pending(&self.shared.data_dir).len(),
+            true => 0,
+        };
+        on_disk + self.shared.mem_queue.lock().len()
+    }
+
     /// See [`Recorder::session_health`]. The error count is read live.
     pub fn session_health(&self) -> Option<crate::health::SessionRecord> {
         let mut record = self.shared.health.lock().as_ref()?.record().clone();

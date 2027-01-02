@@ -88,7 +88,8 @@ pub fn suppressed_reports() -> u64 {
 /// Reports that wait to be delivered by a running SDK; 0 without a session.
 pub fn queued_reports() -> usize {
     api::register_locks();
-    api::with_live_recorder(|r| r.queued_reports()).unwrap_or(0)
+    // Counted off the recorder's lock: it lists a directory.
+    api::with_live_recorder(|r| r.handle()).map_or(0, |h| h.queued_reports())
 }
 
 pub(crate) fn recorder() -> Option<RecorderHandle> {

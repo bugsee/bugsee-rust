@@ -123,6 +123,38 @@ fn saved(dir: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// The user of each session's scope file.
+#[cfg(unix)]
+fn session_users(dir: &Path) -> Vec<Value> {
+    std::fs::read_dir(dir.join("capture").join("generations"))
+        .expect("generations")
+        .flatten()
+        .filter_map(|g| std::fs::read(g.path().join("scope.bgsfile")).ok())
+        .map(|bytes| serde_json::from_slice::<Value>(&bytes).expect("json")["email"].clone())
+        .collect()
+}
+
+#[cfg(unix)]
+fn wait_for(pid: libc::pid_t) {
+    assert!(pid > 0, "fork");
+    let mut status = 0;
+    // SAFETY: our own child.
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+}
+
+#[cfg(unix)]
+fn in_child(run: impl FnOnce()) {
+    // SAFETY: the child runs `run` and leaves with `_exit`.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        run();
+        // SAFETY: ends the child.
+        unsafe { libc::_exit(0) };
+    }
+    wait_for(pid);
+}
+
 fn saved_keys(dir: &Path) -> Vec<String> {
     saved(dir)["attributes"]
         .as_array()
@@ -221,6 +253,54 @@ fn run_child(scenario: &str) {
                 "{wrappers:?}"
             );
         }
+        // A master that only started early: its worker must not write into the
+        // master's session or saved file.
+        #[cfg(unix)]
+        "fork_early" => {
+            let guard = Bugsee::start_early(&options(&dir, &mock)).expect("early start");
+            guard.__release();
+            host::set_user_identifier(Some("master".into()));
+            in_child(|| {
+                Bugsee::shutdown(Duration::ZERO);
+                host::set_user_identifier(Some("worker".into()));
+                set("worker", json!("x"));
+            });
+            assert_eq!(saved(&dir)["user"], json!("master"));
+            assert_eq!(saved_keys(&dir), Vec::<String>::new());
+            let sessions = session_users(&dir);
+            assert_eq!(sessions, [json!("master")]);
+            Bugsee::stop();
+        }
+        // What the parent cleared after the fork stays cleared when the child
+        // gets its own session, and the child's own changes are kept.
+        #[cfg(unix)]
+        "fork_launched" => {
+            host::set_user_identifier(Some("alice".into()));
+            set("inherited", json!("1"));
+            launch(&dir, &mock);
+            let mut pipe = [0; 2];
+            // SAFETY: room for the two descriptors.
+            assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+            // SAFETY: the child reads, revives and leaves with `_exit`.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                let mut byte = 0u8;
+                // SAFETY: one byte into a local.
+                unsafe { libc::read(pipe[0], std::ptr::addr_of_mut!(byte).cast(), 1) };
+                Bugsee::flush(Duration::from_millis(100));
+                set("own", json!("2"));
+                // SAFETY: ends the child.
+                unsafe { libc::_exit(0) };
+            }
+            host::set_user_identifier(None);
+            assert!(!host::clear_attribute("inherited"));
+            // SAFETY: one byte from a local.
+            unsafe { libc::write(pipe[1], [1u8].as_ptr().cast(), 1) };
+            wait_for(pid);
+            assert_eq!(saved(&dir)["user"], Value::Null);
+            assert_eq!(saved_keys(&dir), ["own"]);
+            Bugsee::stop();
+        }
         other => panic!("unknown scenario {other}"),
     }
     std::process::exit(0);
@@ -245,6 +325,25 @@ children! {
     child_overfill => "overfill",
     child_unclean_end => "unclean_end",
     child_wrapper => "wrapper",
+}
+
+#[cfg(unix)]
+children! {
+    child_fork_early => "fork_early",
+    child_fork_launched => "fork_launched",
+}
+
+#[cfg(unix)]
+#[test]
+fn a_forked_child_writes_only_what_it_changed_and_only_to_a_store_of_its_own() {
+    if !is_parent() {
+        return;
+    }
+    for scenario in ["fork_early", "fork_launched"] {
+        let dir = temp(scenario);
+        assert!(host_run(scenario, &dir), "{scenario}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Run one run of a host; whether it ended with status 0.
