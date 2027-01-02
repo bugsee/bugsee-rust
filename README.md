@@ -76,8 +76,9 @@ debug = "line-tables-only"
 ```
 
 On macOS the line tables are not part of the executable either: build with
-`split-debuginfo = "packed"` and ship the `.dSYM` next to the binary, or a copy
-that has left its build directory loses file names and line numbers.
+`split-debuginfo = "packed"` and ship the `.dSYM` next to the binary. Without it,
+file names and line numbers are lost once the build directory is gone, or on
+another machine.
 
 On Windows this matters most. A build with no debuginfo at all has only public
 symbols there, so an internal function is named after the nearest public symbol

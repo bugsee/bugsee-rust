@@ -392,8 +392,15 @@ pub fn hide_frames_above_panic_entry(frames: &mut [Frame]) {
 /// ends the search, whatever the functions are called, so an application's own
 /// `trace` keeps its frame, and so do SDK frames further down the stack (a
 /// capture inside [`guard`](https://docs.rs/bugsee), say). The standard
-/// library's call shims directly below the cut go with it: they stand between
-/// the SDK and the code that calls a capture function passed as a callback.
+/// library's call shims directly below the cut go with it when their names are
+/// unqualified: they stand between the SDK and the code that calls a capture
+/// function passed as a callback. A qualified shim name is left to
+/// [`is_internal_frame`], which keeps the one that names an application's
+/// closure.
+///
+/// Source files are compared by their last three components, so an application
+/// file at `…/bugsee/src/api.rs` that calls a capture function directly would
+/// be taken for the SDK's.
 ///
 /// When nothing below the SDK is visible (a host whose frames have no names),
 /// the outermost SDK frame stays visible and everything above it is hidden.
@@ -430,7 +437,10 @@ pub fn hide_frames_above_capture(frames: &mut [Frame], sdk_sources: &[&str]) {
     // The first frame left as it is. `cut` is a valid index, so this and every
     // slice below are in bounds.
     let mut end = cut + 1;
-    while frames.get(end).is_some_and(is_call_shim) {
+    while frames
+        .get(end)
+        .is_some_and(|f| f.hidden || is_unqualified_call_shim(f))
+    {
         end += 1;
     }
     if !frames[end..].iter().any(|f| !f.hidden) {
@@ -445,10 +455,14 @@ pub fn hide_frames_above_capture(frames: &mut [Frame], sdk_sources: &[&str]) {
 }
 
 /// A frame in the standard library's `FnOnce`/`Fn`/`FnMut` or `Box` call shims,
-/// judged by its file: line tables leave no trait path in its name.
-fn is_call_shim(frame: &Frame) -> bool {
+/// judged by its file because its name has no path (`call_once<..>`). The name
+/// is read from `trace`: `member` is split inside generic arguments.
+fn is_unqualified_call_shim(frame: &Frame) -> bool {
+    let head = frame.trace.split(['<', ' ']).next().unwrap_or("");
     let source = frame.data.source.as_deref();
-    in_toolchain_source(source)
+    !head.is_empty()
+        && !head.contains("::")
+        && in_toolchain_source(source)
         && source.is_some_and(|f| {
             let f = f.replace('\\', "/");
             f.ends_with("/library/core/src/ops/function.rs")
@@ -1933,6 +1947,24 @@ pub(crate) mod tests {
             ("apply", "/w/app/src/ops/function.rs"),
         ];
         assert_eq!(visible_after_capture(&stack), ["apply"]);
+    }
+
+    #[test]
+    fn a_qualified_shim_that_names_the_applications_closure_is_kept() {
+        // Full debuginfo, the closure's own frame optimized away.
+        let function = "/rustc/0123abcdef/library/core/src/ops/function.rs";
+        for shim in [
+            "<app::main::{closure#0} as core::ops::function::FnOnce<()>>::call_once",
+            "core::ops::function::FnOnce::call_once<app::main::closure$0,tuple$<> >",
+        ] {
+            let stack = [
+                ("capture", "/w/crates/bugsee/src/frames.rs"),
+                ("capture_error", "/w/crates/bugsee/src/api.rs"),
+                (shim, function),
+                ("app::run_job", "/w/app/src/main.rs"),
+            ];
+            assert_eq!(visible_after_capture(&stack), [shim, "app::run_job"]);
+        }
     }
 
     #[test]
