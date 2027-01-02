@@ -13,8 +13,8 @@
 use std::io;
 #[cfg(unix)]
 use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bugsee_core::errors::{self, Cause};
@@ -67,7 +67,36 @@ static PAUSED: AtomicBool = AtomicBool::new(false);
 /// The queue of raw records, made at the first launch that asks for one and kept
 /// from then on, so that reaching it takes one atomic read and it is never freed
 /// under a thread that is recording.
-static RECORD_QUEUE: OnceLock<Arc<RecordQueue>> = OnceLock::new();
+/// A pointer and not a `OnceLock`: a child forked while the first launch is
+/// making the queue would wait for ever on an initialiser that is not there.
+static RECORD_QUEUE: AtomicPtr<Arc<RecordQueue>> = AtomicPtr::new(std::ptr::null_mut());
+
+/// The queue, once a launch has made it.
+fn record_queue() -> Option<&'static Arc<RecordQueue>> {
+    // SAFETY: the pointer is null or a leaked box, never freed or written again.
+    unsafe { RECORD_QUEUE.load(Ordering::Acquire).as_ref() }
+}
+
+/// The queue, made now if there is none.
+fn make_record_queue() -> Arc<RecordQueue> {
+    if let Some(queue) = record_queue() {
+        return Arc::clone(queue);
+    }
+    let made = Box::into_raw(Box::new(Arc::new(RecordQueue::new())));
+    if RECORD_QUEUE
+        .compare_exchange(
+            std::ptr::null_mut(),
+            made,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        // SAFETY: never published, so still only ours.
+        drop(unsafe { Box::from_raw(made) });
+    }
+    Arc::clone(record_queue().expect("published just now, by this thread or another"))
+}
 #[cfg(feature = "native")]
 static NATIVE: ForkMutex<Option<NativeArmed>> = ForkMutex::new(|| None);
 
@@ -382,9 +411,7 @@ impl Bugsee {
         let monitor_request = crate::oop::MonitorRequest::from_options(&options);
         let mut config = RecorderConfig::new(data_dir, options.app_token.clone());
         config.memory_only = memory_only;
-        config.record_queue = options
-            .record_queue
-            .then(|| Arc::clone(RECORD_QUEUE.get_or_init(Arc::default)));
+        config.record_queue = options.record_queue.then(make_record_queue);
         config.legacy_data_dir = legacy_dir;
         config.extra_data_dirs = recovery_dirs;
         config.caps = options.caps();
@@ -1301,7 +1328,7 @@ impl Bugsee {
     #[doc(hidden)]
     pub fn record(record: &Record<'_>) -> RecordOutcome {
         check_fork();
-        match RECORD_QUEUE.get() {
+        match record_queue() {
             None => RecordOutcome::Closed,
             Some(queue) if PAUSED.load(Ordering::SeqCst) && queue.is_open() => {
                 RecordOutcome::Paused
@@ -1314,13 +1341,13 @@ impl Bugsee {
     /// making one. Two atomic reads.
     #[doc(hidden)]
     pub fn is_recording() -> bool {
-        !PAUSED.load(Ordering::Relaxed) && RECORD_QUEUE.get().is_some_and(|q| q.is_open())
+        !PAUSED.load(Ordering::Relaxed) && record_queue().is_some_and(|q| q.is_open())
     }
 
     /// Records lost since the queue was made; `None` without one.
     #[doc(hidden)]
     pub fn record_stats() -> Option<RecordStats> {
-        RECORD_QUEUE.get().map(|q| q.stats())
+        record_queue().map(|q| q.stats())
     }
 
     /// Capture a log line.
@@ -2377,7 +2404,7 @@ fn revive_after_fork(epoch: u64) {
 
     // Closed, and the parent's records forgotten, until the child's own recorder
     // takes them: a child that ends up without one records nothing.
-    if let Some(queue) = RECORD_QUEUE.get() {
+    if let Some(queue) = record_queue() {
         // SAFETY: a fork child, and `Bugsee::record` waits for this revival
         // before it touches the queue.
         unsafe { queue.reset_after_fork() };

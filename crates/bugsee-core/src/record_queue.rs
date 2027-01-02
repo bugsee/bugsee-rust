@@ -58,7 +58,8 @@ pub const MAX_RECORD_BYTES: usize = 256 * 1024;
 /// says why it has none.
 pub const MAX_BODY_BYTES: usize = 20 * 1024;
 /// A record stamped further ahead of this host's clock than this is stamped on
-/// arrival instead: the capture window is evicted by its newest timestamp.
+/// arrival instead: the capture window is evicted by its newest timestamp. So
+/// is one older than the window, which would take what is beside it along.
 const MAX_CLOCK_LEAD_MS: i64 = 5 * 60 * 1000;
 
 /// In `tail`: no further claim succeeds.
@@ -80,6 +81,8 @@ const KIND_TRANSACTION: u8 = 6;
 const FLAG_FILTER: u8 = 1;
 const FLAG_BODY_TOO_LARGE: u8 = 2;
 const FLAG_JSON: u8 = 4;
+/// The timestamp is the host's own, and is checked when the record is read.
+const FLAG_HOST_TIME: u8 = 8;
 
 /// What to record. Every slice is borrowed and copied once; nothing is read as
 /// text or JSON before the capture worker has it.
@@ -225,6 +228,16 @@ impl Drop for Consuming<'_> {
     }
 }
 
+/// What [`RecordQueue::step`] found.
+enum Step {
+    /// A record, copied out.
+    Record,
+    /// A record still being copied, and patience left to wait for it.
+    Wait,
+    /// Nothing more to take.
+    Done,
+}
+
 /// A record copied out of the queue.
 pub(crate) struct Taken<'a> {
     kind: u8,
@@ -336,6 +349,7 @@ impl RecordQueue {
             return RecordOutcome::TooLarge;
         }
         let timestamp_ms = if record.timestamp_ms > 0 {
+            flags |= FLAG_HOST_TIME;
             record.timestamp_ms
         } else {
             epoch_ms()
@@ -374,6 +388,10 @@ impl RecordQueue {
                 return Err(RecordOutcome::Closed);
             }
             if tail - head + blocks > self.states.len() as u64 {
+                // The consumer may have gone round since `head` was read.
+                if self.head.0.load(Ordering::Acquire) != head {
+                    continue;
+                }
                 self.dropped_full.fetch_add(1, Ordering::Relaxed);
                 return Err(RecordOutcome::Full);
             }
@@ -452,6 +470,11 @@ impl RecordQueue {
         self.sleeping.0.store(false, Ordering::SeqCst);
     }
 
+    /// Whether `owner` is the consumer.
+    pub(crate) fn consumes(&self, owner: u64) -> bool {
+        self.owner.load(Ordering::SeqCst) == owner
+    }
+
     /// Open the queue for a new consumer; the number it consumes with. What an
     /// earlier one left behind is discarded as it is reached.
     pub(crate) fn attach(&self) -> u64 {
@@ -497,6 +520,10 @@ impl RecordQueue {
         // The parent's consumer thread: unparking it here would reach into
         // state the fork did not carry over.
         self.waker.store(std::ptr::null_mut(), Ordering::SeqCst);
+        // The parent's losses are the parent's.
+        self.dropped_full.store(0, Ordering::SeqCst);
+        self.dropped_too_large.store(0, Ordering::SeqCst);
+        self.malformed.store(0, Ordering::SeqCst);
     }
 
     /// Whether the oldest record can be taken by `owner`.
@@ -535,66 +562,98 @@ impl RecordQueue {
     }
 
     /// Give every record claimed so far to `f`, in claim order, as far as they
-    /// are published. With `patience`, wait that long in all for a record that
-    /// is claimed and not yet published, then take the published ones behind it
+    /// are published. With `patience`, wait that long for a record that is
+    /// claimed and not yet published, then take the published ones behind it
     /// too. `false` when somebody else is consuming or `owner` no longer may.
+    ///
+    /// The queue is held only while one record is copied out, never while `f`
+    /// runs: a consumer that never returns from `f` (a host callback, a dead
+    /// disk) does not keep a later one out.
     pub(crate) fn drain(
         &self,
         owner: u64,
         patience: Option<Duration>,
         mut f: impl FnMut(Taken<'_>),
     ) -> bool {
-        if self.consuming.swap(true, Ordering::Acquire) {
-            return false;
-        }
-        let _consuming = Consuming(&self.consuming);
-        if self.owner.load(Ordering::SeqCst) != owner {
-            return false;
-        }
-        let start = self.start.load(Ordering::SeqCst);
         let end = self.claimed();
-        let deadline = patience.map(|p| Instant::now() + p);
         let mut scratch = Vec::new();
-        let mut position = self.head.0.load(Ordering::SeqCst);
-        // In order, releasing each block as soon as its record is copied out.
-        while position < end && self.owner.load(Ordering::Relaxed) == owner {
-            let state = self.states[self.slot(position)].load(Ordering::Acquire);
-            if state == position + 1 {
-                let blocks = self.load(position, &mut scratch);
-                self.head.0.store(position + blocks, Ordering::Release);
-                if position >= start {
-                    f(parse(&scratch));
+        let mut deadline = None;
+        // Where the search behind a record still being copied has got to.
+        let mut behind = 0;
+        loop {
+            let step = {
+                if self.consuming.swap(true, Ordering::Acquire) {
+                    return false;
                 }
-                position += blocks;
-            } else if state == (position + 1) | TAKEN {
-                position += self.blocks_at(position);
-                self.head.0.store(position, Ordering::Release);
-            } else if deadline.is_some_and(|d| Instant::now() < d) {
-                std::thread::yield_now();
+                let _consuming = Consuming(&self.consuming);
+                if self.owner.load(Ordering::SeqCst) != owner {
+                    return false;
+                }
+                self.step(end, patience, &mut deadline, &mut behind, &mut scratch)
+            };
+            match step {
+                Step::Record => f(parse(&scratch)),
+                Step::Wait => std::thread::yield_now(),
+                Step::Done => return true,
+            }
+        }
+    }
+
+    /// Copy the next record before `end` into `scratch`, consuming it. Only
+    /// for the holder of `consuming`.
+    fn step(
+        &self,
+        end: u64,
+        patience: Option<Duration>,
+        deadline: &mut Option<Instant>,
+        behind: &mut u64,
+        scratch: &mut Vec<u8>,
+    ) -> Step {
+        let start = self.start.load(Ordering::SeqCst);
+        let mut head = self.head.0.load(Ordering::SeqCst);
+        // In order, releasing each block as soon as its record is copied out.
+        while head < end {
+            let state = self.states[self.slot(head)].load(Ordering::Acquire);
+            if state == head + 1 {
+                let blocks = self.load(head, scratch);
+                self.head.0.store(head + blocks, Ordering::Release);
+                if head >= start {
+                    return Step::Record;
+                }
+                head += blocks;
+            } else if state == (head + 1) | TAKEN {
+                head += self.blocks_at(head);
+                self.head.0.store(head, Ordering::Release);
             } else {
                 break;
             }
         }
+        let Some(patience) = patience.filter(|_| head < end) else {
+            return Step::Done;
+        };
+        if Instant::now() < *deadline.get_or_insert_with(|| Instant::now() + patience) {
+            return Step::Wait;
+        }
         // Behind a producer that is still copying: taken where they are.
-        if patience.is_some() {
-            while position < end {
-                let slot = self.slot(position);
-                let state = self.states[slot].load(Ordering::Acquire);
-                if state == position + 1 {
-                    let blocks = self.load(position, &mut scratch);
-                    self.states[slot].store((position + 1) | TAKEN, Ordering::Release);
-                    if position >= start {
-                        f(parse(&scratch));
-                    }
-                    position += blocks;
-                } else if state == (position + 1) | TAKEN {
-                    position += self.blocks_at(position);
-                } else {
-                    position += 1;
+        let mut position = head.max(*behind);
+        while position < end {
+            let slot = self.slot(position);
+            let state = self.states[slot].load(Ordering::Acquire);
+            if state == position + 1 {
+                let blocks = self.load(position, scratch);
+                self.states[slot].store((position + 1) | TAKEN, Ordering::Release);
+                *behind = position + blocks;
+                if position >= start {
+                    return Step::Record;
                 }
+                position += blocks;
+            } else if state == (position + 1) | TAKEN {
+                position += self.blocks_at(position);
+            } else {
+                position += 1;
             }
         }
-        true
+        Step::Done
     }
 
     /// Give every published record to `f` and consume none. For a consumer that
@@ -628,11 +687,19 @@ impl RecordQueue {
     }
 
     /// The capture entry a record stands for, and whether it asks for the
-    /// filters. `None` when it is not one.
-    pub(crate) fn decode(&self, record: &Taken<'_>) -> Option<(CaptureEntry, bool)> {
-        let now = epoch_ms();
-        let timestamp = if record.timestamp_ms > now.saturating_add(MAX_CLOCK_LEAD_MS) {
-            now
+    /// filters. `None` when it is not one. A time the host gave that the
+    /// capture window (`window_ms` long) cannot hold is replaced.
+    pub(crate) fn decode(
+        &self,
+        record: &Taken<'_>,
+        window_ms: i64,
+    ) -> Option<(CaptureEntry, bool)> {
+        let clock = Clock {
+            now: epoch_ms(),
+            window_ms,
+        };
+        let timestamp = if record.flags & FLAG_HOST_TIME != 0 && !clock.holds(record.timestamp_ms) {
+            clock.now
         } else {
             record.timestamp_ms
         };
@@ -680,7 +747,7 @@ impl RecordQueue {
             }),
             KIND_NETWORK => {
                 let too_large = record.flags & FLAG_BODY_TOO_LARGE != 0;
-                let entry = network(a.unwrap_or_default(), b, too_large, timestamp);
+                let entry = network(a.unwrap_or_default(), b, too_large, timestamp, clock);
                 match entry {
                     Some(entry) => CaptureEntry::Network(Box::new(entry)),
                     None => {
@@ -691,7 +758,12 @@ impl RecordQueue {
             }
             KIND_TRANSACTION => {
                 match serde_json::from_slice::<Transaction>(a.unwrap_or_default()) {
-                    Ok(transaction) => CaptureEntry::Performance(Box::new(transaction)),
+                    Ok(mut transaction) => {
+                        if !clock.holds(transaction.timestamp) {
+                            transaction.timestamp = timestamp;
+                        }
+                        CaptureEntry::Performance(Box::new(transaction))
+                    }
                     Err(_) => {
                         self.malformed();
                         return None;
@@ -787,6 +859,20 @@ fn breadcrumb_level(level: u8) -> BreadcrumbLevel {
     }
 }
 
+/// The times the capture window can hold, as of now.
+#[derive(Clone, Copy)]
+struct Clock {
+    now: i64,
+    window_ms: i64,
+}
+
+impl Clock {
+    fn holds(self, timestamp: i64) -> bool {
+        timestamp >= self.now.saturating_sub(self.window_ms)
+            && timestamp <= self.now.saturating_add(MAX_CLOCK_LEAD_MS)
+    }
+}
+
 /// The network entry of one stage. `None` without an object with an `id` and a
 /// known `stage`.
 fn network(
@@ -794,6 +880,7 @@ fn network(
     body: Option<&[u8]>,
     body_too_large: bool,
     timestamp: i64,
+    clock: Clock,
 ) -> Option<NetworkEntry> {
     let Ok(Value::Object(mut event)) = serde_json::from_slice(event) else {
         return None;
@@ -833,7 +920,7 @@ fn network(
     Some(NetworkEntry {
         timestamp: take("timestamp")
             .and_then(|v| v.as_i64())
-            .filter(|&t| t > 0 && t <= epoch_ms().saturating_add(MAX_CLOCK_LEAD_MS))
+            .filter(|&t| clock.holds(t))
             .unwrap_or(timestamp),
         id,
         mechanism: take("mechanism").map_or_else(|| "custom".to_string(), string),

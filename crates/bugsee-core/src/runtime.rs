@@ -71,6 +71,9 @@ const DEFAULT_MAX_REPORT_QUEUED: usize = 256;
 /// How long a message that must see everything recorded before it (a report, a
 /// flush, a stop) waits for a record that is claimed and not yet copied.
 const RECORD_PATIENCE: Duration = Duration::from_millis(5);
+/// The same for a stop, the last chance to take a record that was accepted: long
+/// enough for a producer that was preempted in the middle of its copy.
+const STOP_RECORD_PATIENCE: Duration = Duration::from_millis(250);
 
 /// Where a recorder keeps its state.
 #[non_exhaustive]
@@ -344,6 +347,9 @@ struct Shared {
     /// this recorder consumes it with.
     record_queue: Option<Arc<RecordQueue>>,
     record_owner: AtomicU64,
+    /// The length of the capture window, which bounds the times a record may
+    /// give.
+    window_ms: i64,
     /// In-flight report messages queued to the worker (heavier than captures, so
     /// bounded separately; drop-newest non-crash reports over the cap).
     report_queued: AtomicUsize,
@@ -448,9 +454,11 @@ struct ScopeWritten {
 
 impl Shared {
     /// Start taking records, now that a worker is there to take them.
-    fn attach_record_queue(&self) {
+    fn attach_record_queue(&self, worker: &WorkerTx) {
         if let Some(queue) = &self.record_queue {
             self.record_owner.store(queue.attach(), Ordering::SeqCst);
+            // The worker may be waiting already, as one with nothing to take.
+            let _ = worker.send(Msg::Wake);
         }
     }
 
@@ -469,7 +477,7 @@ impl Shared {
         record: &Taken<'_>,
         host_code: bool,
     ) -> Option<CaptureEntry> {
-        let (entry, filter) = queue.decode(record)?;
+        let (entry, filter) = queue.decode(record, self.window_ms)?;
         match (entry, &self.before_breadcrumb) {
             (CaptureEntry::Breadcrumb(crumb), Some(hook)) if filter => {
                 if !host_code {
@@ -915,6 +923,7 @@ impl Recorder {
             max_queued: config.max_queued_entries.max(1),
             record_queue: config.record_queue.clone(),
             record_owner: AtomicU64::new(0),
+            window_ms: config.caps.max_window_ms,
             report_queued: AtomicUsize::new(0),
             max_report_queued: DEFAULT_MAX_REPORT_QUEUED,
             reports_in_flight: AtomicUsize::new(0),
@@ -1040,7 +1049,7 @@ impl Recorder {
             }
         };
 
-        shared.attach_record_queue();
+        shared.attach_record_queue(&pipeline.tx);
         Ok(Recorder {
             tx: pipeline.tx,
             upload_tx: pipeline.upload_tx,
@@ -1197,7 +1206,7 @@ impl Recorder {
         self.worker = Some(pipeline.worker);
         self.uploader = Some(pipeline.uploader);
         self.crash_flush = pipeline.crash_flush;
-        self.shared.attach_record_queue();
+        self.shared.attach_record_queue(&self.tx);
         Ok(())
     }
 
@@ -1385,15 +1394,17 @@ impl Recorder {
         let Some(session) = &self.session else {
             return true;
         };
-        let mut entries: Vec<CaptureEntry> = match self.shared.tail.try_lock() {
-            Some(mut tail) => std::mem::take(&mut *tail).into(),
-            // Held by a thread that died: the entries cannot be had.
-            None => return false,
+        let (mut entries, tail_taken): (Vec<CaptureEntry>, bool) = match self.shared.tail.try_lock()
+        {
+            Some(mut tail) => (std::mem::take(&mut *tail).into(), true),
+            // Held by a thread that died: those entries cannot be had. The
+            // queued records need no lock.
+            None => (Vec::new(), false),
         };
         self.shared.close_record_queue();
         entries.extend(self.shared.records_left());
         if entries.is_empty() {
-            return true;
+            return tail_taken;
         }
         let parts = layout::parts_dir(&session.generation_dir());
         // The part the worker was appending to: the highest numbered.
@@ -1405,7 +1416,7 @@ impl Recorder {
             .filter_map(|e| e.file_name().to_str()?.parse::<u64>().ok())
             .max()
         else {
-            return true;
+            return tail_taken;
         };
         let dir = layout::part_dir(&session.generation_dir(), current);
         let mut by_channel: std::collections::BTreeMap<&'static str, Vec<u8>> = Default::default();
@@ -1427,7 +1438,7 @@ impl Recorder {
                 let _ = std::io::Write::write_all(&mut file, &buf);
             }
         }
-        true
+        tail_taken
     }
 
     /// End the session cleanly from a process that is already being torn down
@@ -2059,20 +2070,23 @@ fn install_crash_flush(
             // leaves it held for good. Producers on other threads hold it for an
             // instant, so a short bounded retry tells the two apart.
             let deadline = Instant::now() + Duration::from_millis(5);
-            let entries = loop {
+            let tail = loop {
                 if let Some(mut tail) = shared.tail.try_lock() {
-                    break std::mem::take(&mut *tail);
+                    break Some(std::mem::take(&mut *tail));
                 }
                 if Instant::now() >= deadline {
-                    return false;
+                    break None;
                 }
                 std::thread::yield_now();
             };
+            // A tail that cannot be had does not keep the queued records, which
+            // need no lock, from being written.
+            let tail_taken = tail.is_some();
+            let mut entries: Vec<CaptureEntry> = tail.map(Into::into).unwrap_or_default();
             shared.queued.fetch_sub(entries.len(), Ordering::Relaxed);
-            let mut entries: Vec<CaptureEntry> = entries.into();
             entries.extend(shared.records_left());
             if entries.is_empty() {
-                return true;
+                return tail_taken;
             }
             let Ok(mut out) = crate::capture::store::Salvage::open(&parts_root) else {
                 return false;
@@ -2094,7 +2108,7 @@ fn install_crash_flush(
             }
             // Best effort per entry: one that cannot be encoded or written must
             // not keep the handler waiting out its budget for the rest.
-            wrote > 0 || failed == 0
+            tail_taken && (wrote > 0 || failed == 0)
         },
     )
     .ok()
@@ -2632,28 +2646,35 @@ fn worker_loop(
     let mut next_rotate = Instant::now() + rotate_interval;
     let mut next_heartbeat = Instant::now() + HEARTBEAT_EVERY;
     let mut next_writer_rescan = Instant::now();
-    if let Some(queue) = &shared.record_queue {
-        queue.set_waker();
-    }
+    let mut waker_set = false;
     let mut take_records = true;
     loop {
         let mut timeout = next_rotate
             .saturating_duration_since(Instant::now())
             .min(HEARTBEAT_EVERY);
+        let owner = shared.record_owner.load(Ordering::SeqCst);
         let received = match &shared.record_queue {
-            None => rx.recv_timeout(timeout),
-            Some(queue) => {
+            // Only the queue's consumer parks on it: a worker that is not (yet,
+            // or any longer) must leave the wake-ups to the one that is.
+            Some(queue) if queue.consumes(owner) => {
+                if !waker_set {
+                    queue.set_waker();
+                    waker_set = true;
+                }
                 if !take_records {
                     timeout = timeout.min(RECORD_PATIENCE);
                 }
-                let owner = shared.record_owner.load(Ordering::SeqCst);
                 wait_with_queue(&rx, queue, owner, take_records, timeout)
             }
+            _ => rx.recv_timeout(timeout),
         };
         // Entries first, so everything handed over before this message (a
         // report, a flush, a stop) is written before it is handled.
-        let patience =
-            matches!(&received, Ok(msg) if !matches!(msg, Msg::Wake)).then_some(RECORD_PATIENCE);
+        let patience = match &received {
+            Ok(Msg::Stop(_)) => Some(STOP_RECORD_PATIENCE),
+            Ok(Msg::Wake) | Err(_) => None,
+            Ok(_) => Some(RECORD_PATIENCE),
+        };
         take_records = write_tail(store.as_mut(), &shared, patience);
         match received {
             Ok(Msg::Wake) => {}
@@ -3952,6 +3973,43 @@ mod tests {
         assert!(!written.contains("unfiltered-marker"), "{written}");
 
         release.store(true, Ordering::SeqCst);
+        drop(recorder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A thread that died holding the tail's lock costs the tail, not the
+    /// queued records.
+    #[test]
+    fn a_held_tail_does_not_cost_the_queued_records() {
+        use crate::record_queue::{Record, RecordData, RecordQueue};
+        let _serial = crate::fork::test_serial();
+        let dir = tmp_dir();
+        let queue = Arc::new(RecordQueue::new());
+        let mut config = RecorderConfig::new(&dir, "T");
+        config.rotate_interval = Duration::from_secs(3600);
+        config.record_queue = Some(Arc::clone(&queue));
+        let recorder = Recorder::launch(config, Arc::new(MockTransport::default())).unwrap();
+        let tail = recorder.shared.tail.lock();
+        queue.record(&Record::now(RecordData::Event {
+            name: b"kept-marker",
+            params: None,
+        }));
+        // `false`: the session stays an abnormal exit. The worker takes the tail
+        // first, so it is stuck too and the record is still queued.
+        assert!(!recorder.write_tail_after_threads_terminated());
+        let session = recorder.session.as_ref().unwrap();
+        let mut written = String::new();
+        for part in std::fs::read_dir(layout::parts_dir(&session.generation_dir()))
+            .unwrap()
+            .flatten()
+        {
+            let file = part
+                .path()
+                .join(format!("events.user{}", layout::PART_SUFFIX));
+            written += &String::from_utf8_lossy(&std::fs::read(file).unwrap_or_default());
+        }
+        assert!(written.contains("kept-marker"), "{written}");
+        drop(tail);
         drop(recorder);
         let _ = std::fs::remove_dir_all(&dir);
     }

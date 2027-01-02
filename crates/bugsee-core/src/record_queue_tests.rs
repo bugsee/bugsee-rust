@@ -6,7 +6,15 @@
 //
 
 use super::*;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+
+const WINDOW_MS: i64 = 60_000;
+
+/// A thread, started as every thread in this crate is.
+fn spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> std::thread::JoinHandle<T> {
+    crate::thread::spawn_sdk_thread("bugsee-test", f).unwrap()
+}
 
 fn log(message: &[u8]) -> Record<'_> {
     Record::now(RecordData::Log {
@@ -27,7 +35,7 @@ fn open(slots: usize) -> (RecordQueue, u64) {
 fn drain(queue: &RecordQueue, owner: u64, patience: Option<Duration>) -> Vec<CaptureEntry> {
     let mut out = Vec::new();
     assert!(queue.drain(owner, patience, |r| {
-        out.extend(queue.decode(&r).map(|(e, _)| e));
+        out.extend(queue.decode(&r, WINDOW_MS).map(|(e, _)| e));
     }));
     out
 }
@@ -51,6 +59,25 @@ fn one(record: RecordData<'_>) -> (RecordQueue, Vec<CaptureEntry>) {
     assert_eq!(queue.record(&Record::now(record)), RecordOutcome::Queued);
     let out = drain(&queue, owner, None);
     (queue, out)
+}
+
+/// The JSON of a finished transaction stamped `timestamp`.
+fn transaction(timestamp: i64) -> Vec<u8> {
+    serde_json::to_vec(&Transaction {
+        timestamp,
+        trace_id: Some("t".into()),
+        name: Some("load".into()),
+        operation: Some("http".into()),
+        status: Default::default(),
+        start_timestamp_ms: 1,
+        end_timestamp_ms: 10,
+        duration_nanos: 9,
+        is_snapshot: false,
+        app_version: None,
+        app_build: 0,
+        spans: Vec::new(),
+    })
+    .unwrap()
 }
 
 #[test]
@@ -119,21 +146,7 @@ fn every_kind_comes_out_as_the_entry_it_stands_for() {
     assert_eq!(v["custom"]["headers"]["content-type"], "text/plain");
     assert_eq!(v["custom"]["timings"]["total"], 3);
 
-    let transaction = Transaction {
-        timestamp: 10,
-        trace_id: Some("t".into()),
-        name: Some("load".into()),
-        operation: Some("http".into()),
-        status: Default::default(),
-        start_timestamp_ms: 1,
-        end_timestamp_ms: 10,
-        duration_nanos: 9,
-        is_snapshot: false,
-        app_version: None,
-        app_build: 0,
-        spans: Vec::new(),
-    };
-    let bytes = serde_json::to_vec(&transaction).unwrap();
+    let bytes = transaction(epoch_ms());
     let (_, out) = one(RecordData::Transaction { json: &bytes });
     assert_eq!(out[0].wire_type(), "performance");
     assert_eq!(json(&out[0])["name"], "load");
@@ -309,7 +322,9 @@ fn peeking_reads_without_consuming() {
     queue.record(&log(b"b"));
     for _ in 0..2 {
         let mut seen = Vec::new();
-        queue.peek(owner, |r| seen.extend(queue.decode(&r).map(|(e, _)| e)));
+        queue.peek(owner, |r| {
+            seen.extend(queue.decode(&r, WINDOW_MS).map(|(e, _)| e))
+        });
         assert_eq!(messages(&seen), ["a", "b"]);
     }
     assert_eq!(drain(&queue, owner, None).len(), 2);
@@ -359,11 +374,88 @@ fn a_host_clock_far_ahead_is_replaced() {
     let mut record = log(b"a");
     record.timestamp_ms = i64::MAX;
     queue.record(&record);
-    record.timestamp_ms = 1234;
+    // Seconds for milliseconds, and older than the window: both would evict.
+    record.timestamp_ms = epoch_ms() / 1000;
     queue.record(&record);
+    record.timestamp_ms = epoch_ms() - 2 * WINDOW_MS;
+    queue.record(&record);
+    let recent = epoch_ms() - 5_000;
+    record.timestamp_ms = recent;
+    queue.record(&record);
+    let before = epoch_ms() - 1_000;
     let out = drain(&queue, owner, None);
-    assert!(out[0].timestamp() <= epoch_ms());
-    assert_eq!(out[1].timestamp(), 1234);
+    for replaced in &out[..3] {
+        assert!((before..=epoch_ms()).contains(&replaced.timestamp()));
+    }
+    assert_eq!(out[3].timestamp(), recent);
+
+    // The times inside the JSON are held to the same.
+    let (_, out) = one(RecordData::Network {
+        event: br#"{"id":"1","stage":"before","timestamp":1234}"#,
+        body: None,
+    });
+    assert!(out[0].timestamp() >= before);
+    for bad in [1234, i64::MAX] {
+        let (_, out) = one(RecordData::Transaction {
+            json: &transaction(bad),
+        });
+        assert!((before..=epoch_ms()).contains(&out[0].timestamp()), "{bad}");
+    }
+}
+
+/// A consumer stuck in its callback does not keep a later one out.
+#[test]
+fn a_consumer_that_never_returns_holds_nothing_back() {
+    let (queue, owner) = open(64);
+    let queue = Arc::new(queue);
+    queue.record(&log(b"stuck on"));
+    let (entered, release) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let wedged = {
+        let (queue, entered, release) = (queue.clone(), entered.clone(), release.clone());
+        spawn(move || {
+            queue.drain(owner, None, |_| {
+                entered.store(true, Ordering::SeqCst);
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !entered.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let next = queue.attach();
+    queue.record(&log(b"after"));
+    assert_eq!(messages(&drain(&queue, next, None)), ["after"]);
+    queue.record(&log(b"more"));
+    release.store(true, Ordering::SeqCst);
+    assert!(!wedged.join().unwrap(), "retired");
+    assert_eq!(messages(&drain(&queue, next, None)), ["more"]);
+}
+
+/// A producer preempted in the middle of its copy while the queue closes.
+#[test]
+fn patience_takes_a_record_published_after_the_close() {
+    let (queue, owner) = open(64);
+    let queue = Arc::new(queue);
+    queue.record(&log(b"slow"));
+    queue.states[0].store(0, Ordering::SeqCst);
+    queue.close(owner);
+    let producer = {
+        let queue = queue.clone();
+        spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            queue.states[0].store(1, Ordering::Release);
+        })
+    };
+    let out = drain(&queue, owner, Some(Duration::from_secs(10)));
+    producer.join().unwrap();
+    assert_eq!(messages(&out), ["slow"]);
 }
 
 /// Many producers and one consumer: every accepted record arrives exactly once,
@@ -377,7 +469,7 @@ fn contention_from_many_threads_loses_and_tears_nothing() {
     let producers: Vec<_> = (0..THREADS)
         .map(|t| {
             let queue = Arc::clone(&queue);
-            std::thread::spawn(move || {
+            spawn(move || {
                 let mut queued = 0u64;
                 for i in 0..EACH {
                     let text = format!("{t}:{i}:{}", "y".repeat((i * 13 + t) % 300));
