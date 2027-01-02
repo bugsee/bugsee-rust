@@ -403,9 +403,12 @@ impl Pending {
                 .any(|entry| !new_attributes.contains(entry))
     }
 
-    /// Whether a change removes or replaces something, whatever the file holds.
+    /// Whether a change is to the identity or removes something, whatever the
+    /// file holds.
     fn takes_away(&self) -> bool {
-        self.user.is_some() || self.cleared.is_some() || !self.attributes.is_empty()
+        self.user.is_some()
+            || self.cleared.is_some()
+            || self.attributes.iter().any(|(_, c)| c.value.is_none())
     }
 
     fn apply(&self, user: &mut Option<String>, attributes: &mut Vec<(String, Value)>) {

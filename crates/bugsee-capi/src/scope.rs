@@ -13,6 +13,18 @@ use crate::types::*;
 
 const VALUE_TEXT: i32 = 1;
 const VALUE_JSON: i32 = 2;
+/// The deepest JSON kept as JSON. The files a value is saved in add their own
+/// levels, and a parser gives up at 128: a value that deep would take what is
+/// saved beside it with it.
+const MAX_DEPTH: usize = 100;
+
+fn deeper_than(value: &Value, levels: usize) -> bool {
+    match value {
+        Value::Array(items) => levels == 0 || items.iter().any(|v| deeper_than(v, levels - 1)),
+        Value::Object(map) => levels == 0 || map.values().any(|v| deeper_than(v, levels - 1)),
+        _ => false,
+    }
+}
 
 /// An attribute key: there, and not empty.
 ///
@@ -70,8 +82,8 @@ fn attribute_value(bytes: &[u8], value_type: i32) -> Result<(Value, bool), Fail>
         return Ok((Value::String(text), false));
     }
     match serde_json::from_str(&repair_surrogates(text.clone())?) {
-        Ok(value) => Ok((without_nul(value), false)),
-        Err(_) => Ok((Value::String(text), true)),
+        Ok(value) if !deeper_than(&value, MAX_DEPTH) => Ok((without_nul(value), false)),
+        _ => Ok((Value::String(text), true)),
     }
 }
 
@@ -201,6 +213,13 @@ mod tests {
             stored(br#"{"a\u0000": ["\udcff\u0000"]}"#, VALUE_JSON),
             (json!({"a\u{fffd}": ["\u{fffd}\u{fffd}"]}), false)
         );
+    }
+
+    #[test]
+    fn json_too_deep_for_the_saved_file_is_kept_as_text() {
+        let nested = |n: usize| "[".repeat(n) + &"]".repeat(n);
+        assert!(!stored(nested(MAX_DEPTH).as_bytes(), VALUE_JSON).1);
+        assert!(stored(nested(MAX_DEPTH + 1).as_bytes(), VALUE_JSON).1);
     }
 
     #[test]
