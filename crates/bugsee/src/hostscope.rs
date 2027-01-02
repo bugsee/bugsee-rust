@@ -91,6 +91,9 @@ impl<T> Change<T> {
 /// A key and what became of it; `None` is a removal.
 type Attribute = (String, Change<Option<Value>>);
 
+/// What a data directory's file holds: the user and the attributes.
+type Saved = (Option<String>, Vec<(String, Value)>);
+
 /// A store that is armed: where what the host sets is written at once.
 struct Armed {
     /// The data directory; `None` in memory mode.
@@ -102,6 +105,9 @@ struct Armed {
     saved: Vec<(String, Value)>,
     /// The number of this arming: a write that outlives it marks nothing.
     number: u64,
+    /// What the file should have held when a failed write had to remove it: the
+    /// next write starts from this if there is still no file.
+    lost: Option<Saved>,
 }
 
 struct Record {
@@ -218,8 +224,7 @@ impl Record {
         }
     }
 
-    /// The armed directory has none of what this process has to put there: when
-    /// a store is armed anew, and when its file had to be removed.
+    /// A store is armed anew: what this process has to put into its directory.
     fn pend(&mut self) {
         let dir = self.armed.as_ref().and_then(|a| a.dir.as_ref());
         let parents = match &self.inherited {
@@ -297,6 +302,13 @@ impl Record {
             user,
             cleared,
             attributes,
+            lost: armed.lost.clone(),
+            memory: (
+                self.user().map(str::to_owned),
+                self.effective()
+                    .map(|(k, v)| (k.to_owned(), v.clone()))
+                    .collect(),
+            ),
             host: self
                 .attributes
                 .iter()
@@ -304,6 +316,15 @@ impl Record {
                 .map(|(k, _)| k.clone())
                 .collect(),
         })
+    }
+
+    /// The file had to be removed; `lost` is what it should hold.
+    fn lose(&mut self, pending: &Pending, lost: Saved) {
+        if let Some(armed) = &mut self.armed {
+            if armed.number == pending.arming {
+                armed.lost = Some(lost);
+            }
+        }
     }
 
     /// `done` is in the file.
@@ -317,6 +338,9 @@ impl Record {
                     change.pending = false;
                 }
             }
+        }
+        if let Some(armed) = &mut self.armed {
+            armed.lost = None;
         }
         mark(&mut self.user, &done.user);
         mark(&mut self.cleared, &done.cleared);
@@ -362,6 +386,9 @@ struct Pending {
     attributes: Vec<Attribute>,
     /// The keys the host holds a value for: they are not what makes way.
     host: Vec<String>,
+    lost: Option<Saved>,
+    /// What is in effect here, for when the file cannot be read.
+    memory: Saved,
 }
 
 impl Pending {
@@ -374,6 +401,11 @@ impl Pending {
             || attributes
                 .iter()
                 .any(|entry| !new_attributes.contains(entry))
+    }
+
+    /// Whether a change removes or replaces something, whatever the file holds.
+    fn takes_away(&self) -> bool {
+        self.user.is_some() || self.cleared.is_some() || !self.attributes.is_empty()
     }
 
     fn apply(&self, user: &mut Option<String>, attributes: &mut Vec<(String, Value)>) {
@@ -426,18 +458,23 @@ fn enabled() -> bool {
     ENABLED.load(Ordering::SeqCst)
 }
 
-type Saved = (Option<String>, Vec<(String, Value)>);
-
-fn load(dir: &Path) -> Saved {
+/// What `dir` has saved; `None` where there is no file. An error is a file that
+/// is there and cannot be read now; one this module did not write holds nothing.
+fn read(dir: &Path) -> std::io::Result<Option<Saved>> {
+    use std::io::Read;
     let path = dir.join(bugsee_core::layout::HOST_SCOPE_NAME);
-    let read = || -> Option<Value> {
-        if std::fs::metadata(&path).ok()?.len() > MAX_FILE {
-            return None;
-        }
-        serde_json::from_slice(&std::fs::read(&path).ok()?).ok()
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
-    let Some(file) = read() else {
-        return (None, Vec::new());
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+    let parsed = (bytes.len() as u64 <= MAX_FILE)
+        .then(|| serde_json::from_slice::<Value>(&bytes).ok())
+        .flatten();
+    let Some(file) = parsed else {
+        return Ok(Some(Saved::default()));
     };
     let user = file.get("user").and_then(Value::as_str).map(str::to_owned);
     let attributes = file
@@ -453,7 +490,12 @@ fn load(dir: &Path) -> Saved {
                 .collect()
         })
         .unwrap_or_default();
-    (user, attributes)
+    Ok(Some((user, attributes)))
+}
+
+/// What a start takes up from `dir`.
+fn load(dir: &Path) -> Saved {
+    read(dir).ok().flatten().unwrap_or_default()
 }
 
 /// One writer at a time in this process. A forked child takes it over from a
@@ -543,33 +585,43 @@ impl Drop for DirLock {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum Written {
     Done,
     /// Not written; the file is as it was.
     Failed,
-    /// Not written, and the file is gone: it held what the host had replaced.
-    Removed,
+    /// Not written, and the file is gone, because it may have held what the host
+    /// replaced. What it should hold instead.
+    Removed(Saved),
 }
 
 /// Replace the file with the two together. Call with the directory's lock.
 fn write(dir: &Path, pending: &Pending) -> Written {
-    let (mut user, mut attributes) = load(dir);
     let path = dir.join(bugsee_core::layout::HOST_SCOPE_NAME);
-    let stale = pending.supersedes(&user, &attributes);
-    let before = (user.clone(), attributes.clone());
+    let found = match read(dir) {
+        Ok(found) => found,
+        // Nothing is written over what cannot be read. A change that takes
+        // something away must not wait for it to be readable.
+        Err(_) => {
+            return if pending.takes_away() && std::fs::remove_file(&path).is_ok() {
+                Written::Removed(pending.memory.clone())
+            } else {
+                Written::Failed
+            };
+        }
+    };
+    let there = found.is_some();
+    let before = found.or_else(|| pending.lost.clone()).unwrap_or_default();
+    let stale = there && pending.supersedes(&before.0, &before.1);
+    let (mut user, mut attributes) = before.clone();
     pending.apply(&mut user, &mut attributes);
+    let empty = user.is_none() && attributes.is_empty();
     // A host that sets what is there already costs no write.
-    if before == (user.clone(), attributes.clone())
-        && (path.exists() || before == Default::default())
-    {
+    if (there && before == (user.clone(), attributes.clone())) || (!there && empty) {
         return Written::Done;
     }
-    let done = if user.is_none() && attributes.is_empty() {
-        match std::fs::remove_file(&path) {
-            Ok(()) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        }
+    let done = if empty {
+        std::fs::remove_file(&path).is_ok()
     } else {
         let temporary = dir.join(format!(
             "{}.{}.tmp",
@@ -590,7 +642,7 @@ fn write(dir: &Path, pending: &Pending) -> Written {
     if done {
         Written::Done
     } else if stale && std::fs::remove_file(&path).is_ok() {
-        Written::Removed
+        Written::Removed((user, attributes))
     } else {
         Written::Failed
     }
@@ -630,13 +682,7 @@ fn save_file() {
     match write(&dir, &pending) {
         Written::Done => record().written(&pending),
         Written::Failed => {}
-        Written::Removed => {
-            // What was written before is gone with the file.
-            let mut record = record();
-            if record.armed.as_ref().map(|a| a.number) == Some(pending.arming) {
-                record.pend();
-            }
-        }
+        Written::Removed(lost) => record().lose(&pending, lost),
     }
 }
 
@@ -669,6 +715,7 @@ pub(crate) fn arm(
             saved_user,
             saved,
             number,
+            lost: None,
         });
         record.pend();
     }
@@ -938,6 +985,7 @@ mod tests {
             saved_user: None,
             saved: Vec::new(),
             number,
+            lost: None,
         });
         record.pend();
     }
@@ -959,8 +1007,8 @@ mod tests {
         match write(&pending.dir, &pending) {
             Written::Done => record.written(&pending),
             Written::Failed => return false,
-            Written::Removed => {
-                record.pend();
+            Written::Removed(lost) => {
+                record.lose(&pending, lost);
                 return false;
             }
         }
@@ -1089,6 +1137,30 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_written_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("unreadable");
+        let path = dir.join(bugsee_core::layout::HOST_SCOPE_NAME);
+        let mode = |m| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m));
+        let mut r = Record::new();
+        r.user = Some(Change::new(Some("old".into()), 1));
+        arm_with(&mut r, &dir);
+        assert!(flush(&mut r));
+        mode(0o000).unwrap();
+        // Root reads it all the same; then there is nothing to show.
+        if std::fs::File::open(&path).is_err() {
+            let mut add = Record::new();
+            arm_with(&mut add, &dir);
+            let number = add.next();
+            add.user = Some(Change::new(None, number));
+            assert!(!flush(&mut add), "a logout is not taken for done");
+            assert!(!path.exists(), "and the identity does not stay");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_write_that_failed_stays_pending_and_is_made_later() {
         let dir = temp("retry");
@@ -1097,6 +1169,11 @@ mod tests {
         r.set("kept", Some("1".into()));
         arm_with(&mut r, &dir);
         assert!(flush(&mut r));
+        // Another process's value, which this one never held.
+        let mut other = Record::new();
+        arm_with(&mut other, &dir);
+        other.set("theirs", Some("2".into()));
+        assert!(flush(&mut other));
         // The temporary file cannot be made: a directory is in the way.
         let temporary = dir.join(format!(
             "{}.{}.tmp",
@@ -1111,11 +1188,7 @@ mod tests {
         std::fs::remove_dir(&temporary).unwrap();
         assert!(flush(&mut r));
         assert_eq!(load(&dir).0.as_deref(), Some("bob"));
-        assert_eq!(
-            keys(&load(&dir).1),
-            ["kept"],
-            "what was saved before comes back"
-        );
+        assert_eq!(keys(&load(&dir).1), ["kept", "theirs"], "nothing is lost");
         assert!(r.pending().is_none());
         // Set again as it is: nothing to lose and nothing to write.
         std::fs::create_dir(&temporary).unwrap();
