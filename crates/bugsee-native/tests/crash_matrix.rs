@@ -1624,8 +1624,7 @@ fn install_idle_host(slow_ms: u32) {
     static SLOW_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     SLOW_MS.store(slow_ms, std::sync::atomic::Ordering::Release);
     extern "C" fn host(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
-        // SAFETY: async-signal-safe.
-        unsafe { sleep_ms(SLOW_MS.load(std::sync::atomic::Ordering::Acquire)) };
+        sleep_ms(SLOW_MS.load(std::sync::atomic::Ordering::Acquire));
     }
     for sig in [libc::SIGSEGV, libc::SIGBUS] {
         // SAFETY: installing a handler with a zeroed, then filled-in, sigaction.
@@ -1647,7 +1646,7 @@ fn install_slow_handler_above(slow_ms: u32) {
     static BELOW: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
     SLOW_MS.store(slow_ms, Ordering::Release);
     extern "C" fn above(sig: libc::c_int, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
-        // SAFETY: async-signal-safe; the handler below is the SDK's, of this kind.
+        // SAFETY: the handler below is the SDK's, of this kind.
         unsafe {
             sleep_ms(SLOW_MS.load(Ordering::Acquire));
             let below = BELOW[usize::from(sig == libc::SIGBUS)].load(Ordering::Acquire);
@@ -1671,10 +1670,7 @@ fn install_slow_handler_above(slow_ms: u32) {
 }
 
 /// `nanosleep`, which a signal handler may call.
-///
-/// # Safety
-/// None beyond that of the call.
-unsafe fn sleep_ms(ms: u32) {
+fn sleep_ms(ms: u32) {
     let ts = libc::timespec {
         tv_sec: (ms / 1000) as _,
         tv_nsec: ((ms % 1000) * 1_000_000) as _,

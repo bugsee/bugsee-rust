@@ -4971,8 +4971,9 @@ mod imp {
         /// process is ended: when the host demonstrably did nothing...
         const NOOP_LIMIT: usize = 3;
         /// ...and when it may have fixed a permission (a mapped page that stays
-        /// readable), which a write-barrier GC does at one PC across many pages —
-        /// but never at one address, dozens of times in a row.
+        /// readable), which a write-barrier GC does at one PC across many pages, and
+        /// at one address again and again, but with its program running between
+        /// (see `REPEAT_GAP_MS`).
         const RETRY_LIMIT: usize = 16;
         /// A run is broken by a pause: an identical fault that enters the handler
         /// more than this long after the handler last returned from one starts the
@@ -5024,7 +5025,8 @@ mod imp {
         /// at the very start of the next). A repeat that is later than this (a
         /// debugger stopping on each fault, a machine that does not schedule the
         /// thread) is not recognised, and the run of identical faults is bounded
-        /// by `RETRY_LIMIT` instead.
+        /// by `RETRY_LIMIT` instead (unless it is later than `REPEAT_GAP_MS` too,
+        /// which starts that run again).
         const GIVEN_UP_WINDOW_MS: u32 = 100;
         fn given_up_window_ms() -> u32 {
             match test_seams::GIVEN_UP_WINDOW_MS.load(Ordering::Relaxed) {
@@ -5981,8 +5983,10 @@ mod imp {
 
         /// Record whether the host did nothing about this fault; `true` once the same
         /// fault on this thread has come back `NOOP_LIMIT` times with the host doing
-        /// nothing, without a pause between them (see `REPEAT_GAP_MS`). (Two threads whose ids collide in the table only restart each
-        /// other's count, which delays the end of a loop, never causes one.)
+        /// nothing (`RETRY_LIMIT` times where it may have repaired a permission),
+        /// without a pause between them (see `REPEAT_GAP_MS`). (Two threads whose
+        /// ids collide in the table only restart each other's count, which delays
+        /// the end of a loop, never causes one.)
         fn is_noop_loop(
             tid: i32,
             pc: usize,
@@ -6024,10 +6028,11 @@ mod imp {
 
         /// The handler is about to return: date this thread's run, so that the next
         /// entry can tell how long the process ran in between. Only while our handler
-        /// is the installed one. With another above it (installed after the SDK, and
-        /// passing faults down to us) that time holds that handler's work too, which
-        /// may take any length of time in a real loop: no date, and the count has no
-        /// age.
+        /// is the installed one, as far as `sigaction` says. With another above it
+        /// (installed after the SDK, and passing faults down to us) that time holds
+        /// that handler's work too, which may take any length of time in a real loop:
+        /// no date, and the count has no age. (A runtime that interposes `sigaction`
+        /// can be above us and not be seen.)
         #[inline(never)]
         fn noop_left(tid: i32, sig: libc::c_int) {
             let slot = &NOOP[(tid as usize) % NOOP_SLOTS];
@@ -7403,14 +7408,14 @@ mod imp {
                 }
                 return;
             }
+            // When this fault arrived, before anything that can take time (see
+            // `REPEAT_GAP_MS`).
+            let entered = writer::monotonic_ms();
             // The retry of a fault whose host gave it up a moment ago: the host has
             // said no to this one and is not asked again (see `RetryGivenUp`). Asked
             // before anything can take time (the gate below may hold this thread for
             // seconds), so that the time it measures is the retry's alone.
             let regs = unsafe { regs_of(uc) };
-            // When this fault arrived, before anything that can take time (see
-            // `REPEAT_GAP_MS`).
-            let entered = writer::monotonic_ms();
             let repeat = !async_sig
                 && matches!(sig, libc::SIGSEGV | libc::SIGBUS)
                 && !unsafe { is_sent(info, uc) }
