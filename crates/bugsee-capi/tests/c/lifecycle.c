@@ -116,8 +116,8 @@ static void always(void) {
   CHECK(bugsee_get_info(BUGSEE_INFO_VERSION, buf, sizeof buf, NULL),
         BUGSEE_STATUS_INVALID_ARGUMENT);
   CHECK(bugsee_get_info(BUGSEE_INFO_VERSION, NULL, 0, &length), BUGSEE_STATUS_OK);
-  CHECK(bugsee_get_info(BUGSEE_INFO_DATA_DIR, NULL, 8, &length), BUGSEE_STATUS_INVALID_ARGUMENT);
   CHECK(length, strlen(bugsee_version()));
+  CHECK(bugsee_get_info(BUGSEE_INFO_DATA_DIR, NULL, 8, &length), BUGSEE_STATUS_INVALID_ARGUMENT);
   CHECK(bugsee_storage_status(NULL), BUGSEE_STATUS_INVALID_ARGUMENT);
   CHECK(bugsee_launch(NULL), BUGSEE_STATUS_INVALID_ARGUMENT);
   CHECK(bugsee_start_early(NULL), BUGSEE_STATUS_INVALID_ARGUMENT);
