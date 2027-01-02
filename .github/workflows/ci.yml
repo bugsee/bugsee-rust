@@ -153,6 +153,19 @@ jobs:
           scripts/capi-build.sh
           scripts/capi-check.sh artifacts
 
+      # The same gate and the Windows probes (crates/bugsee-winprobe, which the
+      # x86_64 test step above already runs) for 32-bit x86, where the calling
+      # convention decides the exported names. `--nocapture`: the probes print
+      # what they observed.
+      - name: C interface gate and Windows probes (32-bit)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          rustup target add i686-pc-windows-msvc
+          scripts/capi-build.sh --target i686-pc-windows-msvc
+          scripts/capi-check.sh artifacts --target i686-pc-windows-msvc
+          cargo test -p bugsee-winprobe --target i686-pc-windows-msvc --locked -- --nocapture
+
   # Feature-gated code is only compiled by the default build above, so a lint or a
   # test that needs a feature (or its absence) would go unnoticed. One Linux job
   # covers the combinations; scripts/check-features.sh holds the list.

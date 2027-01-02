@@ -13,6 +13,7 @@ members = [
     "crates/bugsee-log",
     "crates/bugsee-ffi",
     "crates/bugsee-capi",
+    "crates/bugsee-winprobe",
 ]
 
 [workspace.package]

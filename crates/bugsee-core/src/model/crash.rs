@@ -113,6 +113,8 @@ pub(crate) const OUR_CRATES: &[&str] = &[
     "bugsee_reqwest",
     "bugsee_tracing",
     "bugsee_log",
+    // Test only, not shipped: listed because the list follows the workspace.
+    "bugsee_winprobe",
 ];
 
 /// Whether a resolved symbol belongs to the SDK or the Rust panic/unwind

@@ -1,0 +1,22 @@
+[package]
+name = "bugsee-winprobe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Test-only probes of the Windows behaviour the C interface relies on. Not shipped."
+publish = false
+
+# The cdylib is the DLL the test hosts load; the rlib lets the tests call the
+# same code directly. Everything in both is Windows only.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(windows)'.dependencies]
+bugsee = { path = "../bugsee", default-features = false, features = ["native"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# To find the MSVC compiler for the C hosts; already in the dependency tree.
+cc = "1"
