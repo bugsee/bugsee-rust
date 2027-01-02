@@ -128,10 +128,13 @@ fn main() {
         };
         file.read_to_end(&mut bytes).expect("read");
         let crash: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
-        let text = crash.to_string();
-        let case = text
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-            .find(|w| w.starts_with("case-"))
+        // From the reason alone: the frames hold this checkout's paths.
+        let case = crash["exception"]["reason"]
+            .as_str()
+            .and_then(|r| {
+                r.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                    .find(|w| w.starts_with("case-"))
+            })
             .expect("a case name")
             .to_string();
         for f in crash["exception"]["frames"].as_array().expect("frames") {

@@ -83,8 +83,8 @@ another machine.
 On Windows this matters most. A build with no debuginfo at all has only public
 symbols there, so an internal function is named after the nearest public symbol
 before it: a frame can carry the name of a different function. The debuginfo is
-in a `.pdb` file, which has to be next to the executable (or the DLL that holds
-the SDK) for the frames to be named from it.
+in a `.pdb` file: ship it next to the executable (or the DLL that holds the SDK)
+for the frames to be named from it.
 
 ## Out-of-process monitor (opt-in)
 
