@@ -70,11 +70,17 @@ fn an_unpinned_armed_dll_observation() {
 fn a_stopped_then_unloaded_dll_leaves_the_host_as_it_was() {
     let dir = Scratch::new("pin-stopped");
     let host = build_host(&dir.0, Crt::Dynamic);
-    for (name, code) in [
+    // Every case is run and printed before any is judged.
+    let outcomes: Vec<_> = [
+        ("settled_free_exit", 0),
         ("stopped_free_exit", 0),
         ("stopped_free_fault", STATUS_ACCESS_VIOLATION),
-    ] {
-        let (outcome, marker) = host_case(&host, name);
+    ]
+    .into_iter()
+    .map(|(name, code)| (name, code, host_case(&host, name)))
+    .collect();
+    for (name, code, (outcome, marker)) in outcomes {
+        println!("{name}: {}", outcome.out);
         assert_eq!(outcome.code, Some(code), "{name}: {}", outcome.out);
         assert!(
             outcome.out.contains("loaded_after_free=0"),

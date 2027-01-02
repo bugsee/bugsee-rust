@@ -71,6 +71,32 @@ static int threads(HMODULE module) {
   return n;
 }
 
+/* Where the DLL was, and who runs the host: for the report of a fault after
+   the unload. */
+static char *image_start, *image_end;
+static DWORD main_thread;
+
+static void remember_image(HMODULE dll) {
+  IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)dll;
+  IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)((char *)dll + dos->e_lfanew);
+  image_start = (char *)dll;
+  image_end = image_start + nt->OptionalHeader.SizeOfImage;
+  main_thread = GetCurrentThreadId();
+}
+
+static LONG WINAPI report_fault(EXCEPTION_POINTERS *e) {
+  EXCEPTION_RECORD *r = e->ExceptionRecord;
+  char *at = (char *)r->ExceptionAddress;
+  if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+    printf("fault: %s thread, at %p (%s, rva %lx), access %lu of %p\n",
+           GetCurrentThreadId() == main_thread ? "main" : "another", (void *)at,
+           at >= image_start && at < image_end ? "where the DLL was" : "elsewhere",
+           (unsigned long)(at - image_start),
+           (unsigned long)r->ExceptionInformation[0],
+           (void *)r->ExceptionInformation[1]);
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static FARPROC need(HMODULE dll, const char *name) {
   FARPROC p = GetProcAddress(dll, name);
   if (!p) {
@@ -149,12 +175,18 @@ int wmain(int argc, wchar_t **argv) {
     return 0;
   }
   /* What an embedder does on its way out: stop, then unload. */
-  if (IS("stopped_free_exit") || IS("stopped_free_fault")) {
+  if (IS("stopped_free_exit") || IS("stopped_free_fault") ||
+      IS("settled_free_exit")) {
     ((VoidFn)need(dll, "wp_stop"))();
+    /* Time for a thread that has not reached its wait yet to get there. */
+    if (IS("settled_free_exit")) Sleep(1000);
+    remember_image(dll);
+    AddVectoredExceptionHandler(0, report_fault);
     FreeLibrary(dll);
     printf("loaded_after_free=%d\n", GetModuleHandleW(path) != NULL);
     Sleep(200);
     if (IS("stopped_free_fault")) fault();
+    printf("returning\n");
     return 0;
   }
   if (IS("armed_free_pinned") || IS("armed_free_unpinned")) {
