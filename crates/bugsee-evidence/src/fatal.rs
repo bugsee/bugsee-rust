@@ -27,7 +27,8 @@
 //! | 144 | 16 | zero |
 //!
 //! The magic, the two fields at 8 and 10 and the checksum keep their places in
-//! every version, so that damage is told from a newer format.
+//! every version, and no version's header is longer than [`MAX_HEADER_LEN`], so
+//! that damage is told from a newer format.
 //!
 //! The payload has no checksum and the file is not synced: it survives the death
 //! of the process, not of the machine. After a power loss a whole-looking file

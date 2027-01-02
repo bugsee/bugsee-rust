@@ -298,12 +298,31 @@ fn the_flat_shape_is_read_as_degraded() {
     assert_eq!(first.name, "IOError");
     let second = first.cause.unwrap();
     assert_eq!((second.name.as_str(), &second.cause), ("Error", &None));
-    // With an `exception`, the flat members are unknown keys.
-    let r = read(r#"{"name":"flat","exception":{"name":"E"},"frames":7}"#);
-    assert_eq!(
-        (r.status, r.handoff.exception.name.as_str()),
-        (ReadStatus::Ok, "E")
-    );
+    // With an `exception`, the flat members are not read, and that is said.
+    for mixed in [
+        r#"{"exception":{"name":"E"},"name":"flat"}"#,
+        r#"{"exception":{"name":"E"},"reason":"r"}"#,
+        r#"{"frames":[{}],"exception":{"name":"E"}}"#,
+        r#"{"exception":{"name":"E"},"causes":[{}]}"#,
+        r#"{"exception":{"name":"E","causes":[{}]}}"#,
+    ] {
+        let r = read(mixed);
+        assert_eq!(r.status, ReadStatus::Degraded, "{mixed}");
+        let e = r.handoff.exception;
+        assert_eq!((e.name.as_str(), e.reason.as_str()), ("E", ""), "{mixed}");
+        assert!(e.frames.is_empty() && e.cause.is_none(), "{mixed}");
+    }
+    for empty in [
+        r#"{"exception":{"causes":null},"name":null}"#,
+        r#"{"exception":{"causes":[ ]},"reason":"","frames":[],"causes":[]}"#,
+    ] {
+        assert_eq!(read(empty).status, ReadStatus::Ok, "{empty}");
+    }
+    // An `exception` that is no object does not hide the flat shape.
+    let r = read(r#"{"exception":"boom","name":"E","reason":"r"}"#);
+    assert_eq!(r.status, ReadStatus::Degraded);
+    let e = r.handoff.exception;
+    assert_eq!((e.name.as_str(), e.reason.as_str()), ("E", "r"));
     for nothing in [r#"{}"#, r#"{"exception":null}"#] {
         let r = read(nothing);
         assert_eq!(r.status, ReadStatus::Degraded, "{nothing}");
@@ -911,4 +930,39 @@ fn the_first_sibling_is_not_crowded_out_by_the_causes() {
         r#"{{"exception":{{"aggregate":[{{"name":"first"}},{large}],"cause":{large}}}}}"#
     ));
     assert_eq!(e.aggregate[0].name, "first");
+}
+
+/// No caller walks a document that is not JSON; one that did would still return.
+#[test]
+fn walking_what_is_not_json_returns() {
+    for bytes in [&b"{]"[..], b"{,}", b"{:", b"[}", b"[,", b"{\"a\"]", b"[:]"] {
+        let mut c = Cursor::new(bytes);
+        match bytes[0] {
+            b'{' => c.object(|c, _| c.skip()),
+            _ => c.array(|c| c.skip()),
+        }
+    }
+}
+
+/// A `null` is no element, so one past a count limit is no loss either.
+#[test]
+fn a_null_past_a_count_limit_is_not_a_loss() {
+    let full = |element: &str, count: usize| vec![element; count].join(",");
+    for document in [
+        format!(
+            r#"{{"exception":{{"frames":[{},null]}}}}"#,
+            full("{\"trace\":\"f\"}", MAX_FRAMES)
+        ),
+        format!(
+            r#"{{"exception":{{}},"threads":[{},null]}}"#,
+            full("{}", MAX_THREADS)
+        ),
+        format!(
+            r#"{{"exception":{{}},"report":{{"labels":[{},null]}}}}"#,
+            full("\"l\"", MAX_LABELS)
+        ),
+    ] {
+        let r = read(&document);
+        assert_eq!((r.status, r.note), (ReadStatus::Ok, None));
+    }
 }

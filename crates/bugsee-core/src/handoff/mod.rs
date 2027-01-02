@@ -20,8 +20,10 @@
 //! input and the limits below.
 //!
 //! Keys the model has no field for are ignored, so the reader can learn new
-//! ones without refusing a document written for a newer SDK. Among those not
-//! read yet are:
+//! ones without refusing a document written for a newer SDK. The exception is
+//! the flat shape's members beside an `exception`, and `causes` inside one:
+//! they are not read either, and one that holds something is reported as a
+//! loss. Among those not read yet are:
 //!
 //! - of the document: `modules`, `signature`, `exit_code`;
 //! - of an exception: `thread`, `location`, `user_info`, `suppressed`,
@@ -67,7 +69,8 @@ pub const MAX_ATTRIBUTES_TOTAL: usize = 25600;
 pub enum ReadStatus {
     /// Read as given.
     Ok,
-    /// Read, but something was dropped, cut or replaced.
+    /// Read, but something was dropped, cut or replaced. Text that was only
+    /// made valid Unicode does not count: the host could not have done better.
     Degraded,
     /// Not a JSON object: filed as an error named `Error` with the text.
     Fallback,

@@ -21,11 +21,22 @@ const PATH: Cap = Cap::Chars(4096);
 const LABEL: Cap = Cap::Chars(256);
 const SUMMARY: Cap = Cap::Bytes(4096);
 
-/// The name of an exception that has none.
+/// The name of an exception that has none, whatever the shape of the document.
+/// [`flat`](super::flat) still says "Exception": what it accepts stays as it is
+/// until its caller moves to this reader.
 const DEFAULT_NAME: &str = "Error";
 /// The last millisecond of the year 9999: a later time is not one.
 const MAX_TIME_MS: i64 = 253_402_300_799_999;
 const OVERSIZE: &str = "over the size limit: filed as text";
+
+/// Whether a value is `null`, an empty string or an empty array.
+fn says_nothing(raw: &[u8]) -> bool {
+    match raw {
+        b"null" | b"\"\"" => true,
+        [b'[', inner @ .., b']'] => inner.iter().all(u8::is_ascii_whitespace),
+        _ => false,
+    }
+}
 
 /// Read the document of an error the host caught.
 pub fn read_error(document: &[u8], context: ReadContext<'_>) -> Result<Reading, Refused> {
@@ -120,6 +131,13 @@ impl Reader {
         c.skip();
     }
 
+    /// Pass over a member that is not read: a loss if it holds anything.
+    fn unread(&mut self, c: &mut Cursor<'_>, what: &'static str) {
+        if !says_nothing(c.raw()) {
+            self.lose(what);
+        }
+    }
+
     fn text(&mut self, c: &mut Cursor<'_>, cap: Cap, what: &'static str) -> Option<String> {
         if c.kind() != Kind::String {
             self.wrong(c, what);
@@ -176,7 +194,7 @@ impl Reader {
         let mut os_thread_id = None;
         Cursor::new(document).object(|c, key| {
             if key == "exception" {
-                structured = c.kind() != Kind::Null;
+                structured = c.kind() == Kind::Object;
             }
             match key {
                 "os_thread_id" => os_thread_id = thread_id(c),
@@ -186,7 +204,7 @@ impl Reader {
 
         let mut handoff = Handoff::default();
         let mut handled = None;
-        // The older flat shape, read only when there is no `exception`.
+        // The older flat shape, read only when there is no `exception` object.
         let mut flat = Exception::default();
         let mut causes: Vec<Exception> = Vec::new();
         let mut is_flat = false;
@@ -244,6 +262,11 @@ impl Reader {
                 is_flat = true;
                 causes = self.flat_causes(c);
             }
+            // The flat shape's members beside an `exception`: not read.
+            "name" | "reason" | "frames" | "causes" => self.unread(
+                c,
+                "members of the flat shape beside `exception` are not read",
+            ),
             _ => c.skip(),
         });
 
@@ -308,6 +331,7 @@ impl Reader {
                 e.relation = self.ident(c, "`relation` is not a short string")
             }
             "runtime_thread" => e.runtime_thread = self.runtime_thread(c),
+            "causes" => self.unread(c, "`causes` is not read: the chain is `cause`"),
             "frames" => (e.frames, frames_dropped) = self.frames(c, Shape::Structured),
             "frames_dropped" => said_dropped = self.dropped(c),
             "aggregate_dropped" => {
@@ -412,7 +436,9 @@ impl Reader {
         let mut dropped = 0;
         if self.open(c, Kind::Array, "`frames` is not an array") {
             c.array(|c| {
-                if frames.len() == MAX_FRAMES {
+                if c.kind() == Kind::Null {
+                    c.skip();
+                } else if frames.len() == MAX_FRAMES {
                     dropped += 1;
                     self.lose("more frames than are kept");
                     c.skip();
@@ -577,6 +603,9 @@ impl Reader {
         let calling = self.calling_thread;
         let special = |id: Option<u64>| id.is_some() && (id == raising || id == calling);
         c.array(|c| {
+            if c.kind() == Kind::Null {
+                return c.skip();
+            }
             let full = threads.len() >= MAX_THREADS;
             if full {
                 let id = own_id(c.clone());
@@ -685,7 +714,9 @@ impl Reader {
                 report.labels.clear();
                 if self.open(c, Kind::Array, "`labels` is not an array") {
                     c.array(|c| {
-                        if report.labels.len() == MAX_LABELS {
+                        if c.kind() == Kind::Null {
+                            c.skip();
+                        } else if report.labels.len() == MAX_LABELS {
                             self.lose("more labels than are kept");
                             c.skip();
                         } else {

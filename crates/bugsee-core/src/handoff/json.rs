@@ -110,9 +110,9 @@ pub(super) enum Kind {
     Null,
 }
 
-/// A position in a document. Every method consumes what it names and stays in
-/// bounds on any input, but gives meaningful results only for one that passed
-/// [`is_object`].
+/// A position in a document. Every method consumes what it names, stays in
+/// bounds and returns on any input, but gives meaningful results only for one
+/// that passed [`is_object`].
 #[derive(Clone)]
 pub(super) struct Cursor<'a> {
     bytes: &'a [u8],
@@ -180,6 +180,7 @@ impl<'a> Cursor<'a> {
             if self.eat(b'}') || self.peek().is_none() {
                 return;
             }
+            let start = self.at;
             let (key, cut) = self.string(cap);
             self.space();
             self.eat(b':');
@@ -187,6 +188,10 @@ impl<'a> Cursor<'a> {
             member(self, &key, cut);
             self.space();
             self.eat(b',');
+            // Only what is not JSON leaves the position where it was.
+            if self.at == start {
+                return;
+            }
         }
     }
 
@@ -201,9 +206,13 @@ impl<'a> Cursor<'a> {
             if self.eat(b']') || self.peek().is_none() {
                 return;
             }
+            let start = self.at;
             element(self);
             self.space();
             self.eat(b',');
+            if self.at == start {
+                return;
+            }
         }
     }
 
