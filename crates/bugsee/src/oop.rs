@@ -232,7 +232,7 @@ pub(super) mod on {
                 // One still busy is detached: it holds its own handle on the host
                 // and ends when its restart returns.
                 if t.is_finished() {
-                    let _ = t.join();
+                    bugsee_core::thread::join_within(t, STOP_GRACE);
                 }
             }
         }

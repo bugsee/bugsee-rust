@@ -12,15 +12,38 @@ Every function of the header is defined here with the type the header declares.
 Those that are not built yet answer `BUGSEE_STATUS_UNSUPPORTED`, and
 `bugsee_has_capability` says so. No panic crosses the boundary.
 
-Built so far: the options functions (`bugsee_options_new`, `_free`, the keyed
-setters, `_set_json` and `_get`), `bugsee_last_error`, `bugsee_now_ms` and the
-version and status calls. The options cannot be launched with yet. No capability is
-claimed yet: `BUGSEE_CAP_OPTIONS_READBACK` waits until the options in effect can be
-read back through `bugsee_get_info` as well.
+Built so far:
 
-Making or setting options keeps the library loaded for the rest of the process
-(`RTLD_NODELETE`, or a pinned module on Windows): some hosts unload a library
-behind the program's back, PHP's FFI among them.
+- the options (`bugsee_options_new`, `_free`, the keyed setters, `_set_json`, `_get`);
+- the lifecycle (`bugsee_start_early`, `_launch`, `_stop`, `_shutdown`, `_state`,
+  `_pause`, `_resume`, `_flush`);
+- the user identifier (its first 1024 bytes) and attributes, kept from one run
+  to the next;
+- the queries (`bugsee_get_info`, `bugsee_storage_status`, `bugsee_has_capability`,
+  `bugsee_last_error`, `bugsee_now_ms` and the version and status calls).
+
+The capabilities claimed are `BUGSEE_CAP_NATIVE_CRASH`, `BUGSEE_CAP_EARLY_START`
+and `BUGSEE_CAP_BUILTIN_TRANSPORT`. `bugsee_get_info` gives the version, the build
+(empty: no build identifier is made yet), the data directory, the user identifier,
+`BUGSEE_INFO_STATS` (`reports_suppressed`, `queue_size`) and `BUGSEE_INFO_HOST`
+(`sdk`, `language`, `runtime`, `wrapper`, as the `host.*` options give them).
+
+Some options can be set and read back but do not change anything yet:
+
+- `host.sdk.name`, `.version`, `.build`, `host.language`, `host.runtime.name` and
+  `.version` are given back by `BUGSEE_INFO_HOST` and are not yet in reports
+  (`host.wrapper.*` is);
+- `capture.logs`, `capture.logs.level`, `capture.breadcrumbs`, `capture.network`,
+  `capture.network.body-size-limit`, `performance.enabled` and
+  `performance.sample-rate` wait for the recording calls.
+
+A forked child is handled as the Rust SDK handles it: it gets a session of its own
+at its first lifecycle call other than `bugsee_state`. The two levels of the header's fork rules are not
+built yet.
+
+The first call of a function that does something keeps the library loaded for the
+rest of the process (`RTLD_NODELETE`, or a pinned module on Windows): some hosts
+unload a library behind the program's back, PHP's FFI among them.
 
 ## Relation to `bugsee-ffi`
 

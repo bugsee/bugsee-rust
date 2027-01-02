@@ -4,7 +4,8 @@
 //! header declares it, and `scripts/capi-check.sh` fails if the two disagree in
 //! name or in type. Until the real behaviour lands each function answers
 //! `UNSUPPORTED` (or the neutral value of its return type). The exceptions are
-//! the options functions and the clock here, and the five calls in `info.rs`.
+//! the options functions and the clock here, and what is defined in `info.rs`,
+//! `lifecycle.rs` and `scope.rs`.
 //!
 //! A function that returns a status and does something goes through [`call`],
 //! which also keeps the library loaded from then on. `bugsee_report_fatal` and
@@ -22,7 +23,10 @@ use crate::text;
 use crate::types::*;
 
 /// The body of a function that returns a status.
-fn call(function: &str, body: impl FnOnce() -> Result<BugseeStatus, Fail>) -> BugseeStatus {
+pub(crate) fn call(
+    function: &str,
+    body: impl FnOnce() -> Result<BugseeStatus, Fail>,
+) -> BugseeStatus {
     guard(PANIC, || {
         pin_library();
         answer(function, body())
@@ -59,26 +63,6 @@ unsafe fn set<'a>(
         options.set(key, value()?)?;
         Ok(OK)
     })
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-///
-/// # Safety
-///
-/// Every pointer that is not NULL must be valid for the write the header describes.
-#[no_mangle]
-pub unsafe extern "C" fn bugsee_get_info(
-    _what: i32,
-    _buf: *mut c_char,
-    _cap: usize,
-    _out_len: *mut usize,
-) -> BugseeStatus {
-    // SAFETY: the caller promises that its pointers are valid for the writes (see above).
-    unsafe {
-        nul(_buf, _cap);
-        put(_out_len, 0);
-    }
-    guard(PANIC, || unsupported("bugsee_get_info"))
 }
 
 /// See the header.
@@ -295,76 +279,14 @@ pub unsafe extern "C" fn bugsee_options_get(
 
 /// See the header. Not available yet: answers `UNSUPPORTED`.
 #[no_mangle]
-pub extern "C" fn bugsee_start_early(_options: *const BugseeOptions) -> BugseeStatus {
-    guard(PANIC, || unsupported("bugsee_start_early"))
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-#[no_mangle]
-pub extern "C" fn bugsee_launch(_options: *const BugseeOptions) -> BugseeStatus {
-    guard(PANIC, || unsupported("bugsee_launch"))
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-#[no_mangle]
 pub extern "C" fn bugsee_relaunch(_options: *const BugseeOptions) -> BugseeStatus {
     guard(PANIC, || unsupported("bugsee_relaunch"))
 }
 
 /// See the header. Not available yet: answers `UNSUPPORTED`.
 #[no_mangle]
-pub extern "C" fn bugsee_stop() -> BugseeStatus {
-    guard(PANIC, || unsupported("bugsee_stop"))
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-#[no_mangle]
-pub extern "C" fn bugsee_flush(_timeout_ms: u32) -> BugseeStatus {
-    guard(PANIC, || unsupported("bugsee_flush"))
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-#[no_mangle]
-pub extern "C" fn bugsee_shutdown(_timeout_ms: u32) -> BugseeStatus {
-    guard(PANIC, || unsupported("bugsee_shutdown"))
-}
-
-/// See the header. Not available yet: answers 0.
-#[no_mangle]
-pub extern "C" fn bugsee_state() -> i32 {
-    guard(0, || 0)
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-#[no_mangle]
-pub extern "C" fn bugsee_pause() -> BugseeStatus {
-    guard(PANIC, || unsupported("bugsee_pause"))
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-#[no_mangle]
-pub extern "C" fn bugsee_resume() -> BugseeStatus {
-    guard(PANIC, || unsupported("bugsee_resume"))
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-#[no_mangle]
 pub extern "C" fn bugsee_set_termination_flush(_timeout_ms: u32) -> BugseeStatus {
     guard(PANIC, || unsupported("bugsee_set_termination_flush"))
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-///
-/// # Safety
-///
-/// Every pointer that is not NULL must be valid for the write the header describes.
-#[no_mangle]
-pub unsafe extern "C" fn bugsee_storage_status(_out_flags: *mut u32) -> BugseeStatus {
-    // SAFETY: the caller promises that its pointers are valid for the writes (see above).
-    unsafe {
-        put(_out_flags, 0);
-    }
-    guard(PANIC, || unsupported("bugsee_storage_status"))
 }
 
 /// See the header. Not available yet: answers `UNSUPPORTED`.
@@ -436,39 +358,6 @@ pub extern "C" fn bugsee_report_native_error(
     _skip_frames: u32,
 ) -> BugseeStatus {
     guard(PANIC, || unsupported("bugsee_report_native_error"))
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-#[no_mangle]
-pub extern "C" fn bugsee_set_user_identifier(
-    _identifier: *const c_char,
-    _identifier_len: usize,
-) -> BugseeStatus {
-    guard(PANIC, || unsupported("bugsee_set_user_identifier"))
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-#[no_mangle]
-pub extern "C" fn bugsee_set_attribute(
-    _key: *const c_char,
-    _key_len: usize,
-    _value: *const c_char,
-    _value_len: usize,
-    _value_type: i32,
-) -> BugseeStatus {
-    guard(PANIC, || unsupported("bugsee_set_attribute"))
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-#[no_mangle]
-pub extern "C" fn bugsee_clear_attribute(_key: *const c_char, _key_len: usize) -> BugseeStatus {
-    guard(PANIC, || unsupported("bugsee_clear_attribute"))
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-#[no_mangle]
-pub extern "C" fn bugsee_clear_attributes() -> BugseeStatus {
-    guard(PANIC, || unsupported("bugsee_clear_attributes"))
 }
 
 /// See the header. Not available yet: answers 0.

@@ -223,6 +223,14 @@ pub struct RecorderConfig {
     /// writer recorded [`recovery::DumpLevel::Stacks`] **and** this is still
     /// `Stacks`. The default, [`recovery::DumpLevel::Minimal`], bundles none.
     pub dump_level: recovery::DumpLevel,
+    /// Do not report a recovered session that holds no evidence of a crash or a
+    /// panic: the host turned abnormal-exit reports off. Such a session is
+    /// discarded. This process's own setting decides, as with the dump level.
+    pub skip_abnormal_exits: bool,
+    /// `environment.sdk.wrapper`: the integration layered on the SDK.
+    pub sdk_wrapper: Option<Value>,
+    /// The scope the session has from its first moment.
+    pub initial_scope: Scope,
     /// A session started before the launch (see [`crate::early`]): the recorder
     /// takes it over instead of starting its own, so the crash evidence an early
     /// handler may already be writing stays under the session that continues.
@@ -261,6 +269,9 @@ impl RecorderConfig {
             extra_data_dirs: Vec::new(),
             release_health: false,
             dump_level: recovery::DumpLevel::default(),
+            skip_abnormal_exits: false,
+            sdk_wrapper: None,
+            initial_scope: Scope::default(),
             adopt_session: None,
         }
     }
@@ -383,6 +394,8 @@ struct Shared {
     writers_deferred: ForkLock<BTreeSet<GenerationId>>,
     /// How recovery builds reports: the dump level it bundles at.
     build_options: recovery::BuildOptions,
+    /// See [`RecorderConfig::skip_abnormal_exits`].
+    skip_abnormal_exits: bool,
     /// This session's health record (issue #12); `None` unless release health is
     /// on and the session is on disk (memory mode has no recovery, so a crash
     /// would never be seen and every session would read as healthy).
@@ -761,6 +774,7 @@ impl Recorder {
             &config.app_identity,
         );
         env.sdk.options = config.sdk_options.clone();
+        env.sdk.wrapper = config.sdk_wrapper.clone();
         // An unusable data directory degrades to memory mode instead of failing
         // the launch: the host must not lose error reporting (or its startup)
         // because a volume is read-only or full. Decided before the environment
@@ -800,7 +814,7 @@ impl Recorder {
             environment_json = clean;
         }
         let shared = Arc::new(Shared {
-            scope: ForkLock::new(Scope::default()),
+            scope: ForkLock::new(config.initial_scope.clone()),
             scope_file: ForkLock::new(None),
             scope_version: AtomicU64::new(0),
             scope_written: ForkLock::new(ScopeWritten::default()),
@@ -841,6 +855,7 @@ impl Recorder {
             launch_wait_ms: AtomicU64::new(0),
             writers_deferred: ForkLock::new(BTreeSet::new()),
             build_options: recovery::BuildOptions::default().with_dump_level(config.dump_level),
+            skip_abnormal_exits: config.skip_abnormal_exits,
             health: ForkLock::new(None),
             health_errors: AtomicU64::new(0),
             eager_session: AtomicBool::new(false),
@@ -1374,6 +1389,9 @@ impl Recorder {
     }
 }
 
+/// How long a stop waits for a thread that has said it is done to exit.
+const EXIT_WAIT: Duration = Duration::from_secs(1);
+
 impl Drop for Recorder {
     fn drop(&mut self) {
         // A worker still holding its recovery for the launch-path pass must not
@@ -1389,7 +1407,7 @@ impl Drop for Recorder {
             self.tx.send(Msg::Stop(tx)).is_ok() && rx.recv_timeout(Duration::from_secs(2)).is_ok();
         if let Some(handle) = self.worker.take() {
             if worker_acked {
-                let _ = handle.join();
+                crate::thread::join_within(handle, EXIT_WAIT);
             }
         }
         // Only now stop answering crash handlers: until the worker has acked
@@ -1400,7 +1418,7 @@ impl Drop for Recorder {
             && urx.recv_timeout(Duration::from_secs(2)).is_ok();
         if let Some(handle) = self.uploader.take() {
             if uploader_acked {
-                let _ = handle.join();
+                crate::thread::join_within(handle, EXIT_WAIT);
             }
         }
         // Only mark a genuinely clean shutdown. If the capture worker merely DETACHED
@@ -1478,6 +1496,15 @@ pub struct RecorderHandle {
 }
 
 impl RecorderHandle {
+    /// How many reports wait to be delivered, on disk and in memory.
+    pub fn queued_reports(&self) -> usize {
+        let on_disk = match self.shared.data_dir.as_os_str().is_empty() {
+            false => pending_reports(&self.shared, &self.shared.data_dir).len(),
+            true => 0,
+        };
+        on_disk + self.shared.mem_queue.lock().len()
+    }
+
     /// See [`Recorder::session_health`]. The error count is read live.
     pub fn session_health(&self) -> Option<crate::health::SessionRecord> {
         let mut record = self.shared.health.lock().as_ref()?.record().clone();
@@ -2295,8 +2322,12 @@ fn recover_one(
     let span = export::report_span(&pending.parts_dir()).ok().flatten();
     let now = epoch_ms();
     let (start, end) = span.unwrap_or((now, now));
-    let mut built =
-        recovery::build_report_with(&recovery::resolve(pending), end, &shared.build_options);
+    let evidence = recovery::resolve(pending);
+    if shared.skip_abnormal_exits && recovery::is_abnormal_exit(&evidence) {
+        recovery::settle(data_dir, pending);
+        return;
+    }
+    let mut built = recovery::build_report_with(&evidence, end, &shared.build_options);
     // A crash can land between the scope temp-file write and its rename; take the
     // freshest complete scope (the generation directory is discarded once queued).
     if let Some(scope) =

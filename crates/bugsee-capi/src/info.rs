@@ -1,4 +1,4 @@
-//! The five calls that already have their final behaviour.
+//! The calls about the library itself.
 
 use core::ffi::c_char;
 
@@ -55,12 +55,21 @@ pub extern "C" fn bugsee_version() -> *const c_char {
     VERSION.as_ptr().cast()
 }
 
-/// No capability is claimed yet, so the answer is always 0. `bugsee_options_get`
-/// works, but `BUGSEE_CAP_OPTIONS_READBACK` stays 0 until the options in effect
-/// can be read back too (`bugsee_get_info`).
+/// Whether this build implements a `BUGSEE_CAP_*` capability. A capability is
+/// claimed when all of what it names works: `bugsee_options_get` does, but
+/// `BUGSEE_CAP_OPTIONS_READBACK` stays 0 until the options in effect can be read
+/// back too (`bugsee_get_info`).
 #[no_mangle]
-pub extern "C" fn bugsee_has_capability(_capability: i32) -> i32 {
-    0
+pub extern "C" fn bugsee_has_capability(capability: i32) -> i32 {
+    const NATIVE_CRASH: i32 = 1;
+    const EARLY_START: i32 = 3;
+    const BUILTIN_TRANSPORT: i32 = 31;
+    match capability {
+        // The handlers exist for Unix and Windows; elsewhere there is a stub.
+        NATIVE_CRASH => i32::from(cfg!(any(unix, windows))),
+        EARLY_START | BUILTIN_TRANSPORT => 1,
+        _ => 0,
+    }
 }
 
 /// The name of a status value, `"UNKNOWN"` for a value this library does not know.
@@ -114,9 +123,11 @@ mod tests {
     }
 
     #[test]
-    fn no_capability_yet() {
-        for c in [-1, 0, 1, 31, 1000] {
-            assert_eq!(bugsee_has_capability(c), 0);
-        }
+    fn capabilities() {
+        let claimed: Vec<i32> = (-2..64)
+            .filter(|c| bugsee_has_capability(*c) == 1)
+            .collect();
+        assert_eq!(claimed, [1, 3, 31]);
+        assert_eq!(bugsee_has_capability(i32::MAX), 0);
     }
 }

@@ -63,7 +63,9 @@ static int failures;
     }                                                       \
   } while (0)
 
-static int (*volatile stop_fn)(void);
+/* A function that is not built yet: it records a failure for the calling thread
+   and keeps nothing else, so it does not pin the library as a working call does. */
+static int (*volatile refused_fn)(void);
 static volatile int used, release;
 static volatile int result;
 
@@ -75,7 +77,7 @@ static THREAD_FN worker(
 #endif
 ) {
   (void)arg;
-  result = stop_fn(); /* leaves per-thread state of the library behind */
+  result = refused_fn(); /* leaves per-thread state of the library behind */
   used = 1;
   while (!release) pause_ms(5);
   return THREAD_RET;
@@ -92,8 +94,8 @@ int main(int argc, char **argv) {
     lib = lib_open(argv[1]);
     CHECK(lib != NULL);
     if (!lib) return 1;
-    *(void **)(&stop_fn) = lib_sym(lib, "bugsee_stop");
-    CHECK(stop_fn != NULL);
+    *(void **)(&refused_fn) = lib_sym(lib, "bugsee_prepare_current_thread");
+    CHECK(refused_fn != NULL);
     used = 0;
     release = 1; /* the worker ends at once */
     t = thread_start(worker);
@@ -108,7 +110,7 @@ int main(int argc, char **argv) {
   lib = lib_open(argv[1]);
   CHECK(lib != NULL);
   if (!lib) return 1;
-  *(void **)(&stop_fn) = lib_sym(lib, "bugsee_stop");
+  *(void **)(&refused_fn) = lib_sym(lib, "bugsee_prepare_current_thread");
   used = 0;
   release = 0;
   t = thread_start(worker);

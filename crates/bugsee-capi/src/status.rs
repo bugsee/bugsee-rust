@@ -11,14 +11,21 @@ macro_rules! statuses {
 
 statuses! {
     OK = 0,
+    NOT_LAUNCHED = 1,
+    NOOP = 2,
+    ALREADY_LAUNCHED = 3,
     DEGRADED = 5,
     TRUNCATED = 7,
     INVALID_ARGUMENT = -1,
     INVALID_HANDLE = -2,
+    INVALID_STATE = -3,
     ABI_MISMATCH = -4,
     UNSUPPORTED = -5,
     UNKNOWN_KEY = -6,
     TYPE_MISMATCH = -7,
+    LIMIT_EXCEEDED = -8,
+    TIMEOUT = -9,
+    IO = -10,
     PANIC = -12,
     INTERNAL = -13,
 }

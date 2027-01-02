@@ -58,6 +58,28 @@ pub fn prepare_sdk_thread() {
     }
 }
 
+/// Wait at most `limit` for a thread that has said it is done, then let it go.
+///
+/// On Windows a thread cannot exit while another holds the loader lock, which a
+/// caller in a `DllMain` does: a plain join from there never returns. Elsewhere
+/// this is a join.
+pub fn join_within<T>(thread: JoinHandle<T>, limit: std::time::Duration) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let millis = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
+        // SAFETY: the handle is the thread's, open for as long as `thread` is.
+        let waited =
+            unsafe { crate::win32::WaitForSingleObject(thread.as_raw_handle().cast(), millis) };
+        if waited != crate::win32::WAIT_OBJECT_0 {
+            return;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = limit;
+    let _ = thread.join();
+}
+
 /// Start a named thread that is prepared for crash capture (see the module
 /// docs) before `f` runs.
 pub fn spawn_sdk_thread<F, T>(name: impl Into<String>, f: F) -> io::Result<JoinHandle<T>>

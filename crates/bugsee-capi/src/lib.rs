@@ -8,9 +8,10 @@
 //! shipped files and compares the names they really export.
 //!
 //! Every function of the header is defined, with the type the header declares.
-//! The options functions are implemented (keyed setters over the option keys of
-//! the header); the ones that are not implemented yet answer `UNSUPPORTED`, and
-//! `bugsee_has_capability` says so.
+//! Implemented are the options (keyed setters over the option keys of the
+//! header), the lifecycle calls, the user identifier and attributes, and the
+//! queries about the SDK. The rest answer `UNSUPPORTED`, and
+//! `bugsee_has_capability` says what there is.
 //!
 //! No panic crosses the boundary: the bodies of the functions that do anything run
 //! under `guard`, which turns a panic into `PANIC` (or the neutral value) and records
@@ -21,15 +22,19 @@ mod exports;
 mod guard;
 mod handles;
 mod info;
+mod lifecycle;
 mod options;
 mod out;
 mod pin;
 mod registry;
+mod scope;
 mod status;
 mod text;
 mod types;
 
 pub use exports::*;
 pub use info::*;
+pub use lifecycle::*;
+pub use scope::*;
 pub use status::*;
 pub use types::*;

@@ -25,10 +25,15 @@
 //!
 //! See `DESIGN.md` at the repository root for the full architecture.
 
+/// The C interface's way in: not an API.
+#[doc(hidden)]
+#[path = "host.rs"]
+pub mod __host;
 mod api;
 mod frames;
 #[cfg(feature = "telemetry")]
 mod hostinfo;
+mod hostscope;
 mod lifecycle;
 mod oop;
 mod options;
@@ -71,9 +76,9 @@ macro_rules! app_package_id {
     };
 }
 
-#[doc(hidden)]
-pub use api::ShutdownOutcome;
 pub use api::{Bugsee, EarlyGuard, LaunchGuard, ResultExt, ThreadStack};
+#[doc(hidden)]
+pub use api::{ShutdownOutcome, StopOutcome};
 /// The out-of-process crash monitor (feature `out-of-process`). Unstable: use
 /// [`LaunchOptions::monitor_mode`] to choose it; this is for the one thing the
 /// options cannot do, a host that re-executes itself calling

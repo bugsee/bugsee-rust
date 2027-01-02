@@ -22,7 +22,9 @@ use bugsee_evidence::layout::{self, GenerationId};
 
 use crate::reporting::{ExtraFile, ReportMeta};
 
-pub use build::{build_report, build_report_with, BuildOptions, EXIT_ATTR_PREFIX};
+pub use build::{
+    build_report, build_report_with, is_abnormal_exit, BuildOptions, EXIT_ATTR_PREFIX,
+};
 pub use legacy::remove_legacy;
 pub use liveness::{
     bump_attempts, claim_pending, collect_remainder, discard, discard_with, find_pending,
