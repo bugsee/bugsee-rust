@@ -703,6 +703,15 @@ fn save_file() {
     }
 }
 
+/// [`load`], or what the file should hold where a failed write removed it.
+fn load_or_lost(dir: &Path) -> Saved {
+    let found = load(dir);
+    if found != Saved::default() {
+        return found;
+    }
+    record().lost_in(dir).unwrap_or(found)
+}
+
 /// A store was armed: read what `dir` saved and apply the record to it.
 /// `early_generation` is an early start's session; `recorder` the recorder of a
 /// launch. The directory's file is not written here: an early start holds its
@@ -718,12 +727,7 @@ pub(crate) fn arm(
     if let Some(dir) = dir {
         remove_stale_temporaries(dir);
     }
-    let (mut user, mut saved) = dir.map(load).unwrap_or_default();
-    if user.is_none() && saved.is_empty() {
-        if let Some(lost) = dir.and_then(|dir| record().lost_in(dir)) {
-            (user, saved) = lost;
-        }
-    }
+    let (user, saved) = dir.map(load_or_lost).unwrap_or_default();
     let early_scope = dir.zip(early_generation).map(|(dir, generation)| {
         bugsee_core::layout::generation_dir(dir, generation).join(SCOPE_FILE)
     });
@@ -768,7 +772,7 @@ pub(crate) fn preview(dir: Option<&Path>) -> Scope {
     if !enabled() {
         return Scope::default();
     }
-    let (user, saved) = dir.map(load).unwrap_or_default();
+    let (user, saved) = dir.map(load_or_lost).unwrap_or_default();
     let record = record();
     let (saved_user, saved) = record.merge(user, saved);
     let user = match &record.user {
@@ -896,20 +900,32 @@ fn save_early_scope() {
         (path, record.number, scope)
     };
     // The way the recorder writes this file, so that recovery reads a write that
-    // a crash cut short. Version 0 is below every version a recorder that takes
-    // the session over gives its own.
-    let staged = scope.stage(&path, 0);
+    // a crash cut short: the later version wins. A recorder that takes the
+    // session over writes what is here, and then writes over it.
+    let old = Scope::load(&path);
+    let keep_stale = old.is_some_and(|old| scope.extends(&old));
+    let staged = scope.stage(&path, number);
     let record = record();
     // Not if a launch has taken the session over, or the values have changed,
     // meanwhile: whoever did that writes the file.
     let current = record.number == number
         && record.armed.as_ref().and_then(|a| a.early_scope.as_ref()) == Some(&path);
-    if current {
-        // A rename, under the record's lock.
-        let _ = staged.commit(&path, 0, false);
-    } else {
+    if !current {
         drop(record);
         staged.discard();
+        return;
+    }
+    // A rename, under the record's lock.
+    let failed = staged.commit(&path, number, keep_stale).is_err();
+    drop(record);
+    if failed {
+        // A temporary left here would outrank what the recorder writes later.
+        let mut temporary = path.into_os_string();
+        temporary.push(format!(".{number}.tmp"));
+        let _ = std::fs::remove_file(temporary);
+    } else {
+        // Temporaries that earlier processes of this generation left.
+        Scope::sweep_older(&path, number);
     }
 }
 

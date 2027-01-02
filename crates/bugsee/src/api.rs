@@ -1123,7 +1123,8 @@ impl Bugsee {
     /// "not launched" (stopped, or already ended: nothing changes then). Idempotent.
     /// A launch or a stop on another thread is waited for first (up to about 10 s; if it has
     /// not finished by then nothing is changed and this returns `false`).
-    /// Worst-case time is `timeout` plus about 4 s (the two 2 s acknowledgement bounds on `stop`), and
+    /// Worst-case time is `timeout` plus about 4 s (the two 2 s acknowledgement bounds on `stop`; about
+    /// 6 s on Windows, where each thread's exit is then waited for, 1 s at most), and
     /// up to about 5 s more while an out-of-process monitor is ended.
     pub fn shutdown(timeout: Duration) -> bool {
         matches!(
