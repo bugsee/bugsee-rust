@@ -61,5 +61,10 @@ scripts/capi-check.sh source      # header, declaration file, export list, Rust 
 scripts/capi-check.sh artifacts   # what the built files export, a C smoke test, the static object
 ```
 
+`artifacts` also loads the library from Python (ctypes, and cffi where installed) and,
+on Linux, from PHP's FFI, which checks that the library stays loaded after PHP lets it
+go (on macOS the C program of `tests/c/load.c` covers that). A host that is not
+installed is skipped, unless `CAPI_REQUIRE_HOSTS=1`.
+
 `source` needs a C compiler and `cbindgen`; the Rust definitions are compared with
 the header by a C compiler, which rejects a function declared with two types.

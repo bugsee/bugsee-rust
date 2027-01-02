@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use bugsee::{CrashSignals, DumpLevel, LaunchOptions};
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use serde_json::value::RawValue;
 use serde_json::Value as Json;
 
 use crate::registry::{find, Initial, Key, Spec, Type, KEYS};
@@ -126,7 +127,8 @@ impl Options {
                 Value::Int(v)
             }
             (Type::CrashSignals, Input::Int(v)) => {
-                crash_signals(v)?;
+                crash_signals(v)
+                    .map_err(|f| Fail::new(f.status, format!("{name}: {}", f.message)))?;
                 Value::Int(v)
             }
             (Type::Double(lo, hi), Input::Double(v)) => {
@@ -144,10 +146,19 @@ impl Options {
 
     /// Applies one member of a JSON object as the matching setter would; `null`
     /// resets its key.
-    fn set_member(&mut self, key: &str, value: &Json) -> Result<(), Fail> {
+    fn set_member(&mut self, key: &str, value: &RawValue) -> Result<(), Fail> {
         let spec = lookup(key.as_bytes())?;
+        // Read one member at a time: a number no type holds, or nesting past the
+        // parser's limit, costs that member and not the whole object.
+        let mut value: Json = serde_json::from_str(value.get())
+            .map_err(|_| Fail::invalid(format!("{}: not a value the key takes", spec.name)))?;
+        if let Json::String(s) = &mut value {
+            if s.contains('\0') {
+                *s = s.replace('\0', "\u{fffd}");
+            }
+        }
         let wrong_type = || Fail::new(TYPE_MISMATCH, format!("{} takes another type", spec.name));
-        let input = match (spec.kind, value) {
+        let input = match (spec.kind, &value) {
             (_, Json::Null) => {
                 self.values.remove(&spec.key);
                 return Ok(());
@@ -173,17 +184,18 @@ impl Options {
     /// text is not a JSON object.
     pub(crate) fn set_json(&mut self, bytes: &[u8]) -> Result<(u32, Option<Fail>), Fail> {
         let text = repair_surrogates(text::lossy(bytes)?)?;
-        let members: Members = serde_json::from_str(&text)
-            .map_err(|e| Fail::invalid(format!("not a JSON object: {e}")))?;
+        // The parser's own message quotes the input, which may hold the token.
+        let members: Members = serde_json::from_str(&text).map_err(|e| {
+            Fail::invalid(format!(
+                "not a JSON object (line {}, column {})",
+                e.line(),
+                e.column()
+            ))
+        })?;
         let mut skipped = 0u32;
         let mut first = None;
-        for (key, mut value) in members.0 {
+        for (key, value) in members.0 {
             let key = key.replace('\0', "\u{fffd}");
-            if let Json::String(s) = &mut value {
-                if s.contains('\0') {
-                    *s = s.replace('\0', "\u{fffd}");
-                }
-            }
             if let Err(fail) = self.set_member(&key, &value) {
                 skipped = skipped.saturating_add(1);
                 first.get_or_insert(fail);
@@ -284,7 +296,7 @@ fn whole(n: &serde_json::Number) -> Option<i64> {
 }
 
 /// The members of a JSON object in the order they are written.
-struct Members(Vec<(String, Json)>);
+struct Members(Vec<(String, Box<RawValue>)>);
 
 impl<'de> Deserialize<'de> for Members {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -637,19 +649,108 @@ mod tests {
             br#"{"com.bugsee.option.config.app-token": "t"} x"#,
             br#"{"com.bugsee.option.config.app-token": "t",}"#,
             br#"{"com.bugsee.option.config.app-token": "t", "a": }"#,
-            br#"{"com.bugsee.option.config.app-token": "t", "a": 1e999}"#,
+            br#""my-secret-token""#,
         ] {
             let mut o = Options::default();
-            assert_eq!(
-                o.set_json(bad).unwrap_err().status,
-                INVALID_ARGUMENT,
-                "{bad:?}"
-            );
+            let fail = o.set_json(bad).unwrap_err();
+            assert_eq!(fail.status, INVALID_ARGUMENT, "{bad:?}");
+            assert!(!fail.message.contains("secret"), "{}", fail.message);
             assert_eq!(o.values, BTreeMap::new());
         }
-        // Nesting past the parser's limit is refused, not a stack overflow.
-        let deep = format!(r#"{{"a": {}{}}}"#, "[".repeat(100_000), "]".repeat(100_000));
-        assert!(Options::default().set_json(deep.as_bytes()).is_err());
+    }
+
+    /// A member no value can be made of costs that member only.
+    #[test]
+    fn one_unreadable_member_does_not_lose_the_rest() {
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        for key in ["com.bugsee.option.config.max-capture-bytes", "later"] {
+            for value in ["1e400", "-1e999", deep.as_str()] {
+                let mut o = Options::default();
+                let document =
+                    format!(r#"{{"{key}": {value}, "com.bugsee.option.config.app-token": "t"}}"#);
+                let (skipped, first) = o.set_json(document.as_bytes()).unwrap();
+                assert_eq!(skipped, 1);
+                assert!(first.unwrap().message.contains(key));
+                assert_eq!(get(&o, "config.app-token"), "t");
+            }
+        }
+    }
+
+    /// Whatever the key and the reason, the message of a skipped member names it.
+    #[test]
+    fn every_refusal_names_its_key() {
+        for spec in KEYS {
+            let document = format!(r#"{{"{}": [1]}}"#, spec.name);
+            let (skipped, first) = Options::default().set_json(document.as_bytes()).unwrap();
+            assert_eq!(skipped, 1, "{}", spec.name);
+            assert!(first.unwrap().message.contains(spec.name), "{}", spec.name);
+        }
+        for (key, value) in [
+            ("com.bugsee.option.capture.crash-signals", "129"),
+            ("com.bugsee.option.capture.crash-signals", "1.5"),
+            ("com.bugsee.option.config.sample-rate", "2"),
+            ("com.bugsee.option.config.data-dir", r#""""#),
+        ] {
+            let document = format!(r#"{{"{key}": {value}}}"#);
+            let (_, first) = Options::default().set_json(document.as_bytes()).unwrap();
+            assert!(first.unwrap().message.contains(key), "{key}");
+        }
+    }
+
+    /// In JSON a path is text, so the text rule holds for it, NUL included.
+    #[test]
+    fn a_nul_in_a_json_path_is_converted_like_other_text() {
+        let mut o = Options::default();
+        let (skipped, _) = o
+            .set_json(br#"{"com.bugsee.option.config.data-dir": "/a\u0000b"}"#)
+            .unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(get(&o, "config.data-dir"), "/a\u{fffd}b");
+    }
+
+    /// The keys a launch does not take from the handle yet. A key that is added,
+    /// or wired up, changes this list on purpose.
+    #[test]
+    fn the_keys_the_core_has_no_launch_option_for() {
+        let core = LaunchOptions::new("").__describe();
+        let mut ignored = Vec::new();
+        for spec in KEYS.iter().filter(|s| !s.planned) {
+            let mut o = Options::default();
+            let input = match (spec.kind, spec.default) {
+                (Type::Text | Type::Path, _) => Input::Bytes(Some(b"/x")),
+                (Type::Bool, Initial::Bool(v)) => Input::Bool(!v),
+                (Type::Bool, _) => Input::Bool(true),
+                (Type::Int(..), Initial::Int(v)) => Input::Int(if v > 1 { v - 1 } else { v + 1 }),
+                (Type::CrashSignals, _) => Input::Int(1),
+                (Type::Double(..), _) => Input::Double(0.5),
+                other => panic!("{}: {other:?}", spec.name),
+            };
+            o.set(spec.name.as_bytes(), input).unwrap();
+            if described(&o) == core {
+                ignored.push(&spec.name["com.bugsee.option.".len()..]);
+            }
+        }
+        assert_eq!(
+            ignored,
+            [
+                "host.sdk.name",
+                "host.sdk.version",
+                "host.sdk.build",
+                "host.language",
+                "host.runtime.name",
+                "host.runtime.version",
+                "host.wrapper.name",
+                "host.wrapper.version",
+                "detect.exit",
+                "capture.logs",
+                "capture.logs.level",
+                "capture.breadcrumbs",
+                "capture.network",
+                "capture.network.body-size-limit",
+                "performance.enabled",
+                "performance.sample-rate",
+            ]
+        );
     }
 
     #[test]

@@ -17,7 +17,8 @@ publish = false
 bugsee = { path = "../bugsee", version = "0.1.0" }
 bugsee-core = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# raw_value: `bugsee_options_set_json` reads its members one at a time.
+serde_json = { workspace = true, features = ["raw_value"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
