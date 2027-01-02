@@ -296,7 +296,7 @@ check_hosts() {
   else
     skip_host "python: sets options through the library (no python3)"
   fi
-  if [ "$kind" = elf ] && command -v php >/dev/null 2>&1 && php -m 2>/dev/null | grep -qix 'ffi'; then
+  if [ "$kind" = elf ] && command -v php >/dev/null 2>&1 && php -r 'exit(extension_loaded("FFI") ? 0 : 1);' 2>/dev/null; then
     run_prog "php: FFI unloads a library that kept nothing" 'php unload (quiet): ok' php -d ffi.enable=1 "$hosts/unload.php" "$lib" "$inc/bugsee.cdef.h" quiet
     run_prog "php: the library stays after FFI lets it go" 'php unload (status): ok' php -d ffi.enable=1 "$hosts/unload.php" "$lib" "$inc/bugsee.cdef.h" status
   else
@@ -427,7 +427,7 @@ T
       if [ -n "$min_obj" ] && [ "$min_obj" = "$min_lib" ]; then pass "static: the object records the same minimum macOS as the library ($min_obj)"; else fail "static: the object records the same minimum macOS as the library ($min_obj against $min_lib)"; fi ;;
     *)
       $NM --defined-only "$obj" | awk '$2 ~ /^[A-Z]$/ {print $3}' | sort >"$work/global.txt" || true
-      $READELF -W -s "$obj" | awk '$5 == "GLOBAL" && $6 == "HIDDEN" {print $8}' | sort >"$work/hidden.txt" || true ;;
+      $READELF -W -s "$obj" | awk '$5 == "GLOBAL" && $6 == "HIDDEN" && $7 != "UND" {print $8}' | sort >"$work/hidden.txt" || true ;;
   esac
   case "$target" in
     *-apple-*) if [ ! -s "$work/global.txt" ] && [ "$(cat "$work/hidden_count.txt")" = "$(wc -l <"$names" | tr -d ' ')" ]; then pass "static: the object has no global symbol but the hidden bugsee_ ones"; else fail "static: the object has no global symbol but the hidden bugsee_ ones"; head "$work/global.txt" || true; fi ;;

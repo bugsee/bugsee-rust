@@ -55,7 +55,9 @@ pub extern "C" fn bugsee_version() -> *const c_char {
     VERSION.as_ptr().cast()
 }
 
-/// No capability is implemented yet, so the answer is always 0.
+/// No capability is claimed yet, so the answer is always 0. `bugsee_options_get`
+/// works, but `BUGSEE_CAP_OPTIONS_READBACK` stays 0 until the options in effect
+/// can be read back too (`bugsee_get_info`).
 #[no_mangle]
 pub extern "C" fn bugsee_has_capability(_capability: i32) -> i32 {
     0
