@@ -44,6 +44,7 @@ use crate::model::enums::IssueType;
 use crate::model::environment::Environment;
 use crate::model::report::TimeWindow;
 use crate::model::scope::{Scope, Staged};
+use crate::panic_info::PanicInfo;
 use crate::reporting::{self, AssembledReport, ReportMeta};
 use crate::session::Session;
 use crate::transport::{self, Transport, TransportError};
@@ -623,6 +624,9 @@ enum Msg {
         meta: ReportMeta,
         window_end: i64,
         crash_json: Option<Vec<u8>>,
+        /// The snapshot of the fatal panic this reports, to be noted once the
+        /// report is stored (see [`Recorder::report_fatal_panic`]).
+        fatal_panic: Option<Box<PanicInfo>>,
     },
     /// Snapshot the window now, returning a handle (deferred `create_report`).
     Snapshot {
@@ -1158,6 +1162,22 @@ impl Recorder {
         self.shared.with_scope(f)
     }
 
+    /// [`Recorder::report`] for a fatal panic reported by the process it is about
+    /// to end, whose snapshot is `panic`. Once the report is in the on-disk queue
+    /// the panic is noted beside the snapshot, and recovery does not report it a
+    /// second time. For the facade's panic observer.
+    #[doc(hidden)]
+    pub fn report_fatal_panic(&self, meta: ReportMeta, crash_json: Vec<u8>, panic: PanicInfo) {
+        report_into(
+            &self.shared,
+            &self.tx,
+            meta,
+            epoch_ms(),
+            Some(crash_json),
+            Some(Box::new(panic)),
+        );
+    }
+
     /// Trigger a report with `meta`, snapshotting the window ending now.
     pub fn report(&self, meta: ReportMeta, crash_json: Option<Vec<u8>>) {
         self.report_at(meta, epoch_ms(), crash_json);
@@ -1165,7 +1185,7 @@ impl Recorder {
 
     /// Like [`Recorder::report`] but with an explicit window-end timestamp.
     pub fn report_at(&self, meta: ReportMeta, window_end: i64, crash_json: Option<Vec<u8>>) {
-        report_into(&self.shared, &self.tx, meta, window_end, crash_json);
+        report_into(&self.shared, &self.tx, meta, window_end, crash_json, None);
     }
 
     /// Snapshot the window now (hard-links on disk), returning a handle to
@@ -1545,7 +1565,7 @@ impl RecorderHandle {
 
     /// Trigger a report with an explicit window-end timestamp.
     pub fn report_at(&self, meta: ReportMeta, window_end: i64, crash_json: Option<Vec<u8>>) {
-        report_into(&self.shared, &self.tx, meta, window_end, crash_json);
+        report_into(&self.shared, &self.tx, meta, window_end, crash_json, None);
     }
 
     /// Mutate the ambient scope.
@@ -1641,6 +1661,7 @@ fn report_into(
     meta: ReportMeta,
     window_end: i64,
     crash_json: Option<Vec<u8>>,
+    fatal_panic: Option<Box<PanicInfo>>,
 ) {
     // A handled error counts against the session's health whatever becomes of
     // the report (sampled out, dropped, rate limited): the session had an error.
@@ -1662,6 +1683,7 @@ fn report_into(
             meta,
             window_end,
             crash_json,
+            fatal_panic,
         })
         .is_err()
     {
@@ -2295,8 +2317,14 @@ fn recover_one(
     let span = export::report_span(&pending.parts_dir()).ok().flatten();
     let now = epoch_ms();
     let (start, end) = span.unwrap_or((now, now));
-    let mut built =
-        recovery::build_report_with(&recovery::resolve(pending), end, &shared.build_options);
+    let evidence = recovery::resolve(pending);
+    // The session reported this panic itself and the report is in the queue.
+    // Settled like any recovered one: it still counts as a crashed session.
+    if recovery::panic_already_reported(&evidence, &shared.build_options) {
+        recovery::settle(data_dir, pending);
+        return;
+    }
+    let mut built = recovery::build_report_with(&evidence, end, &shared.build_options);
     // A crash can land between the scope temp-file write and its rename; take the
     // freshest complete scope (the generation directory is discarded once queued).
     if let Some(scope) =
@@ -2479,9 +2507,10 @@ fn worker_loop(
                 meta,
                 window_end,
                 crash_json,
+                fatal_panic,
             }) => {
                 shared.report_queued.fetch_sub(1, Ordering::Relaxed);
-                let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let stored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     process_report(
                         store.as_mut(),
                         &shared,
@@ -2492,9 +2521,23 @@ fn worker_loop(
                         crash_json,
                         context.as_mut(),
                     )
-                    .is_ok()
+                    .ok()
                 }))
-                .unwrap_or(false);
+                .ok()
+                .flatten();
+                let ok = stored.is_some();
+                // Only once the report is in the queue with its capture window:
+                // until then recovery's is the copy that must not be skipped.
+                // Before the flush marker behind this message is answered, so a
+                // process that dies after the flush leaves the note behind.
+                if let (Some(panic), Some(Stored::Complete), Some(dir), Some(generation)) =
+                    (fatal_panic, stored, data_dir.as_deref(), generation)
+                {
+                    let note = layout::crash_dir(&layout::generation_dir(dir, generation))
+                        .join(crate::panic_info::PANIC_REPORTED_NAME);
+                    // A note that does not land costs a duplicate, nothing more.
+                    let _ = panic.write_to(&note);
+                }
                 shared.reports_in_flight.fetch_sub(1, Ordering::SeqCst);
                 if ok {
                     let _ = upload_tx.send(UploadMsg::Wake);
@@ -2810,7 +2853,10 @@ fn deliver_snapshot(
         assemble_in_memory(shared, &meta, handle.window, None)
     });
     match assembled {
-        Ok(assembled) => persist_or_hold(shared, data_dir, assembled),
+        Ok(assembled) => {
+            persist_or_hold(shared, data_dir, assembled);
+            true
+        }
         Err(_) => {
             shared.limiter.restore_suppressed(carried);
             false
@@ -2819,8 +2865,8 @@ fn deliver_snapshot(
 }
 
 /// Queue `assembled` on disk, or hold it in memory if the disk refuses it
-/// (read-only, full, directory removed) or there is no disk. Always `true`: the
-/// report is held either way.
+/// (read-only, full, directory removed) or there is no disk. The report is held
+/// either way; returns whether it is in the on-disk queue.
 fn persist_or_hold(shared: &Shared, data_dir: Option<&Path>, assembled: AssembledReport) -> bool {
     if let Some(dir) = data_dir {
         if queue::enqueue(dir, &assembled).is_ok() {
@@ -2831,7 +2877,7 @@ fn persist_or_hold(shared: &Shared, data_dir: Option<&Path>, assembled: Assemble
         // orphan sweep reaps it. Do not retry the disk for this report.
     }
     hold_in_memory(shared, assembled);
-    true
+    false
 }
 
 /// The environment for a report assembled now: the launch-time one with its
@@ -2921,6 +2967,15 @@ fn admit(shared: &Shared, meta: &mut ReportMeta) -> Option<u64> {
     }
 }
 
+/// What became of a report [`process_report`] was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    /// In the on-disk queue, with the capture window.
+    Complete,
+    /// Anything else: dropped, held in memory, or queued without the window.
+    Other,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_report(
     store: Option<&mut PartStore>,
@@ -2931,12 +2986,12 @@ fn process_report(
     window_end: i64,
     crash_json: Option<Vec<u8>>,
     context: Option<&mut SessionContextFile>,
-) -> std::io::Result<()> {
+) -> std::io::Result<Stored> {
     merge_scope(shared, &mut meta);
 
     // before_send: let the host mutate or drop the report before any disk work.
     if !call_before_send(shared, &mut meta) {
-        return Ok(());
+        return Ok(Stored::Other);
     }
 
     // Sampling: drop a fraction of non-fatal reports (never crashes).
@@ -2944,7 +2999,7 @@ fn process_report(
         && shared.sample_rate < 1.0
         && crate::util::random_unit_f64() >= shared.sample_rate
     {
-        return Ok(());
+        return Ok(Stored::Other);
     }
 
     // Suppress reports the server blacklisted (the too-many-similar verdict). Order
@@ -2954,15 +3009,15 @@ fn process_report(
     // for the on-disk `.blacklist` read (which, unlike the in-memory set, also
     // sees blacklistings written by sibling processes sharing the directory).
     if mem_blacklisted(shared, &meta.signatures) {
-        return Ok(());
+        return Ok(Stored::Other);
     }
     let Some(carried) = admit(shared, &mut meta) else {
-        return Ok(());
+        return Ok(Stored::Other);
     };
     if data_dir.is_some_and(|dir| queue::any_blacklisted(dir, &meta.signatures)) {
         // Dropped after all: hand the suppressed-count summary back.
         shared.limiter.restore_suppressed(carried);
-        return Ok(());
+        return Ok(Stored::Other);
     }
 
     // A handled error that is going out is the session's last known trouble, in
@@ -2988,6 +3043,7 @@ fn process_report(
         }
         _ => None,
     };
+    let complete = from_disk.is_some();
     let assembled = match from_disk {
         Some(assembled) => assembled,
         None => {
@@ -3006,8 +3062,12 @@ fn process_report(
 
     // Persist to the durable queue; the uploader delivers it. Failing that, hold
     // it in memory.
-    persist_or_hold(shared, data_dir, assembled);
-    Ok(())
+    let queued = persist_or_hold(shared, data_dir, assembled);
+    Ok(if queued && complete {
+        Stored::Complete
+    } else {
+        Stored::Other
+    })
 }
 
 /// The worker's handle on its session's [`crate::context::SessionContext`] file.

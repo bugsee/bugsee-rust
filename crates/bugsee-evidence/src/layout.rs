@@ -16,7 +16,7 @@
 //!         alive.bgsmeta  alive.bgslock  alive_beat.bgsmeta
 //!         recover.bgslock  recover_attempts.bgsmeta  recover_stall_<kind>.bgsmeta
 //!         crash_info.bgsfile  crash_modules.bgsfile  minidump.bgsfile
-//!         panic_info.bgsfile  panic_unwinding.bgsmeta
+//!         panic_info.bgsfile  panic_unwinding.bgsmeta  panic_reported.bgsmeta
 //!         dump-<claimant>-tmp/  dump-<claimant>/
 //! ```
 
@@ -48,6 +48,9 @@ pub const PANIC_INFO_NAME: &str = "panic_info.bgsfile";
 /// thread is unwinding from a panic: the process is dying of that panic, which
 /// settles a panic snapshot's staleness without any clock.
 pub const PANIC_UNWINDING_NAME: &str = "panic_unwinding.bgsmeta";
+/// Written into the generation's `crash/` directory once a fatal panic's in-run report is
+/// stored in the upload queue: names the panic recovery must not report a second time.
+pub const PANIC_REPORTED_NAME: &str = "panic_reported.bgsmeta";
 
 /// File name of the persisted scope in the generation directory.
 pub const SCOPE_NAME: &str = "scope.bgsfile";
@@ -266,6 +269,7 @@ mod tests {
         assert_eq!(MODULES_NAME, "crash_modules.bgsfile");
         assert_eq!(PANIC_INFO_NAME, "panic_info.bgsfile");
         assert_eq!(PANIC_UNWINDING_NAME, "panic_unwinding.bgsmeta");
+        assert_eq!(PANIC_REPORTED_NAME, "panic_reported.bgsmeta");
         assert_eq!(SCOPE_NAME, "scope.bgsfile");
         assert_eq!(CONTEXT_NAME, "context.bgsfile");
         assert_eq!(PART_SUFFIX, ".bgsfile");

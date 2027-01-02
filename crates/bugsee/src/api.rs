@@ -2562,7 +2562,10 @@ impl bugsee_panic::PanicReporter for PanicSink {
             reason = format!("{reason} [uncaught on thread '{thread}']");
         }
         let built = errors::build_panic(&reason, report.frames, report.handled, epoch_ms());
-        Bugsee::with_recorder(|r| r.report(built.meta, Some(built.crash_json)));
+        Bugsee::with_recorder(|r| match report.snapshot {
+            Some(panic) => r.report_fatal_panic(built.meta, built.crash_json, panic),
+            None => r.report(built.meta, Some(built.crash_json)),
+        });
     }
 }
 

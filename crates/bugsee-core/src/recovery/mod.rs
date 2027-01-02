@@ -22,6 +22,7 @@ use bugsee_evidence::layout::{self, GenerationId};
 
 use crate::reporting::{ExtraFile, ReportMeta};
 
+pub(crate) use build::panic_already_reported;
 pub use build::{build_report, build_report_with, BuildOptions, EXIT_ATTR_PREFIX};
 pub use legacy::remove_legacy;
 pub use liveness::{

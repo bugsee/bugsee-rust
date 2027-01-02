@@ -45,6 +45,11 @@ pub struct PanicReport {
     /// so it is reported as a non-fatal error rather than a crash, and the
     /// thread name rides the report as context.
     pub thread: Option<String>,
+    /// The snapshot on disk of a main-thread panic reported from the hook (see
+    /// [`set_report_from_hook`]), `None` for every other report or when no
+    /// snapshot could be stored. A reporter that stores the report uses it to
+    /// keep next-launch recovery from reporting the same panic again.
+    pub snapshot: Option<PanicInfo>,
 }
 
 /// A sink for captured panics (implemented by the host SDK layer).
@@ -248,7 +253,7 @@ pub fn install(reporter: Arc<dyn PanicReporter>) {
             // doing the work that has more ways to go wrong. A hook that dies
             // later (frame capture, the reporter, a chained hook) still leaves a
             // snapshot naming the panic for next-launch recovery.
-            let frames = persist_snapshot(
+            let (frames, snapshot) = persist_snapshot(
                 &reason,
                 file.as_deref(),
                 line,
@@ -298,6 +303,9 @@ pub fn install(reporter: Arc<dyn PanicReporter>) {
                         frames: frames.clone(),
                         handled: is_worker,
                         thread: worker_thread,
+                        // A worker's panic is an error report; if it ends the
+                        // process (`panic = "abort"`), recovery's is the crash.
+                        snapshot: snapshot.filter(|_| !is_worker),
                     });
                     // The snapshot stays even for a worker-thread panic: under
                     // `panic = "abort"` the process dies after this hook chain
@@ -387,7 +395,8 @@ fn is_unwind_cut_short_notice(reason: &str, file: Option<&str>) -> bool {
 /// Step one writes only what is already in hand (reason, location, time), so it
 /// cannot be lost to a failure in step two, the backtrace capture (`capture`,
 /// which allocates, walks the stack and resolves symbols). Step two rewrites the
-/// snapshot with the frames. Returns the captured frames.
+/// snapshot with the frames. Returns the captured frames, and what identifies
+/// the snapshot now on disk (`None` if neither write landed), without its frames.
 ///
 /// `sink` stores one snapshot; for the rewrite it is given the time of this
 /// panic's header, so it can leave a snapshot another thread's panic has written
@@ -399,7 +408,7 @@ fn persist_snapshot(
     column: u32,
     capture: impl FnOnce() -> Vec<Frame>,
     sink: &dyn Fn(&PanicInfo, Option<i64>) -> bool,
-) -> Vec<Frame> {
+) -> (Vec<Frame>, Option<PanicInfo>) {
     let mut snapshot = PanicInfo {
         reason: reason.to_string(),
         file: file.map(str::to_string),
@@ -412,15 +421,21 @@ fn persist_snapshot(
     // A header that did not land (the path lock was busy, the write failed) is not
     // there for the rewrite to check: then the rewrite is a plain write.
     let landed = sink(&snapshot, None);
+    let mut stored = landed.then(|| snapshot.clone());
     let frames = capture();
     if !frames.is_empty() {
         // Stamped again: recovery reads the age of the panic from it, and the
         // capture above can take a while.
         snapshot.timestamp = epoch_ms();
         snapshot.frames = frames.clone();
-        sink(&snapshot, landed.then_some(header_time));
+        if sink(&snapshot, landed.then_some(header_time)) {
+            stored = Some(PanicInfo {
+                frames: Vec::new(),
+                ..snapshot
+            });
+        }
     }
-    frames
+    (frames, stored)
 }
 
 /// Whether `existing` (what is on disk) is still the header written at
@@ -704,6 +719,7 @@ fn report_caught(payload: &(dyn std::any::Any + Send), mut outer: Option<OuterPa
             frames: c.frames,
             handled: true,
             thread: None,
+            snapshot: None,
         },
         // No hook context (hook not installed) — fall back to the payload.
         None => PanicReport {
@@ -714,6 +730,7 @@ fn report_caught(payload: &(dyn std::any::Any + Send), mut outer: Option<OuterPa
             frames: Vec::new(),
             handled: true,
             thread: None,
+            snapshot: None,
         },
     };
     reporter.report_panic(report);
@@ -914,7 +931,7 @@ mod tests {
                 .push((s.reason.clone(), s.frames.len(), rewrite.is_some()));
             true
         };
-        let frames = persist_snapshot(
+        let (frames, _) = persist_snapshot(
             "header first",
             Some("a.rs"),
             7,
@@ -992,6 +1009,47 @@ mod tests {
         };
         persist_snapshot("x", None, 0, 0, || vec![frame], &sink);
         assert_eq!(*seen.borrow(), vec![false, false]);
+    }
+
+    /// What the reporter is told about the snapshot is what is on disk: the
+    /// rewrite's time, the header's when the rewrite did not land, nothing when
+    /// neither did.
+    #[test]
+    fn persisting_returns_the_identity_of_the_snapshot_that_landed() {
+        let frame = || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            vec![Frame {
+                trace: "f".into(),
+                hidden: false,
+                data: FrameData {
+                    source: None,
+                    member_class: None,
+                    member: None,
+                    line: -1,
+                },
+            }]
+        };
+        for (header_lands, rewrite_lands) in [(true, true), (true, false), (false, false)] {
+            let disk = std::cell::RefCell::new(None::<PanicInfo>);
+            let sink = |s: &PanicInfo, rewrite: Option<i64>| {
+                let lands = if s.frames.is_empty() && rewrite.is_none() {
+                    header_lands
+                } else {
+                    rewrite_lands
+                };
+                if lands {
+                    *disk.borrow_mut() = Some(s.clone());
+                }
+                lands
+            };
+            let (_, stored) = persist_snapshot("x", Some("a.rs"), 1, 2, frame, &sink);
+            let disk = disk.borrow();
+            assert_eq!(stored.is_some(), disk.is_some());
+            if let (Some(stored), Some(disk)) = (stored, disk.as_ref()) {
+                assert!(stored.same_panic(disk), "{stored:?} vs {disk:?}");
+                assert!(stored.frames.is_empty());
+            }
+        }
     }
 
     #[test]

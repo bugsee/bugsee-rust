@@ -64,6 +64,12 @@ name = "crash_e2e_matrix"
 harness = false
 required-features = ["native", "panic"]
 
+# Panics on the real main thread and dies, like the crash matrix.
+[[test]]
+name = "panic_from_hook"
+harness = false
+required-features = ["native", "panic"]
+
 # A host that owns the process entry point (the C API case): `#![no_main]`, so the
 # main thread carries no Rust name, which is the whole point of the test.
 [[test]]

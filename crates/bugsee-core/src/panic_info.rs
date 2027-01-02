@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::crash::Frame;
 
-pub use bugsee_evidence::layout::{PANIC_INFO_NAME, PANIC_UNWINDING_NAME};
+pub use bugsee_evidence::layout::{PANIC_INFO_NAME, PANIC_REPORTED_NAME, PANIC_UNWINDING_NAME};
 
 /// A captured panic, persisted for next-launch correlation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +50,16 @@ impl PanicInfo {
     /// snapshot intact, where an in-place write that failed would truncate it.
     pub fn rewrite_to(&self, path: &Path) -> std::io::Result<()> {
         bugsee_evidence::store::write_atomic(path, &self.to_bytes()?)
+    }
+
+    /// Whether `other` records this same panic: raised at the same place, with the
+    /// same message, at the same moment. Frames are not compared.
+    pub fn same_panic(&self, other: &PanicInfo) -> bool {
+        self.timestamp == other.timestamp
+            && self.reason == other.reason
+            && self.file == other.file
+            && self.line == other.line
+            && self.column == other.column
     }
 
     fn to_bytes(&self) -> std::io::Result<Vec<u8>> {

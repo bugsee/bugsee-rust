@@ -266,6 +266,11 @@ impl LaunchOptions {
     /// The cost is that reporting runs on the panicking thread. Pair it with a
     /// `flush` in your own hook/shutdown path if you need delivery guaranteed
     /// before the process dies.
+    ///
+    /// A report stored in the on-disk queue before the process dies is the only
+    /// one: the next launch does not report that panic again. If it was not
+    /// stored, the next launch reports it. A duplicate is still possible when
+    /// the death came between storing the report and noting that it was stored.
     pub fn report_panics_from_hook(mut self, enabled: bool) -> Self {
         self.report_panics_from_hook = enabled;
         self

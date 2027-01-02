@@ -107,6 +107,35 @@ pub fn build_report_with(
     }
 }
 
+/// Whether the panic [`build_report_with`] would report from `evidence` was
+/// already reported by the session that died of it, whose report is stored in the
+/// upload queue ([`crate::panic_info::PANIC_REPORTED_NAME`] names it).
+///
+/// `true` only when the recovered report would say nothing the stored one does
+/// not: the snapshot is the very panic named, no memory dump would be attached,
+/// and the death is that panic's (a fresh `SIGABRT` or no native fault at all,
+/// and a session that did not keep running). Every doubt answers `false`: a
+/// duplicate is better than a lost report.
+pub(crate) fn panic_already_reported(evidence: &ResolvedEvidence, options: &BuildOptions) -> bool {
+    let read = |path: &std::path::Path| PanicInfo::read_from(path);
+    let Some(info) = evidence.panic_info.as_deref().and_then(read) else {
+        return false;
+    };
+    let note = evidence
+        .crash_dir()
+        .join(crate::panic_info::PANIC_REPORTED_NAME);
+    if !read(&note).is_some_and(|reported| reported.same_panic(&info)) {
+        return false;
+    }
+    if evidence.minidump.is_some() && dump_allowed(evidence, options) {
+        return false;
+    }
+    let has_native = evidence.minidump.is_some() || evidence.crash_info.is_some();
+    let aborted_by_it =
+        || read_signal_info(evidence).is_some_and(|s| s.number == SIGABRT && is_fresh(&s, &info));
+    (!has_native || aborted_by_it()) && panic_is_recent(evidence, &info)
+}
+
 /// A fatal uncaught **unwinding** panic, recovered on the next launch. Same
 /// managed shape as the aborting-panic path ([`build_correlated`]) — the two
 /// differ only in how the process died, which the contract does not encode for
@@ -650,5 +679,65 @@ mod tests {
         assert_eq!(a.meta.signatures, b.meta.signatures);
         assert!(String::from_utf8_lossy(&a.crash_json).contains("AppExit"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every doubt reports: only the very panic noted, dead of that panic and
+    /// with nothing more to attach, is skipped.
+    #[test]
+    fn a_panic_is_skipped_only_when_nothing_would_be_lost() {
+        use crate::panic_info::{PANIC_INFO_NAME, PANIC_REPORTED_NAME};
+        let generation_dir =
+            std::env::temp_dir().join(format!("bugsee-reported-{}", crate::util::random_hex(8)));
+        let crash = bugsee_evidence::layout::crash_dir(&generation_dir);
+        std::fs::create_dir_all(&crash).unwrap();
+        let info = PanicInfo {
+            reason: "boom".into(),
+            file: Some("a.rs".into()),
+            line: 1,
+            column: 2,
+            timestamp: 5_000,
+            frames: Vec::new(),
+        };
+        info.write_to(&crash.join(PANIC_INFO_NAME)).unwrap();
+        let marker = crash.join("crash_info.bgsfile");
+        let pending = |native: bool, dump: bool| PendingSession {
+            generation: bugsee_evidence::layout::GenerationId::new(1, 1),
+            generation_dir: generation_dir.clone(),
+            minidump: dump.then(|| crash.join("minidump.bgsfile")),
+            crash_info: native.then(|| marker.clone()),
+            panic_info: Some(crash.join(PANIC_INFO_NAME)),
+        };
+        let skipped = |native: bool, dump: bool| {
+            panic_already_reported(&resolve(&pending(native, dump)), &BuildOptions::default())
+        };
+
+        assert!(!skipped(false, false), "no note");
+        let note = crash.join(PANIC_REPORTED_NAME);
+        std::fs::write(&note, b"{torn").unwrap();
+        assert!(!skipped(false, false), "unreadable note");
+        let other = PanicInfo {
+            timestamp: 4_999,
+            ..info.clone()
+        };
+        other.write_to(&note).unwrap();
+        assert!(!skipped(false, false), "another panic's note");
+        info.write_to(&note).unwrap();
+        assert!(skipped(false, false), "the noted panic");
+
+        for (signal, time, want) in [(6, 5_100, true), (11, 5_100, false), (6, 60_000, false)] {
+            std::fs::write(&marker, format!("signal={signal}\ntime={time}\n")).unwrap();
+            let parsed = read_signal_info(&resolve(&pending(true, false))).unwrap();
+            assert_eq!(
+                (parsed.number, parsed.time),
+                (signal, time),
+                "marker format"
+            );
+            assert_eq!(skipped(true, false), want, "signal {signal} at {time}");
+        }
+        std::fs::write(&marker, "signal=6\ntime=5100\n").unwrap();
+        // A root-level dump would be attached to recovery's report and no other.
+        std::fs::write(crash.join("minidump.bgsfile"), b"MDMP").unwrap();
+        assert!(!skipped(true, true), "a dump to attach");
+        let _ = std::fs::remove_dir_all(&generation_dir);
     }
 }
