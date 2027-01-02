@@ -59,6 +59,9 @@ struct PartMeta {
     num: u64,
     start_ts: i64,
     end_ts: i64,
+    /// The oldest time that counts towards eviction: `start_ts`, unless an
+    /// older entry was appended with [`PartStore::append_held`].
+    held_from: i64,
     bytes: u64,
     /// Number of appended entries in this part (for the event-count cap).
     count: u64,
@@ -149,6 +152,7 @@ impl PartStore {
             num,
             start_ts: i64::MAX,
             end_ts: i64::MIN,
+            held_from: i64::MAX,
             bytes: 0,
             count: 0,
         });
@@ -167,6 +171,20 @@ impl PartStore {
 
     /// Append a framed `payload` for `channel`, stamped `ts` (epoch ms).
     pub fn append(&mut self, channel: &str, ts: i64, payload: &[u8]) -> std::io::Result<()> {
+        self.append_held(channel, ts, ts, payload)
+    }
+
+    /// [`append`](Self::append) for an entry whose time a host gave, so that it
+    /// can be well before now: eviction counts the part as holding `held`
+    /// instead. A part is evicted whole by its oldest time, and one old entry
+    /// must not take the newer ones beside it.
+    pub(crate) fn append_held(
+        &mut self,
+        channel: &str,
+        ts: i64,
+        held: i64,
+        payload: &[u8],
+    ) -> std::io::Result<()> {
         if !self.open.contains_key(channel) {
             let path = self
                 .part_dir(self.current)
@@ -184,6 +202,7 @@ impl PartStore {
         let cur = self.parts.last_mut().expect("current part exists");
         cur.start_ts = cur.start_ts.min(ts);
         cur.end_ts = cur.end_ts.max(ts);
+        cur.held_from = cur.held_from.min(held);
         cur.bytes += n;
         cur.count += 1;
         Ok(())
@@ -219,8 +238,8 @@ impl PartStore {
                 .unwrap_or(i64::MIN);
             let oldest = &self.parts[0];
             let span_exceeded = newest_end != i64::MIN
-                && oldest.start_ts != i64::MAX
-                && newest_end - oldest.start_ts > self.caps.max_window_ms;
+                && oldest.held_from != i64::MAX
+                && newest_end - oldest.held_from > self.caps.max_window_ms;
             let bytes_exceeded = self.total_bytes > self.caps.max_bytes;
             let events_exceeded = self.total_events > self.caps.max_events;
             if !span_exceeded && !bytes_exceeded && !events_exceeded {
@@ -294,6 +313,33 @@ impl PartStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_entry_appended_as_held_now_does_not_age_its_part() {
+        let caps = WindowCaps {
+            max_window_ms: 1_000,
+            ..WindowCaps::default()
+        };
+        // One old entry beside a current one, then a later part.
+        let span = |held: bool| {
+            let dir = tmp_dir();
+            let mut store = PartStore::new(&dir, caps).unwrap();
+            store.append("log", 10_000, b"{}").unwrap();
+            if held {
+                store.append_held("log", 9_100, 10_000, b"{}").unwrap();
+            } else {
+                store.append("log", 9_100, b"{}").unwrap();
+            }
+            store.rotate().unwrap();
+            store.append("log", 10_500, b"{}").unwrap();
+            store.rotate().unwrap();
+            let span = store.retained_span();
+            let _ = std::fs::remove_dir_all(&dir);
+            span
+        };
+        assert_eq!(span(true), Some((9_100, 10_500)));
+        assert_eq!(span(false), Some((10_500, 10_500)));
+    }
 
     fn tmp_dir() -> PathBuf {
         let mut p = std::env::temp_dir();

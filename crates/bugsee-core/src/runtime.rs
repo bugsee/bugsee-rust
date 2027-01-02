@@ -2544,14 +2544,15 @@ fn write_tail(
     let entries = std::mem::take(&mut *shared.tail.lock());
     for entry in entries {
         shared.queued.fetch_sub(1, Ordering::Relaxed);
-        write_entry(store.as_deref_mut(), shared, || Some(entry));
+        write_entry(store.as_deref_mut(), shared, None, || Some(entry));
     }
     let Some(queue) = &shared.record_queue else {
         return true;
     };
     let owner = shared.record_owner.load(Ordering::SeqCst);
     queue.drain(owner, patience, |record| {
-        write_entry(store.as_deref_mut(), shared, || {
+        // The time may be the host's: it does not age the part it lands in.
+        write_entry(store.as_deref_mut(), shared, Some(epoch_ms()), || {
             queue.decode(&record, shared.window_ms)
         });
     })
@@ -2562,6 +2563,7 @@ fn write_tail(
 fn write_entry(
     store: Option<&mut PartStore>,
     shared: &Shared,
+    held: Option<i64>,
     entry: impl FnOnce() -> Option<CaptureEntry>,
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2570,7 +2572,8 @@ fn write_entry(
             return;
         };
         if let Some((channel, ts, bytes)) = entry().as_ref().and_then(capture_record) {
-            if store.append(channel, ts, &bytes).is_err() {
+            let held = held.map_or(ts, |held| held.max(ts));
+            if store.append_held(channel, ts, held, &bytes).is_err() {
                 shared.degraded.store(true, Ordering::Relaxed);
             }
         }
@@ -3901,8 +3904,8 @@ mod tests {
     }
 
     /// The Windows exit path, with the worker stopped in the middle of taking
-    /// records (here: held up in the filter): what is still queued is written,
-    /// but for what has yet to pass the filter, which cannot run there.
+    /// records (here: held up in a report callback): what is still queued is
+    /// written.
     #[test]
     fn records_the_worker_never_took_are_written_for_the_next_launch() {
         use crate::model::enums::BreadcrumbLevel;

@@ -569,3 +569,22 @@ fn json_a_host_cut_or_encoded_badly_is_repaired() {
     assert_eq!(params["latin"], "caf\u{fffd}");
     assert_eq!(queue.stats().malformed, 0);
 }
+
+#[test]
+fn json_nested_too_deeply_is_counted_and_not_parsed() {
+    let nested = |depth: usize| {
+        format!(
+            r#"{{"a":{}"[{{"{}}}"#,
+            "[".repeat(depth - 1),
+            "]".repeat(depth - 1)
+        )
+    };
+    for (depth, kept) in [(100, true), (101, false)] {
+        let (queue, entries) = one(RecordData::Event {
+            name: b"e",
+            params: Some(nested(depth).as_bytes()),
+        });
+        assert_eq!(json(&entries[0])["params"]["a"].is_array(), kept, "{depth}");
+        assert_eq!(queue.stats().malformed, u64::from(!kept));
+    }
+}

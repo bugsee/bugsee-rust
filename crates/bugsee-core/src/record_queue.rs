@@ -58,6 +58,9 @@ pub const MAX_RECORD_BYTES: usize = 256 * 1024;
 /// says why it has none.
 pub const MAX_BODY_BYTES: usize = 20 * 1024;
 
+/// How far a host's JSON may nest.
+const MAX_JSON_DEPTH: usize = 100;
+
 /// In `tail`: no further claim succeeds.
 const CLOSED: u64 = 1 << 63;
 /// In a state word: consumed out of order, and `head` has not passed it yet.
@@ -627,13 +630,28 @@ impl RecordQueue {
         let end = self.claimed();
         let mut scratch = Vec::new();
         let mut deadline = None;
+        let mut held_until = None;
         // Where the search behind a record still being copied has got to.
         let mut behind = 0;
         loop {
             let step = {
-                if self.consuming.swap(true, Ordering::Acquire) {
+                // Looked at first, so that a retired consumer does not get in
+                // the way of the one that took over.
+                if self.owner.load(Ordering::SeqCst) != owner {
                     return false;
                 }
+                if self.consuming.swap(true, Ordering::Acquire) {
+                    // Which it still can, for an instant; waited out as a
+                    // record being copied is.
+                    let until = *held_until
+                        .get_or_insert_with(|| Instant::now() + patience.unwrap_or_default());
+                    if Instant::now() < until {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    return false;
+                }
+                held_until = None;
                 let _consuming = Consuming(&self.consuming);
                 if self.owner.load(Ordering::SeqCst) != owner {
                     return false;
@@ -831,9 +849,35 @@ impl RecordQueue {
 /// character, or of bytes in another encoding, is repaired rather than costing
 /// the whole value.
 fn parse_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    if too_deep(bytes) {
+        return None;
+    }
     serde_json::from_slice(bytes)
         .ok()
         .or_else(|| serde_json::from_str(&repaired(bytes)).ok())
+}
+
+/// Whether `bytes` nests further than [`MAX_JSON_DEPTH`]. The entry and the
+/// report put levels of their own around a host's value, and what they make
+/// must still be readable.
+fn too_deep(bytes: &[u8]) -> bool {
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    for &byte in bytes {
+        if quoted {
+            quoted = escaped || byte != b'"';
+            escaped = !escaped && byte == b'\\';
+        } else if byte == b'"' {
+            quoted = true;
+        } else if matches!(byte, b'{' | b'[') {
+            depth += 1;
+            if depth > MAX_JSON_DEPTH {
+                return true;
+            }
+        } else if matches!(byte, b'}' | b']') {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    false
 }
 
 /// `bytes` as UTF-8, with `\u` escapes of unpaired surrogates replaced.
