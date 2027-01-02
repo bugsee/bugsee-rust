@@ -134,6 +134,23 @@ fn mentions(reports: &[Value], text: &str) -> usize {
         .count()
 }
 
+/// How many delivered bundles have `text` in any of their files.
+fn bundles_containing(dir: &Path, text: &str) -> usize {
+    std::fs::read_dir(dir)
+        .expect("transport directory")
+        .flatten()
+        .filter(|bundle| {
+            let raw = std::fs::read(bundle.path()).unwrap();
+            let mut zip = ZipArchive::new(Cursor::new(raw)).expect("bundle is a zip");
+            (0..zip.len()).any(|i| {
+                let mut body = Vec::new();
+                zip.by_index(i).unwrap().read_to_end(&mut body).unwrap();
+                String::from_utf8_lossy(&body).contains(text)
+            })
+        })
+        .count()
+}
+
 /// Fork; run `child_body` in the child (which must not return); return the pid.
 fn fork_child(child_body: impl FnOnce() -> i32) -> libc::pid_t {
     // SAFETY: the child runs `child_body` and `_exit`s; it never returns into the
@@ -533,12 +550,35 @@ fn forking_while_another_thread_is_capturing_never_deadlocks_the_child() {
             Bugsee::set_attribute("child", "1");
             // A child that quietly lost its SDK must not pass for a working one:
             // it has to be launched and its pipeline has to answer a flush.
-            i32::from(!(Bugsee::is_launched() && Bugsee::flush(Duration::from_secs(10))))
+            if !Bugsee::is_launched() {
+                return 2;
+            }
+            let started = Instant::now();
+            if Bugsee::flush(Duration::from_secs(10)) {
+                return 0;
+            }
+            // Say what a retry finds: a pipeline that is stuck fails it too.
+            let first = started.elapsed();
+            let again = Bugsee::flush(Duration::from_secs(5));
+            let note = format!(
+                "child flush failed after {first:?}; a second one returned {again} at {:?}\n",
+                started.elapsed()
+            );
+            // Straight to the descriptor: the harness's capture, which `eprintln!`
+            // writes to, is lost with the child.
+            // SAFETY: writes the bytes of a live string to standard error.
+            unsafe { libc::write(2, note.as_ptr().cast(), note.len()) };
+            3
         });
         let status = wait_with_deadline(child, Duration::from_secs(60));
         assert!(
             exited_with(status, 0),
-            "child {i} lost its SDK or died after the fork (wait status {status})"
+            "child {i} failed after the fork: {} (wait status {status})",
+            match status {
+                s if exited_with(s, 2) => "its SDK is not launched",
+                s if exited_with(s, 3) => "its flush failed",
+                _ => "it died",
+            }
         );
     }
 
@@ -546,6 +586,62 @@ fn forking_while_another_thread_is_capturing_never_deadlocks_the_child() {
     hammer.join().unwrap();
     drop(_disarm);
     watchdog.join().unwrap();
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// A thread that has once slept in the standard library's parker keeps, on Apple
+/// platforms, a kernel semaphore a fork child does not inherit: a park by that
+/// thread in the child kills it, or loses wake-ups. A host thread gets there by
+/// any wait that is not answered at once, so no SDK call may park one.
+#[test]
+fn a_child_forked_from_a_thread_that_has_waited_can_flush_report_and_stop() {
+    let _serial = serial();
+    let data = scratch("data");
+    let out = scratch("out");
+    let _guard = Bugsee::launch_with(
+        LaunchOptions::new("APP_TOKEN")
+            .data_dir(&data)
+            .crash_signals(bugsee::CrashSignals::NONE)
+            .with_transport(FileTransport::new(&out)),
+    )
+    .expect("launch");
+
+    // Sleep, with nobody to wake this thread. Twice: the first call returns at
+    // once if a wake-up is still pending from earlier.
+    for _ in 0..2 {
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+
+    // One child for each call that waits for an SDK thread, so that none is
+    // covered by another having failed first.
+    type Call = fn() -> bool;
+    let calls: [(&str, Call); 3] = [
+        ("flush", || Bugsee::flush(Duration::from_secs(10))),
+        ("create_report", || {
+            let mut report = Bugsee::create_report();
+            report.set_summary("report-from-the-waited-thread");
+            report.upload();
+            Bugsee::flush(Duration::from_secs(10))
+        }),
+        ("stop", || {
+            Bugsee::stop();
+            !Bugsee::is_launched()
+        }),
+    ];
+    for (name, call) in calls {
+        let child = fork_child(|| i32::from(!(Bugsee::is_launched() && call())));
+        let status = wait_with_deadline(child, Duration::from_secs(60));
+        assert!(
+            exited_with(status, 0),
+            "{name} failed in the child (wait status {status})"
+        );
+    }
+    // The child's report reached the transport, with what the child said. (The
+    // other bundles are the earlier children, which `_exit` without ending their
+    // sessions.)
+    let found = bundles_containing(&out, "report-from-the-waited-thread");
+    assert_eq!(found, 1, "the child's report was not delivered");
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&out);
 }

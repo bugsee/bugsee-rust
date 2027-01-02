@@ -43,6 +43,7 @@ pub mod signature;
 pub mod thread;
 pub mod transport;
 pub mod util;
+mod wait;
 #[cfg(windows)]
 mod win32;
 

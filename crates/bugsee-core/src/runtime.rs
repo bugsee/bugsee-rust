@@ -48,7 +48,7 @@ use crate::reporting::{self, AssembledReport, ReportMeta};
 use crate::session::Session;
 use crate::transport::{self, Transport, TransportError};
 use crate::util::epoch_ms;
-use crate::{queue, recovery};
+use crate::{queue, recovery, wait};
 
 /// Maximum upload attempts before a queued report is abandoned.
 const UPLOAD_RETRY_CAP: u32 = 60;
@@ -1385,8 +1385,8 @@ impl Drop for Recorder {
         // forever. (Called only after the facade released its global lock.)
         self.shared.stopping.store(true, Ordering::SeqCst);
         let (tx, rx) = channel();
-        let worker_acked =
-            self.tx.send(Msg::Stop(tx)).is_ok() && rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let worker_acked = self.tx.send(Msg::Stop(tx)).is_ok()
+            && wait::recv_timeout(&rx, Duration::from_secs(2)).is_ok();
         if let Some(handle) = self.worker.take() {
             if worker_acked {
                 let _ = handle.join();
@@ -1397,7 +1397,7 @@ impl Drop for Recorder {
         drop(self.crash_flush.take());
         let (utx, urx) = channel();
         let uploader_acked = self.upload_tx.send(UploadMsg::Stop(utx)).is_ok()
-            && urx.recv_timeout(Duration::from_secs(2)).is_ok();
+            && wait::recv_timeout(&urx, Duration::from_secs(2)).is_ok();
         if let Some(handle) = self.uploader.take() {
             if uploader_acked {
                 let _ = handle.join();
@@ -1574,7 +1574,9 @@ impl RecorderHandle {
         if self.tx.send(Msg::Snapshot { window_end, ack }).is_err() {
             return None;
         }
-        rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
+        wait::recv_timeout(&rx, Duration::from_secs(5))
+            .ok()
+            .flatten()
     }
 
     /// Deliver a report from a pre-taken snapshot.
@@ -1593,7 +1595,7 @@ impl RecorderHandle {
         if self.tx.send(Msg::Flush(tx)).is_err() {
             return false;
         }
-        if rx.recv_timeout(timeout).is_err() {
+        if wait::recv_timeout(&rx, timeout).is_err() {
             return false;
         }
         let remaining = deadline
@@ -1610,7 +1612,7 @@ impl RecorderHandle {
         {
             return false;
         }
-        urx.recv_timeout(remaining).unwrap_or(false)
+        wait::recv_timeout(&urx, remaining).unwrap_or(false)
     }
 }
 
