@@ -1,5 +1,5 @@
-//! Loading and unloading under an interpreter host, and what needs the loader
-//! lock (and so must not be called from `DllMain`).
+//! Loading and unloading under an interpreter host, and what waits for the
+//! loader lock, which `DllMain` runs under.
 
 #![cfg(all(windows, target_env = "msvc"))]
 
@@ -104,14 +104,23 @@ fn timed_early_start(data: &Path, hold: bool) {
     println!("early_start_ms={}", (done - started).as_millis());
     assert_eq!(ok, 1);
     if let Some(holder) = holder {
+        // Pinning goes through the loader: does it wait?
+        assert_ne!(bugsee_winprobe::wp_pin(), 0);
+        let pinned = Instant::now();
+        // The control that the lock is really held: a new thread cannot start
+        // under it.
+        std::thread::spawn(|| {}).join().unwrap();
+        let started_a_thread = Instant::now();
         let released = holder.join().unwrap();
-        println!("finished_after_release={}", done >= released);
+        println!("early_start_waited={}", done >= released);
+        println!("pin_waited={}", pinned >= released);
+        println!("new_thread_waited={}", started_a_thread >= released);
     }
     bugsee_winprobe::wp_stop();
 }
 
 #[test]
-fn an_early_start_waits_for_the_loader_lock() {
+fn an_early_start_does_not_wait_for_the_loader_lock() {
     if let Ok(mode) = std::env::var(CHILD) {
         let data = Scratch::new("loader-lock");
         timed_early_start(&data.0, mode == "held");
@@ -122,7 +131,7 @@ fn an_early_start_waits_for_the_loader_lock() {
         command
             .args([
                 "--exact",
-                "an_early_start_waits_for_the_loader_lock",
+                "an_early_start_does_not_wait_for_the_loader_lock",
                 "--nocapture",
             ])
             .env(CHILD, mode);
@@ -140,5 +149,7 @@ fn an_early_start_waits_for_the_loader_lock() {
     assert!(free < HOLD.as_millis(), "slow without the lock: {free} ms");
     let (held, out) = time("held");
     println!("early start: {free} ms; with the loader lock held for {HOLD:?}: {held} ms");
-    assert!(out.contains("finished_after_release=true"), "{out}");
+    println!("{out}");
+    assert!(out.contains("early_start_waited=false"), "{out}");
+    assert!(out.contains("new_thread_waited=true"), "{out}");
 }
