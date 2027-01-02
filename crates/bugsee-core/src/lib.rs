@@ -34,6 +34,7 @@ pub mod panic_info;
 pub(crate) mod process;
 pub mod queue;
 pub mod ratelimit;
+pub mod record_queue;
 pub mod recovery;
 pub mod reporting;
 pub mod runtime;
@@ -60,6 +61,7 @@ pub use model::{
     report::{FileDescriptor, IssueRequest, Manifest, Source, TimeWindow},
     scope::Scope,
 };
+pub use record_queue::{Record, RecordData, RecordOutcome, RecordQueue, RecordStats};
 pub use reporting::{AssembledReport, ReportMeta};
 pub use runtime::{Recorder, RecorderConfig, RecorderHandle, SnapshotHandle, TelemetrySampler};
 pub use transport::{deliver, MockTransport, Transport, TransportError};

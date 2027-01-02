@@ -14,6 +14,7 @@ use std::io;
 #[cfg(unix)]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bugsee_core::errors::{self, Cause};
@@ -25,7 +26,7 @@ use bugsee_core::model::entry::{CaptureEntry, EventEntry, LogEntry, TraceEntry};
 use bugsee_core::model::enums::{LogLevel, LogSource, Severity};
 use bugsee_core::reporting::{manual_upload_meta, ReportMeta};
 use bugsee_core::util::epoch_ms;
-use bugsee_core::{Recorder, RecorderConfig};
+use bugsee_core::{Record, RecordOutcome, RecordQueue, RecordStats, Recorder, RecorderConfig};
 use serde_json::{Map, Value};
 
 use crate::options::{DataDirResolution, DataDirSource, LaunchOptions, StorageStatus};
@@ -63,6 +64,10 @@ static EARLY: ForkMutex<EarlySlot> = ForkMutex::ranked(|| EarlySlot::Idle, RANK_
 
 static RECORDER: ForkMutex<Option<Recorder>> = ForkMutex::ranked(|| None, RANK_RECORDER);
 static PAUSED: AtomicBool = AtomicBool::new(false);
+/// The queue of raw records, made at the first launch that asks for one and kept
+/// from then on, so that reaching it takes one atomic read and it is never freed
+/// under a thread that is recording.
+static RECORD_QUEUE: OnceLock<Arc<RecordQueue>> = OnceLock::new();
 #[cfg(feature = "native")]
 static NATIVE: ForkMutex<Option<NativeArmed>> = ForkMutex::new(|| None);
 
@@ -377,6 +382,9 @@ impl Bugsee {
         let monitor_request = crate::oop::MonitorRequest::from_options(&options);
         let mut config = RecorderConfig::new(data_dir, options.app_token.clone());
         config.memory_only = memory_only;
+        config.record_queue = options
+            .record_queue
+            .then(|| Arc::clone(RECORD_QUEUE.get_or_init(Arc::default)));
         config.legacy_data_dir = legacy_dir;
         config.extra_data_dirs = recovery_dirs;
         config.caps = options.caps();
@@ -1280,6 +1288,39 @@ impl Bugsee {
     pub fn resume() {
         PAUSED.store(false, Ordering::SeqCst);
         Self::with_recorder(|r| r.set_paused(false));
+    }
+
+    /// Record without allocating, parsing or locking on the calling thread:
+    /// one bounded copy into a queue the capture worker reads. For the foreign
+    /// interface; it needs a launch with
+    /// [`LaunchOptions::record_queue`](crate::LaunchOptions::record_queue).
+    /// The host filters nothing here unless the record asks for it.
+    ///
+    /// The first call in a fork child brings the SDK back to life there, which
+    /// does allocate and lock, as for every call.
+    #[doc(hidden)]
+    pub fn record(record: &Record<'_>) -> RecordOutcome {
+        check_fork();
+        match RECORD_QUEUE.get() {
+            None => RecordOutcome::Closed,
+            Some(queue) if PAUSED.load(Ordering::SeqCst) && queue.is_open() => {
+                RecordOutcome::Paused
+            }
+            Some(queue) => queue.record(record),
+        }
+    }
+
+    /// Whether a record made now would be taken, for a host that wants to skip
+    /// making one. Two atomic reads.
+    #[doc(hidden)]
+    pub fn is_recording() -> bool {
+        !PAUSED.load(Ordering::Relaxed) && RECORD_QUEUE.get().is_some_and(|q| q.is_open())
+    }
+
+    /// Records lost since the queue was made; `None` without one.
+    #[doc(hidden)]
+    pub fn record_stats() -> Option<RecordStats> {
+        RECORD_QUEUE.get().map(|q| q.stats())
     }
 
     /// Capture a log line.
@@ -2334,6 +2375,13 @@ fn revive_after_fork(epoch: u64) {
         return; // another thread finished it while we waited
     }
 
+    // Closed, and the parent's records forgotten, until the child's own recorder
+    // takes them: a child that ends up without one records nothing.
+    if let Some(queue) = RECORD_QUEUE.get() {
+        // SAFETY: a fork child, and `Bugsee::record` waits for this revival
+        // before it touches the queue.
+        unsafe { queue.reset_after_fork() };
+    }
     let recorder = RECORDER.lock().take();
     #[cfg(feature = "native")]
     let old_native = NATIVE.lock().take();

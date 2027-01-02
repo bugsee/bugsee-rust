@@ -34,6 +34,11 @@
 //!   callback running there), with a burst still queued behind it. The worker
 //!   cannot flush; the burst must still be in the recovered report.
 //!
+//! * `recorded_then_segv`, `recorded_behind_a_fault_on_the_worker` — the same
+//!   as the first and the last for events recorded through the record queue.
+//! * `fault_in_a_record` — the fault is inside a record call, while it copies:
+//!   what was recorded before it is in the report.
+//!
 //! `harness = false` (see `Cargo.toml`): the child must fault from the real main
 //! thread.
 
@@ -44,7 +49,8 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bugsee::core::MockTransport;
+use bugsee::core::model::enums::LogSource;
+use bugsee::core::{MockTransport, Record, RecordData, RecordOutcome};
 use bugsee::{Bugsee, LaunchOptions, LogLevel};
 use serde_json::{Map, Value};
 use zip::ZipArchive;
@@ -169,15 +175,31 @@ fn suppress_wer() {
     unsafe { SetErrorMode(SEM_NOGPFAULTERRORBOX) };
 }
 
+/// [`emit_burst`] through the record queue.
+fn record_burst(prefix: &str, count: usize) {
+    let pad = "x".repeat(400);
+    let params = format!("{{\"pad\":\"{pad}\"}}");
+    for i in 0..count {
+        let name = format!("{prefix}-{i}");
+        let outcome = Bugsee::record(&Record::now(RecordData::Event {
+            name: name.as_bytes(),
+            params: Some(params.as_bytes()),
+        }));
+        assert_eq!(outcome, RecordOutcome::Queued);
+    }
+}
+
 fn run_child(kind: &str, dir: &str) -> ! {
     #[cfg(windows)]
     suppress_wer();
     let wedge = kind == "wedged_worker_then_segv";
-    let fault_worker = kind == "fault_on_the_worker";
+    let fault_worker =
+        kind == "fault_on_the_worker" || kind == "recorded_behind_a_fault_on_the_worker";
     let _guard = Bugsee::launch_with(
         LaunchOptions::new("APP_TOKEN")
             .data_dir(dir)
             .crash_signals(bugsee::CrashSignals::DEFAULT)
+            .record_queue(true)
             // Runs on the capture worker: wedging it stands in for a worker blocked
             // on a dead disk or a host callback that never returns.
             .before_send(move |_| {
@@ -208,6 +230,26 @@ fn run_child(kind: &str, dir: &str) -> ! {
             emit_burst("burst", BURST);
         }
         "small_burst_real_budget" => emit_burst("small", SMALL_BURST),
+        "recorded_then_segv" => {
+            bugsee_native::set_inflight_flush_budget_for_test(LONG_BUDGET);
+            record_burst("recorded", BURST);
+        }
+        "fault_in_a_record" => {
+            bugsee_native::set_inflight_flush_budget_for_test(LONG_BUDGET);
+            record_burst("recorded", SMALL_BURST);
+            println!("FAULTING");
+            let _ = std::io::stdout().flush();
+            // The copy itself faults: a host handed over a bad pointer.
+            // SAFETY: none; the process is meant to die reading it.
+            let bad = unsafe { std::slice::from_raw_parts(16 as *const u8, 64) };
+            let _ = Bugsee::record(&Record::now(RecordData::Log {
+                level: LogLevel::Info,
+                source: LogSource::Custom,
+                tag: None,
+                message: std::hint::black_box(bad),
+            }));
+            std::process::exit(0);
+        }
         "drain_calibration" => {
             // Three rounds, each timing plain work that does not touch the SDK (the
             // same events serialised and written to a file) and then the SDK's own
@@ -262,7 +304,7 @@ fn run_child(kind: &str, dir: &str) -> ! {
             bugsee_native::set_inflight_flush_budget_for_test(WEDGE_BUDGET);
             emit_burst("stuck", 100);
         }
-        "fault_on_the_worker" => {
+        "fault_on_the_worker" | "recorded_behind_a_fault_on_the_worker" => {
             bugsee_native::set_inflight_flush_budget_for_test(LONG_BUDGET);
             // The worker takes this report, runs `before_send`, and faults there;
             // the burst queues up behind it.
@@ -270,7 +312,11 @@ fn run_child(kind: &str, dir: &str) -> ! {
             while !WORKER_ENTERED.load(std::sync::atomic::Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            emit_burst("queued", SMALL_BURST);
+            if kind == "fault_on_the_worker" {
+                emit_burst("queued", SMALL_BURST);
+            } else {
+                record_burst("queued", SMALL_BURST);
+            }
             println!("FAULTING");
             let _ = std::io::stdout().flush();
             FAULT_NOW.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -464,6 +510,40 @@ fn small_burst_attempt() -> Result<(), String> {
     })
 }
 
+/// The child dies of `kind`; all `count` events it recorded through the queue
+/// are in the recovered report.
+fn recorded_events_survive(kind: &str, count: usize) -> Result<(), String> {
+    with_dir(kind, |dir| {
+        crash_child(kind, dir)?;
+        let bundles = recover(dir);
+        if bundles.len() != 1 {
+            return Err(format!("expected one report, got {}", bundles.len()));
+        }
+        let crash = crash_json(&bundles[0]);
+        if crash["signal"]["name"] != "SIGSEGV" {
+            return Err(format!("not a SIGSEGV report: {crash}"));
+        }
+        let names = event_names(&bundles[0]);
+        let have = names.iter().filter(|n| n.starts_with("recorded-")).count();
+        if have != count {
+            return Err(format!("only {have}/{count} recorded events recovered"));
+        }
+        Ok(())
+    })
+}
+
+fn recorded_then_segv() -> Result<(), String> {
+    recorded_events_survive("recorded_then_segv", BURST)
+}
+
+fn fault_in_a_record() -> Result<(), String> {
+    recorded_events_survive("fault_in_a_record", SMALL_BURST)
+}
+
+fn recorded_behind_a_fault_on_the_worker() -> Result<(), String> {
+    queued_behind_a_fault("recorded_behind_a_fault_on_the_worker")
+}
+
 fn wedged_worker_then_segv() -> Result<(), String> {
     with_dir("wedged", |dir| {
         let took = crash_child("wedged_worker_then_segv", dir)?;
@@ -493,8 +573,12 @@ fn wedged_worker_then_segv() -> Result<(), String> {
 }
 
 fn fault_on_the_worker() -> Result<(), String> {
-    with_dir("worker", |dir| {
-        crash_child("fault_on_the_worker", dir)?;
+    queued_behind_a_fault("fault_on_the_worker")
+}
+
+fn queued_behind_a_fault(kind: &str) -> Result<(), String> {
+    with_dir(kind, |dir| {
+        crash_child(kind, dir)?;
         let bundles = recover(dir);
         if bundles.len() != 1 {
             return Err(format!("expected one report, got {}", bundles.len()));
@@ -521,11 +605,17 @@ fn main() {
         run_child(&kind, &std::env::var(DIR_ENV).expect("dir"));
     }
     let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
-    let cases: [(&str, Case); 4] = [
+    let cases: [(&str, Case); 7] = [
         ("burst_then_segv", burst_then_segv),
         ("small_burst_real_budget", small_burst_real_budget),
         ("wedged_worker_then_segv", wedged_worker_then_segv),
         ("fault_on_the_worker", fault_on_the_worker),
+        ("recorded_then_segv", recorded_then_segv),
+        ("fault_in_a_record", fault_in_a_record),
+        (
+            "recorded_behind_a_fault_on_the_worker",
+            recorded_behind_a_fault_on_the_worker,
+        ),
     ];
     let mut failed = Vec::new();
     for (name, case) in cases {

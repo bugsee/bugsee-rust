@@ -28,7 +28,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -44,6 +44,7 @@ use crate::model::enums::IssueType;
 use crate::model::environment::Environment;
 use crate::model::report::TimeWindow;
 use crate::model::scope::{Scope, Staged};
+use crate::record_queue::{RecordQueue, Taken};
 use crate::reporting::{self, AssembledReport, ReportMeta};
 use crate::session::Session;
 use crate::transport::{self, Transport, TransportError};
@@ -67,6 +68,9 @@ const DEFAULT_MAX_QUEUED: usize = 8192;
 /// an outage — must not grow the channel without bound. Over this cap, new
 /// NON-crash reports are dropped-newest; crash reports are never dropped.
 const DEFAULT_MAX_REPORT_QUEUED: usize = 256;
+/// How long a message that must see everything recorded before it (a report, a
+/// flush, a stop) waits for a record that is claimed and not yet copied.
+const RECORD_PATIENCE: Duration = Duration::from_millis(5);
 
 /// Where a recorder keeps its state.
 #[non_exhaustive]
@@ -193,6 +197,11 @@ pub struct RecorderConfig {
     pub rate_limit: crate::ratelimit::RateLimitConfig,
     /// Max in-flight capture entries before new ones are dropped (back-pressure).
     pub max_queued_entries: usize,
+    /// A queue the recorder also takes entries from, for a host that records
+    /// through a foreign interface (see [`crate::record_queue`]). The same queue may
+    /// serve one recorder after another, never two at once. `None`, the
+    /// default, costs nothing.
+    pub record_queue: Option<Arc<RecordQueue>>,
     /// `Some(reason)` skips the disk entirely and runs in [`StorageMode::Memory`].
     /// For a host layer that already established no data directory is usable;
     /// the reason is logged and reported by [`Recorder::storage_reason`].
@@ -254,6 +263,7 @@ impl RecorderConfig {
             scrub: Default::default(),
             rate_limit: Default::default(),
             max_queued_entries: DEFAULT_MAX_QUEUED,
+            record_queue: None,
             memory_only: None,
             legacy_data_dir: None,
             launch_recovery_budget: Duration::ZERO,
@@ -330,6 +340,10 @@ struct Shared {
     /// In-flight capture entries queued to the worker (back-pressure counter).
     queued: AtomicUsize,
     max_queued: usize,
+    /// The queue of raw records, when the host asked for one, and the number
+    /// this recorder consumes it with.
+    record_queue: Option<Arc<RecordQueue>>,
+    record_owner: AtomicU64,
     /// In-flight report messages queued to the worker (heavier than captures, so
     /// bounded separately; drop-newest non-crash reports over the cap).
     report_queued: AtomicUsize,
@@ -433,6 +447,64 @@ struct ScopeWritten {
 }
 
 impl Shared {
+    /// Start taking records, now that a worker is there to take them.
+    fn attach_record_queue(&self) {
+        if let Some(queue) = &self.record_queue {
+            self.record_owner.store(queue.attach(), Ordering::SeqCst);
+        }
+    }
+
+    /// Accept no more records: everything accepted so far is still taken.
+    fn close_record_queue(&self) {
+        if let Some(queue) = &self.record_queue {
+            queue.close(self.record_owner.load(Ordering::SeqCst));
+        }
+    }
+
+    /// The entry of a record, filtered as it asks. With no host code allowed
+    /// (`host_code` false), one that has a filter to pass is left out.
+    fn entry_of_record(
+        &self,
+        queue: &RecordQueue,
+        record: &Taken<'_>,
+        host_code: bool,
+    ) -> Option<CaptureEntry> {
+        let (entry, filter) = queue.decode(record)?;
+        match (entry, &self.before_breadcrumb) {
+            (CaptureEntry::Breadcrumb(crumb), Some(hook)) if filter => {
+                if !host_code {
+                    return None;
+                }
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(crumb)))
+                    .unwrap_or(None)
+                    .map(CaptureEntry::Breadcrumb)
+            }
+            (entry, _) => Some(entry),
+        }
+    }
+
+    /// The records still queued, for a process whose capture worker can no
+    /// longer run. Runs no host code.
+    fn records_left(&self) -> Vec<CaptureEntry> {
+        let mut entries = Vec::new();
+        let Some(queue) = &self.record_queue else {
+            return entries;
+        };
+        let owner = self.record_owner.load(Ordering::SeqCst);
+        let mut take = |record: Taken<'_>| {
+            let entry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.entry_of_record(queue, &record, false)
+            }));
+            entries.extend(entry.ok().flatten());
+        };
+        // A worker that stopped in the middle of taking records still holds the
+        // queue: read them where they are.
+        if !queue.drain(owner, Some(Duration::ZERO), &mut take) {
+            queue.peek(owner, &mut take);
+        }
+        entries
+    }
+
     /// Mutate the scope and persist it into the session directory, so a crash of
     /// this session is recovered with the identity it had. Written on change (the
     /// crash path never touches it); best-effort, since scope is enrichment.
@@ -638,6 +710,24 @@ enum Msg {
     Stop(Sender<()>),
 }
 
+/// The sending end of the worker's channel. A worker that also has a record
+/// queue parks instead of blocking in the channel, so a send unparks it.
+#[derive(Clone)]
+struct WorkerTx {
+    tx: Sender<Msg>,
+    queue: Option<Arc<RecordQueue>>,
+}
+
+impl WorkerTx {
+    fn send(&self, msg: Msg) -> Result<(), ()> {
+        self.tx.send(msg).map_err(|_| ())?;
+        if let Some(queue) = &self.queue {
+            queue.wake();
+        }
+        Ok(())
+    }
+}
+
 enum UploadMsg {
     Wake,
     /// Force-drain (up to `deadline`) and report whether the queue is empty.
@@ -671,7 +761,7 @@ pub unsafe fn reset_claim_registry_once_per_epoch(epoch: u64) -> bool {
 
 /// The running capture pipeline.
 pub struct Recorder {
-    tx: Sender<Msg>,
+    tx: WorkerTx,
     upload_tx: Sender<UploadMsg>,
     shared: Arc<Shared>,
     caps: WindowCaps,
@@ -691,7 +781,7 @@ pub struct Recorder {
 
 /// The two pipeline threads and the channels that feed them.
 struct Pipeline {
-    tx: Sender<Msg>,
+    tx: WorkerTx,
     upload_tx: Sender<UploadMsg>,
     worker: JoinHandle<()>,
     uploader: JoinHandle<()>,
@@ -823,6 +913,8 @@ impl Recorder {
             tail: ForkLock::new(std::collections::VecDeque::new()),
             queued: AtomicUsize::new(0),
             max_queued: config.max_queued_entries.max(1),
+            record_queue: config.record_queue.clone(),
+            record_owner: AtomicU64::new(0),
             report_queued: AtomicUsize::new(0),
             max_report_queued: DEFAULT_MAX_REPORT_QUEUED,
             reports_in_flight: AtomicUsize::new(0),
@@ -948,6 +1040,7 @@ impl Recorder {
             }
         };
 
+        shared.attach_record_queue();
         Ok(Recorder {
             tx: pipeline.tx,
             upload_tx: pipeline.upload_tx,
@@ -1022,6 +1115,11 @@ impl Recorder {
         // eventually drop everything.
         // The parent's entries not yet written belong to the parent's session.
         self.shared.tail.lock().clear();
+        if let Some(queue) = &self.shared.record_queue {
+            // SAFETY: a fork child (this method's contract), whose host threads
+            // wait for the revival before they record.
+            unsafe { queue.reset_after_fork() };
+        }
         self.shared.queued.store(0, Ordering::SeqCst);
         self.shared.report_queued.store(0, Ordering::SeqCst);
         self.shared.reports_in_flight.store(0, Ordering::SeqCst);
@@ -1099,6 +1197,7 @@ impl Recorder {
         self.worker = Some(pipeline.worker);
         self.uploader = Some(pipeline.uploader);
         self.crash_flush = pipeline.crash_flush;
+        self.shared.attach_record_queue();
         Ok(())
     }
 
@@ -1286,11 +1385,13 @@ impl Recorder {
         let Some(session) = &self.session else {
             return true;
         };
-        let entries = match self.shared.tail.try_lock() {
-            Some(mut tail) => std::mem::take(&mut *tail),
+        let mut entries: Vec<CaptureEntry> = match self.shared.tail.try_lock() {
+            Some(mut tail) => std::mem::take(&mut *tail).into(),
             // Held by a thread that died: the entries cannot be had.
             None => return false,
         };
+        self.shared.close_record_queue();
+        entries.extend(self.shared.records_left());
         if entries.is_empty() {
             return true;
         }
@@ -1384,6 +1485,9 @@ impl Drop for Recorder {
         // JoinHandle dropped un-joined) rather than hanging the stopping thread
         // forever. (Called only after the facade released its global lock.)
         self.shared.stopping.store(true, Ordering::SeqCst);
+        // Before the stop is sent, so the worker's last pass takes every record
+        // that was accepted.
+        self.shared.close_record_queue();
         let (tx, rx) = channel();
         let worker_acked =
             self.tx.send(Msg::Stop(tx)).is_ok() && rx.recv_timeout(Duration::from_secs(2)).is_ok();
@@ -1472,7 +1576,7 @@ impl Drop for Recorder {
 /// across a blocking wait or user code.
 #[derive(Clone)]
 pub struct RecorderHandle {
-    tx: Sender<Msg>,
+    tx: WorkerTx,
     upload_tx: Sender<UploadMsg>,
     shared: Arc<Shared>,
 }
@@ -1615,7 +1719,7 @@ impl RecorderHandle {
 }
 
 /// Bounded, drop-newest capture enqueue shared by `Recorder` and `RecorderHandle`.
-fn capture_into(shared: &Arc<Shared>, tx: &Sender<Msg>, entry: CaptureEntry) {
+fn capture_into(shared: &Arc<Shared>, tx: &WorkerTx, entry: CaptureEntry) {
     // Atomically reserve a slot; if that pushes us over the cap, release it and
     // drop (so the bound holds precisely even under concurrent producers).
     if shared.queued.fetch_add(1, Ordering::Relaxed) >= shared.max_queued {
@@ -1637,7 +1741,7 @@ fn capture_into(shared: &Arc<Shared>, tx: &Sender<Msg>, entry: CaptureEntry) {
 /// each `Msg::Report`.
 fn report_into(
     shared: &Arc<Shared>,
-    tx: &Sender<Msg>,
+    tx: &WorkerTx,
     meta: ReportMeta,
     window_end: i64,
     crash_json: Option<Vec<u8>>,
@@ -1774,6 +1878,10 @@ fn spawn_pipeline(
 
     // Capture worker: owns the part store; enqueues reports.
     let (tx, rx) = channel();
+    let tx = WorkerTx {
+        tx,
+        queue: shared.record_queue.clone(),
+    };
     let worker_shared = Arc::clone(shared);
     let worker_data_dir = data_dir.map(Path::to_path_buf);
     let worker_drain_dir = drain_dir.map(Path::to_path_buf);
@@ -1915,7 +2023,7 @@ const CRASH_FLUSH_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 /// would have served them is gone).
 fn install_crash_flush(
     shared: &Arc<Shared>,
-    tx: &Sender<Msg>,
+    tx: &WorkerTx,
     parts_root: PathBuf,
 ) -> Option<CrashFlush> {
     let tx = tx.clone();
@@ -1960,10 +2068,12 @@ fn install_crash_flush(
                 }
                 std::thread::yield_now();
             };
+            shared.queued.fetch_sub(entries.len(), Ordering::Relaxed);
+            let mut entries: Vec<CaptureEntry> = entries.into();
+            entries.extend(shared.records_left());
             if entries.is_empty() {
                 return true;
             }
-            shared.queued.fetch_sub(entries.len(), Ordering::Relaxed);
             let Ok(mut out) = crate::capture::store::Salvage::open(&parts_root) else {
                 return false;
             };
@@ -2420,24 +2530,81 @@ fn capture_record(entry: &CaptureEntry) -> Option<(&'static str, i64, Vec<u8>)> 
     Some((entry.wire_type(), entry.timestamp(), bytes))
 }
 
-/// Write the entries waiting in `Shared::tail` into the part store.
-fn write_tail(mut store: Option<&mut PartStore>, shared: &Shared) {
+/// Write the entries waiting in `Shared::tail` and in the record queue into the
+/// part store. With `patience`, see [`RecordQueue::drain`]. `false` when the
+/// record queue could not be consumed.
+fn write_tail(
+    mut store: Option<&mut PartStore>,
+    shared: &Shared,
+    patience: Option<Duration>,
+) -> bool {
     let entries = std::mem::take(&mut *shared.tail.lock());
     for entry in entries {
         shared.queued.fetch_sub(1, Ordering::Relaxed);
-        // A panic while serializing/appending must not kill the worker.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // Memory mode has no capture window: the entry is dropped.
-            let Some(store) = store.as_deref_mut() else {
-                return;
-            };
-            if let Some((channel, ts, bytes)) = capture_record(&entry) {
-                if store.append(channel, ts, &bytes).is_err() {
-                    shared.degraded.store(true, Ordering::Relaxed);
-                }
-            }
-        }));
+        write_entry(store.as_deref_mut(), shared, || Some(entry));
     }
+    let Some(queue) = &shared.record_queue else {
+        return true;
+    };
+    let owner = shared.record_owner.load(Ordering::SeqCst);
+    queue.drain(owner, patience, |record| {
+        write_entry(store.as_deref_mut(), shared, || {
+            shared.entry_of_record(queue, &record, true)
+        });
+    })
+}
+
+/// Append one entry. A panic while making, serializing or appending it must not
+/// kill the worker.
+fn write_entry(
+    store: Option<&mut PartStore>,
+    shared: &Shared,
+    entry: impl FnOnce() -> Option<CaptureEntry>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Memory mode has no capture window: the entry is dropped.
+        let Some(store) = store else {
+            return;
+        };
+        if let Some((channel, ts, bytes)) = entry().as_ref().and_then(capture_record) {
+            if store.append(channel, ts, &bytes).is_err() {
+                shared.degraded.store(true, Ordering::Relaxed);
+            }
+        }
+    }));
+}
+
+/// The worker's wait for its next message, when it also has records to take: it
+/// parks, and a send or a record unparks it. `take` is `false` while the queue
+/// cannot be consumed, so that it is not waited on in a spin.
+fn wait_with_queue(
+    rx: &Receiver<Msg>,
+    queue: &RecordQueue,
+    owner: u64,
+    take: bool,
+    timeout: Duration,
+) -> Result<Msg, RecvTimeoutError> {
+    let next = || match rx.try_recv() {
+        Ok(msg) => Some(Ok(msg)),
+        Err(TryRecvError::Disconnected) => Some(Err(RecvTimeoutError::Disconnected)),
+        Err(TryRecvError::Empty) => None,
+    };
+    let ready = || take && queue.ready(owner);
+    if let Some(received) = next() {
+        return received;
+    }
+    if ready() {
+        return Err(RecvTimeoutError::Timeout);
+    }
+    queue.prepare_sleep();
+    // Looked at again: what arrived before the announcement woke nobody.
+    let mut received = next();
+    if received.is_none() && !ready() {
+        std::thread::park_timeout(timeout);
+        received = next();
+    }
+    queue.awake();
+    received.unwrap_or(Err(RecvTimeoutError::Timeout))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2465,14 +2632,29 @@ fn worker_loop(
     let mut next_rotate = Instant::now() + rotate_interval;
     let mut next_heartbeat = Instant::now() + HEARTBEAT_EVERY;
     let mut next_writer_rescan = Instant::now();
+    if let Some(queue) = &shared.record_queue {
+        queue.set_waker();
+    }
+    let mut take_records = true;
     loop {
-        let timeout = next_rotate
+        let mut timeout = next_rotate
             .saturating_duration_since(Instant::now())
             .min(HEARTBEAT_EVERY);
-        let received = rx.recv_timeout(timeout);
+        let received = match &shared.record_queue {
+            None => rx.recv_timeout(timeout),
+            Some(queue) => {
+                if !take_records {
+                    timeout = timeout.min(RECORD_PATIENCE);
+                }
+                let owner = shared.record_owner.load(Ordering::SeqCst);
+                wait_with_queue(&rx, queue, owner, take_records, timeout)
+            }
+        };
         // Entries first, so everything handed over before this message (a
         // report, a flush, a stop) is written before it is handled.
-        write_tail(store.as_mut(), &shared);
+        let patience =
+            matches!(&received, Ok(msg) if !matches!(msg, Msg::Wake)).then_some(RECORD_PATIENCE);
+        take_records = write_tail(store.as_mut(), &shared, patience);
         match received {
             Ok(Msg::Wake) => {}
             Ok(Msg::Report {
@@ -3694,6 +3876,82 @@ mod tests {
         assert!(found, "the entry reached the newest part");
         assert!(recorder.shared.tail.lock().is_empty(), "taken, not copied");
 
+        drop(recorder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Windows exit path, with the worker stopped in the middle of taking
+    /// records (here: held up in the filter): what is still queued is written,
+    /// but for what has yet to pass the filter, which cannot run there.
+    #[test]
+    fn records_the_worker_never_took_are_written_for_the_next_launch() {
+        use crate::model::enums::BreadcrumbLevel;
+        use crate::record_queue::{Record, RecordData, RecordOutcome, RecordQueue};
+        let _serial = crate::fork::test_serial();
+        let dir = tmp_dir();
+        let queue = Arc::new(RecordQueue::new());
+        let (entered, release) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut config = RecorderConfig::new(&dir, "T");
+        config.rotate_interval = Duration::from_secs(3600);
+        config.record_queue = Some(Arc::clone(&queue));
+        let (in_hook, go) = (Arc::clone(&entered), Arc::clone(&release));
+        config.before_breadcrumb = Some(Box::new(move |c| {
+            in_hook.store(true, Ordering::SeqCst);
+            while !go.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Some(c)
+        }));
+        let recorder = Recorder::launch(config, Arc::new(MockTransport::default())).unwrap();
+        let crumb = |message: &str, filter: bool| {
+            let mut record = Record::now(RecordData::Breadcrumb {
+                level: BreadcrumbLevel::Info,
+                message: Some(message.as_bytes()),
+                category: None,
+                crumb_type: None,
+                data: None,
+            });
+            record.filter = filter;
+            assert_eq!(queue.record(&record), RecordOutcome::Queued);
+        };
+        crumb("holds-the-worker", true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !entered.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        crumb("queued-marker", false);
+        crumb("unfiltered-marker", true);
+
+        assert!(recorder.write_tail_after_threads_terminated());
+        assert_eq!(
+            queue.record(&Record::now(RecordData::Log {
+                level: crate::model::enums::LogLevel::Info,
+                source: crate::model::enums::LogSource::Custom,
+                tag: None,
+                message: b"after the end",
+            })),
+            RecordOutcome::Closed
+        );
+
+        let session = recorder.session.as_ref().unwrap();
+        let mut written = String::new();
+        for part in std::fs::read_dir(layout::parts_dir(&session.generation_dir()))
+            .unwrap()
+            .flatten()
+        {
+            let file = part
+                .path()
+                .join(format!("breadcrumbs{}", layout::PART_SUFFIX));
+            written += &String::from_utf8_lossy(&std::fs::read(file).unwrap_or_default());
+        }
+        assert!(written.contains("queued-marker"), "{written}");
+        assert!(!written.contains("unfiltered-marker"), "{written}");
+
+        release.store(true, Ordering::SeqCst);
         drop(recorder);
         let _ = std::fs::remove_dir_all(&dir);
     }

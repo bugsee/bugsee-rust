@@ -1,0 +1,857 @@
+//
+//  record_queue.rs
+//  bugsee-core
+//
+//  Copyright © 2027 Bugsee. All rights reserved.
+//
+
+//! Recording without allocating, parsing or locking: a preallocated queue of
+//! raw bytes in front of the capture worker.
+//!
+//! [`RecordQueue::record`] copies the caller's bytes into the queue and returns.
+//! The capture worker takes them out, decodes them (UTF-8 repaired, JSON
+//! parsed, limits applied) and writes them as it writes every other entry. The
+//! queue is for hosts that record through a foreign interface; the Rust
+//! functions of the facade do not use it.
+//!
+//! # Layout
+//!
+//! The queue is `slots` blocks of [`SLOT_BYTES`] and one state word per block. A
+//! record takes the next contiguous blocks (circularly), claimed with one
+//! compare-and-swap on `tail`, and begins with a [`HEAD_BYTES`] head. Positions
+//! count blocks from the start of the process and only grow. A producer
+//! publishes by storing `position + 1` in the state word of its first block, so
+//! a word left by an earlier lap never looks like a record, and the consumer can
+//! step over a record that is claimed and not yet published and still find the
+//! ones behind it.
+//!
+//! # Full, closed
+//!
+//! A record that does not fit is dropped and counted; nobody ever waits. The top
+//! bit of `tail` closes the queue: it is the word the claim swaps, so no claim
+//! can succeed after [`close`](RecordQueue::close), and a consumer that drains up
+//! to the final `tail` has seen every record that was accepted.
+
+use std::cell::UnsafeCell;
+use std::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::thread::Thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value};
+
+use crate::model::entry::{
+    Breadcrumb, CaptureEntry, EventEntry, LogEntry, NetworkCustom, NetworkEntry, TraceEntry,
+};
+use crate::model::enums::{BreadcrumbLevel, LogLevel, LogSource, NetworkStage};
+use crate::model::perf::Transaction;
+use crate::util::epoch_ms;
+
+/// Bytes in one block of the queue.
+const SLOT_BYTES: usize = 128;
+/// Blocks in a queue of the default size (1 MiB).
+const DEFAULT_SLOTS: usize = 8192;
+/// Bytes of head before a record's fields.
+const HEAD_BYTES: usize = 32;
+/// The largest record, fields together, in bytes. A longer one is not recorded.
+pub const MAX_RECORD_BYTES: usize = 256 * 1024;
+/// The largest network body kept. A longer one is not copied at all; the entry
+/// says why it has none.
+pub const MAX_BODY_BYTES: usize = 20 * 1024;
+/// A record stamped further ahead of this host's clock than this is stamped on
+/// arrival instead: the capture window is evicted by its newest timestamp.
+const MAX_CLOCK_LEAD_MS: i64 = 5 * 60 * 1000;
+
+/// In `tail`: no further claim succeeds.
+const CLOSED: u64 = 1 << 63;
+/// In a state word: consumed out of order, and `head` has not passed it yet.
+const TAKEN: u64 = 1 << 63;
+/// The length of a field that is absent.
+const ABSENT: u32 = u32::MAX;
+/// The number of fields in a record's head.
+const FIELDS: usize = 4;
+
+const KIND_LOG: u8 = 1;
+const KIND_EVENT: u8 = 2;
+const KIND_TRACE: u8 = 3;
+const KIND_BREADCRUMB: u8 = 4;
+const KIND_NETWORK: u8 = 5;
+const KIND_TRANSACTION: u8 = 6;
+
+const FLAG_FILTER: u8 = 1;
+const FLAG_BODY_TOO_LARGE: u8 = 2;
+const FLAG_JSON: u8 = 4;
+
+/// What to record. Every slice is borrowed and copied once; nothing is read as
+/// text or JSON before the capture worker has it.
+#[derive(Debug, Clone, Copy)]
+pub enum RecordData<'a> {
+    /// A log line.
+    Log {
+        level: LogLevel,
+        source: LogSource,
+        tag: Option<&'a [u8]>,
+        message: &'a [u8],
+    },
+    /// A developer event; `params` is a JSON object.
+    Event {
+        name: &'a [u8],
+        params: Option<&'a [u8]>,
+    },
+    /// The current value of a named quantity: text, or one JSON value.
+    Trace {
+        name: &'a [u8],
+        value: &'a [u8],
+        json: bool,
+    },
+    /// A breadcrumb; `data` is a JSON object.
+    Breadcrumb {
+        level: BreadcrumbLevel,
+        message: Option<&'a [u8]>,
+        category: Option<&'a [u8]>,
+        crumb_type: Option<&'a [u8]>,
+        data: Option<&'a [u8]>,
+    },
+    /// One stage of a network exchange: a JSON object, and the body bytes.
+    Network {
+        event: &'a [u8],
+        body: Option<&'a [u8]>,
+    },
+    /// A finished performance transaction with its spans, as the JSON of
+    /// [`Transaction`].
+    Transaction { json: &'a [u8] },
+}
+
+/// One call to [`RecordQueue::record`].
+#[derive(Debug, Clone, Copy)]
+pub struct Record<'a> {
+    pub data: RecordData<'a>,
+    /// When it happened, epoch milliseconds; `0` (or less): now.
+    pub timestamp_ms: i64,
+    /// The host has not filtered this record: run the filters on it, on the
+    /// capture worker.
+    pub filter: bool,
+}
+
+impl<'a> Record<'a> {
+    /// `data`, happening now and already filtered.
+    pub fn now(data: RecordData<'a>) -> Self {
+        Record {
+            data,
+            timestamp_ms: 0,
+            filter: false,
+        }
+    }
+}
+
+/// What became of a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecordOutcome {
+    /// Copied into the queue.
+    Queued,
+    /// The queue is full: dropped and counted.
+    Full,
+    /// Longer than [`MAX_RECORD_BYTES`]: dropped and counted.
+    TooLarge,
+    /// Capture is paused: not recorded.
+    Paused,
+    /// No recorder is taking records: not recorded.
+    Closed,
+}
+
+/// Records lost, since the queue was made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RecordStats {
+    /// Dropped because the queue was full.
+    pub dropped_full: u64,
+    /// Dropped because they were too large.
+    pub dropped_too_large: u64,
+    /// Parts the worker could not read as what they claimed to be (parameters
+    /// that are not a JSON object, a network event without an `id`, ...): the
+    /// part, or the whole record, was dropped or kept as text.
+    pub malformed: u64,
+}
+
+/// A word on a cache line of its own.
+#[derive(Default)]
+#[repr(align(128))]
+struct Line<T>(T);
+
+/// The queue. Allocate it once and hand it to
+/// [`RecorderConfig::record_queue`](crate::RecorderConfig::record_queue); the
+/// same queue serves one recorder after another.
+pub struct RecordQueue {
+    tail: Line<AtomicU64>,
+    head: Line<AtomicU64>,
+    /// The consumer is parked, or about to be.
+    sleeping: Line<AtomicBool>,
+    /// The consumer thread to unpark. Each one set is leaked: a producer may be
+    /// using it at any later time.
+    waker: AtomicPtr<Thread>,
+    /// Which attachment may consume.
+    owner: AtomicU64,
+    /// Records claimed before this position belong to an earlier recorder.
+    start: AtomicU64,
+    /// Held by whoever is consuming.
+    consuming: AtomicBool,
+    states: Box<[AtomicU64]>,
+    data: Box<[UnsafeCell<u8>]>,
+    dropped_full: AtomicU64,
+    dropped_too_large: AtomicU64,
+    malformed: AtomicU64,
+}
+
+// SAFETY: `data` is the only part that is not already thread-safe. A block is
+// written only by the producer whose claim covers it, between the claim and the
+// publication, and read only by a consumer after it has seen the publication
+// (Release/Acquire on the state word). It is claimed again only after `head` has
+// passed it (Release/Acquire on `head`).
+unsafe impl Send for RecordQueue {}
+unsafe impl Sync for RecordQueue {}
+
+impl Default for RecordQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Releases the consumer flag, on a panic too.
+struct Consuming<'a>(&'a AtomicBool);
+
+impl Drop for Consuming<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// A record copied out of the queue.
+pub(crate) struct Taken<'a> {
+    kind: u8,
+    level: u8,
+    flags: u8,
+    source: u8,
+    timestamp_ms: i64,
+    fields: [Option<&'a [u8]>; FIELDS],
+}
+
+impl RecordQueue {
+    /// A queue of the default size, about 1.1 MiB in all.
+    pub fn new() -> Self {
+        Self::with_slots(DEFAULT_SLOTS)
+    }
+
+    /// A queue of `slots` blocks of 128 bytes (at least 4).
+    #[doc(hidden)]
+    pub fn with_slots(slots: usize) -> Self {
+        let slots = slots.max(4);
+        RecordQueue {
+            tail: Line(AtomicU64::new(CLOSED)),
+            head: Line::default(),
+            sleeping: Line::default(),
+            waker: AtomicPtr::new(std::ptr::null_mut()),
+            owner: AtomicU64::new(0),
+            start: AtomicU64::new(0),
+            consuming: AtomicBool::new(false),
+            states: (0..slots).map(|_| AtomicU64::new(0)).collect(),
+            data: (0..slots * SLOT_BYTES)
+                .map(|_| UnsafeCell::new(0))
+                .collect(),
+            dropped_full: AtomicU64::new(0),
+            dropped_too_large: AtomicU64::new(0),
+            malformed: AtomicU64::new(0),
+        }
+    }
+
+    /// Records lost so far.
+    pub fn stats(&self) -> RecordStats {
+        RecordStats {
+            dropped_full: self.dropped_full.load(Ordering::Relaxed),
+            dropped_too_large: self.dropped_too_large.load(Ordering::Relaxed),
+            malformed: self.malformed.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Whether a record made now would be taken: a recorder is attached.
+    pub fn is_open(&self) -> bool {
+        self.tail.0.load(Ordering::Relaxed) & CLOSED == 0
+    }
+
+    /// Copy `record` into the queue. Allocates nothing, takes no lock, reads
+    /// nothing of the bytes it copies, and never waits for another thread. Not
+    /// for a signal handler.
+    ///
+    /// In a fork child, call it only once the recorder has been revived there
+    /// (the facade sees to that).
+    pub fn record(&self, record: &Record<'_>) -> RecordOutcome {
+        if !self.is_open() {
+            return RecordOutcome::Closed;
+        }
+        let mut flags = if record.filter { FLAG_FILTER } else { 0 };
+        let (mut level, mut source) = (0, 0);
+        let (kind, fields): (u8, [Option<&[u8]>; FIELDS]) = match record.data {
+            RecordData::Log {
+                level: l,
+                source: s,
+                tag,
+                message,
+            } => {
+                (level, source) = (l as u8, s as u8);
+                (KIND_LOG, [Some(message), tag, None, None])
+            }
+            RecordData::Event { name, params } => (KIND_EVENT, [Some(name), params, None, None]),
+            RecordData::Trace { name, value, json } => {
+                if json {
+                    flags |= FLAG_JSON;
+                }
+                (KIND_TRACE, [Some(name), Some(value), None, None])
+            }
+            RecordData::Breadcrumb {
+                level: l,
+                message,
+                category,
+                crumb_type,
+                data,
+            } => {
+                level = l as u8;
+                (KIND_BREADCRUMB, [message, category, crumb_type, data])
+            }
+            RecordData::Network { event, mut body } => {
+                if body.is_some_and(|b| b.len() > MAX_BODY_BYTES) {
+                    flags |= FLAG_BODY_TOO_LARGE;
+                    body = None;
+                }
+                (KIND_NETWORK, [Some(event), body, None, None])
+            }
+            RecordData::Transaction { json } => (KIND_TRANSACTION, [Some(json), None, None, None]),
+        };
+        let payload = fields
+            .iter()
+            .flatten()
+            .fold(0usize, |n, f| n.saturating_add(f.len()));
+        let blocks = blocks_for(payload.min(MAX_RECORD_BYTES));
+        // A small queue takes no record that would leave it nearly full.
+        if payload > MAX_RECORD_BYTES || blocks > self.states.len().div_ceil(2) {
+            self.dropped_too_large.fetch_add(1, Ordering::Relaxed);
+            return RecordOutcome::TooLarge;
+        }
+        let timestamp_ms = if record.timestamp_ms > 0 {
+            record.timestamp_ms
+        } else {
+            epoch_ms()
+        };
+
+        let mut head_bytes = [0u8; HEAD_BYTES];
+        head_bytes[0..4].copy_from_slice(&(payload as u32).to_le_bytes());
+        head_bytes[4..8].copy_from_slice(&[kind, level, flags, source]);
+        head_bytes[8..16].copy_from_slice(&timestamp_ms.to_le_bytes());
+        for (i, field) in fields.iter().enumerate() {
+            let len = field.map_or(ABSENT, |f| f.len() as u32);
+            head_bytes[16 + 4 * i..20 + 4 * i].copy_from_slice(&len.to_le_bytes());
+        }
+
+        let position = match self.claim(blocks as u64) {
+            Ok(position) => position,
+            Err(outcome) => return outcome,
+        };
+        let slot = self.slot(position);
+        let mut at = slot * SLOT_BYTES;
+        at = self.write(at, &head_bytes);
+        for field in fields.iter().flatten() {
+            at = self.write(at, field);
+        }
+        self.states[slot].store(position + 1, Ordering::Release);
+        self.wake();
+        RecordOutcome::Queued
+    }
+
+    fn claim(&self, blocks: u64) -> Result<u64, RecordOutcome> {
+        loop {
+            // `head` first: it never passes the `tail` read after it.
+            let head = self.head.0.load(Ordering::Acquire);
+            let tail = self.tail.0.load(Ordering::Acquire);
+            if tail & CLOSED != 0 {
+                return Err(RecordOutcome::Closed);
+            }
+            if tail - head + blocks > self.states.len() as u64 {
+                self.dropped_full.fetch_add(1, Ordering::Relaxed);
+                return Err(RecordOutcome::Full);
+            }
+            if self
+                .tail
+                .0
+                .compare_exchange_weak(tail, tail + blocks, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Ok(tail);
+            }
+        }
+    }
+
+    fn slot(&self, position: u64) -> usize {
+        (position % self.states.len() as u64) as usize
+    }
+
+    /// Copy `bytes` to byte offset `at`, wrapping; returns the offset after it.
+    fn write(&self, at: usize, bytes: &[u8]) -> usize {
+        let len = self.data.len();
+        let at = at % len;
+        let first = bytes.len().min(len - at);
+        let base = UnsafeCell::raw_get(self.data.as_ptr());
+        // SAFETY: both ranges are inside `data` (`bytes` is no longer than a
+        // claim, which is no longer than the queue), and this producer's claim
+        // covers them, so nobody else touches them now.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(at), first);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr().add(first), base, bytes.len() - first);
+        }
+        at + bytes.len()
+    }
+
+    /// Append `len` bytes from byte offset `at` to `out`, wrapping.
+    fn read(&self, at: usize, len: usize, out: &mut Vec<u8>) {
+        let size = self.data.len();
+        let at = at % size;
+        let first = len.min(size - at);
+        let base = UnsafeCell::raw_get(self.data.as_ptr());
+        // SAFETY: inside `data` (callers bound `len` by the queue's size), and
+        // published, so no producer writes it until `head` has passed it.
+        unsafe {
+            out.extend_from_slice(std::slice::from_raw_parts(base.add(at), first));
+            out.extend_from_slice(std::slice::from_raw_parts(base, len - first));
+        }
+    }
+
+    /// Unpark the consumer if it sleeps. Call after publishing what it is to see.
+    pub(crate) fn wake(&self) {
+        fence(Ordering::SeqCst);
+        if self.sleeping.0.load(Ordering::Relaxed) && self.sleeping.0.swap(false, Ordering::SeqCst)
+        {
+            let waker = self.waker.load(Ordering::Acquire);
+            // SAFETY: a waker, once set, is never freed.
+            if let Some(thread) = unsafe { waker.as_ref() } {
+                thread.unpark();
+            }
+        }
+    }
+
+    /// Make the calling thread the one [`wake`](Self::wake) unparks.
+    pub(crate) fn set_waker(&self) {
+        let thread = Box::into_raw(Box::new(std::thread::current()));
+        self.waker.store(thread, Ordering::Release);
+    }
+
+    /// Announce that the consumer is about to park. It must look for work once
+    /// more before it does.
+    pub(crate) fn prepare_sleep(&self) {
+        self.sleeping.0.store(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+    }
+
+    pub(crate) fn awake(&self) {
+        self.sleeping.0.store(false, Ordering::SeqCst);
+    }
+
+    /// Open the queue for a new consumer; the number it consumes with. What an
+    /// earlier one left behind is discarded as it is reached.
+    pub(crate) fn attach(&self) -> u64 {
+        let owner = self.owner.fetch_add(1, Ordering::SeqCst) + 1;
+        let tail = self.tail.0.load(Ordering::SeqCst) & !CLOSED;
+        self.start.store(tail, Ordering::SeqCst);
+        self.tail.0.fetch_and(!CLOSED, Ordering::SeqCst);
+        owner
+    }
+
+    /// Accept nothing more, if `owner` is still the consumer.
+    pub(crate) fn close(&self, owner: u64) {
+        if self.owner.load(Ordering::SeqCst) == owner {
+            self.tail.0.fetch_or(CLOSED, Ordering::SeqCst);
+        }
+    }
+
+    /// In a fork child, with no producer or consumer left: forget the parent's
+    /// records and close until a new consumer attaches. For the recorder and
+    /// the facade.
+    ///
+    /// # Safety
+    ///
+    /// No other thread may be using the queue, as in a fork child before
+    /// anything has recorded there: a producer's blocks are handed out again.
+    #[doc(hidden)]
+    pub unsafe fn reset_after_fork(&self) {
+        // `fork` does not copy the parent's memory at one instant: the child can
+        // find blocks published at positions past the `tail` it finds, which
+        // its own records would then reach and take for theirs. So it starts a
+        // lap past everything it can see.
+        let seen = self
+            .states
+            .iter()
+            .map(|s| s.load(Ordering::SeqCst) & !TAKEN)
+            .fold(self.tail.0.load(Ordering::SeqCst) & !CLOSED, u64::max);
+        let tail = seen + self.states.len() as u64;
+        self.tail.0.store(tail | CLOSED, Ordering::SeqCst);
+        self.head.0.store(tail, Ordering::SeqCst);
+        self.owner.fetch_add(1, Ordering::SeqCst);
+        self.consuming.store(false, Ordering::SeqCst);
+        self.sleeping.0.store(false, Ordering::SeqCst);
+        // The parent's consumer thread: unparking it here would reach into
+        // state the fork did not carry over.
+        self.waker.store(std::ptr::null_mut(), Ordering::SeqCst);
+    }
+
+    /// Whether the oldest record can be taken by `owner`.
+    pub(crate) fn ready(&self, owner: u64) -> bool {
+        if self.owner.load(Ordering::SeqCst) != owner {
+            return false;
+        }
+        let head = self.head.0.load(Ordering::SeqCst);
+        let state = self.states[self.slot(head)].load(Ordering::SeqCst);
+        state & !TAKEN == head + 1
+    }
+
+    /// The position after the last claim.
+    fn claimed(&self) -> u64 {
+        self.tail.0.load(Ordering::SeqCst) & !CLOSED
+    }
+
+    /// Copy out the record at `position` into `scratch`; the blocks it takes.
+    fn load(&self, position: u64, scratch: &mut Vec<u8>) -> u64 {
+        scratch.clear();
+        let at = self.slot(position) * SLOT_BYTES;
+        self.read(at, HEAD_BYTES, scratch);
+        let payload = u32_at(scratch, 0) as usize;
+        let payload = payload
+            .min(MAX_RECORD_BYTES)
+            .min(self.data.len() - HEAD_BYTES);
+        self.read(at + HEAD_BYTES, payload, scratch);
+        blocks_for(payload) as u64
+    }
+
+    /// The blocks of the record at `position`, from its head alone.
+    fn blocks_at(&self, position: u64) -> u64 {
+        let mut head = Vec::with_capacity(4);
+        self.read(self.slot(position) * SLOT_BYTES, 4, &mut head);
+        blocks_for((u32_at(&head, 0) as usize).min(MAX_RECORD_BYTES)) as u64
+    }
+
+    /// Give every record claimed so far to `f`, in claim order, as far as they
+    /// are published. With `patience`, wait that long in all for a record that
+    /// is claimed and not yet published, then take the published ones behind it
+    /// too. `false` when somebody else is consuming or `owner` no longer may.
+    pub(crate) fn drain(
+        &self,
+        owner: u64,
+        patience: Option<Duration>,
+        mut f: impl FnMut(Taken<'_>),
+    ) -> bool {
+        if self.consuming.swap(true, Ordering::Acquire) {
+            return false;
+        }
+        let _consuming = Consuming(&self.consuming);
+        if self.owner.load(Ordering::SeqCst) != owner {
+            return false;
+        }
+        let start = self.start.load(Ordering::SeqCst);
+        let end = self.claimed();
+        let deadline = patience.map(|p| Instant::now() + p);
+        let mut scratch = Vec::new();
+        let mut position = self.head.0.load(Ordering::SeqCst);
+        // In order, releasing each block as soon as its record is copied out.
+        while position < end && self.owner.load(Ordering::Relaxed) == owner {
+            let state = self.states[self.slot(position)].load(Ordering::Acquire);
+            if state == position + 1 {
+                let blocks = self.load(position, &mut scratch);
+                self.head.0.store(position + blocks, Ordering::Release);
+                if position >= start {
+                    f(parse(&scratch));
+                }
+                position += blocks;
+            } else if state == (position + 1) | TAKEN {
+                position += self.blocks_at(position);
+                self.head.0.store(position, Ordering::Release);
+            } else if deadline.is_some_and(|d| Instant::now() < d) {
+                std::thread::yield_now();
+            } else {
+                break;
+            }
+        }
+        // Behind a producer that is still copying: taken where they are.
+        if patience.is_some() {
+            while position < end {
+                let slot = self.slot(position);
+                let state = self.states[slot].load(Ordering::Acquire);
+                if state == position + 1 {
+                    let blocks = self.load(position, &mut scratch);
+                    self.states[slot].store((position + 1) | TAKEN, Ordering::Release);
+                    if position >= start {
+                        f(parse(&scratch));
+                    }
+                    position += blocks;
+                } else if state == (position + 1) | TAKEN {
+                    position += self.blocks_at(position);
+                } else {
+                    position += 1;
+                }
+            }
+        }
+        true
+    }
+
+    /// Give every published record to `f` and consume none. For a consumer that
+    /// can no longer run (it faulted or its thread is gone) and so cannot
+    /// release what is being read. Should it run on after all (a host handler
+    /// that survives the fault), a record released during the copy is left out.
+    pub(crate) fn peek(&self, owner: u64, mut f: impl FnMut(Taken<'_>)) {
+        if self.owner.load(Ordering::SeqCst) != owner {
+            return;
+        }
+        let start = self.start.load(Ordering::SeqCst);
+        let end = self.claimed();
+        let mut scratch = Vec::new();
+        let mut position = self.head.0.load(Ordering::SeqCst).max(start);
+        while position < end {
+            if self.states[self.slot(position)].load(Ordering::Acquire) == position + 1 {
+                let blocks = self.load(position, &mut scratch);
+                fence(Ordering::Acquire);
+                if self.head.0.load(Ordering::Acquire) <= position {
+                    f(parse(&scratch));
+                }
+                position += blocks;
+            } else {
+                position += 1;
+            }
+        }
+    }
+
+    fn malformed(&self) {
+        self.malformed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The capture entry a record stands for, and whether it asks for the
+    /// filters. `None` when it is not one.
+    pub(crate) fn decode(&self, record: &Taken<'_>) -> Option<(CaptureEntry, bool)> {
+        let now = epoch_ms();
+        let timestamp = if record.timestamp_ms > now.saturating_add(MAX_CLOCK_LEAD_MS) {
+            now
+        } else {
+            record.timestamp_ms
+        };
+        let [a, b, c, d] = record.fields;
+        let entry = match record.kind {
+            KIND_LOG => CaptureEntry::Log(LogEntry {
+                timestamp,
+                level: log_level(record.level),
+                source: log_source(record.source),
+                tag: b.map(text),
+                message: a.map(text),
+                custom: Map::new(),
+            }),
+            KIND_EVENT => CaptureEntry::UserEvent(EventEntry {
+                timestamp,
+                name: a.map(text),
+                params: self.object(b).unwrap_or_default(),
+                custom: Map::new(),
+            }),
+            KIND_TRACE => {
+                let bytes = b.unwrap_or_default();
+                let value = if record.flags & FLAG_JSON != 0 {
+                    serde_json::from_slice(bytes).unwrap_or_else(|_| {
+                        self.malformed();
+                        Value::from(text(bytes))
+                    })
+                } else {
+                    Value::from(text(bytes))
+                };
+                CaptureEntry::UserTrace(TraceEntry {
+                    timestamp,
+                    display_id: None,
+                    name: a.map(text),
+                    value,
+                    custom: Map::new(),
+                })
+            }
+            KIND_BREADCRUMB => CaptureEntry::Breadcrumb(Breadcrumb {
+                timestamp,
+                crumb_type: c.map(text),
+                category: b.map(text),
+                level: breadcrumb_level(record.level),
+                message: a.map(text),
+                data: self.object(d),
+            }),
+            KIND_NETWORK => {
+                let too_large = record.flags & FLAG_BODY_TOO_LARGE != 0;
+                let entry = network(a.unwrap_or_default(), b, too_large, timestamp);
+                match entry {
+                    Some(entry) => CaptureEntry::Network(Box::new(entry)),
+                    None => {
+                        self.malformed();
+                        return None;
+                    }
+                }
+            }
+            KIND_TRANSACTION => {
+                match serde_json::from_slice::<Transaction>(a.unwrap_or_default()) {
+                    Ok(transaction) => CaptureEntry::Performance(Box::new(transaction)),
+                    Err(_) => {
+                        self.malformed();
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        };
+        Some((entry, record.flags & FLAG_FILTER != 0))
+    }
+
+    /// `bytes` as a JSON object; `None` (counted) when it is something else.
+    fn object(&self, bytes: Option<&[u8]>) -> Option<Map<String, Value>> {
+        let bytes = bytes.filter(|b| !b.is_empty())?;
+        match serde_json::from_slice(bytes) {
+            Ok(Value::Object(map)) => Some(map),
+            _ => {
+                self.malformed();
+                None
+            }
+        }
+    }
+}
+
+fn blocks_for(payload: usize) -> usize {
+    (HEAD_BYTES + payload).div_ceil(SLOT_BYTES)
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    let mut word = [0; 4];
+    word.copy_from_slice(&bytes[at..at + 4]);
+    u32::from_le_bytes(word)
+}
+
+/// The record in `bytes`, its head first.
+fn parse(bytes: &[u8]) -> Taken<'_> {
+    let mut rest = &bytes[HEAD_BYTES..];
+    let mut fields: [Option<&[u8]>; FIELDS] = [None; FIELDS];
+    for (i, field) in fields.iter_mut().enumerate() {
+        let len = u32_at(bytes, 16 + 4 * i);
+        if len != ABSENT {
+            let (this, after) = rest.split_at((len as usize).min(rest.len()));
+            *field = Some(this);
+            rest = after;
+        }
+    }
+    let mut timestamp = [0; 8];
+    timestamp.copy_from_slice(&bytes[8..16]);
+    Taken {
+        kind: bytes[4],
+        level: bytes[5],
+        flags: bytes[6],
+        source: bytes[7],
+        timestamp_ms: i64::from_le_bytes(timestamp),
+        fields,
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn log_level(level: u8) -> LogLevel {
+    match level {
+        1 => LogLevel::Error,
+        2 => LogLevel::Warning,
+        4 => LogLevel::Debug,
+        5 => LogLevel::Verbose,
+        _ => LogLevel::Info,
+    }
+}
+
+fn log_source(source: u8) -> LogSource {
+    match source {
+        1 => LogSource::StdOut,
+        2 => LogSource::StdErr,
+        3 => LogSource::PlatformLog,
+        4 => LogSource::Bugsee,
+        5 => LogSource::WebView,
+        98 => LogSource::Custom,
+        99 => LogSource::Internal,
+        _ => LogSource::Unknown,
+    }
+}
+
+fn breadcrumb_level(level: u8) -> BreadcrumbLevel {
+    match level {
+        0 => BreadcrumbLevel::Debug,
+        2 => BreadcrumbLevel::Warning,
+        3 => BreadcrumbLevel::Error,
+        4 => BreadcrumbLevel::Fatal,
+        _ => BreadcrumbLevel::Info,
+    }
+}
+
+/// The network entry of one stage. `None` without an object with an `id` and a
+/// known `stage`.
+fn network(
+    event: &[u8],
+    body: Option<&[u8]>,
+    body_too_large: bool,
+    timestamp: i64,
+) -> Option<NetworkEntry> {
+    let Ok(Value::Object(mut event)) = serde_json::from_slice(event) else {
+        return None;
+    };
+    let mut take = |key: &str| event.remove(key).filter(|v| !v.is_null());
+    let string = |v: Value| match v {
+        Value::String(s) => s,
+        other => other.to_string(),
+    };
+    let id = string(take("id")?);
+    let stage: NetworkStage = serde_json::from_value(take("stage")?).ok()?;
+    let (body, reason) = match body {
+        _ if body_too_large => (None, Some("size_too_large".to_string())),
+        Some(bytes) if !bytes.is_empty() => match std::str::from_utf8(bytes) {
+            Ok(body) => (Some(body.to_string()), None),
+            Err(_) => (None, Some("cant_read_data".to_string())),
+        },
+        _ => (
+            None,
+            Some(take("body_absent_reason").map_or_else(|| "no_data".to_string(), string)),
+        ),
+    };
+    let size = take("size").and_then(|v| v.as_i64()).unwrap_or(0);
+    let status = take("status")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+    // The entry has no place for the new address itself.
+    let redirected = take("redirect_url").is_some();
+    let custom = NetworkCustom {
+        headers: take("headers"),
+        body,
+        error: take("error").map(string),
+        no_body_reason: reason,
+        timings: take("timings"),
+    };
+    Some(NetworkEntry {
+        timestamp: take("timestamp")
+            .and_then(|v| v.as_i64())
+            .filter(|&t| t > 0 && t <= epoch_ms().saturating_add(MAX_CLOCK_LEAD_MS))
+            .unwrap_or(timestamp),
+        id,
+        mechanism: take("mechanism").map_or_else(|| "custom".to_string(), string),
+        // On a redirect stage, the address that answered with the redirect.
+        url: take("url").map(string).unwrap_or_default(),
+        method: take("method").map(string).unwrap_or_default(),
+        stage,
+        size,
+        redirect: stage == NetworkStage::Redirect || redirected,
+        status,
+        status_text: take("status_text").map(string),
+        custom_error: None,
+        event: take("websocket_event").map(string),
+        custom,
+        is_override: false,
+    })
+}
+
+#[cfg(test)]
+#[path = "record_queue_tests.rs"]
+mod tests;

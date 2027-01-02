@@ -73,6 +73,7 @@ pub struct LaunchOptions {
     pub(crate) system_telemetry: bool,
     pub(crate) before_send: Option<BeforeSend>,
     pub(crate) before_breadcrumb: Option<BeforeBreadcrumb>,
+    pub(crate) record_queue: bool,
     pub(crate) sample_rate: f64,
     pub(crate) scrub: bugsee_core::scrub::ScrubConfig,
     pub(crate) rate_limit: bugsee_core::ratelimit::RateLimitConfig,
@@ -111,6 +112,7 @@ impl LaunchOptions {
             system_telemetry: true,
             before_send: None,
             before_breadcrumb: None,
+            record_queue: false,
             sample_rate: 1.0,
             scrub: Default::default(),
             rate_limit: Default::default(),
@@ -414,6 +416,15 @@ impl LaunchOptions {
     /// Maximum total entry count retained across the capture window.
     pub fn max_events(mut self, events: u64) -> Self {
         self.max_events = events;
+        self
+    }
+
+    /// Allocate the queue [`Bugsee::record`](crate::Bugsee::record) copies into
+    /// (about 1.1 MiB, kept for the life of the process). For the foreign
+    /// interface; off by default.
+    #[doc(hidden)]
+    pub fn record_queue(mut self, on: bool) -> Self {
+        self.record_queue = on;
         self
     }
 

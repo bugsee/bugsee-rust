@@ -298,7 +298,6 @@ enum Entry {
     Weak(Weak<dyn ForkLockable>),
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 enum Held {
     Static(&'static dyn ForkLockable),
     Strong(Arc<dyn ForkLockable>),
@@ -374,6 +373,58 @@ pub fn lock_backtrace() -> BacktraceGuard {
     BACKTRACE.lock()
 }
 
+/// Take every registered lock, in rank order, and keep the set for
+/// [`unlock_all`].
+fn lock_all() {
+    REGISTRY.lock.lock();
+    // SAFETY: registry lock held until `unlock_all`.
+    let (entries, held) = unsafe { (&mut *REGISTRY.entries.get(), &mut *REGISTRY.held.get()) };
+    held.clear();
+    for (_, entry) in entries.iter() {
+        match entry {
+            Entry::Static(s) => {
+                s.fork_lock();
+                held.push(Held::Static(*s));
+            }
+            Entry::Weak(w) => {
+                if let Some(strong) = w.upgrade() {
+                    strong.fork_lock();
+                    held.push(Held::Strong(strong));
+                }
+            }
+        }
+    }
+}
+
+/// Release what [`lock_all`] took, on the same thread.
+fn unlock_all() {
+    // SAFETY: registry lock still held from `lock_all`.
+    let held = unsafe { &mut *REGISTRY.held.get() };
+    // Reverse order of acquisition.
+    while let Some(h) = held.pop() {
+        match h {
+            Held::Static(s) => s.fork_unlock(),
+            Held::Strong(a) => a.fork_unlock(),
+        }
+    }
+    REGISTRY.lock.unlock();
+}
+
+/// Run `f` while this thread holds every SDK lock that takes part in the fork
+/// protocol, for a test that something needs none of them.
+#[doc(hidden)]
+pub fn with_all_locks_held<R>(f: impl FnOnce() -> R) -> R {
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            unlock_all();
+        }
+    }
+    lock_all();
+    let _release = Release;
+    f()
+}
+
 /// Install the `pthread_atfork` hooks. Idempotent; a no-op off unix.
 pub fn install_fork_hook() {
     #[cfg(unix)]
@@ -386,47 +437,17 @@ pub fn install_fork_hook() {
             // lock is registered while its holder is mid-walk.
             BACKTRACE.ensure_registered();
             extern "C" fn prepare() {
-                REGISTRY.lock.lock();
-                // SAFETY: registry lock held until `parent`/`child`.
-                let (entries, held) =
-                    unsafe { (&mut *REGISTRY.entries.get(), &mut *REGISTRY.held.get()) };
-                held.clear();
-                for (_, entry) in entries.iter() {
-                    match entry {
-                        Entry::Static(s) => {
-                            s.fork_lock();
-                            held.push(Held::Static(*s));
-                        }
-                        Entry::Weak(w) => {
-                            if let Some(strong) = w.upgrade() {
-                                strong.fork_lock();
-                                held.push(Held::Strong(strong));
-                            }
-                        }
-                    }
-                }
-            }
-            fn release() {
-                // SAFETY: registry lock still held from `prepare`.
-                let held = unsafe { &mut *REGISTRY.held.get() };
-                // Reverse order of acquisition.
-                while let Some(h) = held.pop() {
-                    match h {
-                        Held::Static(s) => s.fork_unlock(),
-                        Held::Strong(a) => a.fork_unlock(),
-                    }
-                }
-                REGISTRY.lock.unlock();
+                lock_all();
             }
             extern "C" fn parent() {
-                release();
+                unlock_all();
             }
             extern "C" fn child() {
                 // Only atomics and lock releases — all that a multithreaded
                 // process's fork child may safely do.
                 EPOCH.fetch_add(1, Ordering::SeqCst);
                 crate::main_thread::note_fork_child();
-                release();
+                unlock_all();
             }
             // SAFETY: registers plain `extern "C"` functions. A failure (ENOMEM)
             // just leaves fork handling off.
