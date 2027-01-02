@@ -67,8 +67,8 @@ scripts/capi-check.sh artifacts   # what the built files export, a C smoke test,
 ```
 
 On Linux and macOS `artifacts` also loads the library from Python (ctypes, and cffi
-where installed) and, on Linux, from PHP's FFI, which checks that the library stays loaded after PHP lets it
-go. The C program of `tests/c/load.c` checks the same on glibc and Windows; macOS and
+where installed) and, on Linux, from PHP's FFI, which checks that the library stays
+loaded after PHP lets it go. The C program of `tests/c/load.c` checks the same on glibc and Windows; macOS and
 musl keep a library with per-thread state whether or not it pins itself, so there the
 check cannot fail. A host that is not installed is skipped, unless
 `CAPI_REQUIRE_HOSTS=1`.

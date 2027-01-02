@@ -11,7 +11,8 @@
 #
 # Needs a C compiler (CC, default cc; CXX for C++), cbindgen for `source`, and
 # nm/readelf (ELF), otool/nm (Mach-O). Python (with cffi) and PHP (with FFI) load
-# the library where installed; CAPI_REQUIRE_HOSTS=1 makes their absence a failure. Prints PASS/FAIL per check and a RESULT line.
+# the library where installed; CAPI_REQUIRE_HOSTS=1 makes their absence a failure. Prints
+# PASS/FAIL per check and a RESULT line.
 set -euo pipefail
 unset CDPATH
 root="$(cd "$(dirname "$0")/.." && pwd)"
