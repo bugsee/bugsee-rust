@@ -288,7 +288,7 @@ skip_host() { if [ "${CAPI_REQUIRE_HOSTS:-}" = 1 ]; then fail "$1 (CAPI_REQUIRE_
 # this machine's interpreters, so only the native target runs them.
 check_hosts() {
   local hosts="$crate/tests/hosts"
-  export BUGSEE_REQUIRE_CFFI="${CAPI_REQUIRE_HOSTS:-${BUGSEE_REQUIRE_CFFI:-}}"
+  if [ "${CAPI_REQUIRE_HOSTS:-}" = 1 ]; then export BUGSEE_REQUIRE_CFFI=1; fi
   if [ "$target" != "$(rustc -vV | sed -n 's/^host: //p')" ]; then skip "hosts: Python and PHP (not the native target)"; return; fi
   if command -v python3 >/dev/null 2>&1; then
     run_prog "python: sets options through the library (ctypes, and cffi where installed)" 'python ctypes: ok' python3 "$hosts/options.py" "$lib" "$inc/bugsee.cdef.h"
@@ -297,7 +297,10 @@ check_hosts() {
     skip_host "python: sets options through the library (no python3)"
   fi
   if [ "$kind" = elf ] && command -v php >/dev/null 2>&1 && php -r 'exit(extension_loaded("FFI") ? 0 : 1);' 2>/dev/null; then
-    run_prog "php: FFI unloads a library that kept nothing" 'php unload (quiet): ok' php -d ffi.enable=1 "$hosts/unload.php" "$lib" "$inc/bugsee.cdef.h" quiet
+    # (musl never unloads a library, so there the first mode has nothing to show.)
+    case "$target" in *-linux-gnu*)
+      run_prog "php: FFI unloads a library that kept nothing" 'php unload (quiet): ok' php -d ffi.enable=1 "$hosts/unload.php" "$lib" "$inc/bugsee.cdef.h" quiet ;;
+    esac
     run_prog "php: the library stays after FFI lets it go" 'php unload (status): ok' php -d ffi.enable=1 "$hosts/unload.php" "$lib" "$inc/bugsee.cdef.h" status
   else
     if [ "$kind" = elf ]; then skip_host "php: unload through FFI (needs PHP and its FFI extension)"

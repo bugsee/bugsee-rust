@@ -149,7 +149,9 @@ impl Options {
     fn set_member(&mut self, key: &str, value: &RawValue) -> Result<(), Fail> {
         let spec = lookup(key.as_bytes())?;
         // Read one member at a time: a number no type holds, or nesting past the
-        // parser's limit, costs that member and not the whole object.
+        // parser's limit, costs that member and not the whole object. (The one
+        // exception is an object that imitates the parser's private marker for raw
+        // text, which the parser refuses as a whole.)
         let mut value: Json = serde_json::from_str(value.get())
             .map_err(|_| Fail::invalid(format!("{}: not a value the key takes", spec.name)))?;
         if let Json::String(s) = &mut value {
@@ -196,8 +198,12 @@ impl Options {
         let mut first = None;
         for (key, value) in members.0 {
             let key = key.replace('\0', "\u{fffd}");
-            if let Err(fail) = self.set_member(&key, &value) {
+            if let Err(mut fail) = self.set_member(&key, &value) {
                 skipped = skipped.saturating_add(1);
+                // Named as the document writes it (a key may have another name).
+                if !fail.message.contains(&key) {
+                    fail.message = format!("{}: {}", shown(key.as_bytes()), fail.message);
+                }
                 first.get_or_insert(fail);
             }
         }
@@ -237,7 +243,9 @@ impl Options {
                 o = apply(o, spec.key, value);
             }
         }
-        // Whatever the signal set says: no crash reporting, no native capture.
+        // Whatever the signal set says: no crash reporting, no native capture. That
+        // is all the core can be told. The rest of "crash reporting as a whole"
+        // (panics, abnormal exits, fatal reports) is for the launch call to honour.
         if self.values.get(&Key::DetectCrash) == Some(&Value::Bool(false)) {
             o = o.crash_signals(CrashSignals::NONE);
         }
@@ -695,6 +703,18 @@ mod tests {
             let (_, first) = Options::default().set_json(document.as_bytes()).unwrap();
             assert!(first.unwrap().message.contains(key), "{key}");
         }
+    }
+
+    #[test]
+    fn a_skipped_member_is_named_as_the_document_writes_it() {
+        let (_, first) = Options::default()
+            .set_json(br#"{"com.bugsee.option.$$ENDPOINT": 5}"#)
+            .unwrap();
+        let message = first.unwrap().message;
+        assert!(
+            message.contains("com.bugsee.option.$$ENDPOINT"),
+            "{message}"
+        );
     }
 
     /// In JSON a path is text, so the text rule holds for it, NUL included.
