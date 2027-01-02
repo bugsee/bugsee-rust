@@ -1389,6 +1389,9 @@ impl Recorder {
     }
 }
 
+/// How long a stop waits for a thread that has said it is done to exit.
+const EXIT_WAIT: Duration = Duration::from_secs(1);
+
 impl Drop for Recorder {
     fn drop(&mut self) {
         // A worker still holding its recovery for the launch-path pass must not
@@ -1404,7 +1407,7 @@ impl Drop for Recorder {
             self.tx.send(Msg::Stop(tx)).is_ok() && rx.recv_timeout(Duration::from_secs(2)).is_ok();
         if let Some(handle) = self.worker.take() {
             if worker_acked {
-                let _ = handle.join();
+                crate::thread::join_within(handle, EXIT_WAIT);
             }
         }
         // Only now stop answering crash handlers: until the worker has acked
@@ -1415,7 +1418,7 @@ impl Drop for Recorder {
             && urx.recv_timeout(Duration::from_secs(2)).is_ok();
         if let Some(handle) = self.uploader.take() {
             if uploader_acked {
-                let _ = handle.join();
+                crate::thread::join_within(handle, EXIT_WAIT);
             }
         }
         // Only mark a genuinely clean shutdown. If the capture worker merely DETACHED

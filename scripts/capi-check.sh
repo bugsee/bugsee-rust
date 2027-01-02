@@ -234,6 +234,13 @@ check_artifacts() {
     run "load: builds (a program that is not linked against the library)" $CC "${cflags[@]}" -o "$work/load" "$crate/tests/c/load.c" $cdl -pthread
     expect=""; case "$target" in *-linux-gnu*) expect=expect-unload ;; esac
     [ -x "$work/load" ] && run_prog "load: used from threads, unloaded while a thread is still running" 'load: ok' "${runenv[@]}" "$work/load" "$lib" $expect
+    # A host that unloads the library right after it started something in it.
+    run "pinned: builds" $CC "${cflags[@]}" -o "$work/pinned" "$crate/tests/c/pinned.c" $cdl
+    local mode
+    for mode in early launched; do
+      mkdir -p "$work/pinned-$mode"
+      [ -x "$work/pinned" ] && run_prog "pinned: unloaded after $mode, still there, and the program exits" "pinned $mode: ok" "${runenv[@]}" "$work/pinned" "$lib" "$work/pinned-$mode" "$mode"
+    done
     # Every call from every state, a stop from a second thread during a launch included.
     run "lifecycle: builds" $CC "${cflags[@]}" -o "$work/lifecycle" "$crate/tests/c/lifecycle.c" "${lflags[@]}" -pthread
     mkdir -p "$work/lifecycle-data"
@@ -352,11 +359,16 @@ copy /y "$(cygpath -w "$out/bugseesdk1.dll")" . >nul
 smoke.exe "$(cygpath -w "$names")" bugseesdk1.dll || exit /b 1
 cl /nologo /W3 /WX /D_CRT_SECURE_NO_WARNINGS /I "$(cygpath -w "$inc")" "$(cygpath -w "$crate/tests/c/load.c")" /Fe:load.exe || exit /b 1
 load.exe bugseesdk1.dll expect-unload || exit /b 1
+cl /nologo /W3 /WX /D_CRT_SECURE_NO_WARNINGS /I "$(cygpath -w "$inc")" "$(cygpath -w "$crate/tests/c/pinned.c")" /Fe:pinned.exe || exit /b 1
+for %%m in (early launched locked) do (
+  if not exist pinned-%%m mkdir pinned-%%m
+  pinned.exe bugseesdk1.dll pinned-%%m %%m || exit /b 1
+)
 cl /nologo /W3 /WX /D_CRT_SECURE_NO_WARNINGS /I "$(cygpath -w "$inc")" "$(cygpath -w "$crate/tests/c/lifecycle.c")" "$(cygpath -w "$out/bugseesdk1.lib")" /Fe:lifecycle.exe || exit /b 1
 if not exist lifecycle-data mkdir lifecycle-data
 lifecycle.exe lifecycle-data || exit /b 1
 BAT
-  run_prog "smoke, load and lifecycle: built against the import library, resolve every export by name, load, use from threads, unload, every call from every state" 'lifecycle: ok' cmd //c "$(cygpath -w "$work/smoke.bat")"
+  run_prog "smoke, load and lifecycle: built against the import library, resolve every export by name, load, use from threads, unload, unload after a start, stop under the loader lock, every call from every state" 'lifecycle: ok' cmd //c "$(cygpath -w "$work/smoke.bat")"
   # An interpreter loads the DLL at run time, launches and stops.
   if [ "$target" = "$(rustc -vV | sed -n 's/^host: //p')" ] && $py -c 'import sys' >/dev/null 2>&1; then
     mkdir -p "$work/py-data"
