@@ -441,6 +441,10 @@ mod tests {
             PANIC_UNWINDING_NAME.rsplit_once('.').map(|x| x.1),
             Some(META_EXT)
         );
+        assert_eq!(
+            PANIC_REPORTED_NAME.rsplit_once('.').map(|x| x.1),
+            Some(META_EXT)
+        );
         assert_eq!(PART_SUFFIX, format!(".{FILE_EXT}"));
     }
 

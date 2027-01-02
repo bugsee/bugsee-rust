@@ -20,7 +20,7 @@ use crate::signature::panic_signature;
 use bugsee_evidence::cxx::msvc_type_name;
 use bugsee_evidence::format::DumpLevel;
 use bugsee_evidence::parse::{
-    parse_crash_info, read_exit, read_modules, ExitClass, ModuleEntry, SignalInfo,
+    parse_crash_info, read_exit, read_modules, ExitClass, ExitRecord, ModuleEntry, SignalInfo,
 };
 use bugsee_evidence::signal::{
     crash_cause, signal_code_name, signal_name, windows_exception_name, FaultFacts,
@@ -114,8 +114,12 @@ pub fn build_report_with(
 /// `true` only when the recovered report would say nothing the stored one does
 /// not: the snapshot is the very panic named, no memory dump would be attached,
 /// and the death is that panic's (a fresh `SIGABRT` or no native fault at all,
-/// and a session that did not keep running). Every doubt answers `false`: a
-/// duplicate is better than a lost report.
+/// a session that did not keep running), and no evidence names another end.
+/// Every doubt answers `false`: a duplicate is better than a lost report.
+///
+/// What cannot be told apart from the panic's own death, and is skipped with it:
+/// a bare `SIGABRT` or kill shortly after a panic the host caught itself, when
+/// nothing more was captured.
 pub(crate) fn panic_already_reported(evidence: &ResolvedEvidence, options: &BuildOptions) -> bool {
     let read = |path: &std::path::Path| PanicInfo::read_from(path);
     let Some(info) = evidence.panic_info.as_deref().and_then(read) else {
@@ -131,9 +135,39 @@ pub(crate) fn panic_already_reported(evidence: &ResolvedEvidence, options: &Buil
         return false;
     }
     let has_native = evidence.minidump.is_some() || evidence.crash_info.is_some();
-    let aborted_by_it =
-        || read_signal_info(evidence).is_some_and(|s| s.number == SIGABRT && is_fresh(&s, &info));
+    // A C++ exception, or an abort message that is not this panic's (a failed
+    // assertion, a heap check), names another end.
+    let aborted_by_it = || {
+        read_signal_info(evidence).is_some_and(|s| {
+            s.number == SIGABRT
+                && is_fresh(&s, &info)
+                && s.cxx_type.is_none()
+                && s.cxx_what.is_none()
+                && s.abort_message
+                    .as_deref()
+                    .is_none_or(|m| m.contains(&info.reason))
+        })
+    };
+    if evidence
+        .exit
+        .as_deref()
+        .and_then(read_exit)
+        .is_some_and(|exit| !exit_may_be_a_panic(&exit))
+    {
+        return false;
+    }
     (!has_native || aborted_by_it()) && panic_is_recent(evidence, &info)
+}
+
+/// Whether the way an exit observer saw the process end is one a Rust panic ends
+/// in: an exit code, a fast fail or `SIGABRT`. A kill for memory, a hang or by
+/// request, or another signal, is some other death.
+fn exit_may_be_a_panic(exit: &ExitRecord) -> bool {
+    match exit.class() {
+        ExitClass::Unknown | ExitClass::ExitCode | ExitClass::FastFail => true,
+        ExitClass::Signaled => exit.signal.is_none_or(|s| s == SIGABRT),
+        _ => false,
+    }
 }
 
 /// A fatal uncaught **unwinding** panic, recovered on the next launch. Same
@@ -734,6 +768,34 @@ mod tests {
             );
             assert_eq!(skipped(true, false), want, "signal {signal} at {time}");
         }
+        for (extra, want) in [
+            ("cxx_type=std::runtime_error", false),
+            ("cxx_what=bad", false),
+            ("abort_message=assertion failed: p != NULL", false),
+            ("abort_message=panicked at a.rs:1:2: boom", true),
+        ] {
+            std::fs::write(&marker, format!("signal=6\ntime=5100\n{extra}\n")).unwrap();
+            assert_eq!(skipped(true, false), want, "{extra}");
+        }
+
+        // What an exit observer saw, with no native marker.
+        let exit = crash.join(bugsee_evidence::layout::CRASH_EXIT_NAME);
+        for (record, want) in [
+            ("class=ExitCode\ncode=101\n", true),
+            ("class=FastFail\n", true),
+            ("class=Signaled\nsignal=6\n", true),
+            ("class=Signaled\nsignal=9\n", false),
+            ("class=LowMemory\n", false),
+            ("class=UserRequested\n", false),
+            ("class=NotResponding\n", false),
+            ("class=Terminated\n", false),
+        ] {
+            std::fs::write(&exit, record).unwrap();
+            assert!(resolve(&pending(false, false)).exit.is_some(), "not read");
+            assert_eq!(skipped(false, false), want, "{record}");
+        }
+        std::fs::remove_file(&exit).unwrap();
+
         std::fs::write(&marker, "signal=6\ntime=5100\n").unwrap();
         // A root-level dump would be attached to recovery's report and no other.
         std::fs::write(crash.join("minidump.bgsfile"), b"MDMP").unwrap();

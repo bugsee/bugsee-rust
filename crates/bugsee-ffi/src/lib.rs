@@ -725,6 +725,8 @@ pub unsafe extern "C" fn bugsee_options_set_system_telemetry(
 /// Report a main-thread Rust panic from the panic hook, outside any guarded call,
 /// without waiting for the next launch. Default off. A panic on a non-main thread that
 /// no guard covers is reported from the hook either way, as a non-fatal error.
+/// A main-thread report stored before the process dies is not repeated by the next
+/// launch; a duplicate is still possible if the death came before it was noted.
 ///
 /// # Safety
 /// `options` must be a live handle from `bugsee_options_new` that no other

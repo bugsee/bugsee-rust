@@ -57,11 +57,15 @@ impl Drop for PanicOnDrop {
 }
 
 fn run_child(kind: &str, dir: &str) -> ! {
-    if matches!(kind, "abort" | "worker_abort") {
-        // What `panic = "abort"` does once the hooks have run.
-        std::panic::set_hook(Box::new(|_| {
+    // What runs after the SDK's hook: it gives the worker time to store the
+    // report, and for the abort kinds does what `panic = "abort"` does next.
+    let aborts = matches!(kind, "abort" | "worker_abort");
+    if aborts || kind == "nested" {
+        std::panic::set_hook(Box::new(move |_| {
             settle();
-            std::process::abort();
+            if aborts {
+                std::process::abort();
+            }
         }));
     }
     let mut options = LaunchOptions::new("APP_TOKEN")
@@ -94,6 +98,14 @@ fn run_child(kind: &str, dir: &str) -> ! {
         }
         "worker_abort" => {
             let _ = std::thread::spawn(|| panic!("first-panic")).join();
+        }
+        // The app went on for longer than a dying process does.
+        "caught_then_abort_later" => {
+            let _ = std::panic::catch_unwind(|| panic!("first-panic"));
+            std::thread::sleep(Duration::from_secs(6));
+            Bugsee::event("still running");
+            settle();
+            std::process::abort();
         }
         "caught_then_fault" => {
             let _ = std::panic::catch_unwind(|| panic!("first-panic"));
@@ -173,6 +185,9 @@ fn cases() -> Vec<(&'static str, Expected)> {
         ("dies_before_stored", &[FIRST]),
         // A later fault is its own crash.
         ("caught_then_fault", &[FIRST, (false, "native", "")]),
+        // A later abort of a process that went on is still reported, as
+        // recovery has always reported it: as the panic whose snapshot is left.
+        ("caught_then_abort_later", &[FIRST, FIRST]),
         // Pinned, not this option's doing: a worker's panic is reported as an
         // error as it happens, and the death it causes under abort as a crash.
         ("worker_abort", &[(true, "panic", "first-panic"), FIRST]),
