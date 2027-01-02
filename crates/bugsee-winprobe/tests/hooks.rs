@@ -41,7 +41,7 @@ fn a_host_that_replaces_the_filter_takes_the_coverage_with_it() {
 }
 
 #[test]
-fn an_early_start_adds_one_thread() {
+fn an_early_start_adds_one_thread_of_its_own() {
     let dir = Scratch::new("hooks-threads");
     let host = build_host(&dir.0, Crt::Dynamic);
     let (outcome, _) = host_case(&host, "threads");
@@ -54,6 +54,7 @@ fn an_early_start_adds_one_thread() {
             .find_map(|word| word.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
             .unwrap_or_else(|| panic!("no {key} in {}", outcome.out))
     };
-    assert_eq!(count("early"), count("before") + 1);
+    assert_eq!(count("before"), 0);
+    assert_eq!(count("early"), 1);
     assert_eq!(count("again"), count("early"));
 }

@@ -56,5 +56,26 @@ fn an_unpinned_armed_dll_observation() {
     let host = build_host(&dir.0, Crt::Dynamic);
     let (outcome, marker) = host_case(&host, "armed_free_unpinned");
     println!("unpinned and armed: {outcome:x?}, marker {marker}");
-    assert!(outcome.code.is_some(), "hung: {}", outcome.out);
+    assert!(
+        outcome.out.contains("loaded_after_free=0"),
+        "{}",
+        outcome.out
+    );
+}
+
+/// Stop, then unload, then go on living. Only reported, as above: the SDK's
+/// parked thread and whatever else it left behind have no code any more.
+#[test]
+fn a_stopped_then_unloaded_dll_observation() {
+    let dir = Scratch::new("pin-stopped");
+    let host = build_host(&dir.0, Crt::Dynamic);
+    for name in ["stopped_free_exit", "stopped_free_fault"] {
+        let (outcome, marker) = host_case(&host, name);
+        println!("{name}: {outcome:x?}, marker {marker}");
+        assert!(
+            outcome.out.contains("loaded_after_free="),
+            "{}",
+            outcome.out
+        );
+    }
 }

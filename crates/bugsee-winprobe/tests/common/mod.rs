@@ -3,7 +3,8 @@
 
 #![allow(dead_code)]
 
-use std::io::Read;
+use std::ffi::c_void;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -46,25 +47,67 @@ pub struct Outcome {
     pub out: String,
 }
 
-fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || {
-        let mut text = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut text);
-        }
-        String::from_utf8_lossy(&text).into_owned()
-    })
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
+    fn SetInformationJobObject(
+        job: *mut c_void,
+        class: i32,
+        information: *const c_void,
+        length: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
+/// A job that takes every process in it down when it is dropped, so that a
+/// child's own children (the linker of a compiler) do not outlive a probe.
+struct Job(*mut c_void);
+
+impl Job {
+    fn of(child: &std::process::Child) -> Job {
+        const EXTENDED_LIMITS: i32 = 9;
+        const KILL_ON_CLOSE: u32 = 0x2000;
+        // JOBOBJECT_EXTENDED_LIMIT_INFORMATION; the limit flags are at byte 16.
+        let mut limits = [0u64; 18];
+        limits[2] = u64::from(KILL_ON_CLOSE);
+        let size = if cfg!(target_pointer_width = "64") {
+            144
+        } else {
+            112
+        };
+        // SAFETY: a new job, a buffer of the size the class takes, and the
+        // handle of a child this process holds.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            assert!(!job.is_null(), "job object");
+            let set = SetInformationJobObject(job, EXTENDED_LIMITS, limits.as_ptr().cast(), size);
+            assert!(set != 0, "job limits");
+            // Fails only for a child that is already gone.
+            AssignProcessToJobObject(job, child.as_raw_handle().cast());
+            Job(job)
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: opened in `of`.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Output goes to files, not pipes: a process left over cannot hold the read up.
 pub fn run_within(mut command: Command, limit: Duration) -> Outcome {
+    let logs = Scratch::new("logs");
+    let (out, err) = (logs.0.join("out"), logs.0.join("err"));
     let mut child = command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(std::fs::File::create(&out).expect("output file"))
+        .stderr(std::fs::File::create(&err).expect("output file"))
         .spawn()
         .expect("spawn");
-    let out = drain(child.stdout.take());
-    let err = drain(child.stderr.take());
+    let job = Job::of(&child);
     let started = Instant::now();
     let code = loop {
         if let Some(status) = child.try_wait().expect("wait") {
@@ -77,8 +120,12 @@ pub fn run_within(mut command: Command, limit: Duration) -> Outcome {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let mut text = out.join().unwrap_or_default();
-    text.push_str(&err.join().unwrap_or_default());
+    drop(job);
+    let mut text = String::new();
+    for path in [out, err] {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        text.push_str(&String::from_utf8_lossy(&bytes));
+    }
     Outcome { code, out: text }
 }
 

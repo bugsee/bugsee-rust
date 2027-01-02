@@ -129,7 +129,8 @@ unsafe extern "system" {
 }
 
 /// The lock wrapper: a lock of the kind the fatal write must not take, which
-/// counts who takes it.
+/// counts who takes it. It only sees takers of this lock: that the write takes
+/// none of the system's either is what the debugger's trace shows.
 pub struct CountedLock {
     word: std::cell::UnsafeCell<usize>,
     taken: AtomicUsize,
@@ -204,7 +205,11 @@ impl Armed {
         if directory as isize == -1 {
             return Err(std::io::Error::last_os_error());
         }
-        let identity = identity_of(directory).ok_or_else(std::io::Error::last_os_error)?;
+        let Some(identity) = identity_of(directory) else {
+            // SAFETY: opened above.
+            unsafe { CloseHandle(directory) };
+            return Err(std::io::Error::other("no identity for the directory"));
+        };
         Ok(Armed {
             directory,
             identity,

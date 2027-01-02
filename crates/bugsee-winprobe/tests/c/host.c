@@ -35,7 +35,26 @@ static int recurse(int n) {
   return recurse(n + 1) + page[0];
 }
 
-static int threads(void) {
+typedef LONG(NTAPI *QueryThreadFn)(HANDLE, int, PVOID, ULONG, PULONG);
+
+/* Does the thread's start address lie in `module`? */
+static int starts_in(DWORD id, HMODULE module) {
+  QueryThreadFn query = (QueryThreadFn)GetProcAddress(
+      GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread");
+  HANDLE thread = OpenThread(THREAD_QUERY_INFORMATION, FALSE, id);
+  void *start = NULL;
+  MEMORY_BASIC_INFORMATION info;
+  int in = 0;
+  if (!thread) return 0;
+  if (query && query(thread, 9 /* Win32 start address */, &start, sizeof start, NULL) >= 0 &&
+      VirtualQuery(start, &info, sizeof info) != 0)
+    in = info.AllocationBase == (void *)module;
+  CloseHandle(thread);
+  return in;
+}
+
+/* The threads of this process that run code of `module` from their start. */
+static int threads(HMODULE module) {
   THREADENTRY32 entry;
   int n = 0;
   HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -43,7 +62,9 @@ static int threads(void) {
   if (snap == INVALID_HANDLE_VALUE) return -1;
   if (Thread32First(snap, &entry)) {
     do {
-      if (entry.th32OwnerProcessID == GetCurrentProcessId()) n++;
+      if (entry.th32OwnerProcessID == GetCurrentProcessId() &&
+          starts_in(entry.th32ThreadID, module))
+        n++;
     } while (Thread32Next(snap, &entry));
   }
   CloseHandle(snap);
@@ -107,27 +128,44 @@ int wmain(int argc, wchar_t **argv) {
     go = CreateEventW(NULL, TRUE, FALSE, NULL);
     thread = CreateThread(NULL, 0, waiting_thread, NULL, 0, NULL);
   }
-  if (IS("threads")) printf("before=%d ", threads());
+  if (IS("threads")) printf("before=%d ", threads(dll));
   start(dll, dir);
 
   if (IS("threads")) {
-    printf("early=%d ", threads());
+    printf("early=%d ", threads(dll));
     start(dll, dir);
-    printf("again=%d ", threads());
+    printf("again=%d ", threads(dll));
     ((VoidFn)need(dll, "wp_stop"))();
     Sleep(200);
-    printf("stopped=%d\n", threads());
+    printf("stopped=%d\n", threads(dll));
     return 0;
   }
   if (IS("clean")) {
     ((VoidFn)need(dll, "wp_stop"))();
     return 0;
   }
-  if (IS("armed_free_pinned") || IS("armed_free_unpinned")) {
-    if (IS("armed_free_pinned") && ((IntFn)need(dll, "wp_pin"))() == 0) return 2;
+  /* What an embedder does on its way out: stop, then unload. */
+  if (IS("stopped_free_exit") || IS("stopped_free_fault")) {
+    ((VoidFn)need(dll, "wp_stop"))();
     FreeLibrary(dll);
     printf("loaded_after_free=%d\n", GetModuleHandleW(path) != NULL);
-    Sleep(200); /* the SDK's parked thread, if its code is gone, faults here */
+    Sleep(200);
+    if (IS("stopped_free_fault")) fault();
+    return 0;
+  }
+  if (IS("armed_free_pinned") || IS("armed_free_unpinned")) {
+    /* What an embedder does on its way out: stop, then unload. */
+  if (IS("stopped_free_exit") || IS("stopped_free_fault")) {
+    ((VoidFn)need(dll, "wp_stop"))();
+    FreeLibrary(dll);
+    printf("loaded_after_free=%d\n", GetModuleHandleW(path) != NULL);
+    Sleep(200);
+    if (IS("stopped_free_fault")) fault();
+    return 0;
+  }
+  if (IS("armed_free_pinned") && ((IntFn)need(dll, "wp_pin"))() == 0) return 2;
+    FreeLibrary(dll);
+    printf("loaded_after_free=%d\n", GetModuleHandleW(path) != NULL);
     fault();
   }
   if (IS("fault")) fault();
@@ -151,5 +189,5 @@ int wmain(int argc, wchar_t **argv) {
   if (IS("invalid_parameter")) _close(-1);
   if (IS("purecall")) _purecall();
   printf("the case did not end the process\n");
-  return 3;
+  return 99; /* not a status any case expects */
 }

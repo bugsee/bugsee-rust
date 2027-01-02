@@ -38,6 +38,11 @@ fn python_case(python: &str, case: &str) -> (Outcome, bool) {
 #[test]
 fn an_interpreter_loads_and_unloads_the_library() {
     let Some(python) = python() else {
+        // CI's 64-bit runners have one; there, a skip would lose the probe.
+        assert!(
+            std::env::var_os("CI").is_none() || cfg!(target_pointer_width = "32"),
+            "no python on PATH"
+        );
         println!("NOT RUN: no python of this width on PATH");
         return;
     };
@@ -70,53 +75,70 @@ unsafe extern "system" {
     fn LdrUnlockLoaderLock(flags: u32, cookie: usize) -> i32;
 }
 
-/// Holds the loader lock for `HOLD` on another thread, as a slow `DllMain`
-/// would, and times an early start made meanwhile.
-fn early_start_under_a_held_loader_lock(data: &Path) {
+/// Times an early start. With `hold`, another thread holds the loader lock for
+/// `HOLD` meanwhile, as a slow `DllMain` would.
+fn timed_early_start(data: &Path, hold: bool) {
     let (held, is_held) = std::sync::mpsc::channel();
-    let holder = std::thread::spawn(move || {
-        let mut cookie = 0;
-        // SAFETY: released below, on the same thread.
-        let status = unsafe { LdrLockLoaderLock(0, std::ptr::null_mut(), &mut cookie) };
-        assert!(status >= 0);
-        held.send(()).unwrap();
-        std::thread::sleep(HOLD);
-        // SAFETY: the cookie of the lock taken above.
-        unsafe { LdrUnlockLoaderLock(0, cookie) };
+    let holder = hold.then(|| {
+        std::thread::spawn(move || {
+            let mut cookie = 0;
+            // SAFETY: released below, on the same thread.
+            let status = unsafe { LdrLockLoaderLock(0, std::ptr::null_mut(), &mut cookie) };
+            assert!(status >= 0);
+            held.send(()).unwrap();
+            std::thread::sleep(HOLD);
+            let released = Instant::now();
+            // SAFETY: the cookie of the lock taken above.
+            unsafe { LdrUnlockLoaderLock(0, cookie) };
+            released
+        })
     });
-    is_held.recv().unwrap();
+    if hold {
+        is_held.recv().unwrap();
+    }
     let wide: Vec<u16> = data.as_os_str().encode_wide().chain(Some(0)).collect();
     let started = Instant::now();
     // SAFETY: NUL-terminated.
     let ok = unsafe { bugsee_winprobe::wp_start_early(wide.as_ptr()) };
-    println!("early_start_ms={}", started.elapsed().as_millis());
+    let done = Instant::now();
+    println!("early_start_ms={}", (done - started).as_millis());
     assert_eq!(ok, 1);
-    holder.join().unwrap();
+    if let Some(holder) = holder {
+        let released = holder.join().unwrap();
+        println!("finished_after_release={}", done >= released);
+    }
     bugsee_winprobe::wp_stop();
 }
 
 #[test]
 fn an_early_start_waits_for_the_loader_lock() {
-    if let Ok(dir) = std::env::var(CHILD) {
-        early_start_under_a_held_loader_lock(Path::new(&dir));
+    if let Ok(mode) = std::env::var(CHILD) {
+        let data = Scratch::new("loader-lock");
+        timed_early_start(&data.0, mode == "held");
         return;
     }
-    let data = Scratch::new("loader-lock");
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command
-        .args([
-            "--exact",
-            "an_early_start_waits_for_the_loader_lock",
-            "--nocapture",
-        ])
-        .env(CHILD, &data.0);
-    let outcome = run(command);
-    assert_eq!(outcome.code, Some(0), "{}", outcome.out);
-    let ms: u128 = outcome
-        .out
-        .split_whitespace()
-        .find_map(|word| word.split_once("early_start_ms=")?.1.parse().ok())
-        .unwrap_or_else(|| panic!("no time in {}", outcome.out));
-    println!("early start under a loader lock held for {HOLD:?}: {ms} ms");
-    assert!(ms >= HOLD.as_millis() - 100, "did not wait: {ms} ms");
+    let time = |mode: &str| -> (u128, String) {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "an_early_start_waits_for_the_loader_lock",
+                "--nocapture",
+            ])
+            .env(CHILD, mode);
+        let outcome = run(command);
+        assert_eq!(outcome.code, Some(0), "{}", outcome.out);
+        let ms = outcome
+            .out
+            .split_whitespace()
+            .find_map(|word| word.split_once("early_start_ms=")?.1.parse().ok())
+            .unwrap_or_else(|| panic!("no time in {}", outcome.out));
+        (ms, outcome.out)
+    };
+    // The control: on its own it takes far less than the lock is held for.
+    let (free, _) = time("free");
+    assert!(free < HOLD.as_millis(), "slow without the lock: {free} ms");
+    let (held, out) = time("held");
+    println!("early start: {free} ms; with the loader lock held for {HOLD:?}: {held} ms");
+    assert!(out.contains("finished_after_release=true"), "{out}");
 }

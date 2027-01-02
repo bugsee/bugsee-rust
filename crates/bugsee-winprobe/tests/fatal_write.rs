@@ -464,7 +464,12 @@ fn under_held_locks(variant: &str, limit: Duration) -> Outcome {
         .env(DIR, &scratch.0)
         .env(VARIANT, variant)
         .env(HOLD_LOCKS, "1");
-    run_within(command, limit)
+    let outcome = run_within(command, limit);
+    if variant == "correct" {
+        let written = std::fs::read(scratch.0.join(FINAL_NAME)).unwrap_or_default();
+        assert_eq!(written, PAYLOAD, "{}", outcome.out);
+    }
+    outcome
 }
 
 #[test]
