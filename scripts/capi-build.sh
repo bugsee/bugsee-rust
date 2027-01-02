@@ -75,6 +75,9 @@ case "$target" in
   aarch64-apple-*) archflag="-arch arm64"; macos_min="${macos_min:-11.0}" ;;
   x86_64-apple-*) archflag="-arch x86_64"; macos_min="${macos_min:-10.12}" ;;
 esac
+# The C and assembly of dependencies are built for the same minimum as the Rust code: the C
+# compiler would otherwise build them for the macOS of the machine.
+[ -z "$macos_min" ] || export MACOSX_DEPLOYMENT_TARGET="$macos_min"
 
 # --- PE -------------------------------------------------------------------------
 # rustc's cdylib already exports exactly the #[no_mangle] functions, so the shared

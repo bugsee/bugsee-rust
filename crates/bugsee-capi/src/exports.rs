@@ -3,15 +3,63 @@
 //! Generated shape, maintained by hand: a function appears here exactly when the
 //! header declares it, and `scripts/capi-check.sh` fails if the two disagree in
 //! name or in type. Until the real behaviour lands each function answers
-//! `UNSUPPORTED` (or the neutral value of its return type); the exceptions are
-//! the five calls in `info.rs`.
+//! `UNSUPPORTED` (or the neutral value of its return type). The exceptions are
+//! the options functions and the clock here, and the five calls in `info.rs`.
+//!
+//! A function that returns a status and does something goes through [`call`],
+//! which also keeps the library loaded from then on. `bugsee_report_fatal` and
+//! `bugsee_dispatch_wake` must not: the pinning calls the loader.
 
 use core::ffi::{c_char, c_void};
 
-use crate::error::unsupported;
+use crate::error::{set_last_error, unsupported};
 use crate::guard::guard;
+use crate::options::{Input, Options};
 use crate::out::{now_ms, nul, put};
+use crate::pin::pin_library;
+use crate::status::{answer, Fail, ABI_MISMATCH, DEGRADED, OK, PANIC, UNSUPPORTED};
+use crate::text;
 use crate::types::*;
+
+/// The body of a function that returns a status.
+fn call(function: &str, body: impl FnOnce() -> Result<BugseeStatus, Fail>) -> BugseeStatus {
+    guard(PANIC, || {
+        pin_library();
+        answer(function, body())
+    })
+}
+
+/// The options behind a handle.
+///
+/// # Safety
+///
+/// `options` must be NULL or a live handle from `bugsee_options_new` that no
+/// other thread is using, for as long as `'a`.
+unsafe fn handle<'a>(options: *mut BugseeOptions) -> Result<&'a mut Options, Fail> {
+    // SAFETY: a handle is a boxed `Options` under another type's name.
+    unsafe { options.cast::<Options>().as_mut() }
+        .ok_or_else(|| Fail::invalid("options must not be NULL"))
+}
+
+/// The body of a typed setter.
+///
+/// # Safety
+///
+/// `options` as for [`handle`]; `key` as `text::input` asks.
+unsafe fn set<'a>(
+    function: &str,
+    options: *mut BugseeOptions,
+    key: *const c_char,
+    key_len: usize,
+    value: impl FnOnce() -> Result<Input<'a>, Fail>,
+) -> BugseeStatus {
+    call(function, || {
+        // SAFETY: the caller's promises.
+        let (options, key) = unsafe { (handle(options)?, text::input(key, key_len, "key")?) };
+        options.set(key, value()?)?;
+        Ok(OK)
+    })
+}
 
 /// See the header. Not available yet: answers `UNSUPPORTED`.
 ///
@@ -39,113 +87,210 @@ pub extern "C" fn bugsee_now_ms() -> i64 {
     guard(0, now_ms)
 }
 
-/// See the header. Not available yet: answers `UNSUPPORTED`.
+/// See the header.
 ///
 /// # Safety
 ///
-/// Every pointer that is not NULL must be valid for the write the header describes.
+/// `out` must be NULL or valid for a write.
 #[no_mangle]
 pub unsafe extern "C" fn bugsee_options_new(
-    _abi_version: u32,
-    _out: *mut *mut BugseeOptions,
+    abi_version: u32,
+    out: *mut *mut BugseeOptions,
 ) -> BugseeStatus {
-    // SAFETY: the caller promises that its pointers are valid for the writes (see above).
+    // SAFETY: the caller promises that `out` is valid for a write.
     unsafe {
-        put(_out, core::ptr::null_mut());
+        put(out, core::ptr::null_mut());
     }
-    guard(PANIC, || unsupported("bugsee_options_new"))
+    call("bugsee_options_new", || {
+        if out.is_null() {
+            return Err(Fail::invalid("out must not be NULL"));
+        }
+        // The minor would select the defaults of that minor; there is only one
+        // set so far, and a newer minor gets this library's.
+        let (theirs, ours) = (abi_version >> 16, crate::info::ABI_VERSION >> 16);
+        if theirs != ours {
+            return Err(Fail::new(
+                ABI_MISMATCH,
+                format!("built for ABI major {theirs}, this library is major {ours}"),
+            ));
+        }
+        let options = Box::into_raw(Box::<Options>::default());
+        // SAFETY: not NULL, checked above.
+        unsafe { out.write(options.cast()) };
+        Ok(OK)
+    })
 }
 
-/// See the header. Not available yet: does nothing.
-#[no_mangle]
-pub extern "C" fn bugsee_options_free(_options: *mut BugseeOptions) {
-    guard((), || ())
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-#[no_mangle]
-pub extern "C" fn bugsee_options_set_string(
-    _options: *mut BugseeOptions,
-    _key: *const c_char,
-    _key_len: usize,
-    _value: *const c_char,
-    _value_len: usize,
-) -> BugseeStatus {
-    guard(PANIC, || unsupported("bugsee_options_set_string"))
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-#[no_mangle]
-pub extern "C" fn bugsee_options_set_bool(
-    _options: *mut BugseeOptions,
-    _key: *const c_char,
-    _key_len: usize,
-    _value: i32,
-) -> BugseeStatus {
-    guard(PANIC, || unsupported("bugsee_options_set_bool"))
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-#[no_mangle]
-pub extern "C" fn bugsee_options_set_int(
-    _options: *mut BugseeOptions,
-    _key: *const c_char,
-    _key_len: usize,
-    _value: i64,
-) -> BugseeStatus {
-    guard(PANIC, || unsupported("bugsee_options_set_int"))
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
-#[no_mangle]
-pub extern "C" fn bugsee_options_set_double(
-    _options: *mut BugseeOptions,
-    _key: *const c_char,
-    _key_len: usize,
-    _value: f64,
-) -> BugseeStatus {
-    guard(PANIC, || unsupported("bugsee_options_set_double"))
-}
-
-/// See the header. Not available yet: answers `UNSUPPORTED`.
+/// See the header.
 ///
 /// # Safety
 ///
-/// Every pointer that is not NULL must be valid for the write the header describes.
+/// `options` must be NULL or a handle from `bugsee_options_new` that has not been
+/// freed and that no other thread is using.
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_options_free(options: *mut BugseeOptions) {
+    guard((), || {
+        if !options.is_null() {
+            // SAFETY: a boxed `Options`, given up by the caller.
+            drop(unsafe { Box::from_raw(options.cast::<Options>()) });
+        }
+    })
+}
+
+/// See the header.
+///
+/// # Safety
+///
+/// `options` must be NULL or a live handle no other thread is using; `key` and
+/// `value` must be NULL or valid for their lengths (or NUL-terminated, with
+/// `BUGSEE_NTS`).
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_options_set_string(
+    options: *mut BugseeOptions,
+    key: *const c_char,
+    key_len: usize,
+    value: *const c_char,
+    value_len: usize,
+) -> BugseeStatus {
+    // SAFETY: the caller's promises, for the duration of this call.
+    unsafe {
+        set("bugsee_options_set_string", options, key, key_len, || {
+            Ok(Input::Bytes(text::optional(value, value_len, "value")?))
+        })
+    }
+}
+
+/// See the header.
+///
+/// # Safety
+///
+/// `options` and `key` as in `bugsee_options_set_string`.
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_options_set_bool(
+    options: *mut BugseeOptions,
+    key: *const c_char,
+    key_len: usize,
+    value: i32,
+) -> BugseeStatus {
+    // SAFETY: the caller's promises.
+    unsafe {
+        set("bugsee_options_set_bool", options, key, key_len, || {
+            Ok(Input::Bool(value != 0))
+        })
+    }
+}
+
+/// See the header.
+///
+/// # Safety
+///
+/// `options` and `key` as in `bugsee_options_set_string`.
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_options_set_int(
+    options: *mut BugseeOptions,
+    key: *const c_char,
+    key_len: usize,
+    value: i64,
+) -> BugseeStatus {
+    // SAFETY: the caller's promises.
+    unsafe {
+        set("bugsee_options_set_int", options, key, key_len, || {
+            Ok(Input::Int(value))
+        })
+    }
+}
+
+/// See the header.
+///
+/// # Safety
+///
+/// `options` and `key` as in `bugsee_options_set_string`.
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_options_set_double(
+    options: *mut BugseeOptions,
+    key: *const c_char,
+    key_len: usize,
+    value: f64,
+) -> BugseeStatus {
+    // SAFETY: the caller's promises.
+    unsafe {
+        set("bugsee_options_set_double", options, key, key_len, || {
+            Ok(Input::Double(value))
+        })
+    }
+}
+
+/// See the header.
+///
+/// # Safety
+///
+/// `options` as in `bugsee_options_set_string`; `json` must be NULL or valid for
+/// `json_len` (or NUL-terminated, with `BUGSEE_NTS`); `out_skipped` NULL or valid
+/// for a write.
 #[no_mangle]
 pub unsafe extern "C" fn bugsee_options_set_json(
-    _options: *mut BugseeOptions,
-    _json: *const c_char,
-    _json_len: usize,
-    _out_skipped: *mut u32,
+    options: *mut BugseeOptions,
+    json: *const c_char,
+    json_len: usize,
+    out_skipped: *mut u32,
 ) -> BugseeStatus {
-    // SAFETY: the caller promises that its pointers are valid for the writes (see above).
+    // SAFETY: the caller promises that `out_skipped` is valid for a write.
     unsafe {
-        put(_out_skipped, 0);
+        put(out_skipped, 0);
     }
-    guard(PANIC, || unsupported("bugsee_options_set_json"))
+    call("bugsee_options_set_json", || {
+        // SAFETY: the caller's promises.
+        let (options, json) = unsafe { (handle(options)?, text::input(json, json_len, "json")?) };
+        let (skipped, first) = options.set_json(json)?;
+        // SAFETY: as above.
+        unsafe { put(out_skipped, skipped) };
+        Ok(match first {
+            None => OK,
+            Some(fail) => {
+                // A note and not a failure, but the header has it name the first.
+                set_last_error(&format!(
+                    "bugsee_options_set_json: skipped {skipped}, the first: {}",
+                    fail.message
+                ));
+                DEGRADED
+            }
+        })
+    })
 }
 
-/// See the header. Not available yet: answers `UNSUPPORTED`.
+/// See the header.
 ///
 /// # Safety
 ///
-/// Every pointer that is not NULL must be valid for the write the header describes.
+/// `options` as in `bugsee_options_set_string`; `key` NULL or valid for
+/// `key_len`; `buf` NULL or valid for `cap` bytes of writes; `out_len` NULL or
+/// valid for a write.
 #[no_mangle]
 pub unsafe extern "C" fn bugsee_options_get(
-    _options: *const BugseeOptions,
-    _key: *const c_char,
-    _key_len: usize,
-    _buf: *mut c_char,
-    _cap: usize,
-    _out_len: *mut usize,
+    options: *const BugseeOptions,
+    key: *const c_char,
+    key_len: usize,
+    buf: *mut c_char,
+    cap: usize,
+    out_len: *mut usize,
 ) -> BugseeStatus {
-    // SAFETY: the caller promises that its pointers are valid for the writes (see above).
+    // SAFETY: the caller promises that its pointers are valid for the writes.
     unsafe {
-        nul(_buf, _cap);
-        put(_out_len, 0);
+        nul(buf, cap);
+        put(out_len, 0);
     }
-    guard(PANIC, || unsupported("bugsee_options_get"))
+    call("bugsee_options_get", || {
+        // SAFETY: the caller's promises; the handle is only read.
+        let (options, key) = unsafe {
+            (
+                handle(options.cast_mut())?,
+                text::input(key, key_len, "key")?,
+            )
+        };
+        let json = options.get_json(key)?;
+        // SAFETY: the caller's promises.
+        unsafe { text::copy_out(&json, buf, cap, out_len) }
+    })
 }
 
 /// See the header. Not available yet: answers `UNSUPPORTED`.

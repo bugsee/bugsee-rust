@@ -41,15 +41,55 @@ int main(int argc, char **argv) {
   CHECK(bugsee_last_error(buf, sizeof buf) == 0 && buf[0] == '\0');
   CHECK(bugsee_last_error(NULL, 0) == 0);
 
-  /* Everything else is exported and says so. */
+  /* Options: made, set by key, read back, freed. */
   {
     BugseeOptions *options = (BugseeOptions *)(size_t)16; /* not NULL: it must be written */
+    char text[64];
+    size_t out_len = 99;
+    uint32_t skipped = 99;
+
+    CHECK(bugsee_options_new(0x00020000u, &options) == BUGSEE_STATUS_ABI_MISMATCH);
+    CHECK(options == NULL);
+    CHECK(bugsee_last_error(NULL, 0) > 0);
+    CHECK(bugsee_options_new(BUGSEE_ABI_VERSION, &options) == BUGSEE_STATUS_OK);
+    CHECK(options != NULL);
+    CHECK(bugsee_options_set_string(options, BUGSEE_OPTION_APP_TOKEN, BUGSEE_NTS, "token", BUGSEE_NTS) ==
+          BUGSEE_STATUS_OK);
+    CHECK(bugsee_options_set_bool(options, BUGSEE_OPTION_APP_DEBUG, BUGSEE_NTS, 7) == BUGSEE_STATUS_OK);
+    CHECK(bugsee_options_set_int(options, BUGSEE_OPTION_CRASH_SIGNALS, BUGSEE_NTS,
+                                 BUGSEE_CRASH_SIGNAL_ALL | BUGSEE_CRASH_SIGNAL_QUIT) == BUGSEE_STATUS_OK);
+    CHECK(bugsee_options_set_int(options, BUGSEE_OPTION_CRASH_SIGNALS, BUGSEE_NTS,
+                                 BUGSEE_CRASH_SIGNAL_DEFAULT | BUGSEE_CRASH_SIGNAL_ABRT) ==
+          BUGSEE_STATUS_INVALID_ARGUMENT);
+    CHECK(bugsee_options_set_double(options, BUGSEE_OPTION_SAMPLE_RATE, BUGSEE_NTS, 0.5) == BUGSEE_STATUS_OK);
+    CHECK(bugsee_options_set_bool(options, "com.bugsee.option.nope", BUGSEE_NTS, 1) ==
+          BUGSEE_STATUS_UNKNOWN_KEY);
+    CHECK(bugsee_options_set_bool(options, BUGSEE_OPTION_APP_TOKEN, BUGSEE_NTS, 1) ==
+          BUGSEE_STATUS_TYPE_MISMATCH);
+    CHECK(bugsee_options_set_int(options, BUGSEE_OPTION_TRANSPORT_TIMEOUT, BUGSEE_NTS, 5000) ==
+          BUGSEE_STATUS_UNSUPPORTED);
+    CHECK(bugsee_options_set_json(options, "{\"com.bugsee.option.config.duration\":30,\"x\":1}",
+                                  BUGSEE_NTS, &skipped) == BUGSEE_STATUS_DEGRADED);
+    CHECK(skipped == 1);
+    CHECK(bugsee_options_get(options, BUGSEE_OPTION_DURATION, BUGSEE_NTS, text, sizeof text, &out_len) ==
+          BUGSEE_STATUS_OK);
+    CHECK(out_len == 2 && strcmp(text, "30") == 0);
+    CHECK(bugsee_options_get(options, BUGSEE_OPTION_APP_TOKEN, BUGSEE_NTS, text, 4, &out_len) ==
+          BUGSEE_STATUS_TRUNCATED);
+    CHECK(out_len == 7 && strcmp(text, "\"to") == 0);
+    CHECK(bugsee_options_get(options, BUGSEE_OPTION_APP_TOKEN, BUGSEE_NTS, NULL, 0, &out_len) ==
+          BUGSEE_STATUS_OK);
+    CHECK(out_len == 7);
+    bugsee_options_free(options);
+    bugsee_options_free(NULL);
+  }
+
+  /* Everything else is exported and says so. */
+  {
     intptr_t handle = 99;
     size_t out_len = 99;
     char text[4];
     memset(text, 'x', sizeof text);
-    CHECK(bugsee_options_new(BUGSEE_ABI_VERSION, &options) == BUGSEE_STATUS_UNSUPPORTED);
-    CHECK(options == NULL);
     CHECK(bugsee_dispatch_handle(&handle) == BUGSEE_STATUS_UNSUPPORTED && handle == -1);
     CHECK(bugsee_get_info(BUGSEE_INFO_VERSION, text, sizeof text, &out_len) == BUGSEE_STATUS_UNSUPPORTED);
     CHECK(out_len == 0 && text[0] == '\0');

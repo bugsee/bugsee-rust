@@ -1,0 +1,80 @@
+//! Keeps the module that holds this library in the process.
+//!
+//! What the library keeps (and the threads and handlers of later calls) lives in
+//! its own data and code, and some hosts unload a library behind the program's
+//! back: PHP's FFI closes it when the last object that refers to it goes. The
+//! header asks a host not to unload after the first call of a function that
+//! returns a status; this makes that hold.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static PINNED: AtomicBool = AtomicBool::new(false);
+
+/// Pins the module once. Not for a signal handler or the fatal path: it calls the
+/// loader. Racing callers (and a child forked in the middle) may do it twice,
+/// which is harmless, and none of them can be left waiting for another.
+pub(crate) fn pin_library() {
+    if PINNED.load(Ordering::Acquire) {
+        return;
+    }
+    platform::pin(pin_library as fn() as *const core::ffi::c_void);
+    PINNED.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+mod platform {
+    use core::ffi::c_void;
+
+    /// `dlopen` of the module itself with `RTLD_NODELETE`; `RTLD_NOLOAD` so that
+    /// nothing is ever loaded by it. Where the code is part of the program (the
+    /// static object linked into it) there is nothing to unload and a refusal of
+    /// the loader changes nothing.
+    pub(super) fn pin(address: *const c_void) {
+        // SAFETY: `Dl_info` is plain pointers, which zero is valid for.
+        let mut info: libc::Dl_info = unsafe { core::mem::zeroed() };
+        // SAFETY: an address of this module and room for the answer.
+        if unsafe { libc::dladdr(address.cast_mut().cast(), &mut info) } == 0
+            || info.dli_fname.is_null()
+        {
+            return;
+        }
+        // SAFETY: a NUL-terminated name from the loader. The handle is kept for
+        // the life of the process on purpose.
+        unsafe {
+            libc::dlopen(
+                info.dli_fname,
+                libc::RTLD_LAZY | libc::RTLD_NOLOAD | libc::RTLD_NODELETE,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use core::ffi::c_void;
+
+    const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x1;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleExW(flags: u32, address: *const u16, module: *mut *mut c_void) -> i32;
+    }
+
+    pub(super) fn pin(address: *const c_void) {
+        let mut module = core::ptr::null_mut();
+        // SAFETY: with FROM_ADDRESS the "name" is an address inside the module.
+        unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                address.cast(),
+                &mut module,
+            );
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod platform {
+    pub(super) fn pin(_address: *const core::ffi::c_void) {}
+}

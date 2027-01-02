@@ -12,6 +12,14 @@ Every function of the header is defined here with the type the header declares.
 Those that are not built yet answer `BUGSEE_STATUS_UNSUPPORTED`, and
 `bugsee_has_capability` says so. No panic crosses the boundary.
 
+Built so far: the options functions (`bugsee_options_new`, `_free`, the keyed
+setters, `_set_json` and `_get`), `bugsee_last_error`, `bugsee_now_ms` and the
+version and status calls. The options cannot be launched with yet.
+
+Making or setting options keeps the library loaded for the rest of the process
+(`RTLD_NODELETE`, or a pinned module on Windows): some hosts unload a library
+behind the program's back, PHP's FFI among them.
+
 ## Relation to `bugsee-ffi`
 
 `libbugseesdk` is the library that will replace `bugsee-ffi`, which is removed once this

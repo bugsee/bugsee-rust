@@ -67,7 +67,7 @@ fn a_function_that_is_not_built_yet_says_so() {
 }
 
 #[test]
-fn what_is_implemented_is_the_five_calls() {
+fn no_capability_is_claimed_yet() {
     assert_eq!(bugsee_abi_version(), 0x0001_0000);
     assert!(!bugsee_version().is_null());
     for capability in 0..64 {
@@ -86,7 +86,7 @@ fn out_parameters_are_written_on_every_return() {
     let mut buf = [0x55 as c_char; 4];
     // SAFETY: every pointer is valid for the write the header describes (or NULL).
     unsafe {
-        assert_eq!(bugsee_options_new(0x0001_0000, &mut options), UNSUPPORTED);
+        assert_eq!(bugsee_options_new(0x0002_0000, &mut options), ABI_MISMATCH);
         assert!(options.is_null());
         assert_eq!(bugsee_dispatch_handle(&mut handle), UNSUPPORTED);
         assert_eq!(handle, -1);
@@ -108,7 +108,7 @@ fn out_parameters_are_written_on_every_return() {
         // NULL out-parameters and a zero capacity are accepted too.
         assert_eq!(
             bugsee_options_new(0x0001_0000, core::ptr::null_mut()),
-            UNSUPPORTED
+            INVALID_ARGUMENT
         );
         assert_eq!(
             bugsee_get_info(1, core::ptr::null_mut(), 0, core::ptr::null_mut()),

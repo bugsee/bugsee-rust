@@ -12,3 +12,12 @@ description = "The C interface of the Bugsee SDK (libbugseesdk): header, export 
 # which asks cargo for a static archive and links it itself (rustc passes the linker a
 # version script of its own, which a named version node cannot be combined with).
 publish = false
+
+[dependencies]
+bugsee = { path = "../bugsee", version = "0.1.0" }
+bugsee-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
