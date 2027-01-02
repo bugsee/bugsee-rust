@@ -393,9 +393,9 @@ pub fn hide_frames_above_panic_entry(frames: &mut [Frame]) {
 /// `trace` keeps its frame, and so do SDK frames further down the stack (a
 /// capture inside [`guard`](https://docs.rs/bugsee), say).
 ///
-/// With no frame from the first file (no debuginfo: the names are then the
-/// qualified symbol names, which [`is_internal_frame`] hides) nothing changes,
-/// and a stack never loses its last visible frame.
+/// With no frame from the first file (no debuginfo, so no source files: only
+/// [`is_internal_frame`]'s name checks apply then) nothing changes, and a stack
+/// never loses its last visible frame.
 ///
 /// `frames` has the innermost frame first, with `data.source` the frame's file.
 pub fn hide_frames_above_capture(frames: &mut [Frame], sdk_sources: &[&str]) {
@@ -430,29 +430,37 @@ pub fn hide_frames_above_capture(frames: &mut [Frame], sdk_sources: &[&str]) {
     }
 }
 
-/// `__rust_try` and the like: no source file, and a reserved name.
+/// `__rust_try`, the compiler's `catch_unwind` shim, which has no source file.
 fn is_compiler_shim(frame: &Frame) -> bool {
     frame.data.source.is_none()
         && frame
             .data
             .member
             .as_deref()
-            .is_some_and(|n| n.trim_start_matches('_').starts_with("rust_"))
+            // macOS symbols carry one more leading underscore.
+            .is_some_and(|n| n.trim_start_matches('_') == "rust_try")
 }
 
-/// Whether a frame's source path is the file `file!()` named: the same path, or
-/// one that ends with it (`file!()` is relative to the workspace for its
-/// members). Either kind of separator, and on Windows any letter case.
+/// Whether a frame's source path is the file `file!()` named, judged by the
+/// last three components (the package's directory, `src`, the file): what
+/// comes before them differs between the two when only one is remapped
+/// (`--remap-path-scope`). Either kind of separator, and on Windows any letter
+/// case.
 fn is_source_file(source: &str, file: &str) -> bool {
-    let normalize = |p: &str| {
+    let tail = |p: &str| {
         let p = p.replace('\\', "/");
-        if cfg!(windows) {
+        let p = if cfg!(windows) {
             p.to_ascii_lowercase()
         } else {
             p
-        }
+        };
+        let mut last: Vec<&str> = p.rsplit('/').take(3).collect();
+        last.reverse();
+        last.join("/")
     };
-    let (source, file) = (normalize(source), normalize(file));
+    let file = tail(file);
+    // A shorter `file` (never one of ours) must still match whole components.
+    let source = tail(source);
     source
         .strip_suffix(&file)
         .is_some_and(|dir| dir.is_empty() || dir.ends_with('/'))
@@ -1870,10 +1878,13 @@ pub(crate) mod tests {
         // A frame with no source and an ordinary name is not skipped either.
         let stack = [
             ("capture", "/w/crates/bugsee/src/frames.rs"),
-            ("host", ""),
+            ("rust_worker", ""),
             ("{closure#0}", "/w/crates/bugsee-panic/src/lib.rs"),
         ];
-        assert_eq!(visible_after_capture(&stack), ["host", "{closure#0}"]);
+        assert_eq!(
+            visible_after_capture(&stack),
+            ["rust_worker", "{closure#0}"]
+        );
     }
 
     #[test]
@@ -1908,8 +1919,18 @@ pub(crate) mod tests {
             r"C:\w\crates\bugsee\src\api.rs",
             r"crates\bugsee\src\api.rs"
         ));
-        assert!(!is_source_file("/w/mycrates/bugsee/src/api.rs", API_RS));
+        assert!(!is_source_file("/w/crates/mybugsee/src/api.rs", API_RS));
+        assert!(!is_source_file("/w/crates/bugsee/src/myapi.rs", API_RS));
         assert!(!is_source_file("/w/app/src/api.rs", API_RS));
+        // Only one of the two remapped: the package directory still agrees.
+        assert!(is_source_file(
+            "/w/crates/bugsee/src/api.rs",
+            "/x/bugsee/src/api.rs"
+        ));
+        assert!(is_source_file(
+            "/x/bugsee-0.1.0/src/api.rs",
+            "/r/bugsee-0.1.0/src/api.rs"
+        ));
         assert_eq!(
             is_source_file("C:/W/Crates/Bugsee/src/API.rs", API_RS),
             cfg!(windows)

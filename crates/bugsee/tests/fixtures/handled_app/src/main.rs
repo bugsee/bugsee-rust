@@ -53,6 +53,12 @@ fn report_all(errors: &[Failed]) {
 }
 
 #[inline(never)]
+fn guarded_work() {
+    Bugsee::capture_message(LogLevel::Error, "case-guard");
+    std::hint::black_box(());
+}
+
+#[inline(never)]
 fn log_problem() {
     log::error!("case-log");
     std::hint::black_box(());
@@ -90,6 +96,7 @@ fn main() {
     load_config();
     trace();
     report_all(&[Failed("case-for-each")]);
+    bugsee::guard(guarded_work).expect("no panic");
     log_problem();
     tracing::subscriber::with_default(subscriber, tracing_problem);
     from_c();

@@ -64,6 +64,23 @@ never come, or the next launch reports one abnormal exit; or opt in to
 which ends the early session when the process exits. Nothing logged before
 `launch` is buffered, and there is no load-time constructor for the C library.
 
+## Debuginfo
+
+The stacks of panics and handled errors are symbolized inside the running
+process, from the debuginfo and symbols it was built with. Keep at least line
+tables in your release profile, and do not strip them from what you ship:
+
+```toml
+[profile.release]
+debug = "line-tables-only"
+```
+
+On Windows this matters most. A build with no debuginfo at all has only public
+symbols there, so an internal function is named after the nearest public symbol
+before it: a frame can carry the name of a different function. The debuginfo is
+in a `.pdb` file, which has to be next to the executable (or the DLL that holds
+the SDK) for the frames to be named from it.
+
 ## Out-of-process monitor (opt-in)
 
 A build with the cargo feature `out-of-process` (off by default; with it off nothing
@@ -100,23 +117,6 @@ to a crash report, never replace what the in-process handler writes.
   report off to a later launch (recovery waits for the start reservation to expire);
   it is never lost. A forked child runs with the in-process handler only, and an early start
   (`start_early`) is covered in-process until `launch` starts the monitor.
-
-### Debuginfo
-
-The stacks of panics and handled errors are symbolized in the running
-application, from the debuginfo and symbols it was built with. Keep at least
-line tables in your release profile:
-
-```toml
-[profile.release]
-debug = "line-tables-only"
-```
-
-On Windows this matters most. A build with no debuginfo at all has only public
-symbols there, so an internal function is named after the nearest public symbol
-before it: a frame can carry the name of a different function. The debuginfo is
-in the `.pdb` file, which has to be next to the executable for the frames to be
-named from it.
 
 ## Crates
 

@@ -112,6 +112,8 @@ fn a_handled_error_leads_with_the_applications_frame_with_line_tables_only() {
             // The application's own function called `trace` keeps its frame.
             ("case-trace", "trace"),
             ("case-capi", "from_c"),
+            // SDK frames further down the stack do not move the cut.
+            ("case-guard", "guarded_work"),
         ] {
             let (member, source) = visible(&out, case).remove(0);
             assert!(
