@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use bugsee_core::handoff::{read_fatal, ReadStatus, MAX_EXCEPTION_DEPTH};
+use bugsee_core::handoff::{read_fatal, ReadContext, ReadStatus, MAX_EXCEPTION_DEPTH};
 use bugsee_evidence::fatal;
 
 /// Hostile documents of the largest size are read in bounded time, with no
@@ -68,11 +68,11 @@ fn hostile_documents_are_bounded() {
             for document in &documents {
                 assert!(document.len() <= size + 40);
                 let started = Instant::now();
-                let _ = read_fatal(document.as_bytes(), None);
+                let _ = read_fatal(document.as_bytes(), ReadContext::default());
                 // Generous: an unoptimised build on a busy machine.
                 assert!(started.elapsed() < Duration::from_secs(30));
             }
-            let mut causes = read_fatal(documents[1].as_bytes(), None);
+            let mut causes = read_fatal(documents[1].as_bytes(), ReadContext::default());
             assert_eq!(causes.status, ReadStatus::Degraded);
             let mut levels = 1;
             while let Some(cause) = causes.handoff.exception.cause.take() {
@@ -81,7 +81,7 @@ fn hostile_documents_are_bounded() {
             }
             assert_eq!(levels, MAX_EXCEPTION_DEPTH);
             assert_eq!(
-                read_fatal(documents[0].as_bytes(), None).status,
+                read_fatal(documents[0].as_bytes(), ReadContext::default()).status,
                 ReadStatus::Ok
             );
         })

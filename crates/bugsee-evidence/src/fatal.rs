@@ -35,7 +35,8 @@
 //!
 //! A write cut off at any byte is visible: before the end of the header there is
 //! no evidence ([`Invalid::Incomplete`]), after it [`Record::complete`] is
-//! `false`. Fields may be appended to the header within one version: a reader
+//! `false`. A header length damaged to point past the end of the file cannot be
+//! told from such a cut, and reads as one. Fields may be appended to the header within one version: a reader
 //! skips to the payload by the stored header length.
 //!
 //! [`encode_header`] and [`looks_like_object`] are for the dying thread: `core`
@@ -348,7 +349,13 @@ mod tests {
         for at in 0..HEADER_LEN {
             let mut bad = good.clone();
             bad[at] ^= 0x40;
-            assert!(parse(&bad).is_err(), "byte {at}");
+            // A length past the end of this short file is all a reader can see.
+            let expected = if at == 10 {
+                Invalid::Incomplete
+            } else {
+                Invalid::NotEvidence
+            };
+            assert_eq!(parse(&bad).unwrap_err(), expected, "byte {at}");
         }
         assert_eq!(parse(b"{}").unwrap_err(), Invalid::NotEvidence);
         // A version byte damaged, not a newer format.

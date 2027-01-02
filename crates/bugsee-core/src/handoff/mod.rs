@@ -21,9 +21,13 @@
 //!
 //! Keys the model has no field for are ignored, so the reader can learn new
 //! ones without refusing a document written for a newer SDK. Among those not
-//! read yet are `modules` and the frames' references into it, `signature`,
-//! `exit_code`, and an exception's `location`, `user_info`, `suppressed` and
-//! `original_stack_trace`.
+//! read yet are:
+//!
+//! - of the document: `modules`, `signature`, `exit_code`;
+//! - of an exception: `thread`, `location`, `user_info`, `suppressed`,
+//!   `original_stack_trace`, `frames_dropped_at`;
+//! - of a thread: `queue`, `priority`, `lock_owner`, `frames_dropped_at`;
+//! - of a frame: `context`, `variables` and what refers into `modules`.
 
 use serde_json::{Map, Value};
 
@@ -77,6 +81,26 @@ pub enum Refused {
     Unhandled,
 }
 
+/// What the reader is told by its caller, apart from the document.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct ReadContext<'a> {
+    /// The host's language, for a document that names none.
+    pub language: Option<&'a str>,
+    /// The OS id of the thread that handed the document over. A thread with it
+    /// is kept however many are listed.
+    pub calling_thread: Option<u64>,
+}
+
+impl<'a> ReadContext<'a> {
+    pub fn new(language: Option<&'a str>, calling_thread: Option<u64>) -> Self {
+        ReadContext {
+            language,
+            calling_thread,
+        }
+    }
+}
+
 /// A document, read.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -98,7 +122,8 @@ pub struct Handoff {
     /// The OS id of the thread the runtime raised it on.
     pub os_thread_id: Option<u64>,
     pub threads: Vec<Thread>,
-    /// Threads that were not kept. The one `os_thread_id` names is always kept.
+    /// Threads that were not kept. The one `os_thread_id` names and the calling
+    /// one are always kept.
     pub threads_dropped: usize,
     /// Settings of this one report.
     pub report: ReportSettings,
@@ -173,7 +198,7 @@ pub struct Frame {
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Thread {
-    /// The number by which the document refers to it.
+    /// Its own: the one it gave, unless an earlier thread has it.
     pub number: u32,
     /// The OS thread id.
     pub id: Option<u64>,

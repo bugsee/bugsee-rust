@@ -36,8 +36,12 @@ const FULL: &str = r#"{
               "user_identifier": "u@example.com" }
 }"#;
 
+fn host() -> ReadContext<'static> {
+    ReadContext::new(Some("host"), None)
+}
+
 fn read(document: impl AsRef<[u8]>) -> Reading {
-    read_error(document.as_ref(), Some("host")).expect("not refused")
+    read_error(document.as_ref(), host()).expect("not refused")
 }
 
 fn exception(document: impl AsRef<[u8]>) -> Exception {
@@ -346,7 +350,10 @@ fn what_is_not_an_object_is_filed_as_text() {
         assert_eq!(e.name, "Error");
         assert_eq!(e.language.as_deref(), Some("host"));
         assert_eq!(e.reason.is_empty(), case.is_empty(), "{case:?}");
-        assert_eq!(read_fatal(case, None).status, ReadStatus::Fallback);
+        assert_eq!(
+            read_fatal(case, ReadContext::default()).status,
+            ReadStatus::Fallback
+        );
     }
     assert_eq!(exception("a\u{0}b").reason, "a\u{fffd}b");
     assert_eq!(exception(b"a\xffb").reason, "a\u{fffd}b");
@@ -386,8 +393,11 @@ fn text_that_is_not_unicode_is_repaired_without_loss() {
 #[test]
 fn handled_false_is_refused_for_an_error_only() {
     let document = br#"{"exception":{"name":"E"},"handled":false}"#;
-    assert_eq!(read_error(document, None), Err(Refused::Unhandled));
-    let r = read_fatal(document, None);
+    assert_eq!(
+        read_error(document, ReadContext::default()),
+        Err(Refused::Unhandled)
+    );
+    let r = read_fatal(document, ReadContext::default());
     assert_eq!(
         (r.status, r.handoff.exception.name.as_str()),
         (ReadStatus::Ok, "E")
@@ -403,14 +413,20 @@ fn handled_false_is_refused_for_an_error_only() {
 #[test]
 fn sizes() {
     let big = vec![b'x'; MAX_ERROR_DOCUMENT + 1];
-    assert_eq!(read_error(&big, None), Err(Refused::TooLarge));
-    assert!(read_error(&big[1..], None).is_ok());
+    assert_eq!(
+        read_error(&big, ReadContext::default()),
+        Err(Refused::TooLarge)
+    );
+    assert!(read_error(&big[1..], ReadContext::default()).is_ok());
 
     let mut document = br#"{"exception":{"name":"E"}}"#.to_vec();
     document.resize(fatal::MAX_DOCUMENT, b' ');
-    assert_eq!(read_fatal(&document, None).status, ReadStatus::Ok);
+    assert_eq!(
+        read_fatal(&document, ReadContext::default()).status,
+        ReadStatus::Ok
+    );
     document.push(b' ');
-    let r = read_fatal(&document, None);
+    let r = read_fatal(&document, ReadContext::default());
     assert_eq!(r.status, ReadStatus::Fallback);
     assert_eq!(r.handoff.exception.reason.len(), fatal::MAX_CUT_TEXT);
 }
@@ -426,7 +442,7 @@ fn long_text_is_cut_between_code_points() {
         })
         .to_string()
         .as_bytes(),
-        None,
+        ReadContext::default(),
     );
     assert_eq!(r.status, ReadStatus::Degraded);
     let h = r.handoff;
@@ -555,7 +571,10 @@ fn stored(document: &[u8]) -> Vec<u8> {
 #[test]
 fn stored_evidence_is_read() {
     let s = read_stored(&stored(FULL.as_bytes()), Some("host")).unwrap();
-    assert_eq!(s.reading, read_fatal(FULL.as_bytes(), Some("host")));
+    assert_eq!(
+        s.reading,
+        read_fatal(FULL.as_bytes(), ReadContext::new(Some("host"), Some(8)))
+    );
     assert_eq!(s.timestamp_ms, 1_766_400_412_345);
     assert!(s.complete);
     assert_eq!((s.pid, s.thread_id, s.wall_ms), (7, 8, 1000));
@@ -618,7 +637,7 @@ fn stored_evidence_of_an_oversize_document_is_filed_as_text() {
 proptest! {
     #[test]
     fn arbitrary_bytes_are_read(bytes in proptest::collection::vec(any::<u8>(), 0..400)) {
-        let _ = read_error(&bytes, None);
+        let _ = read_error(&bytes, ReadContext::default());
         let _ = read_stored(&stored(&bytes), None);
         let _ = read_stored(&bytes, None);
     }
@@ -633,7 +652,7 @@ proptest! {
             let at = at.index(document.len());
             document[at] = byte;
         }
-        let _ = read_error(&document, None);
+        let _ = read_error(&document, ReadContext::default());
     }
 
     #[test]
@@ -770,4 +789,95 @@ fn a_file_of_zeros_for_a_payload_is_filed_as_text() {
     file[fatal::HEADER_LEN..].fill(0);
     let s = read_stored(&file, None).unwrap();
     assert_eq!(s.reading.status, ReadStatus::Fallback);
+}
+
+#[test]
+fn the_calling_thread_of_stored_evidence_is_kept() {
+    let threads: Vec<String> = (0..300).map(|i| format!(r#"{{"id":{i}}}"#)).collect();
+    let threads = threads.join(",");
+    let ids = |document: String, calling: u64| {
+        let context = ReadContext::new(None, Some(calling));
+        let h = read_fatal(document.as_bytes(), context).handoff;
+        assert_eq!(h.threads.len(), MAX_THREADS);
+        h.threads.iter().filter_map(|t| t.id).collect::<Vec<_>>()
+    };
+    let plain = format!(r#"{{"exception":{{}},"threads":[{threads}]}}"#);
+    assert_eq!(ids(plain, 299).last(), Some(&299));
+    // Both, in either order.
+    for (raising, calling) in [(270, 299), (299, 270), (299, 299)] {
+        let document =
+            format!(r#"{{"exception":{{}},"os_thread_id":{raising},"threads":[{threads}]}}"#);
+        let kept = ids(document, calling);
+        assert!(kept.contains(&raising) && kept.contains(&calling));
+    }
+    // The header's id reaches the reader.
+    let document = format!(r#"{{"exception":{{}},"threads":[{threads},{{"id":8}}]}}"#);
+    let file = stored(document.replace(r#"{"id":8},"#, "").as_bytes());
+    let h = read_stored(&file, None).unwrap().reading.handoff;
+    assert_eq!(h.threads.last().unwrap().id, Some(8));
+}
+
+#[test]
+fn an_empty_array_is_an_empty_map() {
+    let r = read(
+        r#"{"exception":{"runtime_thread":[],"frames":[{"trace":"t","data":[ ]}]},
+            "report":{"attributes":[]}}"#,
+    );
+    assert_eq!((r.status, r.note), (ReadStatus::Ok, None));
+    assert_eq!(
+        read(r#"{"exception":{},"report":[]}"#).status,
+        ReadStatus::Ok
+    );
+    for lost in [r#"[1]"#, r#"[[]]"#] {
+        let r = read(format!(r#"{{"exception":{{}},"report":{lost}}}"#));
+        assert_eq!(r.status, ReadStatus::Degraded, "{lost}");
+    }
+    assert_eq!(read(r#"{"exception":[]}"#).status, ReadStatus::Degraded);
+}
+
+#[test]
+fn a_cut_path_names_no_file() {
+    let long = format!("/{}/x.py", "a".repeat(5000));
+    for data in [
+        format!(r#"{{"member":"f","full_path":"{long}","line":3}}"#),
+        format!(r#"{{"member":"f","source":"{long}","line":3}}"#),
+    ] {
+        let r = read(format!(
+            r#"{{"exception":{{"frames":[{{"data":{data}}}]}}}}"#
+        ));
+        assert_eq!(r.status, ReadStatus::Degraded);
+        let f = &r.handoff.exception.frames[0];
+        assert_eq!((f.source.as_deref(), f.trace.as_str()), (None, "f"));
+    }
+    let r = read(format!(
+        r#"{{"frames":[{{"function":"f","file":"{long}"}}]}}"#
+    ));
+    assert_eq!(r.handoff.exception.frames[0].source, None);
+}
+
+#[test]
+fn flat_causes_that_are_not_kept_are_marked() {
+    let causes = ["{}"; 12].join(",");
+    let mut e = exception(format!(r#"{{"causes":[{causes}]}}"#));
+    while let Some(cause) = e.cause.take() {
+        assert!(!e.cause_dropped);
+        e = *cause;
+    }
+    assert!(e.cause_dropped);
+}
+
+#[test]
+fn the_last_of_a_repeated_key_wins_when_it_is_null() {
+    let r = read(r#"{"exception":{"name":"E"},"exception":null}"#);
+    assert_eq!(r.status, ReadStatus::Degraded);
+    let r = read(r#"{"exception":{},"report":{"attributes":{"a":1,"a":null,"b":2}}}"#);
+    assert_eq!(Value::Object(r.handoff.report.attributes), json!({"b": 2}));
+}
+
+#[test]
+fn an_empty_string_says_nothing() {
+    let r = read(r#"{"exception":{},"domain":"","report":{"summary":"","user_identifier":""}}"#);
+    assert_eq!(r.status, ReadStatus::Ok);
+    assert_eq!(r.handoff.domain, None);
+    assert_eq!(r.handoff.report, ReportSettings::default());
 }

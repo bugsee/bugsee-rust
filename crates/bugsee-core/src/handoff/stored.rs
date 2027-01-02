@@ -11,7 +11,7 @@
 use bugsee_evidence::bootclock::Stamp;
 use bugsee_evidence::fatal::{self, Invalid};
 
-use super::{read, ReadStatus, Reading};
+use super::{read, ReadContext, ReadStatus, Reading};
 
 /// A stored fatal report, read.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,7 +42,8 @@ pub fn read_stored(file: &[u8], language: Option<&str>) -> Result<StoredFatal, I
     let mut reading = if record.cut {
         read::oversize(record.payload, language)
     } else {
-        read::read_fatal(record.payload, language)
+        let context = ReadContext::new(language, Some(record.stamp.thread_id));
+        read::read_fatal(record.payload, context)
     };
     if !record.complete {
         if reading.status == ReadStatus::Fallback {

@@ -27,13 +27,12 @@ const DEFAULT_NAME: &str = "Error";
 const MAX_TIME_MS: i64 = 253_402_300_799_999;
 const OVERSIZE: &str = "over the size limit: filed as text";
 
-/// Read the document of an error the host caught. `language` is the host's, for
-/// a document that names none.
-pub fn read_error(document: &[u8], language: Option<&str>) -> Result<Reading, Refused> {
+/// Read the document of an error the host caught.
+pub fn read_error(document: &[u8], context: ReadContext<'_>) -> Result<Reading, Refused> {
     if document.len() > MAX_ERROR_DOCUMENT {
         return Err(Refused::TooLarge);
     }
-    let (reading, handled) = read_document(document, language);
+    let (reading, handled) = read_document(document, context);
     if handled == Some(false) {
         return Err(Refused::Unhandled);
     }
@@ -42,11 +41,11 @@ pub fn read_error(document: &[u8], language: Option<&str>) -> Result<Reading, Re
 
 /// Read the document of an error about to end the host's process. Nothing is
 /// refused: a document over [`fatal::MAX_DOCUMENT`] is filed as text.
-pub fn read_fatal(document: &[u8], language: Option<&str>) -> Reading {
+pub fn read_fatal(document: &[u8], context: ReadContext<'_>) -> Reading {
     if document.len() > fatal::MAX_DOCUMENT {
-        return oversize(&document[..fatal::MAX_CUT_TEXT], language);
+        return oversize(&document[..fatal::MAX_CUT_TEXT], context.language);
     }
-    read_document(document, language).0
+    read_document(document, context).0
 }
 
 /// The report of a document too large to parse, from its head.
@@ -76,13 +75,15 @@ pub(super) fn fallback(text: &[u8], cut_short: bool, language: Option<&str>) -> 
 }
 
 /// The reading, and `handled` if it is a boolean.
-fn read_document(document: &[u8], language: Option<&str>) -> (Reading, Option<bool>) {
+fn read_document(document: &[u8], context: ReadContext<'_>) -> (Reading, Option<bool>) {
+    let language = context.language;
     if !json::is_object(document) {
         return (fallback(document, false, language), None);
     }
     let mut reader = Reader {
         note: None,
         exceptions: 1,
+        calling_thread: context.calling_thread,
     };
     let (mut handoff, handled) = reader.document(document);
     if handoff.exception.language.is_none() {
@@ -103,6 +104,7 @@ struct Reader {
     note: Option<&'static str>,
     /// Exception nodes taken so far.
     exceptions: usize,
+    calling_thread: Option<u64>,
 }
 
 impl Reader {
@@ -159,11 +161,23 @@ impl Reader {
         found
     }
 
+    /// [`Reader::open`] for an object. An empty array says the same as an empty
+    /// object: it is how PHP writes an empty map.
+    fn map(&mut self, c: &mut Cursor<'_>, what: &'static str) -> bool {
+        if c.kind() == Kind::Array && is_empty_array(c.clone().raw()) {
+            c.skip();
+            return false;
+        }
+        self.open(c, Kind::Object, what)
+    }
+
     fn document(&mut self, document: &[u8]) -> (Handoff, Option<bool>) {
         let mut structured = false;
         let mut os_thread_id = None;
         Cursor::new(document).object(|c, key| {
-            structured |= key == "exception" && c.kind() != Kind::Null;
+            if key == "exception" {
+                structured = c.kind() != Kind::Null;
+            }
             match key {
                 "os_thread_id" => os_thread_id = thread_id(c),
                 _ => c.skip(),
@@ -174,7 +188,7 @@ impl Reader {
         let mut handled = None;
         // The older flat shape, read only when there is no `exception`.
         let mut flat = Exception::default();
-        let mut causes = Vec::new();
+        let mut causes: Vec<Exception> = Vec::new();
         let mut is_flat = false;
         let mut exception = None;
         Cursor::new(document).object(|c, key| match key {
@@ -203,7 +217,7 @@ impl Reader {
                     self.lose(what);
                 }
             }
-            "domain" => handoff.domain = self.text(c, NAME, "`domain` is not a short string"),
+            "domain" => handoff.domain = self.ident(c, "`domain` is not a short string"),
             "os_thread_id" => {
                 handoff.os_thread_id = self.int(c, "`os_thread_id` is not a thread id")
             }
@@ -378,7 +392,7 @@ impl Reader {
     }
 
     fn runtime_thread(&mut self, c: &mut Cursor<'_>) -> Option<RuntimeThread> {
-        if !self.open(c, Kind::Object, "`runtime_thread` is not an object") {
+        if !self.map(c, "`runtime_thread` is not an object") {
             return None;
         }
         let mut thread = RuntimeThread::default();
@@ -421,6 +435,7 @@ impl Reader {
             hidden: false,
             kind: None,
         };
+        let mut cut = Cut::default();
         c.object(|c, key| match (shape, key) {
             (_, "in_app") => f.in_app = self.flag(c, "`in_app` is not a boolean").unwrap_or(true),
             (Shape::Structured, "trace") => {
@@ -431,19 +446,22 @@ impl Reader {
             }
             (Shape::Structured, "kind") => f.kind = self.ident(c, "`kind` is not a short string"),
             (Shape::Structured, "data") => {
-                if self.open(c, Kind::Object, "`data` is not an object") {
-                    c.object(|c, key| self.frame_field(c, key, &mut f));
+                if self.map(c, "`data` is not an object") {
+                    c.object(|c, key| self.frame_field(c, key, &mut f, &mut cut));
                 }
             }
             (Shape::Flat, "function") => f.member = self.path(c, "`function` is not a string"),
             (Shape::Flat, "module") => f.member_class = self.path(c, "`module` is not a string"),
-            (Shape::Flat, "file") => f.full_path = self.path(c, "`file` is not a string"),
-            (Shape::Flat, "line") => self.frame_field(c, "line", &mut f),
+            (Shape::Flat, "file") => {
+                f.full_path = self.whole_path(c, "`file` is not a string", &mut cut.full_path)
+            }
+            (Shape::Flat, "line") => self.frame_field(c, "line", &mut f, &mut cut),
             _ => c.skip(),
         });
 
         // A binding may give only a path, or a path as the file name.
-        if let Some(source) = f.source.take() {
+        // The end of a path is its file's name, so a cut one names no file.
+        if let Some(source) = f.source.take().filter(|_| !cut.source) {
             let base = basename(&source);
             if base.len() < source.len() {
                 f.full_path.get_or_insert_with(|| source.clone());
@@ -454,12 +472,17 @@ impl Reader {
             f.source = f
                 .full_path
                 .as_deref()
+                .filter(|_| !cut.full_path)
                 .map(|p| basename(p).to_owned())
                 .filter(|s| !s.is_empty());
         }
 
         if f.trace.is_empty() && f.kind.is_none() {
-            if f.member.is_none() && f.member_class.is_none() && f.source.is_none() {
+            if f.member.is_none()
+                && f.member_class.is_none()
+                && f.source.is_none()
+                && f.full_path.is_none()
+            {
                 self.lose("a frame names nothing");
                 return None;
             }
@@ -468,13 +491,26 @@ impl Reader {
         Some(f)
     }
 
-    fn frame_field(&mut self, c: &mut Cursor<'_>, key: &str, f: &mut Frame) {
+    /// [`Reader::path`], saying whether it was cut.
+    fn whole_path(
+        &mut self,
+        c: &mut Cursor<'_>,
+        what: &'static str,
+        cut: &mut bool,
+    ) -> Option<String> {
+        *cut = c.kind() == Kind::String && c.clone().string(PATH).1;
+        self.path(c, what)
+    }
+
+    fn frame_field(&mut self, c: &mut Cursor<'_>, key: &str, f: &mut Frame, cut: &mut Cut) {
         match key {
             "member" => f.member = self.path(c, "`member` is not a string"),
             "member_class" => f.member_class = self.path(c, "`member_class` is not a string"),
             "package" => f.package = self.path(c, "`package` is not a string"),
-            "source" => f.source = self.path(c, "`source` is not a string"),
-            "full_path" => f.full_path = self.path(c, "`full_path` is not a string"),
+            "source" => f.source = self.whole_path(c, "`source` is not a string", &mut cut.source),
+            "full_path" => {
+                f.full_path = self.whole_path(c, "`full_path` is not a string", &mut cut.full_path)
+            }
             "line" => {
                 let what = "`line` is not a line number";
                 f.line = self.int::<i64>(c, what).unwrap_or(-1);
@@ -489,7 +525,7 @@ impl Reader {
     }
 
     fn flat_causes(&mut self, c: &mut Cursor<'_>) -> Vec<Exception> {
-        let mut causes = Vec::new();
+        let mut causes: Vec<Exception> = Vec::new();
         if self.open(c, Kind::Array, "`causes` is not an array") {
             c.array(|c| {
                 if !self.open(c, Kind::Object, "a cause is not an object") {
@@ -497,6 +533,9 @@ impl Reader {
                 }
                 // The root is the first level.
                 if !self.take_node(causes.len() + 2) {
+                    if let Some(last) = causes.last_mut() {
+                        last.cause_dropped = true;
+                    }
                     return c.skip();
                 }
                 let mut node = Exception::default();
@@ -522,8 +561,8 @@ impl Reader {
         causes
     }
 
-    /// The first [`MAX_THREADS`], and the raising one wherever it is. Also the
-    /// number of those left out.
+    /// The first [`MAX_THREADS`], with the raising and the calling thread
+    /// wherever they are. Also the number of those left out.
     fn threads(&mut self, c: &mut Cursor<'_>, raising: Option<u64>) -> (Vec<Thread>, usize) {
         let mut threads: Vec<Thread> = Vec::new();
         // The number each thread gave itself, if it did.
@@ -532,18 +571,23 @@ impl Reader {
         if !self.open(c, Kind::Array, "`threads` is not an array") {
             return (threads, dropped);
         }
-        let mut found = false;
+        let calling = self.calling_thread;
+        let special = |id: Option<u64>| id.is_some() && (id == raising || id == calling);
         c.array(|c| {
             let full = threads.len() == MAX_THREADS;
             if full {
-                let wanted = !found && raising.is_some() && own_id(c.clone()) == raising;
+                let id = own_id(c.clone());
+                let wanted = special(id) && threads.iter().all(|t| t.id != id);
                 self.lose("more threads than are kept");
                 dropped += 1;
                 if !wanted {
                     return c.skip();
                 }
-                threads.pop();
-                numbers.pop();
+                // The last of the others makes room.
+                if let Some(at) = threads.iter().rposition(|t| !special(t.id)) {
+                    threads.remove(at);
+                    numbers.remove(at);
+                }
             }
             if !self.open(c, Kind::Object, "a thread is not an object") {
                 return;
@@ -562,7 +606,6 @@ impl Reader {
                 _ => c.skip(),
             });
             t.frames_dropped = add_dropped(said, cut);
-            found |= raising.is_some() && t.id == raising;
             threads.push(t);
             numbers.push(number);
         });
@@ -597,11 +640,15 @@ impl Reader {
 
     fn report(&mut self, c: &mut Cursor<'_>) -> ReportSettings {
         let mut report = ReportSettings::default();
-        if !self.open(c, Kind::Object, "`report` is not an object") {
+        if !self.map(c, "`report` is not an object") {
             return report;
         }
         c.object(|c, key| match key {
-            "summary" => report.summary = self.text(c, SUMMARY, "`summary` is not a short string"),
+            "summary" => {
+                report.summary = self
+                    .text(c, SUMMARY, "`summary` is not a short string")
+                    .filter(|s| !s.is_empty())
+            }
             "user_identifier" => {
                 // Cut, it could name somebody else.
                 let what = "`user_identifier` is not a short string";
@@ -611,7 +658,7 @@ impl Reader {
                     if cut {
                         self.lose(what);
                     } else {
-                        report.user_identifier = Some(id);
+                        report.user_identifier = Some(id).filter(|id| !id.is_empty());
                     }
                 }
             }
@@ -648,11 +695,11 @@ impl Reader {
         report
     }
 
-    /// Attributes, with the limits of the ones set through the SDK: a value that
+    /// Attributes, with the limits the C interface puts on them: a value that
     /// does not fit is left out, and an object or an array is kept as its text.
     fn attributes(&mut self, c: &mut Cursor<'_>, report: &mut ReportSettings) {
         report.attributes.clear();
-        if !self.open(c, Kind::Object, "`attributes` is not an object") {
+        if !self.map(c, "`attributes` is not an object") {
             return;
         }
         let mut total = 0;
@@ -660,6 +707,12 @@ impl Reader {
             if key_cut {
                 // A cut key could be taken for another one.
                 self.lose("an attribute over the limits");
+                return c.skip();
+            }
+            if c.kind() == Kind::Null {
+                if let Some(old) = report.attributes.remove(key) {
+                    total -= key.len() + size_of_value(&old);
+                }
                 return c.skip();
             }
             let value = match c.kind() {
@@ -672,7 +725,7 @@ impl Reader {
                     .and_then(|s| s.parse::<Number>().ok())
                     .map(Value::Number),
                 Kind::Bool => Some(Value::Bool(c.raw() == b"true")),
-                Kind::Null => return c.skip(),
+                Kind::Null => None,
                 Kind::Object | Kind::Array => {
                     self.lose("an attribute that is not a scalar is kept as text");
                     let (s, cut) =
@@ -727,11 +780,24 @@ fn add_dropped(host: Option<i64>, here: usize) -> i64 {
     }
 }
 
+fn is_empty_array(raw: &[u8]) -> bool {
+    raw.iter()
+        .all(|b| matches!(b, b'[' | b']' | b' ' | b'\t' | b'\r' | b'\n'))
+        && raw.iter().filter(|b| **b == b'[').count() == 1
+}
+
 fn size_of_value(value: &Value) -> usize {
     match value {
         Value::String(s) => s.len(),
         other => other.to_string().len(),
     }
+}
+
+/// Which of a frame's paths did not fit.
+#[derive(Default)]
+struct Cut {
+    source: bool,
+    full_path: bool,
 }
 
 #[derive(Clone, Copy)]
