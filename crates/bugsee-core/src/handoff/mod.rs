@@ -1,0 +1,184 @@
+//
+//  mod.rs
+//  bugsee-core
+//
+//  Copyright © 2026 Bugsee. All rights reserved.
+//
+
+//! The exception handoff: the JSON document in which another language's runtime
+//! describes an error, the model it fills, and its readers.
+//!
+//! - [`read_error`] and [`read_fatal`]: the tolerant reader, of a document for
+//!   an error the host caught and for one about to end its process;
+//! - [`read_stored`]: the same, of the evidence a fatal report left behind
+//!   ([`bugsee_evidence::fatal`]);
+//! - [`flat`]: the strict reader of the older flat shape.
+//!
+//! Reading is tolerant: a field that is wrong costs that field and not the
+//! report, and [`ReadStatus`] says what happened. The input is untrusted:
+//! nothing here panics, recursion is bounded by the schema and memory by the
+//! input and the limits below.
+//!
+//! Keys the model has no field for are ignored, so the reader can learn new
+//! ones without refusing a document written for a newer SDK.
+
+use serde_json::{Map, Value};
+
+use crate::model::enums::Severity;
+
+pub mod flat;
+mod json;
+mod read;
+mod stored;
+
+pub use read::{read_error, read_fatal};
+pub use stored::{read_stored, StoredFatal};
+
+/// Largest document [`read_error`] accepts.
+pub const MAX_ERROR_DOCUMENT: usize = 1 << 20;
+/// Frames kept of one stack (the innermost).
+pub const MAX_FRAMES: usize = 512;
+/// Levels of exceptions, the root included.
+pub const MAX_EXCEPTION_DEPTH: usize = 10;
+/// Exceptions in one document, the root included.
+pub const MAX_EXCEPTIONS: usize = 32;
+/// Siblings of one aggregate.
+pub const MAX_AGGREGATE: usize = 10;
+/// Threads kept.
+pub const MAX_THREADS: usize = 256;
+/// Labels kept of the `report` object.
+pub const MAX_LABELS: usize = 64;
+/// Bytes in one attribute value (and in one attribute key).
+pub const MAX_ATTRIBUTE_VALUE: usize = 1024;
+/// Bytes in the keys and values of all attributes together.
+pub const MAX_ATTRIBUTES_TOTAL: usize = 25600;
+
+/// What became of a document. Every value means a report can be filed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReadStatus {
+    /// Read as given.
+    Ok,
+    /// Read, but something was dropped, cut or replaced.
+    Degraded,
+    /// Not a JSON object: filed as an error named `Error` with the text.
+    Fallback,
+}
+
+/// Why [`read_error`] gave no report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// Over [`MAX_ERROR_DOCUMENT`] bytes.
+    TooLarge,
+    /// `"handled": false`: the caller wanted the fatal report.
+    Unhandled,
+}
+
+/// A document, read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading {
+    pub status: ReadStatus,
+    /// The first thing that was lost; `None` when `status` is `Ok`.
+    pub note: Option<&'static str>,
+    pub handoff: Handoff,
+}
+
+/// What a document says.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Handoff {
+    pub exception: Exception,
+    /// When the runtime raised or caught the error, epoch milliseconds.
+    pub timestamp_ms: Option<i64>,
+    pub domain: Option<String>,
+    /// The OS id of the thread the runtime raised it on.
+    pub os_thread_id: Option<u64>,
+    pub threads: Vec<Thread>,
+    /// Settings of this one report.
+    pub report: ReportSettings,
+}
+
+/// One exception and those chained to it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Exception {
+    /// `None` on a cause or a sibling means its parent's.
+    pub language: Option<String>,
+    /// Like `language`.
+    pub runtime: Option<String>,
+    /// Never empty.
+    pub name: String,
+    pub reason: String,
+    pub mechanism: Option<String>,
+    /// No application code caught it. Root only.
+    pub uncaught: Option<bool>,
+    /// How a cause relates to its parent.
+    pub relation: Option<String>,
+    pub runtime_thread: Option<RuntimeThread>,
+    /// Innermost first.
+    pub frames: Vec<Frame>,
+    /// Frames over [`MAX_FRAMES`].
+    pub frames_dropped: usize,
+    pub cause: Option<Box<Exception>>,
+    /// The siblings an aggregate holds.
+    pub aggregate: Vec<Exception>,
+    /// Siblings that were not kept.
+    pub aggregate_dropped: usize,
+}
+
+/// A thread as the runtime knows it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RuntimeThread {
+    pub name: Option<String>,
+    pub id: Option<String>,
+}
+
+/// One stack frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    /// The frame as one line: as given, else built from the fields. Empty only
+    /// for a marker frame that has none.
+    pub trace: String,
+    pub member: Option<String>,
+    pub member_class: Option<String>,
+    /// The distribution the file belongs to.
+    pub package: Option<String>,
+    /// The file's base name.
+    pub source: Option<String>,
+    pub full_path: Option<String>,
+    /// `-1` unknown, `-2` native.
+    pub line: i64,
+    pub column: Option<u32>,
+    /// Application code; `true` unless the document says otherwise.
+    pub in_app: bool,
+    /// The binding's or the SDK's own plumbing.
+    pub hidden: bool,
+    /// Set on a frame that stands for something other than a call.
+    pub kind: Option<String>,
+}
+
+/// A thread the runtime listed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Thread {
+    /// The number by which the document refers to it.
+    pub number: u32,
+    /// The OS thread id.
+    pub id: Option<u64>,
+    /// The runtime's own id: a number or a hex string.
+    pub runtime_id: Option<Value>,
+    pub name: Option<String>,
+    pub state: Option<String>,
+    pub frames: Vec<Frame>,
+    pub frames_dropped: usize,
+}
+
+/// The `report` object: what the host set for this one report.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReportSettings {
+    pub summary: Option<String>,
+    pub severity: Option<Severity>,
+    pub labels: Vec<String>,
+    /// Strings, numbers and booleans.
+    pub attributes: Map<String, Value>,
+    pub user_identifier: Option<String>,
+}
+
+#[cfg(test)]
+mod tests;

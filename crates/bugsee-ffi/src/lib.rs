@@ -26,8 +26,7 @@ use std::os::raw::c_char;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use bugsee::core::errors::Cause;
-use bugsee::core::model::crash::{Frame, FrameData};
+use bugsee::core::handoff::flat;
 use bugsee::{Bugsee, LaunchOptions, LifecycleState, LogLevel, ShutdownOutcome, StorageMode};
 use serde_json::{Map, Value};
 
@@ -1830,134 +1829,6 @@ pub unsafe extern "C" fn bugsee_storage_status(out_flags: *mut u32) -> BugseeSta
 
 /// Largest `bugsee_report_error` document accepted, in bytes.
 const MAX_ERROR_JSON: usize = 1 << 20;
-/// Frames kept from a host error (the innermost are kept).
-const MAX_HOST_FRAMES: usize = 512;
-/// Cause-chain links kept from a host error.
-const MAX_HOST_CAUSES: usize = 32;
-
-/// An optional string field: `None` when absent or null, an error when mistyped.
-fn str_field(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(format!("`{key}` must be a string")),
-    }
-}
-
-/// Map one host frame object to a core `Frame`.
-fn parse_frame(value: &Value, index: usize) -> Result<Frame, String> {
-    let ctx = |e: String| format!("frames[{index}]: {e}");
-    let obj = value
-        .as_object()
-        .ok_or_else(|| format!("frames[{index}] must be an object"))?;
-    let function = str_field(obj, "function")
-        .map_err(ctx)?
-        .ok_or_else(|| format!("frames[{index}] needs a `function`"))?;
-    let module = str_field(obj, "module").map_err(ctx)?;
-    let file = str_field(obj, "file").map_err(ctx)?;
-    let line = match obj.get("line") {
-        None | Some(Value::Null) => -1,
-        Some(v) => v
-            .as_i64()
-            .ok_or_else(|| format!("frames[{index}]: `line` must be an integer"))?,
-    };
-    // The model reserves -1 (unknown) and -2 (native); anything lower is unknown.
-    let line = if line < -2 { -1 } else { line };
-    let in_app = match obj.get("in_app") {
-        None | Some(Value::Null) => true,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(format!("frames[{index}]: `in_app` must be a boolean")),
-    };
-    let qualified = match &module {
-        Some(m) if !m.is_empty() => format!("{m}::{function}"),
-        _ => function.clone(),
-    };
-    let trace = match (&file, line) {
-        (Some(f), l) if l >= 0 => format!("{qualified} ({f}:{l})"),
-        (Some(f), _) => format!("{qualified} ({f})"),
-        (None, _) => qualified,
-    };
-    Ok(Frame {
-        trace,
-        // Frames the host marks as not application code are hidden, so grouping
-        // and the displayed crash site use the first in-app frame.
-        hidden: !in_app,
-        data: FrameData {
-            source: file,
-            member_class: module,
-            member: Some(function),
-            line,
-        },
-    })
-}
-
-/// A parsed `bugsee_report_error` document.
-struct HostError {
-    name: String,
-    reason: String,
-    causes: Vec<Cause>,
-    frames: Vec<Frame>,
-}
-
-/// Parse and validate a `bugsee_report_error` document.
-fn parse_host_error(json: &str) -> Result<HostError, String> {
-    let value: Value = serde_json::from_str(json).map_err(|e| format!("not valid JSON: {e}"))?;
-    let obj = value
-        .as_object()
-        .ok_or_else(|| "the document must be a JSON object".to_string())?;
-    match obj.get("handled") {
-        None | Some(Value::Null) | Some(Value::Bool(true)) => {}
-        Some(Value::Bool(false)) => return Err(
-            "`handled: false` (an unhandled exception) is not supported by this entry point yet"
-                .to_string(),
-        ),
-        Some(_) => return Err("`handled` must be a boolean".to_string()),
-    }
-    let name = str_field(obj, "name")?.unwrap_or_else(|| "Exception".to_string());
-    let reason = str_field(obj, "reason")?.unwrap_or_default();
-
-    let mut causes = Vec::new();
-    match obj.get("causes") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(items)) => {
-            for (i, item) in items.iter().enumerate() {
-                let c = item
-                    .as_object()
-                    .ok_or_else(|| format!("causes[{i}] must be an object"))?;
-                let ctx = |e: String| format!("causes[{i}]: {e}");
-                let name = str_field(c, "name")
-                    .map_err(ctx)?
-                    .unwrap_or_else(|| "Error".to_string());
-                let reason = str_field(c, "reason").map_err(ctx)?.unwrap_or_default();
-                if causes.len() < MAX_HOST_CAUSES {
-                    causes.push(Cause { name, reason });
-                }
-            }
-        }
-        Some(_) => return Err("`causes` must be an array".to_string()),
-    }
-
-    let mut frames = Vec::new();
-    match obj.get("frames") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(items)) => {
-            for (i, item) in items.iter().enumerate() {
-                let frame = parse_frame(item, i)?;
-                if frames.len() < MAX_HOST_FRAMES {
-                    frames.push(frame);
-                }
-            }
-        }
-        Some(_) => return Err("`frames` must be an array".to_string()),
-    }
-    Ok(HostError {
-        name,
-        reason,
-        causes,
-        frames,
-    })
-}
-
 /// Report a **handled** error caught by the host language, with the host's own
 /// stack, as a non-fatal `error` issue. Unlike `bugsee_capture_exception`, no
 /// Rust backtrace of the binding's glue is attached.
@@ -1996,7 +1867,7 @@ pub unsafe extern "C" fn bugsee_report_error(json: *const c_char, len: usize) ->
         }
         let bytes = unsafe { std::slice::from_raw_parts(json.cast::<u8>(), len) };
         let text = std::str::from_utf8(bytes).map_err(|_| invalid("json is not valid UTF-8"))?;
-        let error = parse_host_error(text).map_err(|e| invalid(&format!("json: {e}")))?;
+        let error = flat::parse(text).map_err(|e| invalid(&format!("json: {e}")))?;
         Bugsee::capture_host_error(&error.name, &error.reason, &error.causes, error.frames);
         Ok(())
     })
@@ -2616,7 +2487,7 @@ mod tests {
         assert_eq!(send(br#"{"handled": true}"#), BugseeStatus::Ok);
         // Entries past the caps are still validated.
         let mut late_bad = String::from(r#"{"frames":["#);
-        for _ in 0..MAX_HOST_FRAMES {
+        for _ in 0..flat::MAX_FRAMES {
             late_bad.push_str(r#"{"function":"f"},"#);
         }
         late_bad.push_str(r#"{"line":1}]}"#);
@@ -2630,47 +2501,5 @@ mod tests {
         assert_eq!(send(&big), BugseeStatus::InvalidArgument);
         // Valid, with defaults and unknown fields. Not launched here: a no-op.
         assert_eq!(send(br#"{"extra": true}"#), BugseeStatus::Ok);
-    }
-
-    #[test]
-    fn host_error_maps_frames_and_causes() {
-        let e = parse_host_error(
-            r#"{"name":"RuntimeError","reason":"boom",
-                "causes":[{"name":"IOError","reason":"disk full"},{}],
-                "frames":[
-                  {"function":"run","module":"App.Job","file":"job.php","line":42},
-                  {"function":"vendor_call","in_app":false},
-                  {"function":"main","file":"main.php"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(e.name, "RuntimeError");
-        assert_eq!(e.causes.len(), 2);
-        assert_eq!(e.causes[1].name, "Error");
-        assert_eq!(e.frames.len(), 3);
-        assert_eq!(e.frames[0].trace, "App.Job::run (job.php:42)");
-        assert!(!e.frames[0].hidden);
-        assert_eq!(e.frames[0].data.line, 42);
-        assert_eq!(e.frames[0].data.member_class.as_deref(), Some("App.Job"));
-        assert!(e.frames[1].hidden);
-        assert_eq!(e.frames[1].trace, "vendor_call");
-        assert_eq!(e.frames[1].data.line, -1);
-        assert_eq!(e.frames[2].trace, "main (main.php)");
-    }
-
-    #[test]
-    fn host_error_caps_frames_and_causes() {
-        let frames: Vec<String> = (0..600)
-            .map(|i| format!(r#"{{"function":"f{i}"}}"#))
-            .collect();
-        let causes: Vec<&str> = (0..40).map(|_| "{}").collect();
-        let json = format!(
-            r#"{{"frames":[{}],"causes":[{}]}}"#,
-            frames.join(","),
-            causes.join(",")
-        );
-        let e = parse_host_error(&json).unwrap();
-        assert_eq!(e.frames.len(), MAX_HOST_FRAMES);
-        assert_eq!(e.causes.len(), MAX_HOST_CAUSES);
-        assert_eq!(e.frames[0].data.member.as_deref(), Some("f0"));
     }
 }

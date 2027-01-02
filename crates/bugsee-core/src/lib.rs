@@ -24,6 +24,7 @@ pub mod crash_flush;
 pub mod early;
 pub mod errors;
 pub mod fork;
+pub mod handoff;
 #[doc(hidden)]
 pub mod health;
 #[doc(hidden)]
