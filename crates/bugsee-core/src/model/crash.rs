@@ -394,9 +394,9 @@ pub fn hide_frames_above_panic_entry(frames: &mut [Frame]) {
 /// capture inside [`guard`](https://docs.rs/bugsee), say). The standard
 /// library's call shims directly below the cut go with it when their names are
 /// unqualified: they stand between the SDK and the code that calls a capture
-/// function passed as a callback. A qualified shim name is left to
-/// [`is_internal_frame`], which keeps the one that names an application's
-/// closure.
+/// function passed as a callback. A shim that names an application's closure
+/// stays: the closure's own frame may be optimized away. A qualified shim name
+/// is left to [`is_internal_frame`].
 ///
 /// Source files are compared by their last three components, so an application
 /// file at `…/bugsee/src/api.rs` that calls a capture function directly would
@@ -462,11 +462,22 @@ fn is_unqualified_call_shim(frame: &Frame) -> bool {
     let source = frame.data.source.as_deref();
     !head.is_empty()
         && !head.contains("::")
+        && !mentions_application_closure(&frame.trace)
         && in_toolchain_source(source)
         && source.is_some_and(|f| {
             let f = f.replace('\\', "/");
             f.ends_with("/library/core/src/ops/function.rs")
                 || f.ends_with("/library/alloc/src/boxed.rs")
+        })
+}
+
+/// Whether a name's generic arguments hold a closure of the application's
+/// (`call_once<app::main::{closure_env#0}, ()>`, `closure_env$0` on Windows).
+fn mentions_application_closure(name: &str) -> bool {
+    strip_crate_hashes(name)
+        .split(['<', '>', ',', ' ', '(', ')', '&'])
+        .any(|tok| {
+            (tok.contains("{closure") || tok.contains("::closure")) && is_application_path(tok)
         })
 }
 
@@ -1964,6 +1975,37 @@ pub(crate) mod tests {
                 ("app::run_job", "/w/app/src/main.rs"),
             ];
             assert_eq!(visible_after_capture(&stack), [shim, "app::run_job"]);
+        }
+    }
+
+    #[test]
+    fn an_unqualified_shim_that_names_the_applications_closure_is_kept() {
+        // Line tables only, the closure's own frame optimized away.
+        let function = "/rustc/0123abcdef/library/core/src/ops/function.rs";
+        for shim in [
+            "call_once<app::main::{closure_env#0}, ()>",
+            "call_once<app::main::closure_env$0,tuple$<> >",
+        ] {
+            let stack = [
+                ("capture", "/w/crates/bugsee/src/frames.rs"),
+                ("capture_error", "/w/crates/bugsee/src/api.rs"),
+                (shim, function),
+                ("run_job", "/w/app/src/main.rs"),
+            ];
+            assert_eq!(visible_after_capture(&stack), [shim, "run_job"]);
+        }
+        // A capture function passed as a callback names the application's types
+        // only, and a standard library closure is not the application's.
+        for shim in [
+            "call_mut<fn(&app::Failed), (&app::Failed)>",
+            "call_once<std::rt::lang_start::{closure_env#0}<()>, ()>",
+        ] {
+            let stack = [
+                ("capture", "/w/crates/bugsee/src/frames.rs"),
+                (shim, function),
+                ("run_job", "/w/app/src/main.rs"),
+            ];
+            assert_eq!(visible_after_capture(&stack), ["run_job"], "{shim}");
         }
     }
 
