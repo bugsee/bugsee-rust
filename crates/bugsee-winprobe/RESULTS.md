@@ -26,11 +26,12 @@ Nothing here changes the SDK.
 - A stop does not end the SDK's thread: it stays parked inside the DLL. Once it
   is parked, a stop followed by `FreeLibrary` was harmless: the host, which had
   installed no handler over the SDK's, then exited or faulted as it would
-  without the SDK. Unloading at once is not safe to promise: one 32-bit run
-  ended in an access violation after the unload, and none of 200 further ones
-  did. The likely cause, a thread that had not yet run its way to the wait, is
-  not proven. A host that had chained to the SDK's handlers would be left
-  calling code that is gone; that was not tried.
+  without the SDK. Unloading at once is not safe: in 32-bit runs the host now
+  and then died of an access violation, and the one such run that was traced
+  was another thread executing an address where the DLL had been (1 run of
+  100). That it is the SDK's thread, which had not yet run its way to the wait,
+  fits but is not proven. A host that had chained to the SDK's handlers would
+  be left calling code that is gone; that was not tried.
 
 ## Not tried
 
