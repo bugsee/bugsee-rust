@@ -63,6 +63,9 @@ fn an_unpinned_armed_dll_observation() {
     );
 }
 
+/// Runs of each unload case: one run in some does not show how the others end.
+const UNLOADS: usize = 200;
+
 /// Stop, then unload, then go on living, in a host that installed no handler of
 /// its own over the SDK's: the SDK's parked thread has no code any more and does
 /// not wake.
@@ -70,23 +73,31 @@ fn an_unpinned_armed_dll_observation() {
 fn a_stopped_then_unloaded_dll_leaves_the_host_as_it_was() {
     let dir = Scratch::new("pin-stopped");
     let host = build_host(&dir.0, Crt::Dynamic);
-    // Every case is run and printed before any is judged.
-    let outcomes: Vec<_> = [
+    // Every run is made and tallied before any is judged.
+    let mut wrong = Vec::new();
+    for (name, code) in [
         ("settled_free_exit", 0),
         ("stopped_free_exit", 0),
         ("stopped_free_fault", STATUS_ACCESS_VIOLATION),
-    ]
-    .into_iter()
-    .map(|(name, code)| (name, code, host_case(&host, name)))
-    .collect();
-    for (name, code, (outcome, marker)) in outcomes {
-        println!("{name}: {}", outcome.out);
-        assert_eq!(outcome.code, Some(code), "{name}: {}", outcome.out);
-        assert!(
-            outcome.out.contains("loaded_after_free=0"),
-            "{}",
-            outcome.out
-        );
-        assert!(!marker, "{name}: {}", outcome.out);
+    ] {
+        // A settled run sleeps for a second: fewer of them.
+        let runs = if name == "settled_free_exit" {
+            20
+        } else {
+            UNLOADS
+        };
+        let mut unexpected = 0;
+        for _ in 0..runs {
+            let (outcome, marker) = host_case(&host, name);
+            if outcome.code != Some(code) || !outcome.out.contains("loaded_after_free=0") || marker
+            {
+                if unexpected == 0 {
+                    wrong.push(format!("{name}: {outcome:x?}, marker {marker}"));
+                }
+                unexpected += 1;
+            }
+        }
+        println!("{name}: {unexpected} unexpected of {runs}");
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
