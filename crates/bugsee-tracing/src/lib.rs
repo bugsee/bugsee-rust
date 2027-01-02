@@ -86,7 +86,7 @@ impl<S: Subscriber> Layer<S> for BugseeLayer {
         });
 
         if self.capture_errors && level == Level::ERROR {
-            Bugsee::capture_message(LogLevel::Error, message);
+            Bugsee::capture_message_from_adapter(LogLevel::Error, message, file!());
         }
     }
 }

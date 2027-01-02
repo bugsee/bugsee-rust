@@ -28,6 +28,11 @@ use bugsee_core::model::crash::{Frame, FrameData};
 use bugsee_core::panic_info::PanicInfo;
 use bugsee_core::util::epoch_ms;
 
+/// This file, as a stack frame names it: the facade hides the frames of
+/// [`guard`] in a handled error's stack by it.
+#[doc(hidden)]
+pub const SOURCE_FILE: &str = file!();
+
 /// A captured panic, handed to the reporter.
 pub struct PanicReport {
     pub reason: String,

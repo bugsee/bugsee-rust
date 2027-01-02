@@ -378,6 +378,86 @@ pub fn hide_frames_above_panic_entry(frames: &mut [Frame]) {
     }
 }
 
+/// Hide the capture code's own frames at the top of a handled error's stack.
+///
+/// A handled error has no panic entry to cut at, and in a build with only line
+/// tables the names of the capture library's and the SDK's frames carry no
+/// module path (`trace`, `new`, `capture`), so they are found by their source
+/// files, which line tables keep. `sdk_sources` are the `file!()`s of the SDK's
+/// files a captured stack can go through, **the one that takes the backtrace
+/// first**. The cut starts at the innermost frame from that file (everything
+/// above it is the capture library's) and reaches the outermost SDK frame that
+/// is joined to it by SDK, hidden, standard library or compiler shim frames
+/// only. The first other frame is the application's (or an adapter's host) and
+/// ends the search, whatever the functions are called, so an application's own
+/// `trace` keeps its frame, and so do SDK frames further down the stack (a
+/// capture inside [`guard`](https://docs.rs/bugsee), say).
+///
+/// With no frame from the first file (no debuginfo: the names are then the
+/// qualified symbol names, which [`is_internal_frame`] hides) nothing changes,
+/// and a stack never loses its last visible frame.
+///
+/// `frames` has the innermost frame first, with `data.source` the frame's file.
+pub fn hide_frames_above_capture(frames: &mut [Frame], sdk_sources: &[&str]) {
+    let from = |f: &Frame, file: &str| {
+        f.data
+            .source
+            .as_deref()
+            .is_some_and(|s| is_source_file(s, file))
+    };
+    let Some(&capture) = sdk_sources.first() else {
+        return;
+    };
+    let Some(start) = frames.iter().position(|f| from(f, capture)) else {
+        return;
+    };
+    let mut cut = start;
+    for (i, f) in frames.iter().enumerate().skip(start + 1) {
+        if sdk_sources.iter().any(|file| from(f, file)) {
+            cut = i;
+        } else if !(f.hidden
+            || in_toolchain_source(f.data.source.as_deref())
+            || is_compiler_shim(f))
+        {
+            break;
+        }
+    }
+    // `cut` is a valid index, so `cut + 1` is at most the length.
+    if frames[cut + 1..].iter().any(|f| !f.hidden) {
+        for f in &mut frames[..=cut] {
+            f.hidden = true;
+        }
+    }
+}
+
+/// `__rust_try` and the like: no source file, and a reserved name.
+fn is_compiler_shim(frame: &Frame) -> bool {
+    frame.data.source.is_none()
+        && frame
+            .data
+            .member
+            .as_deref()
+            .is_some_and(|n| n.trim_start_matches('_').starts_with("rust_"))
+}
+
+/// Whether a frame's source path is the file `file!()` named: the same path, or
+/// one that ends with it (`file!()` is relative to the workspace for its
+/// members). Either kind of separator, and on Windows any letter case.
+fn is_source_file(source: &str, file: &str) -> bool {
+    let normalize = |p: &str| {
+        let p = p.replace('\\', "/");
+        if cfg!(windows) {
+            p.to_ascii_lowercase()
+        } else {
+            p
+        }
+    };
+    let (source, file) = (normalize(source), normalize(file));
+    source
+        .strip_suffix(&file)
+        .is_some_and(|dir| dir.is_empty() || dir.ends_with('/'))
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum PanicEntry {
     BeginUnwind,
@@ -1716,6 +1796,124 @@ pub(crate) mod tests {
         ];
         hide_frames_above_panic_entry(&mut frames);
         assert!(!frames[0].hidden && !frames[1].hidden);
+    }
+
+    /// A frame as the handled-error capture builds it.
+    fn at(member: &str, source: &str) -> Frame {
+        frame(member, false, Some(source).filter(|s| !s.is_empty()))
+    }
+
+    const FRAMES_RS: &str = "crates/bugsee/src/frames.rs";
+    const API_RS: &str = "crates/bugsee/src/api.rs";
+    const ADAPTER_RS: &str = "crates/bugsee-ffi/src/lib.rs";
+    const GUARD_RS: &str = "crates/bugsee-panic/src/lib.rs";
+    const LIBRARY_RS: &str = "/rustc/0123abcdef/library/std/src/panicking.rs";
+    const SDK: [&str; 4] = [FRAMES_RS, API_RS, ADAPTER_RS, GUARD_RS];
+
+    fn visible_after_capture(stack: &[(&str, &str)]) -> Vec<String> {
+        let mut frames: Vec<Frame> = stack.iter().map(|(m, s)| at(m, s)).collect();
+        hide_frames_above_capture(&mut frames, &SDK);
+        frames
+            .iter()
+            .filter(|f| !f.hidden)
+            .map(|f| f.data.member.clone().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_handled_error_stack_is_cut_at_the_sdks_outermost_source_frame() {
+        let stack = [
+            ("trace", "/c/backtrace-0.3/src/backtrace/libunwind.rs"),
+            ("new", "/c/backtrace-0.3/src/capture.rs"),
+            ("capture", "/w/crates/bugsee/src/frames.rs"),
+            ("capture_error<app::E>", "/w/crates/bugsee/src/api.rs"),
+            ("trace", "/w/app/src/main.rs"),
+            ("main", "/w/app/src/main.rs"),
+        ];
+        // The application's own `trace` keeps its frame.
+        assert_eq!(visible_after_capture(&stack), ["trace", "main"]);
+    }
+
+    #[test]
+    fn library_and_shim_frames_between_sdk_frames_are_cut_with_them() {
+        let stack = [
+            ("capture", "/w/crates/bugsee/src/frames.rs"),
+            ("capture_message", "/w/crates/bugsee/src/api.rs"),
+            ("{closure#0}", "/w/crates/bugsee-ffi/src/lib.rs"),
+            ("do_call", LIBRARY_RS),
+            ("___rust_try", ""),
+            ("{closure#0}", "/w/crates/bugsee-panic/src/lib.rs"),
+            (
+                "bugsee_capture_exception",
+                "/w/crates/bugsee-ffi/src/lib.rs",
+            ),
+            ("host_report", ""),
+            ("main", "/w/host/main.c"),
+        ];
+        assert_eq!(visible_after_capture(&stack), ["host_report", "main"]);
+    }
+
+    #[test]
+    fn sdk_frames_below_the_application_do_not_move_the_cut() {
+        // A capture inside a guard; library frames after the last SDK frame stay.
+        let stack = [
+            ("capture", "/w/crates/bugsee/src/frames.rs"),
+            ("capture_error", "/w/crates/bugsee/src/api.rs"),
+            ("for_each", LIBRARY_RS),
+            ("{closure#0}", "/w/app/src/main.rs"),
+            ("{closure#0}", "/w/crates/bugsee-panic/src/lib.rs"),
+        ];
+        assert_eq!(
+            visible_after_capture(&stack),
+            ["for_each", "{closure#0}", "{closure#0}"]
+        );
+        // A frame with no source and an ordinary name is not skipped either.
+        let stack = [
+            ("capture", "/w/crates/bugsee/src/frames.rs"),
+            ("host", ""),
+            ("{closure#0}", "/w/crates/bugsee-panic/src/lib.rs"),
+        ];
+        assert_eq!(visible_after_capture(&stack), ["host", "{closure#0}"]);
+    }
+
+    #[test]
+    fn a_handled_error_stack_keeps_a_visible_frame() {
+        // Nothing below the SDK's frames, no SDK frame, no source at all.
+        for stack in [
+            &[("capture", "/w/crates/bugsee/src/frames.rs")][..],
+            &[
+                ("trace", "/c/backtrace.rs"),
+                ("capture", "/w/crates/bugsee/src/frames.rs"),
+                ("capture_error", "/w/crates/bugsee/src/api.rs"),
+            ],
+            &[
+                ("capture_error", "/w/crates/bugsee/src/api.rs"),
+                ("main", ""),
+            ],
+            &[("trace", ""), ("main", "")],
+        ] {
+            assert_eq!(visible_after_capture(stack).len(), stack.len(), "{stack:?}");
+        }
+        hide_frames_above_capture(&mut [], &SDK);
+        let mut frames = vec![at("a", "/w/crates/bugsee/src/frames.rs"), at("b", "")];
+        hide_frames_above_capture(&mut frames, &[]);
+        assert!(frames.iter().all(|f| !f.hidden));
+    }
+
+    #[test]
+    fn a_source_file_is_matched_on_whole_path_components() {
+        assert!(is_source_file("/w/crates/bugsee/src/api.rs", API_RS));
+        assert!(is_source_file(API_RS, API_RS));
+        assert!(is_source_file(
+            r"C:\w\crates\bugsee\src\api.rs",
+            r"crates\bugsee\src\api.rs"
+        ));
+        assert!(!is_source_file("/w/mycrates/bugsee/src/api.rs", API_RS));
+        assert!(!is_source_file("/w/app/src/api.rs", API_RS));
+        assert_eq!(
+            is_source_file("C:/W/Crates/Bugsee/src/API.rs", API_RS),
+            cfg!(windows)
+        );
     }
 
     fn frame_without_name() -> Frame {
