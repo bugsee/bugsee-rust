@@ -319,8 +319,12 @@ check_pe() {
   tail -n +2 "$work/dll.txt" | tr -d '\r' | sort >"$work/dll_names.txt"
   tail -n +2 "$work/lib.txt" | tr -d '\r' | sort >"$work/lib_names.txt"
   tr -d '\r' <"$names" | sort >"$work/want.txt"
+  # On 32-bit x86 the DLL exports the bare names while the import library offers the
+  # __cdecl symbols, with their leading underscore.
+  local libwant="$work/want.txt"
+  case "$target" in i686-*) libwant="$work/want_lib.txt"; sed 's/^/_/' "$work/want.txt" >"$libwant" ;; esac
   run "dll: exports exactly bugsee.exports ($(wc -l <"$work/dll_names.txt" | tr -d ' ') names, undecorated)" cmp "$work/dll_names.txt" "$work/want.txt"
-  run "import library: provides exactly bugsee.exports" cmp "$work/lib_names.txt" "$work/want.txt"
+  run "import library: provides exactly bugsee.exports" cmp "$work/lib_names.txt" "$libwant"
   # A C program built against the header and the import library, run against the DLL.
   local vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" vs vcvars arch=x64
   case "$target" in i686-*) arch=x86 ;; aarch64-*) arch=arm64 ;; esac
