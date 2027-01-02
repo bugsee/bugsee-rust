@@ -1,0 +1,214 @@
+//! The user identifier and the attributes reports carry.
+
+use core::ffi::c_char;
+
+use bugsee::__host::{self, OverLimit, MAX_TOTAL, MAX_VALUE};
+use serde_json::{Map, Value};
+
+use crate::exports::call;
+use crate::options::repair_surrogates;
+use crate::status::{Fail, DEGRADED, LIMIT_EXCEEDED, NOOP, OK};
+use crate::text;
+use crate::types::*;
+
+const VALUE_TEXT: i32 = 1;
+const VALUE_JSON: i32 = 2;
+
+/// An attribute key: there, and not empty.
+///
+/// # Safety
+///
+/// As for [`text::input`].
+unsafe fn key_bytes<'a>(key: *const c_char, len: usize) -> Result<&'a [u8], Fail> {
+    // SAFETY: the caller's promise.
+    let key = unsafe { text::input(key, len, "key") }?;
+    if key.is_empty() {
+        return Err(Fail::invalid("key must not be empty"));
+    }
+    Ok(key)
+}
+
+fn over(what: &str, limit: usize) -> Fail {
+    Fail::new(
+        LIMIT_EXCEEDED,
+        format!("{what} take more than {limit} bytes"),
+    )
+}
+
+/// Each NUL of each string and key becomes U+FFFD, as in plain text.
+fn without_nul(value: Value) -> Value {
+    let clean = |s: String| {
+        if s.contains('\0') {
+            s.replace('\0', "\u{fffd}")
+        } else {
+            s
+        }
+    };
+    match value {
+        Value::String(s) => Value::String(clean(s)),
+        Value::Array(items) => Value::Array(items.into_iter().map(without_nul).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (clean(k), without_nul(v)))
+                .collect::<Map<_, _>>(),
+        ),
+        other => other,
+    }
+}
+
+/// The value an attribute keeps, and whether JSON had to be stored as text.
+fn attribute_value(bytes: &[u8], value_type: i32) -> Result<(Value, bool), Fail> {
+    match value_type {
+        VALUE_TEXT | VALUE_JSON => {}
+        _ => return Err(Fail::invalid(format!("unknown value type {value_type}"))),
+    }
+    if bytes.len() > MAX_VALUE {
+        return Err(over("the bytes of the value", MAX_VALUE));
+    }
+    let text = text::lossy(bytes)?;
+    if value_type == VALUE_TEXT {
+        return Ok((Value::String(text), false));
+    }
+    match serde_json::from_str(&repair_surrogates(text.clone())?) {
+        Ok(value) => Ok((without_nul(value), false)),
+        Err(_) => Ok((Value::String(text), true)),
+    }
+}
+
+/// See the header.
+///
+/// # Safety
+///
+/// `identifier` must be NULL or valid for `identifier_len` bytes (or
+/// NUL-terminated, with `BUGSEE_NTS`).
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_set_user_identifier(
+    identifier: *const c_char,
+    identifier_len: usize,
+) -> BugseeStatus {
+    call("bugsee_set_user_identifier", || {
+        // SAFETY: the caller's promise.
+        let bytes = unsafe { text::optional(identifier, identifier_len, "identifier") }?;
+        // An empty identifier names nobody, as NULL does.
+        let user = match bytes {
+            Some(bytes) if !bytes.is_empty() => Some(text::lossy(bytes)?),
+            _ => None,
+        };
+        __host::set_user_identifier(user);
+        Ok(OK)
+    })
+}
+
+/// See the header.
+///
+/// # Safety
+///
+/// `key` and `value` must be NULL or valid for their lengths (or NUL-terminated,
+/// with `BUGSEE_NTS`).
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_set_attribute(
+    key: *const c_char,
+    key_len: usize,
+    value: *const c_char,
+    value_len: usize,
+    value_type: i32,
+) -> BugseeStatus {
+    call("bugsee_set_attribute", || {
+        // SAFETY: the caller's promises.
+        let (key, value) = unsafe {
+            (
+                key_bytes(key, key_len)?,
+                text::input(value, value_len, "value")?,
+            )
+        };
+        let (value, as_text) = attribute_value(value, value_type)?;
+        let all = || over("the keys and values of all attributes", MAX_TOTAL);
+        // A key that could never fit is not worth copying.
+        if key.len() > MAX_TOTAL {
+            return Err(all());
+        }
+        if __host::stored_len(&value) > MAX_VALUE {
+            return Err(over("the bytes of the value as stored", MAX_VALUE));
+        }
+        __host::set_attribute(&text::lossy(key)?, value).map_err(|OverLimit| all())?;
+        Ok(if as_text { DEGRADED } else { OK })
+    })
+}
+
+/// See the header.
+///
+/// # Safety
+///
+/// `key` must be NULL or valid for `key_len` bytes (or NUL-terminated, with
+/// `BUGSEE_NTS`).
+#[no_mangle]
+pub unsafe extern "C" fn bugsee_clear_attribute(
+    key: *const c_char,
+    key_len: usize,
+) -> BugseeStatus {
+    call("bugsee_clear_attribute", || {
+        // SAFETY: the caller's promise.
+        let key = unsafe { key_bytes(key, key_len) }?;
+        // Nothing this long was ever set.
+        if key.len() > MAX_TOTAL {
+            return Ok(if __host::storage().is_some() {
+                NOOP
+            } else {
+                OK
+            });
+        }
+        Ok(if __host::clear_attribute(&text::lossy(key)?) {
+            NOOP
+        } else {
+            OK
+        })
+    })
+}
+
+/// See the header.
+#[no_mangle]
+pub extern "C" fn bugsee_clear_attributes() -> BugseeStatus {
+    call("bugsee_clear_attributes", || {
+        __host::clear_attributes();
+        Ok(OK)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::status::INVALID_ARGUMENT;
+    use serde_json::json;
+
+    fn stored(bytes: &[u8], value_type: i32) -> (Value, bool) {
+        attribute_value(bytes, value_type).unwrap()
+    }
+
+    fn refused(bytes: &[u8], value_type: i32) -> BugseeStatus {
+        attribute_value(bytes, value_type).unwrap_err().status
+    }
+
+    #[test]
+    fn values_as_they_are_stored() {
+        assert_eq!(stored(b"[1]", VALUE_TEXT), (json!("[1]"), false));
+        assert_eq!(stored(b" [1] ", VALUE_JSON), (json!([1]), false));
+        assert_eq!(stored(b"[1", VALUE_JSON), (json!("[1"), true));
+        assert_eq!(
+            stored(b"a\xffb\0", VALUE_TEXT).0,
+            json!("a\u{fffd}b\u{fffd}")
+        );
+        assert_eq!(
+            stored(br#"{"a\u0000": ["\udcff\u0000"]}"#, VALUE_JSON),
+            (json!({"a\u{fffd}": ["\u{fffd}\u{fffd}"]}), false)
+        );
+    }
+
+    #[test]
+    fn what_is_refused() {
+        assert_eq!(refused(b"x", 0), INVALID_ARGUMENT);
+        assert_eq!(refused(b"x", 3), INVALID_ARGUMENT);
+        assert_eq!(refused(&[b'x'; 1025], VALUE_TEXT), LIMIT_EXCEEDED);
+        assert_eq!(refused(&[b' '; 1025], VALUE_JSON), LIMIT_EXCEEDED);
+        assert!(attribute_value(&[b'x'; 1024], VALUE_TEXT).is_ok());
+    }
+}

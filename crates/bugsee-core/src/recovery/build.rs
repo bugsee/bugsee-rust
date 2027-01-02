@@ -107,6 +107,17 @@ pub fn build_report_with(
     }
 }
 
+/// Whether [`build_report_with`] would report `evidence` as an abnormal
+/// termination: no native crash, and no panic recent enough to be what ended it.
+pub fn is_abnormal_exit(evidence: &ResolvedEvidence) -> bool {
+    let has_native = evidence.minidump.is_some() || evidence.crash_info.is_some();
+    let panic = evidence
+        .panic_info
+        .as_ref()
+        .and_then(|p| PanicInfo::read_from(p));
+    !has_native && !panic.is_some_and(|info| panic_is_recent(evidence, &info))
+}
+
 /// A fatal uncaught **unwinding** panic, recovered on the next launch. Same
 /// managed shape as the aborting-panic path ([`build_correlated`]) — the two
 /// differ only in how the process died, which the contract does not encode for

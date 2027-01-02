@@ -80,6 +80,9 @@ pub struct LaunchOptions {
     pub(crate) end_early_at_exit: bool,
     pub(crate) launch_recovery_budget: Duration,
     pub(crate) release_health: bool,
+    pub(crate) report_abnormal_exits: bool,
+    pub(crate) observe_panics: bool,
+    pub(crate) sdk_wrapper: Option<serde_json::Value>,
     pub(crate) dump_level: crate::DumpLevel,
     pub(crate) monitor_mode: MonitorMode,
     pub(crate) monitor_path: Option<PathBuf>,
@@ -118,6 +121,9 @@ impl LaunchOptions {
             end_early_at_exit: false,
             launch_recovery_budget: bugsee_core::runtime::DEFAULT_LAUNCH_RECOVERY_BUDGET,
             release_health: false,
+            report_abnormal_exits: true,
+            observe_panics: true,
+            sdk_wrapper: None,
             dump_level: crate::DumpLevel::default(),
             monitor_mode: MonitorMode::default(),
             monitor_path: None,
@@ -655,6 +661,34 @@ impl LaunchOptions {
         )
     }
 
+    /// Whether a run that ended without a clean stop and without other evidence
+    /// is reported as an abnormal exit. For the C interface: not part of the API.
+    #[doc(hidden)]
+    pub fn __report_abnormal_exits(mut self, enabled: bool) -> Self {
+        self.report_abnormal_exits = enabled;
+        self
+    }
+
+    /// Whether panics are observed at all. For the C interface: not part of the API.
+    #[doc(hidden)]
+    pub fn __observe_panics(mut self, enabled: bool) -> Self {
+        self.observe_panics = enabled;
+        self
+    }
+
+    /// The integration layered on the SDK, as reports name it. For the C
+    /// interface: not part of the API.
+    #[doc(hidden)]
+    pub fn __sdk_wrapper(mut self, name: &str, version: Option<&str>) -> Self {
+        let mut wrapper = serde_json::Map::new();
+        wrapper.insert("type".into(), name.into());
+        if let Some(version) = version {
+            wrapper.insert("version".into(), version.into());
+        }
+        self.sdk_wrapper = Some(wrapper.into());
+        self
+    }
+
     /// What was set, field by field, for the C API's tests of its option keys.
     #[doc(hidden)]
     pub fn __describe(&self) -> serde_json::Value {
@@ -679,6 +713,9 @@ impl LaunchOptions {
             "release_health": self.release_health,
             "flush_at_exit_ms": self.flush_at_exit.map(|d| d.as_millis() as u64),
             "launch_recovery_budget_ms": self.launch_recovery_budget.as_millis() as u64,
+            "report_abnormal_exits": self.report_abnormal_exits,
+            "observe_panics": self.observe_panics,
+            "sdk_wrapper": self.sdk_wrapper,
         })
     }
 

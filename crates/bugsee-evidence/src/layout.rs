@@ -51,6 +51,9 @@ pub const PANIC_UNWINDING_NAME: &str = "panic_unwinding.bgsmeta";
 
 /// File name of the persisted scope in the generation directory.
 pub const SCOPE_NAME: &str = "scope.bgsfile";
+/// File name, directly under the data directory, of the user identifier and
+/// attributes a host set, kept from one run to the next.
+pub const HOST_SCOPE_NAME: &str = "host_scope.bgsfile";
 /// File name of the persisted context in the generation directory.
 pub const CONTEXT_NAME: &str = "context.bgsfile";
 

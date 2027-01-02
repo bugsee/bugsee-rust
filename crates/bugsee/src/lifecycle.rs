@@ -409,8 +409,14 @@ fn begin(early_start: bool) -> Result<Option<Ticket>, LifecycleError> {
 
 /// What a stop found.
 pub(crate) enum StopStart {
-    /// Nothing for this call to do (or it was left to another thread).
+    /// Nothing for this call to do: stopped already, or another stop did it.
     Done,
+    /// A launch in progress was told to stop when it gets there.
+    Noted,
+    /// A shutdown in progress was made a stop, and it has finished.
+    Converted,
+    /// The stop or shutdown waited for did not finish in time.
+    TimedOut,
     /// The state is now `STOPPING`: the caller disarms and ends with
     /// [`finish_stop`].
     Teardown,
@@ -420,12 +426,14 @@ pub(crate) enum StopStart {
 /// number: decided under the same lock as the claim, so a session that is not that
 /// one is left alone (a launch in progress is never a returned guard's session).
 pub(crate) fn begin_stop_of(only: Option<u64>) -> StopStart {
+    let mut converted = false;
     loop {
         let mut life = LIFE.lock();
         if only.is_some_and(|seq| life.session != seq) {
             return StopStart::Done;
         }
         match life.state {
+            LifecycleState::Stopped if converted => return StopStart::Converted,
             LifecycleState::Stopped => return StopStart::Done,
             LifecycleState::Launching => {
                 if only.is_some() {
@@ -434,18 +442,19 @@ pub(crate) fn begin_stop_of(only: Option<u64>) -> StopStart {
                 }
                 // The launch acts on it at its transition, before its first callback.
                 life.stop_noted = true;
-                return StopStart::Done;
+                return StopStart::Noted;
             }
             LifecycleState::Stopping => {
                 // A shutdown in progress becomes a stop: the call that disarms always
                 // disarms.
+                converted |= life.stopping_to == LifecycleState::Ended;
                 life.stopping_to = LifecycleState::Stopped;
                 drop(life);
                 let settled = wait_until(bound(STOP_WAIT), |life| {
                     (life.state != LifecycleState::Stopping).then_some(())
                 });
                 if settled.is_none() {
-                    return StopStart::Done;
+                    return StopStart::TimedOut;
                 }
                 // Whatever the transition left is looked at again: a state that
                 // still has something to disarm is this call's to stop.

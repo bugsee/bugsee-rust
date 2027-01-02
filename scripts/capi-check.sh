@@ -234,6 +234,10 @@ check_artifacts() {
     run "load: builds (a program that is not linked against the library)" $CC "${cflags[@]}" -o "$work/load" "$crate/tests/c/load.c" $cdl -pthread
     expect=""; case "$target" in *-linux-gnu*) expect=expect-unload ;; esac
     [ -x "$work/load" ] && run_prog "load: used from threads, unloaded while a thread is still running" 'load: ok' "${runenv[@]}" "$work/load" "$lib" $expect
+    # Every call from every state, a stop from a second thread during a launch included.
+    run "lifecycle: builds" $CC "${cflags[@]}" -o "$work/lifecycle" "$crate/tests/c/lifecycle.c" "${lflags[@]}" -pthread
+    mkdir -p "$work/lifecycle-data"
+    [ -x "$work/lifecycle" ] && run_prog "lifecycle: every call from every state, from C" 'lifecycle: ok' "${runenv[@]}" "$work/lifecycle" "$work/lifecycle-data"
     if [ "$kind" = elf ] && [ "${target#*-android}" = "$target" ]; then
       if $READELF -V "$work/smoke" | grep -q 'Name: BUGSEE_1.0'; then pass "smoke: the program records the need of BUGSEE_1.0"; else fail "smoke: the program records the need of BUGSEE_1.0"; fi
     fi
@@ -294,6 +298,8 @@ check_hosts() {
   if command -v python3 >/dev/null 2>&1; then
     run_prog "python: sets options through the library (ctypes, and cffi where installed)" 'python ctypes: ok' python3 "$hosts/options.py" "$lib" "$inc/bugsee.cdef.h"
     grep -q 'python cffi: ok' "$scratch/prog.log" 2>/dev/null || skip "python cffi (not installed)"
+    mkdir -p "$scratch/py-data"
+    run_prog "lifecycle: every call from every state, from Python" 'python lifecycle: ok' python3 "$hosts/lifecycle.py" "$lib" "$scratch/py-data"
   else
     skip_host "python: sets options through the library (no python3)"
   fi
@@ -345,9 +351,19 @@ cl /nologo /W3 /WX /D_CRT_SECURE_NO_WARNINGS /DSMOKE_RESOLVE /I "$(cygpath -w "$
 copy /y "$(cygpath -w "$out/bugseesdk1.dll")" . >nul
 smoke.exe "$(cygpath -w "$names")" bugseesdk1.dll || exit /b 1
 cl /nologo /W3 /WX /D_CRT_SECURE_NO_WARNINGS /I "$(cygpath -w "$inc")" "$(cygpath -w "$crate/tests/c/load.c")" /Fe:load.exe || exit /b 1
-load.exe bugseesdk1.dll expect-unload
+load.exe bugseesdk1.dll expect-unload || exit /b 1
+cl /nologo /W3 /WX /D_CRT_SECURE_NO_WARNINGS /I "$(cygpath -w "$inc")" "$(cygpath -w "$crate/tests/c/lifecycle.c")" "$(cygpath -w "$out/bugseesdk1.lib")" /Fe:lifecycle.exe || exit /b 1
+if not exist lifecycle-data mkdir lifecycle-data
+lifecycle.exe lifecycle-data || exit /b 1
 BAT
-  run_prog "smoke and load: built against the import library, resolve every export by name, load, use from threads, unload" 'load: ok' cmd //c "$(cygpath -w "$work/smoke.bat")"
+  run_prog "smoke, load and lifecycle: built against the import library, resolve every export by name, load, use from threads, unload, every call from every state" 'lifecycle: ok' cmd //c "$(cygpath -w "$work/smoke.bat")"
+  # An interpreter loads the DLL at run time, launches and stops.
+  if [ "$target" = "$(rustc -vV | sed -n 's/^host: //p')" ] && $py -c 'import sys' >/dev/null 2>&1; then
+    mkdir -p "$work/py-data"
+    run_prog "lifecycle: every call from every state, from Python, over the DLL" 'python lifecycle: ok' $py "$(cygpath -w "$crate/tests/hosts/lifecycle.py")" "$(cygpath -w "$out/bugseesdk1.dll")" "$(cygpath -w "$work/py-data")"
+  else
+    skip_host "lifecycle: from Python over the DLL (no native Python)"
+  fi
 }
 
 check_static() {
@@ -382,7 +398,7 @@ T
 int other_answer(void);
 int main(void) {
   printf("static: %u %s %d\n", (unsigned)bugsee_abi_version(), bugsee_status_name(BUGSEE_STATUS_UNSUPPORTED), other_answer());
-  return (bugsee_abi_version() == BUGSEE_ABI_VERSION && other_answer() == 42 && bugsee_stop() == BUGSEE_STATUS_UNSUPPORTED) ? 0 : 1;
+  return (bugsee_abi_version() == BUGSEE_ABI_VERSION && other_answer() == 42 && bugsee_stop() == BUGSEE_STATUS_NOOP) ? 0 : 1;
 }
 T
   local libs

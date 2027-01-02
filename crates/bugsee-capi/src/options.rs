@@ -31,6 +31,19 @@ pub(crate) enum Input<'a> {
     Double(f64),
 }
 
+/// What a handle says about its host.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StartedHost {
+    pub sdk_name: Option<String>,
+    pub sdk_version: Option<String>,
+    pub sdk_build: Option<String>,
+    pub language: Option<String>,
+    pub runtime_name: Option<String>,
+    pub runtime_version: Option<String>,
+    pub wrapper_name: Option<String>,
+    pub wrapper_version: Option<String>,
+}
+
 /// The launch options under construction: plain memory behind `BugseeOptions *`.
 #[derive(std::default::Default, Debug)]
 pub(crate) struct Options {
@@ -224,9 +237,34 @@ impl Options {
         Ok(json.to_string())
     }
 
+    /// A start needs an application token.
+    pub(crate) fn require_token(&self) -> Result<(), Fail> {
+        match self.values.get(&Key::AppToken) {
+            Some(Value::Text(token)) if !token.is_empty() => Ok(()),
+            _ => Err(Fail::invalid("the options carry no application token")),
+        }
+    }
+
+    /// The `host.*` keys the handle holds.
+    pub(crate) fn host(&self) -> StartedHost {
+        let text = |key| match self.values.get(&key) {
+            Some(Value::Text(text)) => Some(text.clone()),
+            _ => None,
+        };
+        StartedHost {
+            sdk_name: text(Key::HostSdkName),
+            sdk_version: text(Key::HostSdkVersion),
+            sdk_build: text(Key::HostSdkBuild),
+            language: text(Key::HostLanguage),
+            runtime_name: text(Key::HostRuntimeName),
+            runtime_version: text(Key::HostRuntimeVersion),
+            wrapper_name: text(Key::HostWrapperName),
+            wrapper_version: text(Key::HostWrapperVersion),
+        }
+    }
+
     /// What the core is launched with: only what the host set, the rest stays the
-    /// core's own default. No C function calls it until the lifecycle calls land.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// core's own default.
     pub(crate) fn launch_options(&self) -> LaunchOptions {
         let token = match self.values.get(&Key::AppToken) {
             Some(Value::Text(token)) => token.as_str(),
@@ -238,22 +276,31 @@ impl Options {
                 o = apply(o, spec.key, value);
             }
         }
-        // Whatever the signal set says: no crash reporting, no native capture. That
-        // is all the core can be told. The rest of "crash reporting as a whole"
-        // (panics, abnormal exits, fatal reports) is for the launch call to honour.
+        // Whatever the other keys say: no crash reporting, no native capture, no
+        // panic observer and no report of an abnormal exit.
         if self.values.get(&Key::DetectCrash) == Some(&Value::Bool(false)) {
-            o = o.crash_signals(CrashSignals::NONE);
+            o = o
+                .crash_signals(CrashSignals::NONE)
+                .__observe_panics(false)
+                .__report_abnormal_exits(false);
+        }
+        if let Some(Value::Text(name)) = self.values.get(&Key::HostWrapperName) {
+            let version = match self.values.get(&Key::HostWrapperVersion) {
+                Some(Value::Text(version)) => Some(version.as_str()),
+                _ => None,
+            };
+            o = o.__sdk_wrapper(name, version);
         }
         o
     }
 }
 
 /// One set value on the core's options.
-#[cfg_attr(not(test), allow(dead_code))]
 fn apply(o: LaunchOptions, key: Key, value: &Value) -> LaunchOptions {
     use Value::{Bool, Double, Int, Path, Text};
     let millis = |v: i64| Duration::from_millis(v.unsigned_abs());
     match (key, value) {
+        (Key::DetectExit, Bool(v)) => o.__report_abnormal_exits(*v),
         (Key::Endpoint, Text(v)) => o.endpoint(v.as_str()),
         (Key::DataDir, Path(v)) => o.data_dir(v.clone()),
         (Key::AppVersion, Text(v)) => o.app_version(v.as_str()),
@@ -368,7 +415,7 @@ fn escape_at(bytes: &[u8], at: usize) -> Option<u16> {
 /// Replaces each escape of an unpaired surrogate inside a JSON string with the
 /// escape of U+FFFD: such a document is repaired, not refused. Python and
 /// JavaScript write them for bytes that are no text.
-fn repair_surrogates(mut text: String) -> Result<String, Fail> {
+pub(crate) fn repair_surrogates(mut text: String) -> Result<String, Fail> {
     let bytes = text.as_bytes();
     let mut lone = Vec::new();
     let mut in_string = false;
@@ -519,6 +566,9 @@ mod tests {
                 "release_health": true,
                 "flush_at_exit_ms": 250,
                 "launch_recovery_budget_ms": 0,
+                "report_abnormal_exits": true,
+                "observe_panics": true,
+                "sdk_wrapper": null,
             })
         );
     }
@@ -537,7 +587,24 @@ mod tests {
                 off(&mut o);
             }
             assert_eq!(described(&o)["crash_signals"], 0);
+            assert_eq!(described(&o)["observe_panics"], false);
+            assert_eq!(described(&o)["report_abnormal_exits"], false);
         }
+    }
+
+    #[test]
+    fn abnormal_exits_and_the_wrapper_reach_the_core() {
+        let mut o = Options::default();
+        set(&mut o, "detect.exit", Input::Bool(false)).unwrap();
+        set(&mut o, "host.wrapper.name", Input::Bytes(Some(b"shell"))).unwrap();
+        assert_eq!(described(&o)["report_abnormal_exits"], false);
+        assert_eq!(described(&o)["observe_panics"], true);
+        assert_eq!(described(&o)["sdk_wrapper"], json!({"type": "shell"}));
+        set(&mut o, "host.wrapper.version", Input::Bytes(Some(b"2"))).unwrap();
+        assert_eq!(
+            described(&o)["sdk_wrapper"],
+            json!({"type": "shell", "version": "2"})
+        );
     }
 
     #[test]
@@ -827,9 +894,7 @@ mod tests {
                 "host.language",
                 "host.runtime.name",
                 "host.runtime.version",
-                "host.wrapper.name",
                 "host.wrapper.version",
-                "detect.exit",
                 "capture.logs",
                 "capture.logs.level",
                 "capture.breadcrumbs",

@@ -30,7 +30,12 @@ int main(int argc, char **argv) {
 
   CHECK(bugsee_abi_version() == BUGSEE_ABI_VERSION);
   CHECK(bugsee_version() != NULL && bugsee_version()[0] != '\0');
-  for (cap = -2; cap < 64; cap++) CHECK(bugsee_has_capability(cap) == 0);
+  for (cap = -2; cap < 64; cap++) {
+    /* The native handlers, the early start and the built-in HTTP client. */
+    int claimed = cap == BUGSEE_CAP_NATIVE_CRASH || cap == BUGSEE_CAP_EARLY_START ||
+                  cap == BUGSEE_CAP_BUILTIN_TRANSPORT;
+    CHECK(bugsee_has_capability(cap) == claimed);
+  }
 
   CHECK(strcmp(bugsee_status_name(BUGSEE_STATUS_OK), "OK") == 0);
   CHECK(strcmp(bugsee_status_name(BUGSEE_STATUS_UNSUPPORTED), "UNSUPPORTED") == 0);
@@ -91,9 +96,9 @@ int main(int argc, char **argv) {
     char text[4];
     memset(text, 'x', sizeof text);
     CHECK(bugsee_dispatch_handle(&handle) == BUGSEE_STATUS_UNSUPPORTED && handle == -1);
-    CHECK(bugsee_get_info(BUGSEE_INFO_VERSION, text, sizeof text, &out_len) == BUGSEE_STATUS_UNSUPPORTED);
+    CHECK(bugsee_get_info(BUGSEE_INFO_DEVICE_ID, text, sizeof text, &out_len) == BUGSEE_STATUS_UNSUPPORTED);
     CHECK(out_len == 0 && text[0] == '\0');
-    CHECK(bugsee_stop() == BUGSEE_STATUS_UNSUPPORTED);
+    CHECK(bugsee_stop() == BUGSEE_STATUS_NOOP);
     CHECK(bugsee_log(BUGSEE_LEVEL_INFO, "x", 1) == BUGSEE_STATUS_UNSUPPORTED);
     CHECK(bugsee_state() == BUGSEE_STATE_STOPPED);
   }

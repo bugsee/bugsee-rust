@@ -19,6 +19,7 @@ use std::time::Duration;
 use bugsee_core::errors::{self, Cause};
 use bugsee_core::fork::ForkMutex;
 
+use crate::hostscope;
 use crate::lifecycle::{self, LifecycleError, LifecycleState};
 use crate::oop::{CrashBackend, CrashBackendStatus};
 use bugsee_core::model::entry::{CaptureEntry, EventEntry, LogEntry, TraceEntry};
@@ -215,6 +216,20 @@ pub enum ShutdownOutcome {
     Busy,
 }
 
+/// What [`Bugsee::stop`] did: not part of the API.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// Something was disarmed, or a shutdown in progress was made a stop.
+    Stopped,
+    /// A launch in progress was told to stop when it gets there.
+    Noted,
+    /// Stopped already, or by a stop that was running.
+    Nothing,
+    /// The stop or shutdown in progress did not finish in time.
+    TimedOut,
+}
+
 /// Returned by `launch`; tears the SDK down when dropped, if the session it was
 /// returned for is still the current one.
 pub struct LaunchGuard {
@@ -231,7 +246,7 @@ impl Drop for LaunchGuard {
         check_fork();
         // Decided with the claim, under one lock: a stop and relaunch by another
         // thread in between leave the new session alone.
-        Bugsee::stop_of(Some(self.seq));
+        stop_of(Some(self.seq));
     }
 }
 
@@ -401,6 +416,8 @@ impl Bugsee {
             debug: options.app_debug,
         };
         config.sdk_options = sdk_options;
+        config.skip_abnormal_exits = !options.report_abnormal_exits;
+        config.sdk_wrapper = options.sdk_wrapper.clone();
 
         // Environment facts are gathered regardless of `system_telemetry`: that
         // flag governs periodic SAMPLING (traces.system), whereas these are
@@ -608,7 +625,7 @@ impl Bugsee {
             // recovered as a fatal panic (the marker is kept because
             // `Recorder::drop` sees `thread::panicking()`).
             #[cfg(feature = "panic")]
-            if persistent {
+            if persistent && options.observe_panics {
                 bugsee_panic::set_snapshot_path(panic_info_path);
             } else {
                 bugsee_panic::clear_snapshot_path();
@@ -622,15 +639,31 @@ impl Bugsee {
         // go before the launch could no longer fail.
         launching.retire_old_early();
         PAUSED.store(false, Ordering::SeqCst);
+        // Before `LAUNCHED` and before the recovery pass: a crash from here on
+        // carries the host's identity and attributes.
+        hostscope::arm(
+            RESOLUTION
+                .lock()
+                .as_ref()
+                .and_then(|r| r.dir.clone())
+                .as_deref(),
+            None,
+            Some(&recovery_handle),
+        );
         // `LAUNCHING` to `LAUNCHED`, before the first callback of the launch. A stop
         // noted meanwhile is acted on by the caller (`settle_launch`).
         // What the launch sets for the whole process goes in before the transition,
         // so a stop and a new launch on another thread cannot be overtaken by it.
         #[cfg(feature = "panic")]
         {
-            bugsee_panic::install(std::sync::Arc::new(PanicSink));
+            OBSERVE_PANICS.store(options.observe_panics, Ordering::SeqCst);
+            if options.observe_panics {
+                bugsee_panic::install(std::sync::Arc::new(PanicSink));
+            }
             // Opt-in: report immediately from the hook instead of via recovery.
-            bugsee_panic::set_report_from_hook(options.report_panics_from_hook);
+            bugsee_panic::set_report_from_hook(
+                options.observe_panics && options.report_panics_from_hook,
+            );
         }
         register_exit_flush(options.flush_at_exit);
         if !ticket.reach() {
@@ -738,7 +771,7 @@ impl Bugsee {
         if !matches!(*slot, EarlySlot::Idle) || RECORDER.lock().is_some() {
             return Ok(EarlyGuard { session: None });
         }
-        let DataDirResolution { dir, .. } = options.resolve_data_dir();
+        let DataDirResolution { dir, source, .. } = options.resolve_data_dir();
         let Some(dir) = dir else {
             return Err(io::Error::other(
                 "no usable data directory: crash capture before launch needs somewhere to \
@@ -822,9 +855,21 @@ impl Bugsee {
         }
         #[cfg(feature = "panic")]
         {
-            bugsee_panic::install(std::sync::Arc::new(PanicSink));
-            bugsee_panic::set_snapshot_path(early.panic_info_path());
+            OBSERVE_PANICS.store(options.observe_panics, Ordering::SeqCst);
+            if options.observe_panics {
+                bugsee_panic::install(std::sync::Arc::new(PanicSink));
+                bugsee_panic::set_snapshot_path(early.panic_info_path());
+            } else {
+                bugsee_panic::clear_snapshot_path();
+            }
         }
+        *RESOLUTION.lock() = Some(Resolved {
+            dir: Some(early.data_dir().to_path_buf()),
+            source,
+            skipped: Vec::new(),
+            explicit_rejected: None,
+        });
+        hostscope::arm(Some(early.data_dir()), Some(early.generation()), None);
         let session = (early.data_dir().to_path_buf(), early.generation());
         // Decided for this session (a stale value from an earlier one never
         // applies), under the early lock the exit hook reads the slot under.
@@ -995,25 +1040,7 @@ impl Bugsee {
     /// handler (use [`Bugsee::install_termination_flush`]). In a `fork` child
     /// it acts on that child's own recorder.
     pub fn stop() {
-        Self::stop_of(None);
-    }
-
-    /// [`Bugsee::stop`], limited to the session numbered `only` when given.
-    fn stop_of(only: Option<u64>) {
-        register_locks();
-        check_fork();
-        if let lifecycle::StopStart::Done = lifecycle::begin_stop_of(only) {
-            return;
-        }
-        // However the teardown ends, the state leaves `STOPPING`.
-        struct Settle;
-        impl Drop for Settle {
-            fn drop(&mut self) {
-                lifecycle::finish_stop();
-            }
-        }
-        let _settle = Settle;
-        Self::teardown();
+        stop_of(None);
     }
 
     /// Everything a stop takes down: an early start, the handlers, the recorder.
@@ -1055,6 +1082,11 @@ impl Bugsee {
         };
         #[cfg(feature = "native")]
         let (handler, recorder) = recorder;
+        hostscope::disarm();
+        if let Some(recorder) = &recorder {
+            SUPPRESSED_BEFORE.fetch_add(recorder.suppressed_reports(), Ordering::SeqCst);
+        }
+        ENDED_DEGRADED.store(false, Ordering::SeqCst);
         if let Some(session) = early_session {
             session.end();
         }
@@ -1507,6 +1539,88 @@ impl Bugsee {
         RECORDER.lock().as_ref().map(|r| r.handle())
     }
 }
+
+/// [`Bugsee::stop`], limited to the session numbered `only` when given.
+pub(crate) fn stop_of(only: Option<u64>) -> StopOutcome {
+    register_locks();
+    check_fork();
+    match lifecycle::begin_stop_of(only) {
+        lifecycle::StopStart::Teardown => {}
+        lifecycle::StopStart::Done => return StopOutcome::Nothing,
+        lifecycle::StopStart::Noted => return StopOutcome::Noted,
+        lifecycle::StopStart::Converted => return StopOutcome::Stopped,
+        lifecycle::StopStart::TimedOut => return StopOutcome::TimedOut,
+    }
+    // However the teardown ends, the state leaves `STOPPING`.
+    struct Settle;
+    impl Drop for Settle {
+        fn drop(&mut self) {
+            lifecycle::finish_stop();
+        }
+    }
+    let _settle = Settle;
+    Bugsee::teardown();
+    StopOutcome::Stopped
+}
+
+/// See [`crate::__host`].
+pub(crate) fn unrevived_child() -> bool {
+    bugsee_core::fork::fork_epoch() != SEEN_FORK_EPOCH.load(Ordering::SeqCst)
+}
+
+/// The recorder, unless this is a forked child that has not revived it: what is
+/// in the slot there is the parent's.
+pub(crate) fn with_live_recorder<R>(f: impl FnOnce(&Recorder) -> R) -> Option<R> {
+    if unrevived_child() {
+        return None;
+    }
+    RECORDER.lock().as_ref().map(f)
+}
+
+pub(crate) fn set_paused(paused: bool) -> Option<bool> {
+    register_locks();
+    check_fork();
+    let recorder = RECORDER.lock();
+    let recorder = recorder.as_ref()?;
+    if lifecycle::state() != LifecycleState::Launched {
+        return None;
+    }
+    let changed = PAUSED.swap(paused, Ordering::SeqCst) != paused;
+    recorder.set_paused(paused);
+    Some(changed)
+}
+
+/// Suppressed reports of the recorders that are gone.
+static SUPPRESSED_BEFORE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn suppressed_total() -> u64 {
+    register_locks();
+    let current = with_live_recorder(|r| r.suppressed_reports()).unwrap_or(0);
+    SUPPRESSED_BEFORE.load(Ordering::SeqCst) + current
+}
+
+pub(crate) fn storage() -> Option<crate::__host::Storage> {
+    if !matches!(
+        lifecycle::state(),
+        LifecycleState::Launched | LifecycleState::Early | LifecycleState::Ended
+    ) {
+        return None;
+    }
+    let degraded = with_live_recorder(|r| r.is_degraded());
+    let resolved = RESOLUTION.lock();
+    let resolved = resolved.as_ref()?;
+    Some(crate::__host::Storage {
+        data_dir: resolved.dir.clone(),
+        degraded: degraded.unwrap_or_else(|| ENDED_DEGRADED.load(Ordering::SeqCst)),
+        may_be_ephemeral: resolved.source == DataDirSource::TempFallback,
+    })
+}
+
+/// Whether the session that was last ended had a failed disk write.
+static ENDED_DEGRADED: AtomicBool = AtomicBool::new(false);
+/// Whether the current launch or early start observes panics at all.
+#[cfg(feature = "panic")]
+static OBSERVE_PANICS: AtomicBool = AtomicBool::new(true);
 
 /// Exit-time flush timeout in milliseconds, `0` when not requested.
 #[cfg(any(unix, windows))]
@@ -1970,14 +2084,21 @@ fn end_session(_from: LifecycleState) {
         #[allow(clippy::drop_non_drop)]
         drop(monitor);
     }
+    if let Some(recorder) = &recorder {
+        SUPPRESSED_BEFORE.fetch_add(recorder.suppressed_reports(), Ordering::SeqCst);
+        ENDED_DEGRADED.store(recorder.is_degraded(), Ordering::SeqCst);
+    }
     if let Some(session) = early_session {
         session.end();
+        // Its scope file goes with the session; changes are saved only.
+        hostscope::end_early_session();
     }
     drop(recorder);
 }
 
 /// Take the native handler out and the hook that prepares SDK threads for it.
 fn disarm_native() {
+    hostscope::disarm();
     #[cfg(feature = "panic")]
     bugsee_panic::clear_snapshot_path();
     #[cfg(feature = "native")]
@@ -2031,6 +2152,7 @@ fn stop_early_matching(only: Option<(&std::path::Path, bugsee_core::layout::Gene
     };
     // Still under the early lock: a launch that wants the session waits for it,
     // and finds nothing to take over.
+    hostscope::disarm();
     disarm_early_handlers();
     clear_prepare_hook_if_unhandled();
     early.end();
@@ -2040,7 +2162,7 @@ fn stop_early_matching(only: Option<(&std::path::Path, bugsee_core::layout::Gene
 /// first use under another lock: a registration waits on the registry lock a
 /// forking thread holds while it waits for the very lock we would be holding.
 /// Every entry point that nests these locks calls it first.
-fn register_locks() {
+pub(crate) fn register_locks() {
     RECORDER.ensure_registered();
     RESOLUTION.ensure_registered();
     // Locked under RECORDER at publication and under REVIVING at revival.
@@ -2048,6 +2170,7 @@ fn register_locks() {
     EARLY.ensure_registered();
     LAUNCH_EARLY.ensure_registered();
     EARLY_RELEASED.ensure_registered();
+    hostscope::register();
     lifecycle::register();
     // Locked by `revive_after_fork` under REVIVING, and under `EARLY`.
     #[cfg(feature = "panic")]
@@ -2279,6 +2402,13 @@ impl EarlyGuard {
     pub fn owns_early_start(&self) -> bool {
         self.session.is_some()
     }
+
+    /// Let go of the guard and leave the early start in place: for the C
+    /// interface, where `bugsee_stop` ends it. Not part of the API.
+    #[doc(hidden)]
+    pub fn __release(mut self) {
+        self.session = None;
+    }
 }
 
 impl Drop for EarlyGuard {
@@ -2390,6 +2520,9 @@ fn revive_after_fork(epoch: u64) {
                 drop(old_native);
                 clear_prepare_hook_if_unhandled();
             }
+            // The armed store was the parent's: what the child's host changes
+            // is not written into it.
+            hostscope::disarm();
             mark_fork_handled(epoch, false);
             return;
         }
@@ -2486,7 +2619,7 @@ fn revive_after_fork(epoch: u64) {
         clear_prepare_hook_if_unhandled();
     }
     #[cfg(feature = "panic")]
-    if recorder.storage_mode() == StorageMode::Disk {
+    if recorder.storage_mode() == StorageMode::Disk && OBSERVE_PANICS.load(Ordering::SeqCst) {
         bugsee_panic::set_snapshot_path(recorder.panic_info_path());
     } else {
         // The inherited path points into the PARENT's live session; a panic here
@@ -2507,6 +2640,10 @@ fn revive_after_fork(epoch: u64) {
     }
     *failures = 0;
     mark_fork_handled(epoch, true);
+    // The child's own session carries the host's scope, its own changes included.
+    let dir = RESOLUTION.lock().as_ref().and_then(|r| r.dir.clone());
+    let handle = RECORDER.lock().as_ref().map(|r| r.handle());
+    hostscope::arm(dir.as_deref(), None, handle.as_ref());
 }
 
 /// Submit a populated deferred report (called by `Report::upload`).
@@ -2548,6 +2685,9 @@ struct PanicSink;
 #[cfg(feature = "panic")]
 impl bugsee_panic::PanicReporter for PanicSink {
     fn report_panic(&self, report: bugsee_panic::PanicReport) {
+        if !OBSERVE_PANICS.load(Ordering::SeqCst) {
+            return;
+        }
         let mut reason = match &report.file {
             Some(file) => format!(
                 "{} ({}:{}:{})",

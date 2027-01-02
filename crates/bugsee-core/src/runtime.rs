@@ -223,6 +223,12 @@ pub struct RecorderConfig {
     /// writer recorded [`recovery::DumpLevel::Stacks`] **and** this is still
     /// `Stacks`. The default, [`recovery::DumpLevel::Minimal`], bundles none.
     pub dump_level: recovery::DumpLevel,
+    /// Do not report a recovered session that holds no evidence of a crash or a
+    /// panic: the host turned abnormal-exit reports off. Such a session is
+    /// discarded. This process's own setting decides, as with the dump level.
+    pub skip_abnormal_exits: bool,
+    /// `environment.sdk.wrapper`: the integration layered on the SDK.
+    pub sdk_wrapper: Option<Value>,
     /// A session started before the launch (see [`crate::early`]): the recorder
     /// takes it over instead of starting its own, so the crash evidence an early
     /// handler may already be writing stays under the session that continues.
@@ -261,6 +267,8 @@ impl RecorderConfig {
             extra_data_dirs: Vec::new(),
             release_health: false,
             dump_level: recovery::DumpLevel::default(),
+            skip_abnormal_exits: false,
+            sdk_wrapper: None,
             adopt_session: None,
         }
     }
@@ -383,6 +391,8 @@ struct Shared {
     writers_deferred: ForkLock<BTreeSet<GenerationId>>,
     /// How recovery builds reports: the dump level it bundles at.
     build_options: recovery::BuildOptions,
+    /// See [`RecorderConfig::skip_abnormal_exits`].
+    skip_abnormal_exits: bool,
     /// This session's health record (issue #12); `None` unless release health is
     /// on and the session is on disk (memory mode has no recovery, so a crash
     /// would never be seen and every session would read as healthy).
@@ -761,6 +771,7 @@ impl Recorder {
             &config.app_identity,
         );
         env.sdk.options = config.sdk_options.clone();
+        env.sdk.wrapper = config.sdk_wrapper.clone();
         // An unusable data directory degrades to memory mode instead of failing
         // the launch: the host must not lose error reporting (or its startup)
         // because a volume is read-only or full. Decided before the environment
@@ -841,6 +852,7 @@ impl Recorder {
             launch_wait_ms: AtomicU64::new(0),
             writers_deferred: ForkLock::new(BTreeSet::new()),
             build_options: recovery::BuildOptions::default().with_dump_level(config.dump_level),
+            skip_abnormal_exits: config.skip_abnormal_exits,
             health: ForkLock::new(None),
             health_errors: AtomicU64::new(0),
             eager_session: AtomicBool::new(false),
@@ -1213,6 +1225,15 @@ impl Recorder {
     /// should not install the native handler.
     pub fn storage_mode(&self) -> StorageMode {
         self.storage
+    }
+
+    /// How many reports wait to be delivered, on disk and in memory.
+    pub fn queued_reports(&self) -> usize {
+        let on_disk = match self.storage_mode() {
+            StorageMode::Disk => queue::list_pending(self.data_dir()).len(),
+            StorageMode::Memory => 0,
+        };
+        on_disk + self.shared.mem_queue.lock().len()
     }
 
     /// Reports suppressed by the rate limiter since launch.
@@ -2295,8 +2316,12 @@ fn recover_one(
     let span = export::report_span(&pending.parts_dir()).ok().flatten();
     let now = epoch_ms();
     let (start, end) = span.unwrap_or((now, now));
-    let mut built =
-        recovery::build_report_with(&recovery::resolve(pending), end, &shared.build_options);
+    let evidence = recovery::resolve(pending);
+    if shared.skip_abnormal_exits && recovery::is_abnormal_exit(&evidence) {
+        recovery::settle(data_dir, pending);
+        return;
+    }
+    let mut built = recovery::build_report_with(&evidence, end, &shared.build_options);
     // A crash can land between the scope temp-file write and its rename; take the
     // freshest complete scope (the generation directory is discarded once queued).
     if let Some(scope) =

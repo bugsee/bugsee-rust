@@ -8,9 +8,11 @@ use bugsee_capi::*;
 
 const EXPORTS: &str = include_str!("../bugsee.exports");
 const HEADER: &str = include_str!("../include/bugsee.h");
-const SOURCES: [&str; 2] = [
+const SOURCES: [&str; 4] = [
     include_str!("../src/exports.rs"),
     include_str!("../src/info.rs"),
+    include_str!("../src/lifecycle.rs"),
+    include_str!("../src/scope.rs"),
 ];
 
 #[test]
@@ -56,10 +58,10 @@ fn last_error() -> String {
 
 #[test]
 fn a_function_that_is_not_built_yet_says_so() {
-    assert_eq!(bugsee_stop(), UNSUPPORTED);
+    assert_eq!(bugsee_relaunch(core::ptr::null()), UNSUPPORTED);
     assert_eq!(
         last_error(),
-        "bugsee_stop is not available in this build yet"
+        "bugsee_relaunch is not available in this build yet"
     );
     assert_eq!(bugsee_log(3, b"x".as_ptr().cast(), 1), UNSUPPORTED);
     assert_eq!(bugsee_state(), 0);
@@ -67,11 +69,12 @@ fn a_function_that_is_not_built_yet_says_so() {
 }
 
 #[test]
-fn no_capability_is_claimed_yet() {
+fn only_what_is_built_is_claimed() {
     assert_eq!(bugsee_abi_version(), 0x0001_0000);
     assert!(!bugsee_version().is_null());
     for capability in 0..64 {
-        assert_eq!(bugsee_has_capability(capability), 0);
+        let built = matches!(capability, 1 | 3 | 31);
+        assert_eq!(bugsee_has_capability(capability), i32::from(built));
     }
 }
 
@@ -91,7 +94,7 @@ fn out_parameters_are_written_on_every_return() {
         assert_eq!(bugsee_dispatch_handle(&mut handle), UNSUPPORTED);
         assert_eq!(handle, -1);
         assert_eq!(
-            bugsee_get_info(1, buf.as_mut_ptr(), 4, &mut len),
+            bugsee_get_info(4, buf.as_mut_ptr(), 4, &mut len),
             UNSUPPORTED
         );
         assert_eq!((len, buf[0]), (0, 0));
@@ -112,7 +115,7 @@ fn out_parameters_are_written_on_every_return() {
         );
         assert_eq!(
             bugsee_get_info(1, core::ptr::null_mut(), 0, core::ptr::null_mut()),
-            UNSUPPORTED
+            INVALID_ARGUMENT
         );
     }
 }
@@ -149,7 +152,7 @@ fn every_status_of_the_header_has_its_name() {
 fn the_fatal_call_leaves_the_last_error_alone() {
     // It may not use thread-local storage at all, so the message stays whatever an
     // earlier call left.
-    assert_eq!(bugsee_stop(), UNSUPPORTED);
+    assert_eq!(bugsee_relaunch(core::ptr::null()), UNSUPPORTED);
     let before = last_error();
     assert!(!before.is_empty());
     assert_eq!(bugsee_report_fatal(core::ptr::null(), 0), UNSUPPORTED);
