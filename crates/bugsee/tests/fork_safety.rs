@@ -617,9 +617,15 @@ fn a_child_forked_from_a_thread_that_has_waited_can_flush_report_and_stop() {
     // covered by another having failed first. A wake-up that is lost does not
     // kill: the call gives up at its own bound and carries on, so each one is
     // also held to less than that bound (2 s for a stop, 5 s for a snapshot).
+    // `stop` goes first, and ends its session: the children after it `_exit`
+    // without doing so, and recovering them would count against its bound.
     type Call = fn() -> bool;
     let calls: [(&str, Call); 3] = [
-        ("flush", || Bugsee::flush(Duration::from_secs(10))),
+        ("stop", || {
+            let started = Instant::now();
+            Bugsee::stop();
+            started.elapsed() < Duration::from_millis(1900) && !Bugsee::is_launched()
+        }),
         ("create_report", || {
             let started = Instant::now();
             let mut report = Bugsee::create_report();
@@ -628,11 +634,7 @@ fn a_child_forked_from_a_thread_that_has_waited_can_flush_report_and_stop() {
             report.upload();
             prompt && Bugsee::flush(Duration::from_secs(10))
         }),
-        ("stop", || {
-            let started = Instant::now();
-            Bugsee::stop();
-            started.elapsed() < Duration::from_millis(1900) && !Bugsee::is_launched()
-        }),
+        ("flush", || Bugsee::flush(Duration::from_secs(10))),
     ];
     for (name, call) in calls {
         let child = fork_child(|| i32::from(!(Bugsee::is_launched() && call())));
@@ -727,6 +729,10 @@ fn a_child_whose_revival_failed_once_fails_fast_and_then_recovers() {
     });
     let status = wait_with_deadline(child, Duration::from_secs(60));
     assert!(exited_with(status, 0), "wait status {status}");
+    // Nothing died, so nothing is reported: not the session the failed attempt
+    // opened either.
+    let reports = delivered(&out);
+    assert!(reports.is_empty(), "{}", summarize(&reports));
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&out);
 }

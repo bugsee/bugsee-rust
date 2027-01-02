@@ -687,6 +687,8 @@ pub struct Recorder {
     /// Lets a crash handler ask the worker to drain in-flight entries
     /// ([`crate::crash_flush`]). `None` in memory mode (nothing to flush to).
     crash_flush: Option<CrashFlush>,
+    /// A revival that failed had health tracking on, and the next one starts it.
+    health_owed: bool,
 }
 
 /// The two pipeline threads and the channels that feed them.
@@ -967,6 +969,7 @@ impl Recorder {
             worker: Some(pipeline.worker),
             uploader: Some(pipeline.uploader),
             crash_flush: pipeline.crash_flush,
+            health_owed: false,
         })
     }
 
@@ -1064,7 +1067,7 @@ impl Recorder {
         {
             let mut health = self.shared.health.lock();
             self.shared.health_errors.store(0, Ordering::SeqCst);
-            let enabled = health.is_some();
+            let enabled = health.is_some() | std::mem::take(&mut self.health_owed);
             *health = match (&session, enabled) {
                 (Some(s), true) => crate::health::HealthTracker::start(
                     &self.data_dir,
@@ -1077,22 +1080,39 @@ impl Recorder {
         // Until the child's own session file is bound below, scope changes must
         // not touch the parent's (a failed revive keeps running with this recorder).
         self.shared.bind_scope_file(None);
-        if FAIL_NEXT_LAUNCH.with(|f| f.replace(false)) {
-            return Err(std::io::Error::other("a launch failure injected by a test"));
-        }
-        let pipeline = spawn_pipeline(
-            &self.shared,
-            store.is_some().then_some(self.data_dir.as_path()),
-            store.is_some().then_some(self.data_dir.as_path()),
-            session.as_ref().map(Session::generation),
-            store,
-            self.caps,
-            self.rotate_interval,
-            self.backoff_base,
-            sampler,
-            false,
-            Vec::new(),
-        )?;
+        let pipeline = if FAIL_NEXT_LAUNCH.with(|f| f.replace(false)) {
+            Err(std::io::Error::other("a launch failure injected by a test"))
+        } else {
+            spawn_pipeline(
+                &self.shared,
+                store.is_some().then_some(self.data_dir.as_path()),
+                store.is_some().then_some(self.data_dir.as_path()),
+                session.as_ref().map(Session::generation),
+                store,
+                self.caps,
+                self.rotate_interval,
+                self.backoff_base,
+                sampler,
+                false,
+                Vec::new(),
+            )
+        };
+        let pipeline = match pipeline {
+            Ok(pipeline) => pipeline,
+            Err(error) => {
+                // A session that never ran must leave nothing behind: its marker
+                // would be recovered as an abnormal exit, and its health record
+                // counted. A later attempt starts over.
+                if let Some(tracker) = self.shared.health.lock().take() {
+                    tracker.discard();
+                    self.health_owed = true;
+                }
+                if let Some(session) = &session {
+                    session.end();
+                }
+                return Err(error);
+            }
+        };
 
         self.shared.bind_scope_file(
             session

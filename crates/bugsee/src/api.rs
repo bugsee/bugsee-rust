@@ -2413,8 +2413,9 @@ fn revive_after_fork(epoch: u64) {
     };
 
     if recorder.revive_after_fork(sampler).is_err() {
-        // Nothing was swapped in, so the recorder is intact and a later call can
-        // try again; after a few failures stop trying for this child.
+        // The recorder is cut off from the parent's threads and has none of its
+        // own: its calls fail at once, and a later call can try again. After a
+        // few failures stop trying for this child.
         *failures += 1;
         if *failures >= MAX_REVIVE_ATTEMPTS {
             mark_fork_handled(epoch, true);
