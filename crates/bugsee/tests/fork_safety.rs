@@ -614,19 +614,24 @@ fn a_child_forked_from_a_thread_that_has_waited_can_flush_report_and_stop() {
     }
 
     // One child for each call that waits for an SDK thread, so that none is
-    // covered by another having failed first.
+    // covered by another having failed first. A wake-up that is lost does not
+    // kill: the call gives up at its own bound and carries on, so each one is
+    // also held to less than that bound (2 s for a stop, 5 s for a snapshot).
     type Call = fn() -> bool;
     let calls: [(&str, Call); 3] = [
         ("flush", || Bugsee::flush(Duration::from_secs(10))),
         ("create_report", || {
+            let started = Instant::now();
             let mut report = Bugsee::create_report();
+            let prompt = started.elapsed() < Duration::from_millis(4500);
             report.set_summary("report-from-the-waited-thread");
             report.upload();
-            Bugsee::flush(Duration::from_secs(10))
+            prompt && Bugsee::flush(Duration::from_secs(10))
         }),
         ("stop", || {
+            let started = Instant::now();
             Bugsee::stop();
-            !Bugsee::is_launched()
+            started.elapsed() < Duration::from_millis(1900) && !Bugsee::is_launched()
         }),
     ];
     for (name, call) in calls {
@@ -642,6 +647,86 @@ fn a_child_forked_from_a_thread_that_has_waited_can_flush_report_and_stop() {
     // sessions.)
     let found = bundles_containing(&out, "report-from-the-waited-thread");
     assert_eq!(found, 1, "the child's report was not delivered");
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// The other half of the same rule: the SDK's calls before a fork must not leave
+/// the forking thread with a semaphore of its own, or the child's first wait,
+/// the host's included, is the one that fails.
+#[test]
+fn sdk_calls_do_not_make_the_calling_thread_unsafe_to_fork_from() {
+    let _serial = serial();
+    let data = scratch("data");
+    let out = scratch("out");
+    // A thread of its own: nothing else has parked it.
+    let status = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let guard = Bugsee::launch_with(
+                    LaunchOptions::new("APP_TOKEN")
+                        .data_dir(&data)
+                        .crash_signals(bugsee::CrashSignals::NONE)
+                        .with_transport(FileTransport::new(&out)),
+                )
+                .expect("launch");
+                Bugsee::create_report().upload();
+                assert!(Bugsee::flush(Duration::from_secs(10)));
+                drop(guard); // waits for both SDK threads
+                let child = fork_child(|| {
+                    std::thread::park_timeout(Duration::from_millis(10));
+                    std::thread::park_timeout(Duration::from_millis(10));
+                    0
+                });
+                wait_with_deadline(child, Duration::from_secs(30))
+            })
+            .join()
+            .expect("the forking thread")
+    });
+    assert!(
+        exited_with(status, 0),
+        "the child could not park (wait status {status})"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// A child whose pipeline cannot be started (a process at its thread limit) must
+/// not be left talking to its parent's: on macOS that kills it, and elsewhere a
+/// flush waits for a thread that does not exist.
+#[test]
+fn a_child_whose_revival_failed_once_fails_fast_and_then_recovers() {
+    let _serial = serial();
+    let data = scratch("data");
+    let out = scratch("out");
+    let _guard = Bugsee::launch_with(
+        LaunchOptions::new("APP_TOKEN")
+            .data_dir(&data)
+            .crash_signals(bugsee::CrashSignals::NONE)
+            .with_transport(FileTransport::new(&out)),
+    )
+    .expect("launch");
+    // The parent's threads are waiting when the fork takes its copy.
+    std::thread::sleep(Duration::from_millis(300));
+
+    let child = fork_child(|| {
+        bugsee::core::runtime::fail_next_launch_on_this_thread();
+        let started = Instant::now();
+        // The revival fails in here, and the flush runs against what is left.
+        if Bugsee::flush(Duration::from_secs(10)) {
+            return 2;
+        }
+        if started.elapsed() > Duration::from_secs(5) {
+            return 3;
+        }
+        // The next call tries again.
+        if !Bugsee::flush(Duration::from_secs(10)) {
+            return 4;
+        }
+        0
+    });
+    let status = wait_with_deadline(child, Duration::from_secs(60));
+    assert!(exited_with(status, 0), "wait status {status}");
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&out);
 }
@@ -836,10 +921,8 @@ fn a_child_in_memory_mode_does_not_resend_the_parents_unsent_reports() {
 
     // Offline: the parent's report stays in its in-memory backlog.
     Bugsee::capture_message(LogLevel::Error, "parent-held-report");
-    // (A sleep, not a timed-out `flush`: a main thread that has just waited on a
-    // timed channel recv carries its parker state across `fork` and on macOS
-    // libdispatch traps the child.)
-    std::thread::sleep(Duration::from_millis(500));
+    // Offline, so the flush runs out its time and the report stays held.
+    assert!(!Bugsee::flush(Duration::from_millis(500)));
 
     let child = fork_child(|| {
         Bugsee::capture_message(LogLevel::Error, "child-report");

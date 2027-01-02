@@ -17,11 +17,12 @@
 //! So an SDK wait that can run on a host's thread must not park it, neither in a
 //! child (where that thread may be the forking one) nor in a parent (which may
 //! fork from that thread later). It sleeps and looks again instead. The SDK's own
-//! threads may wait any way they like: a fork child has none of the parent's.
+//! threads may wait any way they like: a fork child has none of them. (A host
+//! callback that forks on one of them must not return in the child.)
 //!
-//! This does not help a thread the host's own code has parked before it forked:
-//! a later park by the host, or a blocking lock of the standard library that
-//! parks (`Once`, `RwLock`) under contention, is outside the SDK's reach.
+//! Not covered: a thread the host's own code has parked before it forked, and
+//! the standard library's locks that park only under contention (`Once`,
+//! `RwLock`).
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;

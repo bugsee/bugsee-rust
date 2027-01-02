@@ -713,8 +713,9 @@ thread_local! {
 }
 
 /// Make the next [`Recorder::launch`] on this thread fail at the point where its
-/// threads would be started, as a thread that cannot be spawned does. For tests
-/// of what a failed launch leaves behind; not part of the API.
+/// threads would be started, as a thread that cannot be spawned does; in a fork
+/// child the next revival fails the same way. For tests of what a failed launch
+/// leaves behind; not part of the API.
 #[doc(hidden)]
 pub fn fail_next_launch_on_this_thread() {
     FAIL_NEXT_LAUNCH.with(|f| f.set(true));
@@ -1016,6 +1017,14 @@ impl Recorder {
         // Likewise the parent's crash-flush helper thread (and its wake handle,
         // which the parent still uses).
         std::mem::forget(self.crash_flush.take());
+        // Nothing of this recorder may reach the parent's channels from here on,
+        // also when no new pipeline comes of this call: a send wakes the parent's
+        // waiting thread, which does not exist here, and on macOS libdispatch
+        // traps on its semaphore, killing the child. Until then a send fails at
+        // once. The old senders are LEAKED, never dropped: dropping the last one
+        // wakes the receiver the same way.
+        std::mem::forget(std::mem::replace(&mut self.tx, channel().0));
+        std::mem::forget(std::mem::replace(&mut self.upload_tx, channel().0));
 
         // Entries queued to the dead worker will never be processed, so the
         // back-pressure counters they incremented would stay high forever and
@@ -1068,6 +1077,9 @@ impl Recorder {
         // Until the child's own session file is bound below, scope changes must
         // not touch the parent's (a failed revive keeps running with this recorder).
         self.shared.bind_scope_file(None);
+        if FAIL_NEXT_LAUNCH.with(|f| f.replace(false)) {
+            return Err(std::io::Error::other("a launch failure injected by a test"));
+        }
         let pipeline = spawn_pipeline(
             &self.shared,
             store.is_some().then_some(self.data_dir.as_path()),
@@ -1089,13 +1101,8 @@ impl Recorder {
         );
         // The parent's session is still the parent's: leave its marker alone.
         std::mem::forget(std::mem::replace(&mut self.session, session));
-        // The old channel senders must be LEAKED, never dropped. Dropping the last
-        // sender disconnects the channel, which wakes the (nonexistent) receiver
-        // thread through its parker — on macOS a libdispatch semaphore inherited
-        // from the parent, which libdispatch refuses to signal in a forked process
-        // (it traps, killing the child). Nothing here will ever read them again.
-        std::mem::forget(std::mem::replace(&mut self.tx, pipeline.tx));
-        std::mem::forget(std::mem::replace(&mut self.upload_tx, pipeline.upload_tx));
+        self.tx = pipeline.tx;
+        self.upload_tx = pipeline.upload_tx;
         self.worker = Some(pipeline.worker);
         self.uploader = Some(pipeline.uploader);
         self.crash_flush = pipeline.crash_flush;
