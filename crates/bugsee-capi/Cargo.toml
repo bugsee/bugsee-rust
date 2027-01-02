@@ -12,3 +12,7 @@ description = "The C interface of the Bugsee SDK (libbugseesdk): header, export 
 # which asks cargo for a static archive and links it itself (rustc passes the linker a
 # version script of its own, which a named version node cannot be combined with).
 publish = false
+
+# For src/old_glibc.rs.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"

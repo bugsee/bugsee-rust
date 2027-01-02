@@ -249,7 +249,7 @@ jobs:
   # the calling-convention probe), musl (in a container, since the runner has no musl
   # loader) and Android (built and inspected, there is no device to run it on). Each
   # builds the files with scripts/capi-build.sh and checks them with
-  # scripts/capi-check.sh; the crate has no dependencies, so nothing is cached.
+  # scripts/capi-check.sh.
   capi:
     name: C interface (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
@@ -315,6 +315,33 @@ jobs:
           export CC="$BIN/aarch64-linux-android24-clang" NM="$BIN/llvm-nm" OBJCOPY="$BIN/llvm-objcopy" READELF="$BIN/llvm-readelf"
           scripts/capi-build.sh --target "${{ matrix.target }}"
           scripts/capi-check.sh artifacts --target "${{ matrix.target }}"
+
+  # The Linux library that ships is built against an old glibc, so that it loads on
+  # old distributions: in a manylinux2014 container (glibc 2.17), where the versions it
+  # needs are checked and it is loaded and called, then again on a stock old and a stock
+  # current distribution. The same build on the runner itself must fail the version check.
+  capi-glibc:
+    name: C interface (glibc 2.17, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build against glibc 2.17, check, load and call
+        run: scripts/capi-glibc.sh build
+
+      - name: The version check rejects a build on this runner
+        run: scripts/capi-glibc.sh must-fail
 
   msrv:
     name: build (MSRV 1.89)

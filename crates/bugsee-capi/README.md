@@ -46,6 +46,28 @@ On ELF the shared library is not linked by rustc: rustc gives the linker a versi
 script of its own, which cannot be combined with one that names a version node, so
 cargo builds the archive and the script links the objects it needs.
 
+## Old distributions (glibc)
+
+A Linux library needs the glibc symbol versions it was linked against, and does not
+load on an older glibc. The glibc build that ships therefore comes from an old system,
+with glibc 2.17 as the baseline (x86_64 and aarch64):
+
+```sh
+scripts/capi-glibc.sh build [--arch x86_64|aarch64]   # needs Docker
+```
+
+It builds in a manylinux2014 image pinned by digest, fails if the library needs a
+version above `GLIBC_2.17` (`scripts/capi-glibc-check.sh`), and loads and calls it on
+an old and a current distribution. The files are in `target/capi-glibc/<target>`.
+`capi-build.sh` on a current system makes files for that system and newer ones only.
+A program that links `libbugseesdk.o` gets its versions from where it is linked. The
+musl build has no such requirement.
+
+Before glibc 2.18 a thread that has used the library would crash when it ends after
+the library was unloaded, so on such a system the library keeps itself loaded from
+the first call that leaves per-thread state. The header asks a host not to unload it
+after a call that returns a status in any case.
+
 ## Checking it
 
 ```sh

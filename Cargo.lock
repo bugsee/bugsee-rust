@@ -189,6 +189,9 @@ dependencies = [
 [[package]]
 name = "bugsee-capi"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "bugsee-core"

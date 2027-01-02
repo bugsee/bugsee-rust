@@ -10,6 +10,7 @@ thread_local! {
 
 /// Records the message of a failure for the calling thread.
 pub(crate) fn set_last_error(message: &str) {
+    crate::old_glibc::before_thread_state();
     // A thread that is already being torn down has no slot any more: the message
     // is then lost, which is all that can be done.
     let _ = LAST_ERROR.try_with(|slot| {
@@ -34,6 +35,8 @@ pub(crate) fn unsupported(function: &str) -> BugseeStatus {
 ///
 /// `buf` must be NULL or point to at least `cap` writable bytes.
 pub(crate) unsafe fn copy_last_error(buf: *mut core::ffi::c_char, cap: usize) -> usize {
+    // Reading registers the destructor just as writing does.
+    crate::old_glibc::before_thread_state();
     LAST_ERROR
         .try_with(|slot| {
             let Ok(message) = slot.try_borrow() else {
