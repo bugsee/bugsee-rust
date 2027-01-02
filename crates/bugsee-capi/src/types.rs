@@ -5,10 +5,6 @@ use core::marker::{PhantomData, PhantomPinned};
 
 pub type BugseeStatus = i32;
 
-/// Status values the stubs use.
-pub const UNSUPPORTED: BugseeStatus = -5;
-pub const PANIC: BugseeStatus = -12;
-
 macro_rules! opaque { ($($n:ident),*) => {$(
     /// An opaque handle type; only ever used behind a pointer.
     #[repr(C)]

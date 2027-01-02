@@ -655,6 +655,33 @@ impl LaunchOptions {
         )
     }
 
+    /// What was set, field by field, for the C API's tests of its option keys.
+    #[doc(hidden)]
+    pub fn __describe(&self) -> serde_json::Value {
+        serde_json::json!({
+            "app_token": self.app_token,
+            "endpoint": self.endpoint,
+            "data_dir": self.data_dir.as_deref().map(|d| d.as_os_str().as_encoded_bytes()),
+            "app_version": self.app_version,
+            "app_build": self.app_build,
+            "app_package_id": self.app_package_id,
+            "app_debug": self.app_debug,
+            "max_window_ms": self.max_window.as_millis() as u64,
+            "max_bytes": self.max_bytes,
+            "max_events": self.max_events,
+            "crash_signals": self.crash_signals.bits(),
+            "dump_level": format!("{:?}", self.dump_level),
+            "report_panics_from_hook": self.report_panics_from_hook,
+            "system_telemetry": self.system_telemetry,
+            "sample_rate": self.sample_rate,
+            "scrubbing": self.scrub.enabled,
+            "rate_limiting": self.rate_limit.enabled,
+            "release_health": self.release_health,
+            "flush_at_exit_ms": self.flush_at_exit.map(|d| d.as_millis() as u64),
+            "launch_recovery_budget_ms": self.launch_recovery_budget.as_millis() as u64,
+        })
+    }
+
     #[doc(hidden)]
     pub fn __monitor_auto_without_engine(mut self, enabled: bool) -> Self {
         self.monitor_auto_without_engine = enabled;

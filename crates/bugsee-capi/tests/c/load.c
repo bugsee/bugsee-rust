@@ -6,6 +6,8 @@
    A: the thread that used the library has ended before the unload.
    B: the thread is still running at the unload and ends afterwards (its per-thread
       state of the library must not be touched after the library is gone).
+   C: after a status call that is built (`bugsee_options_new`, refused or not) the
+      library stays, on every platform.
    With expect-unload the library must really be gone after A (glibc and Windows
    unload; musl and macOS keep a library that has per-thread state). */
 #ifndef _GNU_SOURCE
@@ -116,6 +118,26 @@ int main(int argc, char **argv) {
   release = 1;
   thread_join(t);
   printf("thread ended after the unload\n");
+
+  /* C: a call that returns a status and keeps something pins the library, so that
+     a host that drops its last handle does not take the library's state with it. */
+  {
+    int (*options_new)(unsigned, void **);
+    void (*options_free)(void *);
+    void *options = NULL;
+    lib = lib_open(argv[1]);
+    CHECK(lib != NULL);
+    if (!lib) return 1;
+    *(void **)(&options_new) = lib_sym(lib, "bugsee_options_new");
+    *(void **)(&options_free) = lib_sym(lib, "bugsee_options_free");
+    CHECK(options_new != NULL && options_free != NULL);
+    /* A call that fails counts too: refused for another ABI major. */
+    CHECK(options_new(0x00020000u, &options) == -4 && options == NULL);
+    options_free(options);
+    CHECK(lib_close(lib));
+    CHECK(lib_loaded(argv[1]));
+    printf("stays loaded after a status call: %s\n", lib_loaded(argv[1]) ? "yes" : "NO");
+  }
 
   if (failures == 0) printf("load: ok\n");
   return failures == 0 ? 0 : 1;

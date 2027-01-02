@@ -142,7 +142,11 @@ jobs:
           # The checks that compile the header for 32-bit and Windows targets need clang,
           # which the runner has; they must not be skipped quietly.
           CAPI_REQUIRE_CROSS: "1"
-        run: scripts/capi-check.sh all
+          # Nor the Python and PHP hosts that load the library (PHP is on the runner).
+          CAPI_REQUIRE_HOSTS: "1"
+        run: |
+          python3 -c 'import cffi' 2>/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq python3-cffi; }
+          scripts/capi-check.sh all
 
       # The DLL and its import library, with a C program built against them by the
       # compiler of the runner's Visual Studio.
@@ -249,7 +253,7 @@ jobs:
   # the calling-convention probe), musl (in a container, since the runner has no musl
   # loader) and Android (built and inspected, there is no device to run it on). Each
   # builds the files with scripts/capi-build.sh and checks them with
-  # scripts/capi-check.sh; the crate has no dependencies, so nothing is cached.
+  # scripts/capi-check.sh.
   capi:
     name: C interface (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
@@ -297,6 +301,8 @@ jobs:
           sudo apt-get install -y -qq gcc-multilib
           scripts/capi-build.sh --target "${{ matrix.target }}"
           scripts/capi-check.sh artifacts --target "${{ matrix.target }}"
+          # The handle tokens are laid out differently where a pointer is 32 bits.
+          cargo test -p bugsee-capi --target "${{ matrix.target }}" --locked
 
       - name: Build and check (musl, in a container)
         if: matrix.name == 'linux musl'
@@ -312,7 +318,7 @@ jobs:
         if: matrix.name == 'android aarch64'
         run: |
           BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CC="$BIN/aarch64-linux-android24-clang" NM="$BIN/llvm-nm" OBJCOPY="$BIN/llvm-objcopy" READELF="$BIN/llvm-readelf"
+          export CC="$BIN/aarch64-linux-android24-clang" AR="$BIN/llvm-ar" NM="$BIN/llvm-nm" OBJCOPY="$BIN/llvm-objcopy" READELF="$BIN/llvm-readelf"
           scripts/capi-build.sh --target "${{ matrix.target }}"
           scripts/capi-check.sh artifacts --target "${{ matrix.target }}"
 

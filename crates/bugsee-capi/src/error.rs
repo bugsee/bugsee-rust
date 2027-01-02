@@ -2,7 +2,9 @@
 
 use std::cell::RefCell;
 
-use crate::types::{BugseeStatus, UNSUPPORTED};
+use crate::status::UNSUPPORTED;
+use crate::text::copy_cut;
+use crate::types::BugseeStatus;
 
 thread_local! {
     static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
@@ -39,18 +41,8 @@ pub(crate) unsafe fn copy_last_error(buf: *mut core::ffi::c_char, cap: usize) ->
             let Ok(message) = slot.try_borrow() else {
                 return 0;
             };
-            if !buf.is_null() && cap > 0 {
-                let mut n = message.len().min(cap - 1);
-                while !message.is_char_boundary(n) {
-                    n -= 1;
-                }
-                // SAFETY: the caller promises `cap` writable bytes at `buf`, and
-                // `n + 1 <= cap`.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(message.as_ptr(), buf.cast::<u8>(), n);
-                    buf.add(n).write(0);
-                }
-            }
+            // SAFETY: the caller's promise.
+            unsafe { copy_cut(&message, buf, cap) };
             message.len()
         })
         .unwrap_or(0)

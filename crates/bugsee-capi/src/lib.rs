@@ -8,7 +8,8 @@
 //! shipped files and compares the names they really export.
 //!
 //! Every function of the header is defined, with the type the header declares.
-//! The ones that are not implemented yet answer `UNSUPPORTED`, and
+//! The options functions are implemented (keyed setters over the option keys of
+//! the header); the ones that are not implemented yet answer `UNSUPPORTED`, and
 //! `bugsee_has_capability` says so.
 //!
 //! No panic crosses the boundary: the bodies of the functions that do anything run
@@ -18,10 +19,17 @@
 mod error;
 mod exports;
 mod guard;
+mod handles;
 mod info;
+mod options;
 mod out;
+mod pin;
+mod registry;
+mod status;
+mod text;
 mod types;
 
 pub use exports::*;
 pub use info::*;
+pub use status::*;
 pub use types::*;

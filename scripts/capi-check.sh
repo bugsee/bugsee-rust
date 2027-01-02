@@ -10,7 +10,9 @@
 #   scripts/capi-check.sh all [--target T]       build, then both
 #
 # Needs a C compiler (CC, default cc; CXX for C++), cbindgen for `source`, and
-# nm/readelf (ELF), otool/nm (Mach-O). Prints PASS/FAIL per check and a RESULT line.
+# nm/readelf (ELF), otool/nm (Mach-O). Python (with cffi) and PHP (with FFI) load
+# the library where installed; CAPI_REQUIRE_HOSTS=1 makes their absence a failure. Prints
+# PASS/FAIL per check and a RESULT line.
 set -euo pipefail
 unset CDPATH
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -270,11 +272,40 @@ check_artifacts() {
       ;;
   esac
 
+  [ "$can_run" = 1 ] && check_hosts
+
   # The static object.
   if [ -f "$out/libbugseesdk.o" ]; then
     check_static
   else
     fail "static: libbugseesdk.o was built"
+  fi
+}
+
+skip_host() { if [ "${CAPI_REQUIRE_HOSTS:-}" = 1 ]; then fail "$1 (CAPI_REQUIRE_HOSTS is set)"; else skip "$1"; fi; }
+
+# Hosts that load the library at run time, through their own FFI. A host that is not
+# installed is skipped. A 32-bit or foreign-architecture library cannot be loaded by
+# this machine's interpreters, so only the native target runs them.
+check_hosts() {
+  local hosts="$crate/tests/hosts"
+  if [ "${CAPI_REQUIRE_HOSTS:-}" = 1 ]; then export BUGSEE_REQUIRE_CFFI=1; fi
+  if [ "$target" != "$(rustc -vV | sed -n 's/^host: //p')" ]; then skip "hosts: Python and PHP (not the native target)"; return; fi
+  if command -v python3 >/dev/null 2>&1; then
+    run_prog "python: sets options through the library (ctypes, and cffi where installed)" 'python ctypes: ok' python3 "$hosts/options.py" "$lib" "$inc/bugsee.cdef.h"
+    grep -q 'python cffi: ok' "$scratch/prog.log" 2>/dev/null || skip "python cffi (not installed)"
+  else
+    skip_host "python: sets options through the library (no python3)"
+  fi
+  if [ "$kind" = elf ] && command -v php >/dev/null 2>&1 && php -r 'exit(extension_loaded("FFI") ? 0 : 1);' 2>/dev/null; then
+    # (musl never unloads a library, so there the first mode has nothing to show.)
+    case "$target" in *-linux-gnu*)
+      run_prog "php: FFI unloads a library that kept nothing" 'php unload (quiet): ok' php -d ffi.enable=1 "$hosts/unload.php" "$lib" "$inc/bugsee.cdef.h" quiet ;;
+    esac
+    run_prog "php: the library stays after FFI lets it go" 'php unload (status): ok' php -d ffi.enable=1 "$hosts/unload.php" "$lib" "$inc/bugsee.cdef.h" status
+  else
+    if [ "$kind" = elf ]; then skip_host "php: unload through FFI (needs PHP and its FFI extension)"
+    else skip "php: unload through FFI (Linux only)"; fi
   fi
 }
 
@@ -292,8 +323,12 @@ check_pe() {
   tail -n +2 "$work/dll.txt" | tr -d '\r' | sort >"$work/dll_names.txt"
   tail -n +2 "$work/lib.txt" | tr -d '\r' | sort >"$work/lib_names.txt"
   tr -d '\r' <"$names" | sort >"$work/want.txt"
+  # On 32-bit x86 the DLL exports the bare names while the import library offers the
+  # __cdecl symbols, with their leading underscore.
+  local libwant="$work/want.txt"
+  case "$target" in i686-*) libwant="$work/want_lib.txt"; sed 's/^/_/' "$work/want.txt" >"$libwant" ;; esac
   run "dll: exports exactly bugsee.exports ($(wc -l <"$work/dll_names.txt" | tr -d ' ') names, undecorated)" cmp "$work/dll_names.txt" "$work/want.txt"
-  run "import library: provides exactly bugsee.exports" cmp "$work/lib_names.txt" "$work/want.txt"
+  run "import library: provides exactly bugsee.exports" cmp "$work/lib_names.txt" "$libwant"
   # A C program built against the header and the import library, run against the DLL.
   local vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" vs vcvars arch=x64
   case "$target" in i686-*) arch=x86 ;; aarch64-*) arch=arm64 ;; esac
@@ -384,16 +419,19 @@ T
   # Only the export list is global in the object, and those are hidden.
   case "$target" in
     *-apple-*)
-      $NM -m "$obj" | grep -v '(undefined)' | grep -E ' external ' | grep -v 'private external' >"$work/global.txt" || true
-      $NM -m "$obj" | grep -c 'private external _bugsee_' >"$work/hidden_count.txt" || true
-      $NM -m "$obj" | grep ') private external ' | grep -v ') private external _bugsee_' >>"$work/global.txt" || true
+      # (nm tags a symbol "[no dead strip]" when an assembly object of a dependency lacks
+      # subsections, which is no part of what is checked here.)
+      $NM -m "$obj" | sed 's/ \[no dead strip\]//' >"$work/symbols.txt" || true
+      grep -v '(undefined)' "$work/symbols.txt" | grep -E ' external ' | grep -v 'private external' >"$work/global.txt" || true
+      grep -c 'private external _bugsee_' "$work/symbols.txt" >"$work/hidden_count.txt" || true
+      grep ') private external ' "$work/symbols.txt" | grep -v ') private external _bugsee_' >>"$work/global.txt" || true
       # The object may be linked for as old a macOS as the library may.
       min_obj="$(otool -l "$obj" | awk '/LC_BUILD_VERSION/ {f=1} f && /minos/ {print $2; exit} /LC_VERSION_MIN_MACOSX/ {g=1} g && /version/ {print $2; exit}')"
       min_lib="$(otool -l "$lib" | awk '/LC_BUILD_VERSION/ {f=1} f && /minos/ {print $2; exit} /LC_VERSION_MIN_MACOSX/ {g=1} g && /version/ {print $2; exit}')"
       if [ -n "$min_obj" ] && [ "$min_obj" = "$min_lib" ]; then pass "static: the object records the same minimum macOS as the library ($min_obj)"; else fail "static: the object records the same minimum macOS as the library ($min_obj against $min_lib)"; fi ;;
     *)
       $NM --defined-only "$obj" | awk '$2 ~ /^[A-Z]$/ {print $3}' | sort >"$work/global.txt" || true
-      $READELF -W -s "$obj" | awk '$5 == "GLOBAL" && $6 == "HIDDEN" {print $8}' | sort >"$work/hidden.txt" || true ;;
+      $READELF -W -s "$obj" | awk '$5 == "GLOBAL" && $6 == "HIDDEN" && $7 != "UND" {print $8}' | sort >"$work/hidden.txt" || true ;;
   esac
   case "$target" in
     *-apple-*) if [ ! -s "$work/global.txt" ] && [ "$(cat "$work/hidden_count.txt")" = "$(wc -l <"$names" | tr -d ' ')" ]; then pass "static: the object has no global symbol but the hidden bugsee_ ones"; else fail "static: the object has no global symbol but the hidden bugsee_ ones"; head "$work/global.txt" || true; fi ;;
