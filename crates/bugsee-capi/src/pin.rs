@@ -4,7 +4,7 @@
 //! its own data and code, and some hosts unload a library behind the program's
 //! back: PHP's FFI closes it when the last object that refers to it goes. The
 //! header asks a host not to unload after the first call of a function that
-//! returns a status; this makes that hold.
+//! returns a status; this makes that hold for the functions that are built.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

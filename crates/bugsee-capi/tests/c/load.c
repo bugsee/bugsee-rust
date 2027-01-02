@@ -6,7 +6,8 @@
    A: the thread that used the library has ended before the unload.
    B: the thread is still running at the unload and ends afterwards (its per-thread
       state of the library must not be touched after the library is gone).
-   C: after a call that returns a status the library stays, on every platform.
+   C: after a status call that is built (`bugsee_options_new`, refused or not) the
+      library stays, on every platform.
    With expect-unload the library must really be gone after A (glibc and Windows
    unload; musl and macOS keep a library that has per-thread state). */
 #ifndef _GNU_SOURCE

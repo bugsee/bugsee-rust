@@ -187,7 +187,7 @@ impl Options {
         let mut first = None;
         for (key, value) in members {
             let key = key.replace('\0', "\u{fffd}");
-            if let Err(mut fail) = self.set_member(&key, &value) {
+            if let Err(mut fail) = self.set_member(&key, value) {
                 skipped = skipped.saturating_add(1);
                 // Named as the document writes it (a key may have another name).
                 let written = shown(key.as_bytes());
