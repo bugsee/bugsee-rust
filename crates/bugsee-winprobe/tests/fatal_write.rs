@@ -87,6 +87,8 @@ unsafe extern "system" {
     fn GetThreadContext(thread: *mut c_void, context: *mut Context) -> i32;
     fn SetThreadContext(thread: *mut c_void, context: *const Context) -> i32;
     fn CloseHandle(h: *mut c_void) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn TerminateProcess(process: *mut c_void, code: u32) -> i32;
 }
 
 #[link(name = "ntdll")]
@@ -116,9 +118,11 @@ fn child(dir: &Path) {
     if std::env::var_os(HOLD_LOCKS).is_some() {
         hold_heap_and_loader_locks();
         let status = armed.write(PAYLOAD, variant);
-        // With the heap lock held by a thread that never lets go, returning
-        // through libtest would hang: leave without it.
-        std::process::exit(i32::from(status != 0));
+        // Leaving through `ExitProcess` would wait for the locks the other
+        // thread never lets go of, so end the process from outside them.
+        // SAFETY: ends this child.
+        unsafe { TerminateProcess(GetCurrentProcess(), u32::from(status != 0)) };
+        return;
     }
     // The handle, not the path: the directory moves after arming.
     std::fs::rename(dir, dir.with_extension("moved")).expect("move the directory");
